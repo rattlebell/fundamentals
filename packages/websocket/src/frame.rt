@@ -1,67 +1,56 @@
 #![dialect(Rust)]
 
-//! The bytes of one frame, by RFC 6455, section 5.2: its header read and written, and its mask.
+//! The bytes of one frame, by RFC 6455, section 5.2: its header read and written, its mask, and the payload
+//! of a Close.
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
+use crate::close::{CloseCode, CloseReason};
+use crate::limits::MAX_CONTROL_BYTES;
 use crate::receive_error::ReceiveError;
 
 /// The most bytes a header has: the first two, 8 of an extended length, and 4 of a masking key.
 pub(crate) const MAX_HEADER_BYTES: usize = 14;
 
-/// The longest payload of a control frame (section 5.5), which is also the longest without an extended
-/// length.
-pub(crate) const MAX_CONTROL_BYTES: usize = 125;
-
 const FIN: u8 = 0x80;
 const RESERVED_BITS: u8 = 0x70;
+const OPCODE_BITS: u8 = 0x0f;
 const MASK: u8 = 0x80;
+
+/// The opcode of a frame that continues the message before it.
+const CONTINUATION: u8 = 0x0;
 
 /// The value of the 7-bit length that says that the length is in the next 2 bytes.
 const LENGTH_OF_16_BITS: u8 = 126;
 /// The value of the 7-bit length that says that the length is in the next 8 bytes.
 const LENGTH_OF_64_BITS: u8 = 127;
 
-/// What a frame is, by the lowest 4 bits of its first byte.
+/// The least length that is written in 16 bits. One below it fits into the 7 bits.
+const LEAST_LENGTH_OF_16_BITS: u64 = 126;
+/// The least length that is written in 64 bits. One below it fits into 16.
+const LEAST_LENGTH_OF_64_BITS: u64 = 65_536;
+
+/// What a message is. The number of each is the opcode of its first frame, the lowest 4 bits of the first
+/// byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum Opcode {
-    Continuation,
-    Text,
-    Binary,
-    Close,
-    Ping,
-    Pong,
+pub(crate) enum MessageKind {
+    Text = 0x1,
+    Binary = 0x2,
+    Close = 0x8,
+    Ping = 0x9,
+    Pong = 0xa,
 }
 
-impl Opcode {
-    fn from_number(number: u8) -> Option<Opcode> {
-        Some(match number {
-            0x0 => Opcode::Continuation,
-            0x1 => Opcode::Text,
-            0x2 => Opcode::Binary,
-            0x8 => Opcode::Close,
-            0x9 => Opcode::Ping,
-            0xa => Opcode::Pong,
-            _ => return None,
-        })
+impl MessageKind {
+    fn from_opcode(opcode: u8) -> Option<MessageKind> {
+        [MessageKind::Text, MessageKind::Binary, MessageKind::Close, MessageKind::Ping, MessageKind::Pong]
+            .into_iter()
+            .find(|kind| *kind as u8 == opcode)
     }
 
-    fn number(self) -> u8 {
-        match self {
-            Opcode::Continuation => 0x0,
-            Opcode::Text => 0x1,
-            Opcode::Binary => 0x2,
-            Opcode::Close => 0x8,
-            Opcode::Ping => 0x9,
-            Opcode::Pong => 0xa,
-        }
-    }
-
+    /// Whether the message is a control frame: the highest of the 4 bits of its opcode is set (section 5.5).
     pub fn is_control(self) -> bool {
-        match self {
-            Opcode::Close | Opcode::Ping | Opcode::Pong => true,
-            Opcode::Continuation | Opcode::Text | Opcode::Binary => false,
-        }
+        self as u8 & 0x8 != 0
     }
 }
 
@@ -69,17 +58,18 @@ impl Opcode {
 #[derive(Clone, Copy)]
 pub(crate) struct Expected {
     /// Whether the peer has to mask its frames.
-    pub masked: bool,
+    pub is_masked: bool,
     /// Whether fragments of a message are due, so that a data frame has to continue it.
-    pub continuation: bool,
+    pub is_continuation_due: bool,
 }
 
 /// The header of a frame.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Header {
     /// Whether the frame is the last of its message.
-    pub fin: bool,
-    pub opcode: Opcode,
+    pub is_final: bool,
+    /// The kind of the message the frame begins, or `None` if it continues one.
+    pub kind: Option<MessageKind>,
     pub masking_key: Option<[u8; 4]>,
     /// How many bytes the payload has.
     pub payload_length: u64,
@@ -89,50 +79,56 @@ pub(crate) struct Header {
 /// A byte that breaks a rule is an error at once, also when the header is not whole.
 pub(crate) fn read_header(bytes: &[u8], expected: Expected) -> Result<Option<(Header, usize)>, ReceiveError> {
     let Some(&first) = bytes.first() else { return Ok(None) };
-    let fin = first & FIN != 0;
-    let opcode = read_opcode(first, expected.continuation)?;
+    let is_final = first & FIN != 0;
+    let kind = read_kind(first, expected.is_continuation_due)?;
 
     let Some(&second) = bytes.get(1) else { return Ok(None) };
-    let masked = second & MASK != 0;
-    if masked != expected.masked {
-        return Err(if masked { ReceiveError::UnexpectedMask } else { ReceiveError::MissingMask });
+    let is_masked = second & MASK != 0;
+    if is_masked != expected.is_masked {
+        return Err(if is_masked { ReceiveError::UnexpectedMask } else { ReceiveError::MissingMask });
     }
     let short_length = second & !MASK;
-    if opcode.is_control() && short_length as usize > MAX_CONTROL_BYTES {
+    if kind.is_some_and(MessageKind::is_control) && short_length as usize > MAX_CONTROL_BYTES {
         return Err(ReceiveError::ControlTooLong);
     }
 
     let (payload_length, key_start) = match short_length {
-        LENGTH_OF_16_BITS => (read_extended_length(&bytes[2..], 2, 126)?, 4),
-        LENGTH_OF_64_BITS => (read_extended_length(&bytes[2..], 8, 65_536)?, 10),
+        LENGTH_OF_16_BITS => (read_extended_length(&bytes[2..], 2, LEAST_LENGTH_OF_16_BITS)?, 4),
+        LENGTH_OF_64_BITS => (read_extended_length(&bytes[2..], 8, LEAST_LENGTH_OF_64_BITS)?, 10),
         length => (Some(length as u64), 2),
     };
     let Some(payload_length) = payload_length else { return Ok(None) };
-    if !masked {
-        return Ok(Some((Header { fin, opcode, masking_key: None, payload_length }, key_start)));
+    if !is_masked {
+        return Ok(Some((Header { is_final, kind, masking_key: None, payload_length }, key_start)));
     }
     let end = key_start + 4;
     match bytes.get(key_start..end) {
         Some([first, second, third, fourth]) => {
             let masking_key = Some([*first, *second, *third, *fourth]);
-            Ok(Some((Header { fin, opcode, masking_key, payload_length }, end)))
+            Ok(Some((Header { is_final, kind, masking_key, payload_length }, end)))
         }
         _ => Ok(None),
     }
 }
 
-/// The opcode in the `first` byte of a header, once everything that byte says holds.
-fn read_opcode(first: u8, continuation_is_due: bool) -> Result<Opcode, ReceiveError> {
+/// The kind of the message that a frame with the `first` byte begins, or `None` if it continues one, once
+/// everything that byte says holds.
+fn read_kind(first: u8, is_continuation_due: bool) -> Result<Option<MessageKind>, ReceiveError> {
     if first & RESERVED_BITS != 0 {
         return Err(ReceiveError::ReservedBits);
     }
-    let number = first & 0x0f;
-    let opcode = Opcode::from_number(number).ok_or(ReceiveError::UnknownOpcode { opcode: number })?;
-    match opcode {
-        Opcode::Close | Opcode::Ping | Opcode::Pong if first & FIN == 0 => Err(ReceiveError::FragmentedControl),
-        Opcode::Continuation if !continuation_is_due => Err(ReceiveError::UnexpectedContinuation),
-        Opcode::Text | Opcode::Binary if continuation_is_due => Err(ReceiveError::UnfinishedMessage),
-        _ => Ok(opcode),
+    let kind = match first & OPCODE_BITS {
+        CONTINUATION => None,
+        opcode => Some(MessageKind::from_opcode(opcode).ok_or(ReceiveError::UnknownOpcode { opcode })?),
+    };
+    let is_control = kind.is_some_and(MessageKind::is_control);
+    if is_control && first & FIN == 0 {
+        return Err(ReceiveError::FragmentedControl);
+    }
+    match kind {
+        None if !is_continuation_due => Err(ReceiveError::UnexpectedContinuation),
+        Some(_) if is_continuation_due && !is_control => Err(ReceiveError::UnfinishedMessage),
+        _ => Ok(kind),
     }
 }
 
@@ -154,20 +150,19 @@ fn read_extended_length(bytes: &[u8], size: usize, least: u64) -> Result<Option<
 }
 
 /// The bytes of a whole message in one frame, masked if there is a `masking_key`.
-pub(crate) fn write_frame(opcode: Opcode, payload: &[u8], masking_key: Option<[u8; 4]>) -> Vec<u8> {
+pub(crate) fn write_frame(kind: MessageKind, payload: &[u8], masking_key: Option<[u8; 4]>) -> Vec<u8> {
     let mut frame = Vec::with_capacity(MAX_HEADER_BYTES + payload.len());
-    frame.push(FIN | opcode.number());
+    frame.push(FIN | kind as u8);
     let mask = if masking_key.is_some() { MASK } else { 0 };
-    match payload.len() {
-        length @ 0..=125 => frame.push(mask | length as u8),
-        length @ 126..=65_535 => {
-            frame.push(mask | LENGTH_OF_16_BITS);
-            frame.extend_from_slice(&(length as u16).to_be_bytes());
-        }
-        length => {
-            frame.push(mask | LENGTH_OF_64_BITS);
-            frame.extend_from_slice(&(length as u64).to_be_bytes());
-        }
+    let length = payload.len() as u64;
+    if length < LEAST_LENGTH_OF_16_BITS {
+        frame.push(mask | length as u8);
+    } else if length < LEAST_LENGTH_OF_64_BITS {
+        frame.push(mask | LENGTH_OF_16_BITS);
+        frame.extend_from_slice(&(length as u16).to_be_bytes());
+    } else {
+        frame.push(mask | LENGTH_OF_64_BITS);
+        frame.extend_from_slice(&length.to_be_bytes());
     }
     if let Some(key) = masking_key {
         frame.extend_from_slice(&key);
@@ -187,4 +182,28 @@ pub(crate) fn append_masked(output: &mut Vec<u8>, part: &[u8], masking_key: Opti
             *byte ^= key[(first + index) % 4];
         }
     }
+}
+
+/// The reason in the `payload` of a Close frame (section 5.5.1), or `None` if it is empty.
+pub(crate) fn read_close_payload(payload: &[u8]) -> Result<Option<CloseReason>, ReceiveError> {
+    match payload {
+        [] => Ok(None),
+        [_] => Err(ReceiveError::InvalidClosePayload),
+        [high, low, text @ ..] => {
+            let number = u16::from_be_bytes([*high, *low]);
+            let code = CloseCode::new(number).ok_or(ReceiveError::InvalidCloseCode { code: number })?;
+            let text = String::from_utf8(text.to_vec()).map_err(|_| ReceiveError::InvalidUtf8)?;
+            Ok(Some(CloseReason { code, text }))
+        }
+    }
+}
+
+/// The payload of a Close frame for `reason`, empty if there is none.
+pub(crate) fn write_close_payload(reason: Option<&CloseReason>) -> Vec<u8> {
+    let mut payload = Vec::new();
+    if let Some(reason) = reason {
+        payload.extend_from_slice(&reason.code.value().to_be_bytes());
+        payload.extend_from_slice(reason.text.as_bytes());
+    }
+    payload
 }
