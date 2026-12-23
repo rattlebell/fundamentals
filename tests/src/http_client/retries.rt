@@ -1,3 +1,175 @@
-//! Which requests may be sent again, and the wait a server asks for.
+//! Which requests may be sent again (RFC 9110, section 9.2.2), and the wait a server asks for (section
+//! 10.2.3) with the three layouts of its date (section 5.6.7).
 
-pub fn run() {}
+use std::time::Duration;
+
+use rattlebell__datetime::DateTime;
+use rattlebell__http_client::{Failure, Method, RetryAfterError};
+
+use super::{request, response};
+
+pub fn run() {
+    check_may_retry();
+    check_seconds();
+    check_dates();
+    check_months();
+    check_two_digit_years();
+    check_refused_waits();
+}
+
+/// What `retry_after` answers for a response with this `retry-after`.
+fn wait(value: &str, now: DateTime) -> Result<Option<Duration>, RetryAfterError> {
+    let get = request(Method::Get, "http://a/");
+    response(&get, &format!("HTTP/1.1 503 Busy\r\nretry-after: {}\r\n\r\n", value)).retry_after(now)
+}
+
+fn seconds(count: u64) -> Result<Option<Duration>, RetryAfterError> {
+    Ok(Some(Duration::from_secs(count)))
+}
+
+/// The instant at the start of a day.
+fn day(year: u16, month: u8, day: u8) -> DateTime {
+    DateTime::new(year, month, day, 0, 0, 0, 0).unwrap()
+}
+
+fn check_may_retry() {
+    let idempotent =
+        [Method::Get, Method::Head, Method::Put, Method::Delete, Method::Options, Method::Trace];
+    let once = [Method::Post, Method::Patch, Method::parse("PURGE").unwrap()];
+    for method in idempotent {
+        let request = request(method, "http://a/");
+        assert!(request.may_retry(Failure::NotSent));
+        assert!(request.may_retry(Failure::ConnectionLost));
+        for status in [408, 429, 502, 503, 504] {
+            assert!(request.may_retry(Failure::Status(status)), "{}", status);
+        }
+        for status in [200, 301, 400, 401, 404, 409, 500, 501, 505] {
+            assert!(!request.may_retry(Failure::Status(status)), "{}", status);
+        }
+    }
+    for method in once {
+        let request = request(method, "http://a/");
+        assert!(request.may_retry(Failure::NotSent));
+        assert!(!request.may_retry(Failure::ConnectionLost));
+        assert!(!request.may_retry(Failure::Status(503)));
+    }
+}
+
+fn check_seconds() {
+    let now = DateTime::UNIX_EPOCH;
+    assert_eq!(wait("120", now), seconds(120));
+    assert_eq!(wait("0", now), seconds(0));
+    assert_eq!(wait("007", now), seconds(7));
+    assert_eq!(wait("18446744073709551615", now), seconds(u64::MAX));
+    let get = request(Method::Get, "http://a/");
+    assert_eq!(response(&get, "HTTP/1.1 503 Busy\r\n\r\n").retry_after(now), Ok(None));
+}
+
+fn check_dates() {
+    // The example of section 10.2.3.
+    let example = "Fri, 31 Dec 1999 23:59:59 GMT";
+    assert_eq!(wait(example, DateTime::new(1999, 12, 31, 23, 57, 59, 0).unwrap()), seconds(120));
+    assert_eq!(wait(example, DateTime::new(1999, 12, 31, 23, 59, 59, 0).unwrap()), seconds(0));
+    assert_eq!(wait(example, day(2000, 1, 1)), seconds(0));
+    assert_eq!(wait(example, DateTime::MAX), seconds(0));
+    let half = DateTime::new(1999, 12, 31, 23, 59, 57, 500_000_000).unwrap();
+    assert_eq!(wait(example, half), Ok(Some(Duration::from_millis(1500))));
+    let just_past = DateTime::new(1999, 12, 31, 23, 59, 59, 1).unwrap();
+    assert_eq!(wait(example, just_past), seconds(0));
+
+    // The examples of section 5.6.7, one instant in three layouts, 784111777 seconds after the epoch.
+    for example in ["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994"] {
+        assert_eq!(wait(example, DateTime::UNIX_EPOCH), seconds(784_111_777), "{}", example);
+    }
+    assert_eq!(wait("Wed Nov 16 08:49:37 1994", DateTime::UNIX_EPOCH), seconds(784_111_777 + 10 * 86_400));
+}
+
+fn check_months() {
+    let days_before = [
+        ("Jan", 0),
+        ("Feb", 31),
+        ("Mar", 59),
+        ("Apr", 90),
+        ("May", 120),
+        ("Jun", 151),
+        ("Jul", 181),
+        ("Aug", 212),
+        ("Sep", 243),
+        ("Oct", 273),
+        ("Nov", 304),
+        ("Dec", 334),
+    ];
+    for (month, days) in days_before {
+        let date = format!("Thu, 01 {} 1970 00:00:00 GMT", month);
+        assert_eq!(wait(&date, DateTime::UNIX_EPOCH), seconds(days * 86_400), "{}", month);
+    }
+    let names = [
+        ("Mon", "Monday"),
+        ("Tue", "Tuesday"),
+        ("Wed", "Wednesday"),
+        ("Thu", "Thursday"),
+        ("Fri", "Friday"),
+        ("Sat", "Saturday"),
+        ("Sun", "Sunday"),
+    ];
+    for (short, long) in names {
+        assert_eq!(wait(&format!("{}, 02 Jan 1970 00:00:00 GMT", short), DateTime::UNIX_EPOCH), seconds(86_400));
+        assert_eq!(wait(&format!("{}, 02-Jan-70 00:00:00 GMT", long), DateTime::UNIX_EPOCH), seconds(86_400));
+    }
+}
+
+fn check_two_digit_years() {
+    let between = |from: DateTime, to: DateTime| seconds((to.unix_seconds() - from.unix_seconds()) as u64);
+    let now = day(2026, 6, 15);
+    assert_eq!(wait("Monday, 15-Jun-27 00:00:00 GMT", now), between(now, day(2027, 6, 15)));
+    // 50 years ahead to the second is still the future; one second more is the past.
+    assert_eq!(wait("Monday, 15-Jun-76 00:00:00 GMT", now), between(now, day(2076, 6, 15)));
+    assert_eq!(wait("Monday, 15-Jun-76 00:00:01 GMT", now), seconds(0));
+    assert_eq!(wait("Monday, 15-Jun-77 00:00:00 GMT", now), seconds(0));
+    // The next century is the nearer one at the end of this one.
+    let late = day(2095, 1, 1);
+    assert_eq!(wait("Monday, 01-Jan-10 00:00:00 GMT", late), between(late, day(2110, 1, 1)));
+    assert_eq!(wait("Monday, 01-Jan-94 00:00:00 GMT", late), seconds(0));
+    // No year before 0 and none after 9999 is read.
+    assert_eq!(wait("Monday, 01-Jan-99 00:00:00 GMT", DateTime::MIN), Err(RetryAfterError));
+    assert_eq!(wait("Monday, 01-Jan-10 00:00:00 GMT", DateTime::MAX), seconds(0));
+}
+
+fn check_refused_waits() {
+    let refused = [
+        "",
+        "-1",
+        "+1",
+        "1.5",
+        "120s",
+        "0x10",
+        "1 2",
+        "1, 2",
+        "18446744073709551616",
+        "soon",
+        "Fri, 31 Dec 1999 23:59:60 GMT",
+        "Fri, 31 Dec 1999 24:00:00 GMT",
+        "Fri, 31 dec 1999 23:59:59 GMT",
+        "fri, 31 Dec 1999 23:59:59 GMT",
+        "Fri, 32 Dec 1999 23:59:59 GMT",
+        "Mon, 29 Feb 1999 00:00:00 GMT",
+        "Fri, 31 Dec 1999 23:59:59 UTC",
+        "Fri, 31 Dec 1999 23:59:59",
+        "Fri, 31 Dec 1999 23:59:59 GMT ;",
+        "Fri,31 Dec 1999 23:59:59 GMT",
+        "Friday, 31 Dec 1999 23:59:59 GMT",
+        "Fri, 31-Dec-99 23:59:59 GMT",
+        "31 Dec 1999 23:59:59 GMT",
+        "Sun Nov 6 08:49:37 1994",
+        "Sun Nov 6  08:49:37 1994",
+        "Sunday Nov  6 08:49:37 1994",
+        "Fri, 31 Dec 1999 23.59.59 GMT",
+        "Fri, \u{e9} Dec 1999 23:59:59 GMT",
+    ];
+    for value in refused {
+        assert_eq!(wait(value, DateTime::UNIX_EPOCH), Err(RetryAfterError), "{:?}", value);
+    }
+    let get = request(Method::Get, "http://a/");
+    let twice = response(&get, "HTTP/1.1 503 Busy\r\nretry-after: 1\r\nretry-after: 1\r\n\r\n");
+    assert_eq!(twice.retry_after(DateTime::UNIX_EPOCH), Err(RetryAfterError));
+}

@@ -1,3 +1,186 @@
-//! The request that follows a redirect.
+//! The request that follows a redirect: the methods of RFC 9110, section 15.4, its target, the limit,
+//! the step from https to http, and what another endpoint never sees.
 
-pub fn run() {}
+use rattlebell__http_client::{Authorization, Body, Method, RedirectError, RedirectPolicy, Request, RequestError};
+
+use super::{request, response};
+
+pub fn run() {
+    check_what_is_no_redirect();
+    check_methods();
+    check_bodies();
+    check_targets();
+    check_refused_targets();
+    check_limit();
+    check_downgrade();
+    check_credentials();
+}
+
+/// What `policy` answers to a response of `status` with `location` to `request`, the first of its chain.
+fn followed(
+    policy: RedirectPolicy,
+    request: &Request,
+    status: u16,
+    location: &str,
+) -> Result<Option<Request>, RedirectError> {
+    let head = format!("HTTP/1.1 {} Moved\r\nlocation: {}\r\n\r\n", status, location);
+    policy.next_request(request, &response(request, &head), 0)
+}
+
+/// The request that follows under the default policy, which the test expects.
+fn next(request: &Request, status: u16, location: &str) -> Request {
+    match followed(RedirectPolicy::default(), request, status, location) {
+        Ok(Some(next)) => next,
+        other => panic!("{} to {} is not followed: {:?}", status, location, other),
+    }
+}
+
+fn check_what_is_no_redirect() {
+    let get = request(Method::Get, "http://a/");
+    for status in [200, 201, 300, 304, 305, 306, 309, 404] {
+        assert_eq!(followed(RedirectPolicy::default(), &get, status, "/b"), Ok(None), "{}", status);
+    }
+    for status in [301, 302, 303, 307, 308] {
+        let bare = response(&get, &format!("HTTP/1.1 {} Moved\r\n\r\n", status));
+        assert_eq!(RedirectPolicy::default().next_request(&get, &bare, 0), Ok(None), "{}", status);
+    }
+}
+
+fn check_methods() {
+    let kept = [Method::Get, Method::Head, Method::Put, Method::Delete, Method::Options, Method::Patch];
+    for method in kept {
+        for status in [301, 302, 307, 308] {
+            assert_eq!(next(&request(method.clone(), "http://a/"), status, "/b").method(), &method, "{}", status);
+        }
+    }
+    let post = request(Method::Post, "http://a/");
+    assert_eq!(next(&post, 301, "/b").method(), &Method::Get);
+    assert_eq!(next(&post, 302, "/b").method(), &Method::Get);
+    assert_eq!(next(&post, 307, "/b").method(), &Method::Post);
+    assert_eq!(next(&post, 308, "/b").method(), &Method::Post);
+    for method in [Method::Get, Method::Post, Method::Put, Method::Delete, Method::Patch] {
+        assert_eq!(next(&request(method, "http://a/"), 303, "/b").method(), &Method::Get);
+    }
+    assert_eq!(next(&request(Method::Head, "http://a/"), 303, "/b").method(), &Method::Head);
+}
+
+fn check_bodies() {
+    let post = request(Method::Post, "http://a/")
+        .with_body(Body::Whole(b"abc".to_vec()))
+        .and_then(|post| post.with_header("content-type", "text/plain"))
+        .and_then(|post| post.with_header("Content-Language", "en"))
+        .and_then(|post| post.with_header("digest", "x"))
+        .and_then(|post| post.with_header("last-modified", "Sun, 06 Nov 1994 08:49:37 GMT"))
+        .and_then(|post| post.with_header("expect", "100-continue"))
+        .and_then(|post| post.with_header("accept", "*/*"))
+        .unwrap();
+    for status in [301, 302, 303] {
+        let get = next(&post, status, "/b");
+        assert_eq!(get.body(), &Body::Empty, "{}", status);
+        let names: Vec<&str> = get.headers().iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["accept"], "{}", status);
+    }
+    for status in [307, 308] {
+        let same = next(&post, status, "/b");
+        assert_eq!(same.body(), post.body(), "{}", status);
+        assert_eq!(same.headers(), post.headers(), "{}", status);
+    }
+    let upload = request(Method::Put, "http://a/").with_body(Body::Sized(3)).unwrap();
+    assert_eq!(next(&upload, 302, "/b").body(), &Body::Sized(3));
+    assert_eq!(next(&upload, 303, "/b").body(), &Body::Empty);
+}
+
+fn check_targets() {
+    let target = |url: &str, location: &str| next(&request(Method::Get, url), 302, location).url().to_string();
+    assert_eq!(target("http://a/b/c/d?q", "../g"), "http://a/b/g");
+    assert_eq!(target("http://a/b/c/d?q", "/g?y"), "http://a/g?y");
+    assert_eq!(target("http://a/b/c/d?q", "?y"), "http://a/b/c/d?y");
+    assert_eq!(target("http://a/b/c/d?q", "//g/h"), "http://g/h");
+    assert_eq!(target("http://a/b", "https://g:8443/h"), "https://g:8443/h");
+    assert_eq!(target("http://a/b", ""), "http://a/b");
+
+    // The two examples of RFC 9110, section 10.2.2, and a fragment of its own, which stands.
+    assert_eq!(target("http://www.example.org/~tim", "/People.html#tim"), "http://www.example.org/People.html#tim");
+    assert_eq!(
+        target("http://www.example.org/index.html#larry", "http://www.example.net/index.html"),
+        "http://www.example.net/index.html#larry"
+    );
+    assert_eq!(target("http://a/b#one", "/c#two"), "http://a/c#two");
+    assert_eq!(target("http://a/b#one", "/c#"), "http://a/c#");
+
+    let moved = next(&request(Method::Get, "http://a/b"), 302, "https://G:8443/h");
+    assert_eq!(moved.endpoint().to_string(), "g:8443");
+    assert!(moved.endpoint().is_tls());
+}
+
+fn check_refused_targets() {
+    let get = request(Method::Get, "http://a/");
+    let error = |location: &str| followed(RedirectPolicy::default(), &get, 302, location);
+    assert_eq!(error("/b c"), Err(RedirectError::InvalidLocation));
+    assert_eq!(error("/\u{e9}"), Err(RedirectError::InvalidLocation));
+    assert_eq!(error("http://[::1/"), Err(RedirectError::InvalidLocation));
+    assert_eq!(error("ftp://b/"), Err(RedirectError::InvalidTarget(RequestError::UnsupportedScheme)));
+    assert_eq!(error("javascript:alert(1)"), Err(RedirectError::InvalidTarget(RequestError::UnsupportedScheme)));
+    assert_eq!(error("http:///b"), Err(RedirectError::InvalidTarget(RequestError::InvalidHost)));
+    assert_eq!(error("http://b%2ec/"), Err(RedirectError::InvalidTarget(RequestError::InvalidHost)));
+    assert_eq!(error("http://user:pass@b/"), Err(RedirectError::InvalidTarget(RequestError::UserInfoInUrl)));
+
+    let twice = response(&get, "HTTP/1.1 302 Found\r\nlocation: /b\r\nlocation: /b\r\n\r\n");
+    assert_eq!(RedirectPolicy::default().next_request(&get, &twice, 0), Err(RedirectError::InvalidLocation));
+}
+
+fn check_limit() {
+    let get = request(Method::Get, "http://a/");
+    let found = response(&get, "HTTP/1.1 302 Found\r\nlocation: /b\r\n\r\n");
+    let ok = response(&get, "HTTP/1.1 200 OK\r\n\r\n");
+    let policy = RedirectPolicy::default();
+    assert!(matches!(policy.next_request(&get, &found, 9), Ok(Some(_))));
+    assert_eq!(policy.next_request(&get, &found, 10), Err(RedirectError::TooManyRedirects));
+    assert_eq!(policy.next_request(&get, &found, u32::MAX), Err(RedirectError::TooManyRedirects));
+    assert_eq!(policy.next_request(&get, &ok, 10), Ok(None));
+    let one = policy.with_max_redirects(1);
+    assert!(matches!(one.next_request(&get, &found, 0), Ok(Some(_))));
+    assert_eq!(one.next_request(&get, &found, 1), Err(RedirectError::TooManyRedirects));
+    let none = policy.with_max_redirects(0);
+    assert_eq!(none.next_request(&get, &found, 0), Err(RedirectError::TooManyRedirects));
+}
+
+fn check_downgrade() {
+    let secure = request(Method::Get, "https://a/");
+    assert_eq!(followed(RedirectPolicy::default(), &secure, 302, "http://a/"), Err(RedirectError::Downgrade));
+    assert_eq!(followed(RedirectPolicy::default(), &secure, 307, "http://b/"), Err(RedirectError::Downgrade));
+
+    let lax = RedirectPolicy::default().with_downgrade_allowed(true);
+    let with_key = secure.clone().with_credential("x-api-key", "k").unwrap();
+    match followed(lax, &with_key, 302, "http://a/") {
+        Ok(Some(plain)) => {
+            assert_eq!(plain.url().to_string(), "http://a/");
+            assert!(plain.headers().is_empty());
+        }
+        other => panic!("an allowed downgrade is not followed: {:?}", other),
+    }
+    assert_eq!(followed(lax.with_downgrade_allowed(false), &secure, 302, "http://a/"), Err(RedirectError::Downgrade));
+
+    assert!(next(&request(Method::Get, "http://a/"), 302, "https://a/").endpoint().is_tls());
+}
+
+fn check_credentials() {
+    let signed = request(Method::Get, "https://a/")
+        .with_authorization(Authorization::bearer("token").unwrap())
+        .with_header("cookie", "session=1")
+        .and_then(|signed| signed.with_credential("x-api-key", "k"))
+        .and_then(|signed| signed.with_header("accept", "*/*"))
+        .unwrap();
+    for location in ["/b", "https://a/b", "https://A:443/b", "//a/b"] {
+        assert_eq!(next(&signed, 302, location).headers(), signed.headers(), "{}", location);
+    }
+    for location in ["https://b/", "https://a:8443/", "https://sub.a/", "https://a./"] {
+        let stranger = next(&signed, 302, location);
+        let names: Vec<&str> = stranger.headers().iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["accept"], "{}", location);
+        // A credential once dropped does not come back with the way to the first endpoint.
+        assert_eq!(next(&stranger, 302, "https://a/").headers(), stranger.headers(), "{}", location);
+    }
+    let plain = request(Method::Get, "http://a/").with_header("cookie", "session=1").unwrap();
+    assert!(next(&plain, 301, "https://a/").headers().is_empty());
+}

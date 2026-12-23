@@ -3,8 +3,12 @@
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
+use rattlebell__url::{parse, Url};
+
+use crate::endpoint::Endpoint;
 use crate::error::RequestError;
-use crate::request::Request;
+use crate::method::Method;
+use crate::request::{Body, Request};
 use crate::response::Response;
 
 /// Which redirects a caller follows (RFC 9110, section 15.4). `RedirectPolicy::default()` follows 10 and
@@ -63,13 +67,75 @@ impl RedirectPolicy {
     }
 
     /// The request that follows `response`, the answer to `request`, after `followed` redirects of the
-    /// chain; `None` when the response is no redirect.
+    /// chain; `None` when the response is no redirect: another status than 301, 302, 303, 307, and 308,
+    /// or no `location`.
+    ///
+    /// A 303 turns every method but `HEAD` into `GET`, a 301 and a 302 turn `POST` into `GET`, and a
+    /// request turned into `GET` loses its body and the headers that describe it. Every other one keeps
+    /// its method and its body, so a 307 or a 308 may carry the body to another server, and a
+    /// `Body::Sized` or a `Body::Chunked` has to be sent anew from its first byte.
+    ///
+    /// A request to another endpoint loses each credential: `authorization`, `cookie`, and each header
+    /// set by `Request::with_credential`. The server chooses the endpoint, so a caller that keeps
+    /// requests off inner addresses checks `Request::endpoint` of each answer.
     pub fn next_request(
         &self,
         request: &Request,
         response: &Response,
         followed: u32,
     ) -> Result<Option<Request>, RedirectError> {
-        todo!()
+        if !matches!(response.status(), 301 | 302 | 303 | 307 | 308) {
+            return Ok(None);
+        }
+        let locations = response.headers().get_all("location");
+        let location = match locations.as_slice() {
+            [] => return Ok(None),
+            [location] => *location,
+            _ => return Err(RedirectError::InvalidLocation),
+        };
+        if followed >= self.max_redirects {
+            return Err(RedirectError::TooManyRedirects);
+        }
+        let url = target_of(request.url(), location)?;
+        let endpoint = Endpoint::of_url(&url).map_err(RedirectError::InvalidTarget)?;
+        if request.endpoint().is_tls() && !endpoint.is_tls() && !self.is_downgrade_allowed {
+            return Err(RedirectError::Downgrade);
+        }
+        let mut headers = request.headers().clone();
+        if endpoint != *request.endpoint() {
+            headers.retain(|_, is_credential| !is_credential);
+        }
+        let (method, body) = if turns_into_get(response.status(), request.method()) {
+            headers.retain(|name, _| !describes_content(name));
+            (Method::Get, Body::Empty)
+        } else {
+            (request.method().clone(), request.body().clone())
+        };
+        Request::from_parts(method, url, headers, body).map(Some).map_err(RedirectError::InvalidTarget)
     }
+}
+
+/// The URL `location` names, seen from `base`. It takes the fragment of `base` when it has none of its
+/// own (RFC 9110, section 10.2.2).
+fn target_of(base: &Url, location: &[u8]) -> Result<Url, RedirectError> {
+    let text = std::str::from_utf8(location).map_err(|_| RedirectError::InvalidLocation)?;
+    let reference = match base.fragment() {
+        Some(fragment) if !text.contains('#') => parse(&format!("{}#{}", text, fragment)),
+        _ => parse(text),
+    };
+    reference.map(|reference| base.join(&reference)).map_err(|_| RedirectError::InvalidLocation)
+}
+
+fn turns_into_get(status: u16, method: &Method) -> bool {
+    match status {
+        303 => *method != Method::Head,
+        301 | 302 => *method == Method::Post,
+        _ => false,
+    }
+}
+
+/// Whether the header `name` says something about a body, so a request without one drops it: those
+/// RFC 9110, section 15.4, lists, and `expect`, which section 10.1.1 forbids without a body.
+fn describes_content(name: &str) -> bool {
+    name.starts_with("content-") || matches!(name, "digest" | "expect" | "last-modified")
 }

@@ -3,8 +3,13 @@
 //! responses cut at every byte. Every expected value is copied from its RFC or worked out by hand from
 //! it, and none is computed by a script.
 
-use rattlebell__http_client::{Connection, Event, Exchange, Limits, Method, Request, Response, ResponseError};
+use rattlebell__http_client::{
+    AuthorizationError, Body, Connection, Event, Exchange, Failure, Limits, Method, RedirectError, RedirectPolicy,
+    Request, RequestError, Response, ResponseError, RetryAfterError, SendError, Tunnel,
+};
 use rattlebell__url::parse;
+
+use crate::lawful;
 
 mod building;
 mod receiving;
@@ -18,6 +23,86 @@ pub fn run() {
     receiving::run();
     redirects::run();
     retries::run();
+    check_lawful();
+    check_error_texts();
+}
+
+/// `Authorization` and `Exchange` have no lawful trait, and the README says why.
+fn check_lawful() {
+    let get = || request(Method::Get, "http://a/");
+    let other = || request(Method::Get, "http://b/");
+    assert!(lawful::holds_laws(&get(), &get(), &other()));
+    assert!(lawful::holds_laws(get().endpoint(), get().endpoint(), other().endpoint()));
+    assert!(lawful::holds_laws(
+        &Tunnel::new(get().endpoint()),
+        &Tunnel::new(get().endpoint()),
+        &Tunnel::new(other().endpoint())
+    ));
+
+    let extension = |text: &str| Method::parse(text).unwrap();
+    assert!(lawful::holds_laws(&Method::Get, &Method::Get, &extension("A")));
+    match (extension("A"), extension("A"), extension("B")) {
+        (Method::Extension(lesser), Method::Extension(lesser_again), Method::Extension(greater)) => {
+            assert!(lawful::holds_laws(&lesser, &lesser_again, &greater));
+        }
+        other => panic!("no extensions: {:?}", other),
+    }
+    assert!(lawful::holds_laws(&Body::Empty, &Body::Empty, &Body::Whole(Vec::new())));
+
+    let found = || response(&get(), "HTTP/1.1 302 Found\r\na: 1\r\n\r\n");
+    let missing = response(&get(), "HTTP/1.1 404 Not Found\r\na: 2\r\n\r\n");
+    assert!(lawful::holds_laws(&found(), &found(), &missing));
+    assert!(lawful::holds_laws(found().headers(), found().headers(), missing.headers()));
+    assert!(lawful::holds_laws(&Event::Interim(found()), &Event::Interim(found()), &Event::Body(Vec::new())));
+    assert!(lawful::holds_laws(&Connection::Reusable, &Connection::Reusable, &Connection::MustClose));
+
+    let limits = Limits::default();
+    assert!(lawful::holds_laws(&limits.with_max_head_bytes(1), &limits.with_max_head_bytes(1), &limits));
+    let policy = RedirectPolicy::default();
+    assert!(lawful::holds_laws(&policy.with_max_redirects(1), &policy.with_max_redirects(1), &policy));
+    assert!(lawful::holds_laws(&Failure::NotSent, &Failure::NotSent, &Failure::Status(503)));
+
+    assert!(lawful::holds_laws(
+        &RequestError::UnsupportedScheme,
+        &RequestError::UnsupportedScheme,
+        &RequestError::BodyNotAllowed
+    ));
+    assert!(lawful::holds_laws(
+        &AuthorizationError::ColonInUser,
+        &AuthorizationError::ColonInUser,
+        &AuthorizationError::InvalidToken
+    ));
+    assert!(lawful::holds_laws(
+        &SendError::BodyTooLong { excess: 1 },
+        &SendError::BodyTooLong { excess: 1 },
+        &SendError::BodyTooShort { missing: 1 }
+    ));
+    assert!(lawful::holds_laws(
+        &ResponseError::InvalidStatusLine,
+        &ResponseError::InvalidStatusLine,
+        &ResponseError::ClosedInsideResponse
+    ));
+    assert!(lawful::holds_laws(
+        &RedirectError::TooManyRedirects,
+        &RedirectError::TooManyRedirects,
+        &RedirectError::InvalidTarget(RequestError::InvalidHost)
+    ));
+    assert!(lawful::holds_equality_laws(&RetryAfterError, &RetryAfterError));
+    assert!(!lawful::is_less(&RetryAfterError, &RetryAfterError));
+}
+
+/// The texts of the errors that carry a value; every other one is a sentence alone.
+fn check_error_texts() {
+    let value = RequestError::InvalidHeaderValue { name: String::from("x-a") };
+    assert_eq!(value.to_string(), "the value of the header x-a holds a control byte or whitespace at an end");
+    let reserved = RequestError::ReservedHeader { name: String::from("host") };
+    assert_eq!(reserved.to_string(), "the header host is not for the caller to set");
+    let long = SendError::BodyTooLong { excess: 2 };
+    assert_eq!(long.to_string(), "the body goes 2 bytes beyond its declared length");
+    let short = SendError::BodyTooShort { missing: 3 };
+    assert_eq!(short.to_string(), "the body ends 3 bytes before its declared length");
+    let target = RedirectError::InvalidTarget(RequestError::UserInfoInUrl);
+    assert_eq!(target.to_string(), "the redirect leads to no target of a request: the URL has user info");
 }
 
 /// Whether the server closes its side once it sent every part.
