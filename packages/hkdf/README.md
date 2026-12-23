@@ -2,7 +2,9 @@
 
 HKDF, the key derivation of RFC 5869, over each SHA-2 hash function of [`@rattlebell/sha2`](../sha2).
 It turns a secret of high entropy, such as the shared secret of a key agreement, into one
-pseudorandom key and derives a key for each use from it. No input aborts, and no function does IO.
+pseudorandom key and derives a key for each use from it. Any other hash function that implements the
+`Digest` of `@rattlebell/sha2` works too, such as `Sha1` of [`@rattlebell/sha1`](../sha1) for an old
+protocol. No input aborts, and no function does IO.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -28,10 +30,11 @@ assert_eq!(hkdf.expand(b"", 255 * 32 + 1), Err(OutputTooLong));
 
 ## API
 
-- `Hkdf<H: Digest>`: one pseudorandom key over a hash function `H` of `rattlebell__sha2`, with `Clone`.
-  It holds state derived from the key, so it has no `Debug`, no comparison, and no `Hash`.
+- `Hkdf<H>`: one pseudorandom key over a hash function `H`, which implements the `Digest` of
+  `rattlebell__sha2`, with `Clone`. It holds state derived from the key, so it has no `Debug`, no
+  comparison, and no `Hash`.
   - `Hkdf::<H>::extract(salt: &[u8], input_key_material: &[u8]) -> Hkdf<H>`: the step HKDF-Extract.
-  - `Hkdf::<H>::from_pseudo_random_key(key: &H::Output) -> Hkdf<H>`: skips that step for a key that
+  - `Hkdf::<H>::from_pseudorandom_key(key: &H::Output) -> Hkdf<H>`: skips that step for a key that
     is pseudorandom already.
   - `expand(&self, info: &[u8], length: usize) -> Result<Vec<u8>, OutputTooLong>`: the step
     HKDF-Expand.
@@ -43,7 +46,8 @@ assert_eq!(hkdf.expand(b"", 255 * 32 + 1), Err(OutputTooLong));
 ## Salt and info
 
 - The salt makes the extracted key independent of other uses of the same input. It need not be
-  secret; random bytes are best, and the empty salt is allowed.
+  secret; random bytes are best, and the empty salt is allowed. The caller brings them: the package
+  makes no random bytes.
 - The info names the use of an output, such as the protocol, its version, and the direction. The same
   key and the same info always give the same output, so give every use an info of its own. Where it is
   put together from parts, write the length of each part in front of it, so two uses never read alike.
