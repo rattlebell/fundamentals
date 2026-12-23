@@ -57,7 +57,8 @@ assert_eq!(check(&key, b"message", &[0; 256]), Err(InvalidSignature));
 ## Limits
 
 - PKCS#1 v1.5 is for certificates and old protocols. Use PSS for a new one.
-- SHA-1 and MD5 are not there, since both are broken for signatures.
+- SHA-1 and MD5 are broken for signatures. `Pkcs1Digest` has no implementation for them, but
+  `verify_pss` takes any `Digest`, so do not pass it a broken one, such as `Sha1` of `rattlebell__sha1`.
 - A signature has exactly the length of the modulus in bytes and is a number below it.
 - `verify_pkcs1_v15` takes the one encoding RFC 8017 prescribes, so it refuses a DigestInfo without its
   NULL, which the RFC lets a verifier accept.
