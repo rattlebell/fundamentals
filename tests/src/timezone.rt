@@ -1,20 +1,34 @@
-//! The checks of rattlebell__timezone, by RFC 9636 and the zones of the IANA database.
+//! The checks of rattlebell__timezone: the examples of RFC 9636, files of the IANA time zone database
+//! against what its own `zdump` prints for them, each fault of a file and of a TZ string with its
+//! place, and the two directions between an instant and local time.
 
-use rattlebell__datetime::DateTime;
+mod building;
+pub(crate) mod files;
+mod local;
+mod rfc;
+mod tz_string;
+mod tzif;
+
+use rattlebell__datetime::{parse_rfc3339, DateTime};
 use rattlebell__timezone::{
-    Limits, LocalDateTime, LocalInstants, TzStringError, TzStringErrorKind, TzifError, TzifErrorKind,
+    Limits, LocalDateTime, LocalInstants, TimeZone, TzStringError, TzStringErrorKind, TzifError,
+    TzifErrorKind,
 };
 
 use crate::lawful;
 
 pub fn run() {
     check_lawful_traits();
+    rfc::run();
+    tzif::run();
+    tz_string::run();
+    local::run();
 }
 
 /// Every public type has the lawful traits: the build refuses a type that is only loose.
 fn check_lawful_traits() {
-    let reading = |day| LocalDateTime::new(2026, 3, day, 2, 30, 0, 0).unwrap();
-    assert!(lawful::holds_laws(&reading(28), &reading(28), &reading(29)));
+    let of_day = |day| LocalDateTime::new(2026, 3, day, 2, 30, 0, 0).unwrap();
+    assert!(lawful::holds_laws(&of_day(28), &of_day(28), &of_day(29)));
     let one = |seconds| LocalInstants::One(DateTime::from_unix(seconds, 0).unwrap());
     assert!(lawful::holds_laws(&one(1), &one(1), &one(2)));
     let limits = |length| Limits::default().with_max_length(length);
@@ -23,4 +37,83 @@ fn check_lawful_traits() {
     assert!(lawful::holds_laws(&in_text(1), &in_text(1), &in_text(2)));
     let in_file = |index| TzifError { kind: TzifErrorKind::NotTzif, index };
     assert!(lawful::holds_laws(&in_file(1), &in_file(1), &in_file(2)));
+    assert!(lawful::holds_laws(
+        &TzStringErrorKind::UnexpectedEnd,
+        &TzStringErrorKind::UnexpectedEnd,
+        &TzStringErrorKind::MissingDates
+    ));
+    assert!(lawful::holds_laws(
+        &TzifErrorKind::TzString(TzStringErrorKind::UnexpectedEnd),
+        &TzifErrorKind::TzString(TzStringErrorKind::UnexpectedEnd),
+        &TzifErrorKind::TzString(TzStringErrorKind::UnexpectedByte)
+    ));
+
+    let (east, again, west) = (zone("AAA-2"), zone("AAA-2"), zone("AAA-1"));
+    assert!(lawful::holds_laws(&west, &zone("AAA-1"), &east));
+    let period = |zone: &TimeZone| zone.period_at(DateTime::UNIX_EPOCH).local_type().clone();
+    assert!(lawful::holds_laws(&period(&west), &period(&west), &period(&east)));
+    let epoch = DateTime::UNIX_EPOCH;
+    assert!(lawful::holds_laws(&west.period_at(epoch), &west.period_at(epoch), &east.period_at(epoch)));
+    assert_eq!(east, again);
+}
+
+/// The bytes that `text` names in hexadecimal digits.
+fn from_hex(text: &str) -> Vec<u8> {
+    rattlebell__hex::decode(text).unwrap()
+}
+
+fn zone(tz_string: &str) -> TimeZone {
+    TimeZone::from_tz_string(tz_string).unwrap()
+}
+
+/// The instant of an RFC 3339 text.
+fn at(text: &str) -> DateTime {
+    parse_rfc3339(text).unwrap()
+}
+
+/// The reading of a text such as `2026-03-29T02:30:00`, with an optional fraction.
+fn reading(text: &str) -> LocalDateTime {
+    let fields = at(&format!("{}Z", text));
+    LocalDateTime::new(
+        fields.year(),
+        fields.month(),
+        fields.day(),
+        fields.hour(),
+        fields.minute(),
+        fields.second(),
+        fields.nanosecond(),
+    )
+    .unwrap()
+}
+
+/// A change of a zone: its instant, then the offset, the daylight flag, and the designation after it.
+type Change = (&'static str, i32, bool, &'static str);
+
+/// Asserts that `zone` goes through `changes` and no other between the first and the last of them, and
+/// that each holds from its instant on and not a nanosecond before.
+fn check_changes(zone: &TimeZone, changes: &[Change]) {
+    for (index, &(text, utc_offset, is_dst, designation)) in changes.iter().enumerate() {
+        let start = at(text);
+        let period = zone.period_at(start);
+        assert_eq!(period.start(), Some(start));
+        let local_type = period.local_type();
+        assert_eq!(
+            (text, local_type.utc_offset(), local_type.is_dst(), local_type.designation()),
+            (text, utc_offset, is_dst, designation)
+        );
+        let last_moment = DateTime::from_unix(start.unix_seconds() - 1, 999_999_999).unwrap();
+        assert_eq!(zone.period_at(last_moment).end(), Some(start));
+        if let Some(&(next, ..)) = changes.get(index + 1) {
+            assert_eq!(period.end(), Some(at(next)));
+            assert_eq!(zone.period_at(at(next)).start(), Some(at(next)));
+        }
+    }
+}
+
+/// Asserts the local time of `zone` at an instant.
+fn check_local(zone: &TimeZone, instant: &str, local: &str, is_dst: bool, designation: &str) {
+    let period = zone.period_at(at(instant));
+    assert_eq!(zone.to_local(at(instant)), Ok(reading(local)));
+    assert_eq!((instant, period.local_type().is_dst()), (instant, is_dst));
+    assert_eq!((instant, period.local_type().designation()), (instant, designation));
 }

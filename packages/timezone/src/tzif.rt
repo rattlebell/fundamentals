@@ -5,8 +5,27 @@
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use crate::tz_string::TzStringErrorKind;
-use crate::zone::TimeZone;
+use crate::cursor::Cursor;
+use crate::local_type::{is_utc_offset, LocalTimeType, MAX_DESIGNATION_LENGTH};
+use crate::rule::Rule;
+use crate::tz_string::{parse_rule, TzStringErrorKind};
+use crate::zone::{TimeZone, Transition};
+
+/// The version byte of a file that ends after its first data block.
+const VERSION_1: u8 = 0;
+
+/// The version byte of a file whose table of leap seconds may start late and may expire.
+const VERSION_4: u8 = b'4';
+
+/// The bytes between the version of a header and its counts, reserved for later use.
+const UNUSED_LENGTH: usize = 15;
+
+/// The bytes of a time in the first data block, and in the second one of a later version.
+const SHORT_TIME: usize = 4;
+const LONG_TIME: usize = 8;
+
+/// The most local time types, since one byte names the type of a transition.
+const MAX_TYPES: usize = 256;
 
 /// The bounds a file is held to. `Limits::default()` gives the defaults, and each `with_` method
 /// changes one bound.
@@ -77,7 +96,7 @@ pub enum TzifErrorKind {
     InvalidDesignation,
     /// A record of the leap seconds breaks the rules of the table. The index is the record.
     InvalidLeapSecond,
-    /// The footer does not start or end with a newline. The index is where one is due.
+    /// The footer does not start with a newline. The index is where it is due.
     InvalidFooter,
     /// The TZ string of the footer has this fault at the index.
     TzString(TzStringErrorKind),
@@ -97,8 +116,359 @@ impl TimeZone {
 
     /// The zone of the `bytes` of a TZif file, as `from_tzif` reads it, under the given `limits`.
     pub fn from_tzif_with(bytes: &[u8], limits: Limits) -> Result<TimeZone, TzifError> {
-        todo!()
+        if bytes.len() > limits.max_length {
+            return Err(fault(TzifErrorKind::TooLong, limits.max_length));
+        }
+        let mut reader = Reader { cursor: Cursor::new(bytes) };
+        let first = reader.header()?;
+        let (block, footer) = if first.version == VERSION_1 {
+            (reader.block(&first, SHORT_TIME)?, None)
+        } else {
+            // The first block is for readers of version 1. What its counts say is not checked, as section
+            // 4 asks: they only lead over it.
+            let length = reader.block_length(&first, SHORT_TIME)?;
+            reader.take(length)?;
+            let second = reader.header()?;
+            if second.version != first.version {
+                return Err(fault(TzifErrorKind::UnknownVersion, second.version_at));
+            }
+            (reader.block(&second, LONG_TIME)?, reader.footer()?)
+        };
+        let zone = block.zone(footer)?;
+        if reader.cursor.peek().is_some() {
+            return Err(fault(TzifErrorKind::TrailingBytes, reader.cursor.index()));
+        }
+        Ok(zone)
     }
+}
+
+fn fault(kind: TzifErrorKind, index: usize) -> TzifError {
+    TzifError { kind, index }
+}
+
+/// A count of a header and the index at which it stands.
+#[derive(Clone, Copy)]
+struct Count {
+    value: usize,
+    at: usize,
+}
+
+struct Header {
+    version: u8,
+    version_at: usize,
+    ut_indicators: Count,
+    standard_indicators: Count,
+    leap_seconds: Count,
+    transitions: Count,
+    types: Count,
+    designations: Count,
+}
+
+impl Header {
+    /// The bytes of the data block with times of `time_length` bytes. Each count is below 2^32, so the
+    /// sum is far below the bound of a `u64`.
+    fn block_length(&self, time_length: usize) -> u64 {
+        self.transitions.value as u64 * (time_length as u64 + 1)
+            + self.types.value as u64 * 6
+            + self.designations.value as u64
+            + self.leap_seconds.value as u64 * (time_length as u64 + 4)
+            + self.standard_indicators.value as u64
+            + self.ut_indicators.value as u64
+    }
+
+    /// The first count that contradicts the format, by section 3.1.
+    fn check_counts(&self) -> Result<(), TzifError> {
+        let types = self.types.value;
+        let is_all_or_none = |count: Count| count.value == 0 || count.value == types;
+        let invalid = if types == 0 || types > MAX_TYPES {
+            self.types
+        } else if self.designations.value == 0 {
+            self.designations
+        } else if !is_all_or_none(self.ut_indicators) {
+            self.ut_indicators
+        } else if !is_all_or_none(self.standard_indicators) {
+            self.standard_indicators
+        } else {
+            return Ok(());
+        };
+        Err(fault(TzifErrorKind::InvalidCount, invalid.at))
+    }
+}
+
+/// What a data block says, with its times in Unix seconds.
+struct Block {
+    types: Vec<LocalTimeType>,
+    /// The time of each transition and the index of its type in `types`.
+    transitions: Vec<(i64, usize)>,
+}
+
+/// The rule of a TZ string and the index at which that starts in the file.
+struct Footer {
+    rule: Rule,
+    at: usize,
+}
+
+impl Block {
+    fn zone(&self, footer: Option<Footer>) -> Result<TimeZone, TzifError> {
+        // The parse holds a block to one type at least.
+        let first = &self.types[0];
+        let rule = match (footer, self.transitions.last()) {
+            (Some(footer), Some(&(at, type_index))) => {
+                if footer.rule.local_type_at(at) != &self.types[type_index] {
+                    return Err(fault(TzifErrorKind::FooterMismatch, footer.at));
+                }
+                footer.rule
+            }
+            (Some(footer), None) => footer.rule,
+            (None, None) => Rule::Fixed(first.clone()),
+            // Section 3.2 leaves the local time from the last transition on unspecified.
+            (None, Some(_)) => Rule::Fixed(LocalTimeType::unspecified()),
+        };
+        let transitions = self
+            .transitions
+            .iter()
+            .map(|&(at, type_index)| Transition { at, local_type: self.types[type_index].clone() })
+            .collect();
+        Ok(TimeZone::from_transitions(first.clone(), transitions, rule))
+    }
+}
+
+/// A record of the leap seconds.
+struct LeapSecond {
+    /// When it occurs, in UNIX leap time.
+    occurrence: i64,
+    /// The leap seconds up to and with this one, the negative ones subtracted.
+    correction: i64,
+}
+
+struct Reader<'a> {
+    cursor: Cursor<'a>,
+}
+
+impl<'a> Reader<'a> {
+    fn unexpected_end(&self) -> TzifError {
+        fault(TzifErrorKind::UnexpectedEnd, self.cursor.index() + self.cursor.remaining())
+    }
+
+    fn take(&mut self, count: usize) -> Result<&'a [u8], TzifError> {
+        match self.cursor.take(count) {
+            Some(bytes) => Ok(bytes),
+            None => Err(self.unexpected_end()),
+        }
+    }
+
+    fn byte(&mut self) -> Result<u8, TzifError> {
+        Ok(self.take(1)?[0])
+    }
+
+    /// An integer of `length` bytes, at most 8, the highest first.
+    fn unsigned(&mut self, length: usize) -> Result<u64, TzifError> {
+        Ok(self.take(length)?.iter().fold(0, |value, &byte| value << 8 | byte as u64))
+    }
+
+    /// An integer of 4 bytes in two's complement.
+    fn signed(&mut self) -> Result<i32, TzifError> {
+        Ok(self.unsigned(4)? as u32 as i32)
+    }
+
+    /// A time of 4 or 8 bytes in two's complement.
+    fn time(&mut self, length: usize) -> Result<i64, TzifError> {
+        if length == SHORT_TIME {
+            Ok(self.signed()? as i64)
+        } else {
+            Ok(self.unsigned(length)? as i64)
+        }
+    }
+
+    fn count(&mut self) -> Result<Count, TzifError> {
+        let at = self.cursor.index();
+        Ok(Count { value: self.unsigned(4)? as usize, at })
+    }
+
+    /// A header, section 3.1, whose counts stay unchecked.
+    fn header(&mut self) -> Result<Header, TzifError> {
+        let magic_at = self.cursor.index();
+        if self.take(4)? != b"TZif" {
+            return Err(fault(TzifErrorKind::NotTzif, magic_at));
+        }
+        let version_at = self.cursor.index();
+        let version = self.byte()?;
+        if !matches!(version, VERSION_1 | b'2'..=VERSION_4) {
+            return Err(fault(TzifErrorKind::UnknownVersion, version_at));
+        }
+        self.take(UNUSED_LENGTH)?;
+        Ok(Header {
+            version,
+            version_at,
+            ut_indicators: self.count()?,
+            standard_indicators: self.count()?,
+            leap_seconds: self.count()?,
+            transitions: self.count()?,
+            types: self.count()?,
+            designations: self.count()?,
+        })
+    }
+
+    /// The length of the data block of `header`, when so many bytes are left.
+    fn block_length(&self, header: &Header, time_length: usize) -> Result<usize, TzifError> {
+        let length = header.block_length(time_length);
+        if length > self.cursor.remaining() as u64 {
+            return Err(self.unexpected_end());
+        }
+        Ok(length as usize)
+    }
+
+    /// The data block of `header`, section 3.2.
+    fn block(&mut self, header: &Header, time_length: usize) -> Result<Block, TzifError> {
+        header.check_counts()?;
+        // Before a count sizes any memory, the file has to hold as many bytes.
+        self.block_length(header, time_length)?;
+
+        let count = header.transitions.value;
+        let mut times: Vec<i64> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let at = self.cursor.index();
+            let time = self.time(time_length)?;
+            if times.last().is_some_and(|&before| time <= before) {
+                return Err(fault(TzifErrorKind::TransitionOrder, at));
+            }
+            times.push(time);
+        }
+        let mut type_indices = Vec::with_capacity(count);
+        for _ in 0..count {
+            let at = self.cursor.index();
+            let type_index = self.byte()? as usize;
+            if type_index >= header.types.value {
+                return Err(fault(TzifErrorKind::TypeOutOfRange, at));
+            }
+            type_indices.push(type_index);
+        }
+
+        let types = self.types(header)?;
+        let leap_seconds = self.leap_seconds(header, time_length)?;
+        // The indicators say how the source of the file gave the time of a transition, which no lookup
+        // asks. Section 3.2 binds a writer to 0 and 1 in them.
+        self.take(header.standard_indicators.value)?;
+        self.take(header.ut_indicators.value)?;
+
+        let times = without_leap_seconds(times, &leap_seconds);
+        Ok(Block { types, transitions: times.into_iter().zip(type_indices).collect() })
+    }
+
+    /// The local time types, and the designations after them that they name.
+    fn types(&mut self, header: &Header) -> Result<Vec<LocalTimeType>, TzifError> {
+        let mut records = Vec::with_capacity(header.types.value);
+        for _ in 0..header.types.value {
+            let at = self.cursor.index();
+            let utc_offset = self.signed()?;
+            if !is_utc_offset(utc_offset) {
+                return Err(fault(TzifErrorKind::OffsetOutOfRange, at));
+            }
+            let at = self.cursor.index();
+            let daylight_flag = self.byte()?;
+            if daylight_flag > 1 {
+                return Err(fault(TzifErrorKind::InvalidDaylightFlag, at));
+            }
+            let at = self.cursor.index();
+            records.push((utc_offset, daylight_flag == 1, at, self.byte()? as usize));
+        }
+        let designations = self.take(header.designations.value)?;
+        let last_nul = designations.iter().rposition(|&byte| byte == 0);
+
+        let mut types = Vec::with_capacity(records.len());
+        for (utc_offset, is_dst, at, start) in records {
+            if last_nul.is_none_or(|last_nul| start > last_nul) {
+                return Err(fault(TzifErrorKind::InvalidDesignation, at));
+            }
+            // One byte beyond the most a designation can have shows that it is none, so a long one costs
+            // each type that names it no more than that.
+            let name: Vec<u8> = designations[start..]
+                .iter()
+                .copied()
+                .take(MAX_DESIGNATION_LENGTH + 1)
+                .take_while(|&byte| byte != 0)
+                .collect();
+            types.push(LocalTimeType::new(utc_offset, is_dst, &name));
+        }
+        Ok(types)
+    }
+
+    /// The table of leap seconds. That each lies at the end of a month is not checked, since no time
+    /// depends on it.
+    fn leap_seconds(
+        &mut self,
+        header: &Header,
+        time_length: usize,
+    ) -> Result<Vec<LeapSecond>, TzifError> {
+        let count = header.leap_seconds.value;
+        let can_be_cut = header.version == VERSION_4;
+        let mut table: Vec<LeapSecond> = Vec::with_capacity(count);
+        for index in 0..count {
+            let at = self.cursor.index();
+            let occurrence = self.time(time_length)?;
+            let correction = self.signed()? as i64;
+            let is_valid = match table.last() {
+                None => occurrence >= 0 && (correction.abs() == 1 || can_be_cut),
+                Some(before) => {
+                    let step = (correction - before.correction).abs();
+                    // A last record that corrects nothing says when the table expires.
+                    let is_expiry = step == 0 && can_be_cut && index + 1 == count;
+                    occurrence > before.occurrence && (step == 1 || is_expiry)
+                }
+            };
+            if !is_valid {
+                return Err(fault(TzifErrorKind::InvalidLeapSecond, at));
+            }
+            table.push(LeapSecond { occurrence, correction });
+        }
+        Ok(table)
+    }
+
+    /// The footer, section 3.3, or `None` for one with an empty TZ string.
+    fn footer(&mut self) -> Result<Option<Footer>, TzifError> {
+        let start = self.cursor.index();
+        if self.byte()? != b'\n' {
+            return Err(fault(TzifErrorKind::InvalidFooter, start));
+        }
+        let at = self.cursor.index();
+        let text = self.cursor.take_while(|byte| byte != b'\n');
+        self.byte()?;
+        if text.is_empty() {
+            return Ok(None);
+        }
+        match parse_rule(text) {
+            Ok(rule) => Ok(Some(Footer { rule, at })),
+            Err(error) => Err(fault(TzifErrorKind::TzString(error.kind), at + error.index)),
+        }
+    }
+}
+
+/// The Unix seconds of ascending `times` in UNIX leap time, which counts the leap seconds of `table`
+/// too.
+///
+/// The leap second that is added to a minute has no Unix time. A transition at it is seen from the
+/// second after it on, so the two of them can come to one Unix time.
+fn without_leap_seconds(times: Vec<i64>, table: &[LeapSecond]) -> Vec<i64> {
+    let mut later = table.iter().peekable();
+    // A table that is cut at its start does not say what held before it. The first correction it has
+    // keeps the times in order.
+    let mut correction = match table.first() {
+        Some(first) if first.correction.abs() != 1 => first.correction,
+        _ => 0,
+    };
+    let mut unix_times = Vec::with_capacity(times.len());
+    for time in times {
+        while let Some(leap_second) = later.peek() {
+            let is_added = leap_second.correction > correction;
+            if time < leap_second.occurrence || is_added && time == leap_second.occurrence {
+                break;
+            }
+            correction = leap_second.correction;
+            later.next();
+        }
+        unix_times.push(time.saturating_sub(correction));
+    }
+    unix_times
 }
 
 impl fmt::Display for TzifErrorKind {
@@ -115,7 +485,7 @@ impl fmt::Display for TzifErrorKind {
             TzifErrorKind::InvalidDaylightFlag => "daylight flag neither 0 nor 1",
             TzifErrorKind::InvalidDesignation => "designation outside those of the file",
             TzifErrorKind::InvalidLeapSecond => "invalid leap second",
-            TzifErrorKind::InvalidFooter => "no newline where the footer has one",
+            TzifErrorKind::InvalidFooter => "no newline where the footer starts",
             TzifErrorKind::TzString(kind) => return write!(f, "{}", kind),
             TzifErrorKind::FooterMismatch => "TZ string that contradicts the last transition",
             TzifErrorKind::TrailingBytes => "bytes after the end of the file",

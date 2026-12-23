@@ -1,0 +1,310 @@
+//! TZ strings: each fault with its place, each form of an offset, a date, and a time, and the changes of
+//! a rule. The changes are those that `zdump` of tzdb 2026f prints for the same TZ string.
+
+use rattlebell__datetime::DateTime;
+use rattlebell__timezone::{TimeZone, TzStringError, TzStringErrorKind};
+
+use super::{at, check_changes, zone};
+
+pub fn run() {
+    check_faults();
+    check_cut_texts();
+    check_offsets();
+    check_designations();
+    check_dates();
+    check_hours_beyond_a_day();
+    check_seasons();
+    check_rules_without_a_change();
+    check_years_with_and_without_a_change();
+    check_far_years();
+    check_edges_of_the_years();
+}
+
+fn check_faults() {
+    use TzStringErrorKind::{
+        DesignationLength, MissingDates, NumberOutOfRange, UnexpectedByte, UnexpectedEnd,
+    };
+    let faults = [
+        ("", UnexpectedEnd, 0),
+        ("EST", UnexpectedEnd, 3),
+        ("EST-", UnexpectedEnd, 4),
+        ("EST5:", UnexpectedEnd, 5),
+        ("<+05", UnexpectedEnd, 4),
+        ("EST5EDT,", UnexpectedEnd, 8),
+        ("EST5EDT,M3.2.0", UnexpectedEnd, 14),
+        ("EST5EDT,M3.2.0,M11.1.0/", UnexpectedEnd, 23),
+        (":EST5", UnexpectedByte, 0),
+        ("5", UnexpectedByte, 0),
+        ("\u{c4}ST5", UnexpectedByte, 0),
+        ("EST 5", UnexpectedByte, 3),
+        ("EST--5", UnexpectedByte, 4),
+        ("EST5 ", UnexpectedByte, 4),
+        ("EST5,M3.2.0,M11.1.0", UnexpectedByte, 4),
+        ("EST5:30:00:00", UnexpectedByte, 10),
+        ("<E_T>5", UnexpectedByte, 2),
+        ("EST5EDT4!", UnexpectedByte, 8),
+        ("EST5EDT,X60,J300", UnexpectedByte, 8),
+        ("EST5EDT,J,J300", UnexpectedByte, 9),
+        ("EST5EDT,M3,M11.1.0", UnexpectedByte, 10),
+        ("EST5EDT,M3.2,M11.1.0", UnexpectedByte, 12),
+        ("EST5EDT,M3.2.0;M11.1.0", UnexpectedByte, 14),
+        ("EST5EDT,M3.2.0,M11.1.0,", UnexpectedByte, 22),
+        ("EST5EDT,M3.2.0,M11.1.0\n", UnexpectedByte, 22),
+        ("ES5", DesignationLength, 0),
+        ("EASTERN5", DesignationLength, 0),
+        ("<>5", DesignationLength, 1),
+        ("<+1>1", DesignationLength, 1),
+        ("<+123456>1", DesignationLength, 1),
+        ("EST5ED", DesignationLength, 4),
+        ("EST25", NumberOutOfRange, 3),
+        ("EST-25", NumberOutOfRange, 4),
+        ("EST5:60", NumberOutOfRange, 5),
+        ("EST5:59:60", NumberOutOfRange, 8),
+        ("EST99999999999999999999", NumberOutOfRange, 3),
+        ("EST5EDT,J0,J300", NumberOutOfRange, 9),
+        ("EST5EDT,J366,J300", NumberOutOfRange, 9),
+        ("EST5EDT,366,J300", NumberOutOfRange, 8),
+        ("EST5EDT,M0.2.0,M11.1.0", NumberOutOfRange, 9),
+        ("EST5EDT,M13.2.0,M11.1.0", NumberOutOfRange, 9),
+        ("EST5EDT,M3.0.0,M11.1.0", NumberOutOfRange, 11),
+        ("EST5EDT,M3.6.0,M11.1.0", NumberOutOfRange, 11),
+        ("EST5EDT,M3.2.7,M11.1.0", NumberOutOfRange, 13),
+        ("EST5EDT,M3.2.0/168,M11.1.0", NumberOutOfRange, 15),
+        ("EST5EDT,M3.2.0/-168,M11.1.0", NumberOutOfRange, 16),
+        ("EST5EDT", MissingDates, 7),
+        ("EST5EDT4", MissingDates, 8),
+    ];
+    for (text, kind, index) in faults {
+        assert_eq!((text, TimeZone::from_tz_string(text)), (text, Err(TzStringError { kind, index })));
+    }
+    let error = TzStringError { kind: MissingDates, index: 7 };
+    assert_eq!(format!("{}", error), "daylight saving time without its dates at index 7");
+}
+
+/// A TZ string that ends early is refused at its end, except where what is left is a whole one.
+fn check_cut_texts() {
+    let text = "<-03>3<-02>2,M3.5.0/-2:30:15,M10.5.0/-1";
+    let whole = ["<-03>3", "<-03>3<-02>2,M3.5.0/-2:30:15,M10.5.0"];
+    for length in 0..text.len() {
+        let cut = &text[..length];
+        match TimeZone::from_tz_string(cut) {
+            Ok(_) => assert!(whole.contains(&cut)),
+            Err(error) => assert_eq!((cut, error.index), (cut, length)),
+        }
+    }
+}
+
+fn check_offsets() {
+    let offsets = [
+        ("AAA0", 0),
+        ("AAA-0", 0),
+        ("AAA+5", -18_000),
+        ("AAA05", -18_000),
+        ("AAA-10:30", 37_800),
+        ("AAA10:30:15", -37_815),
+        ("AAA-0:00:01", 1),
+        ("AAA24:59:59", -89_999),
+        ("AAA-24:59:59", 89_999),
+    ];
+    for (text, utc_offset) in offsets {
+        let zone = zone(text);
+        let period = zone.period_at(DateTime::UNIX_EPOCH);
+        assert_eq!((text, period.local_type().utc_offset()), (text, utc_offset));
+        assert_eq!((period.start(), period.end()), (None, None));
+        assert!(!period.local_type().is_dst());
+    }
+    // Daylight saving time is an hour ahead when the text does not say how far, and else what it says.
+    let in_july = |text: &str| {
+        let zone = zone(text);
+        let local_type = zone.period_at(at("2026-07-01T00:00:00Z")).local_type().clone();
+        assert!(local_type.is_dst());
+        local_type.utc_offset()
+    };
+    assert_eq!(in_july("AAA3BBB,M3.5.0,M10.5.0"), -7200);
+    assert_eq!(in_july("AAA3BBB4,M3.5.0,M10.5.0"), -14_400);
+    assert_eq!(in_july("AAA-24:59:59BBB,M3.5.0,M10.5.0"), 93_599);
+}
+
+fn check_designations() {
+    for (text, designation) in [("ABC0", "ABC"), ("abcdef0", "abcdef"), ("<+1a-Z9>0", "+1a-Z9"), ("<EST>5", "EST")] {
+        let zone = zone(text);
+        assert_eq!(zone.period_at(DateTime::UNIX_EPOCH).local_type().designation(), designation);
+    }
+}
+
+/// Each form of a date in years of 365 and of 366 days.
+fn check_dates() {
+    // J60 is 1 March in every year.
+    check_changes(
+        &zone("AAA3BBB,J60,J300"),
+        &[
+            ("2023-03-01T05:00:00Z", -7200, true, "BBB"),
+            ("2023-10-27T04:00:00Z", -10_800, false, "AAA"),
+            ("2024-03-01T05:00:00Z", -7200, true, "BBB"),
+            ("2024-10-27T04:00:00Z", -10_800, false, "AAA"),
+        ],
+    );
+    // 59 is 1 March or 29 February.
+    check_changes(
+        &zone("AAA3BBB,59,300"),
+        &[
+            ("2023-03-01T05:00:00Z", -7200, true, "BBB"),
+            ("2023-10-28T04:00:00Z", -10_800, false, "AAA"),
+            ("2024-02-29T05:00:00Z", -7200, true, "BBB"),
+            ("2024-10-27T04:00:00Z", -10_800, false, "AAA"),
+        ],
+    );
+    // 365 is 1 January of the next year or 31 December, so one year has two ends.
+    check_changes(
+        &zone("AAA3BBB,100,365/3"),
+        &[
+            ("2023-01-01T05:00:00Z", -10_800, false, "AAA"),
+            ("2023-04-11T05:00:00Z", -7200, true, "BBB"),
+            ("2024-01-01T05:00:00Z", -10_800, false, "AAA"),
+            ("2024-04-10T05:00:00Z", -7200, true, "BBB"),
+            ("2024-12-31T05:00:00Z", -10_800, false, "AAA"),
+            ("2025-04-11T05:00:00Z", -7200, true, "BBB"),
+        ],
+    );
+    // The last Thursday of February, which is the fourth or the fifth one, and the last Saturday of
+    // November.
+    check_changes(
+        &zone("AAA3BBB,M2.5.4,M11.5.6"),
+        &[
+            ("2023-02-23T05:00:00Z", -7200, true, "BBB"),
+            ("2023-11-25T04:00:00Z", -10_800, false, "AAA"),
+            ("2024-02-29T05:00:00Z", -7200, true, "BBB"),
+            ("2024-11-30T04:00:00Z", -10_800, false, "AAA"),
+        ],
+    );
+}
+
+fn check_hours_beyond_a_day() {
+    check_changes(
+        &zone("IST-2IDT,M3.4.4/26,M10.5.0"),
+        &[
+            ("2023-03-24T00:00:00Z", 10_800, true, "IDT"),
+            ("2023-10-28T23:00:00Z", 7200, false, "IST"),
+            ("2024-03-29T00:00:00Z", 10_800, true, "IDT"),
+        ],
+    );
+    check_changes(
+        &zone("<-03>3<-02>,M3.5.0/-2,M10.5.0/-1"),
+        &[
+            ("2023-03-26T01:00:00Z", -7200, true, "-02"),
+            ("2023-10-29T01:00:00Z", -10_800, false, "-03"),
+            ("2024-03-31T01:00:00Z", -7200, true, "-02"),
+        ],
+    );
+    check_changes(
+        &zone("AAA0BBB,M3.1.1/167,M10.1.1/-167"),
+        &[
+            ("2023-03-12T23:00:00Z", 3600, true, "BBB"),
+            ("2023-09-25T00:00:00Z", 0, false, "AAA"),
+            ("2024-03-10T23:00:00Z", 3600, true, "BBB"),
+        ],
+    );
+    // The start of each year comes in the next one.
+    check_changes(
+        &zone("AAA0BBB,M12.5.0/167,M6.1.0"),
+        &[
+            ("2023-06-04T01:00:00Z", 0, false, "AAA"),
+            ("2024-01-06T23:00:00Z", 3600, true, "BBB"),
+            ("2024-06-02T01:00:00Z", 0, false, "AAA"),
+            ("2025-01-04T23:00:00Z", 3600, true, "BBB"),
+        ],
+    );
+}
+
+/// Daylight saving time around the new year in the south, and behind standard time in Ireland.
+fn check_seasons() {
+    check_changes(
+        &zone("NZST-12NZDT,M9.5.0,M4.1.0/3"),
+        &[
+            ("2023-04-01T14:00:00Z", 43_200, false, "NZST"),
+            ("2023-09-23T14:00:00Z", 46_800, true, "NZDT"),
+            ("2024-04-06T14:00:00Z", 43_200, false, "NZST"),
+            ("2024-09-28T14:00:00Z", 46_800, true, "NZDT"),
+        ],
+    );
+    check_changes(
+        &zone("IST-1GMT0,M10.5.0,M3.5.0/1"),
+        &[
+            ("2025-10-26T01:00:00Z", 0, true, "GMT"),
+            ("2026-03-29T01:00:00Z", 3600, false, "IST"),
+            ("2026-10-25T01:00:00Z", 0, true, "GMT"),
+        ],
+    );
+}
+
+/// Dates that leave one of the two local times no room give a zone without a change.
+fn check_rules_without_a_change() {
+    let rules = [
+        // Daylight saving time all year, as RFC 9636 writes it in section 3.3.1 and in appendix A.
+        ("XXX3EDT4,0/0,J365/23", "EDT4", true),
+        ("EST5EDT,0/0,J365/25", "EDT4", true),
+        // A start equal to the end of its year, and one equal to the end of the next year.
+        ("AAA3BBB,J100,J100/3", "AAA3", false),
+        ("XXX3EDT2,J365/24,0/1", "XXX3", false),
+    ];
+    for (text, standing, is_dst) in rules {
+        let zone = zone(text);
+        for instant in ["0000-01-01T00:00:00Z", "2024-12-31T23:30:00Z", "2025-01-01T03:00:00Z"] {
+            let period = zone.period_at(at(instant));
+            assert_eq!((text, period.start(), period.end()), (text, None, None));
+            assert_eq!(period.local_type().is_dst(), is_dst);
+            let still = super::zone(standing);
+            let expected = still.period_at(at(instant)).local_type();
+            assert_eq!(period.local_type().utc_offset(), expected.utc_offset());
+            assert_eq!(period.local_type().designation(), expected.designation());
+        }
+    }
+}
+
+/// Day 365 is the next new year in a common year, when daylight saving time starts again at once, and
+/// 31 December in a leap year, which has one day of standard time.
+fn check_years_with_and_without_a_change() {
+    check_changes(
+        &zone("AAA0BBB0,J1/0,365/0"),
+        &[
+            ("2022-01-01T00:00:00Z", 0, true, "BBB"),
+            ("2023-01-01T00:00:00Z", 0, true, "BBB"),
+            ("2024-01-01T00:00:00Z", 0, true, "BBB"),
+            ("2024-12-31T00:00:00Z", 0, false, "AAA"),
+            ("2025-01-01T00:00:00Z", 0, true, "BBB"),
+        ],
+    );
+}
+
+fn check_far_years() {
+    let zone = zone("NZST-12NZDT,M9.5.0,M4.1.0/3");
+    check_changes(
+        &zone,
+        &[
+            ("0000-04-01T14:00:00Z", 43_200, false, "NZST"),
+            ("0000-09-23T14:00:00Z", 46_800, true, "NZDT"),
+            ("0001-03-31T14:00:00Z", 43_200, false, "NZST"),
+            ("0001-09-29T14:00:00Z", 46_800, true, "NZDT"),
+        ],
+    );
+    check_changes(
+        &zone,
+        &[
+            ("9998-04-04T14:00:00Z", 43_200, false, "NZST"),
+            ("9998-09-26T14:00:00Z", 46_800, true, "NZDT"),
+            ("9999-04-03T14:00:00Z", 43_200, false, "NZST"),
+            ("9999-09-25T14:00:00Z", 46_800, true, "NZDT"),
+        ],
+    );
+}
+
+/// The first and the last period of the years have no bound on the outer side.
+fn check_edges_of_the_years() {
+    let zone = zone("NZST-12NZDT,M9.5.0,M4.1.0/3");
+    let first = zone.period_at(DateTime::MIN);
+    assert_eq!((first.start(), first.end()), (None, Some(at("0000-04-01T14:00:00Z"))));
+    assert_eq!(first.local_type().designation(), "NZDT");
+    let last = zone.period_at(DateTime::MAX);
+    assert_eq!((last.start(), last.end()), (Some(at("9999-09-25T14:00:00Z")), None));
+    assert_eq!(last.local_type().designation(), "NZDT");
+}
