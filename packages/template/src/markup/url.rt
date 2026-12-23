@@ -2,74 +2,103 @@
 
 //! The static text and the values of a quoted URL attribute, as far as they settle its scheme.
 
+use std::lang::rust::native::{Eq, Ord, PartialEq, PartialOrd};
+
 use crate::error::UnsafePlace;
 use crate::markup::Place;
 use crate::scheme::Scheme;
 
-/// The one character reference that is read before the scheme is settled, as the `&` it stands for.
-const AMPERSAND: &[u8] = b"&amp;";
+/// The one named character reference of a colon, after its `&`. Without the `;` it is none.
+const COLON_NAME: &[u8] = b"colon;";
 
-/// How far a URL has been read.
+/// How far a URL has been read: every text that the branches before here can have left, each once and
+/// in order, so two equal sets compare equal.
 #[derive(Clone, PartialEq)]
 pub struct Url {
-    scheme: Scheme,
-    /// How many bytes of `AMPERSAND` stand right before here, 0 outside a character reference.
-    reference_length: usize,
+    possibilities: Vec<Possibility>,
 }
 
 impl Url {
     /// The URL before its first byte.
     pub fn new() -> Url {
-        Url { scheme: Scheme::Start, reference_length: 0 }
+        Url { possibilities: vec![Possibility { scheme: Scheme::Start, colon_name_length: None }] }
     }
 
-    /// Reads one `byte` of static text. A character reference can stand for any character, so one before
-    /// the scheme is settled makes the URL unsafe, but for `&amp;`.
-    pub fn read(&mut self, byte: u8) {
-        if matches!(self.scheme, Scheme::Settled | Scheme::Unsafe) {
-            return;
+    /// Reads one `byte` of static text, or refuses it when it lets a value before it choose the scheme.
+    pub fn read(&mut self, byte: u8) -> Result<(), UnsafePlace> {
+        for possibility in &mut self.possibilities {
+            possibility.read(byte)?;
         }
-        if self.reference_length == 0 && byte != b'&' {
-            self.scheme.read(byte);
-            return;
-        }
-        if AMPERSAND.get(self.reference_length) != Some(&byte) {
-            self.scheme = Scheme::Unsafe;
-            self.reference_length = 0;
-            return;
-        }
-        self.reference_length += 1;
-        if self.reference_length == AMPERSAND.len() {
-            self.scheme.read(b'&');
-            self.reference_length = 0;
-        }
+        self.unite();
+        Ok(())
     }
 
     /// The place of a value that stands here, and steps past it.
     pub fn take_value(&mut self) -> Result<Place, UnsafePlace> {
-        if self.reference_length > 0 {
+        if self.possibilities.iter().any(|possibility| possibility.scheme == Scheme::Unsafe) {
             return Err(UnsafePlace::UrlScheme);
         }
-        let place = match self.scheme {
-            Scheme::Unsafe => return Err(UnsafePlace::UrlScheme),
-            Scheme::Start => Place::Url,
-            Scheme::Literal(_) | Scheme::Open | Scheme::Settled => Place::UrlPart,
-        };
-        self.scheme.read_unknown();
-        Ok(place)
+        // An open character reference is never at `Start`, since its `&` is text.
+        let is_whole = self.possibilities.iter().all(|possibility| possibility.scheme == Scheme::Start);
+        // The value can be empty, so a character reference that is open here can go on after it.
+        for possibility in &mut self.possibilities {
+            possibility.scheme.read_unknown();
+        }
+        self.unite();
+        Ok(if is_whole { Place::Url } else { Place::UrlPart })
     }
 
-    /// The URL that read as this one or as `other`. A character reference that only one of them has
-    /// open leaves it unknown what the text after them stands for.
-    pub fn join(self, other: Url) -> Url {
-        if self == other {
-            return self;
+    /// The URL that read as this one or as `other`.
+    pub fn join(mut self, other: Url) -> Url {
+        self.possibilities.extend(other.possibilities);
+        self.unite();
+        self
+    }
+
+    /// Brings the possibilities in order and makes equal ones one.
+    fn unite(&mut self) {
+        self.possibilities.sort();
+        self.possibilities.dedup();
+    }
+}
+
+/// One text that a URL can have up to here.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Possibility {
+    scheme: Scheme,
+    /// How many bytes of `COLON_NAME` stand between an `&` and here, or `None` where the text after the
+    /// last `&` can no longer bring a colon.
+    colon_name_length: Option<usize>,
+}
+
+impl Possibility {
+    /// Reads one `byte` of static text, as `Url::read` does. A character reference counts as text that no
+    /// safe name starts with, and as a colon after it where it can stand for one: `&colon;` and every
+    /// numeric one.
+    fn read(&mut self, byte: u8) -> Result<(), UnsafePlace> {
+        if matches!(self.scheme, Scheme::Settled | Scheme::Unsafe) {
+            return Ok(());
         }
-        let scheme = if self.reference_length == 0 && other.reference_length == 0 {
-            self.scheme.join(other.scheme)
-        } else {
-            Scheme::Unsafe
-        };
-        Url { scheme, reference_length: 0 }
+        let mut byte = byte;
+        if let Some(length) = self.colon_name_length.take() {
+            if COLON_NAME.get(length) == Some(&byte) {
+                if length + 1 < COLON_NAME.len() {
+                    self.colon_name_length = Some(length + 1);
+                    return Ok(());
+                }
+                byte = b':';
+            } else if length == 0 && byte == b'#' {
+                byte = b':';
+            }
+        }
+        if byte == b'&' {
+            self.colon_name_length = Some(0);
+        }
+        let has_value = self.scheme == Scheme::Unknown;
+        self.scheme.read(byte);
+        if has_value && self.scheme == Scheme::Unsafe {
+            return Err(UnsafePlace::UrlScheme);
+        }
+        Ok(())
     }
 }
