@@ -28,7 +28,9 @@ shape. `docs/GUIDE.md` of the Rattle repository and the README of its Rust diale
    format, and calls `holds_laws` of `tests/src/lawful.rt` with each public type that derives every lawful trait, so
    the build refuses a type that is only loose. A type that derives fewer of them under rule 2 takes the helper of
    each trait it derives instead; `holds_equality_laws` is that of `Eq` and `Hash` in one, and a type with only one
-   value takes `holds_laws_of_one_value`.
+   value takes `holds_laws_of_one_value`. What takes its bytes in parts goes through `same_however_cut` of
+   `tests/src/splits.rt`, or through `check_splits_and_forks` of it when it is a `Clone` that answers only at its end,
+   such as a hash. A check of a tag refuses each of the `wrong_tags` of `tests/src/tags.rt`.
 5. **No `proof` key in a manifest.** The key declares what a package proves, and no function states a contract yet, as
    "State" in the README says.
 6. **No `minimumReleaseAgeExclude` in any manifest.** bell reads it only in the root project of an install, so in a
