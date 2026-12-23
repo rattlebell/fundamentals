@@ -1,0 +1,252 @@
+#![dialect(Rust)]
+
+//! The walk over the nodes of a template with values.
+
+use crate::error::{Position, RenderError, RenderErrorKind};
+use crate::evaluate::{evaluate, is_true, Binding, Fault, Names, Scope};
+use crate::limits::Limits;
+use crate::link::Linked;
+use crate::markup::TextPlace;
+use crate::meter::Meter;
+use crate::tree::{Body, Call, Content, Expression, Fill, Hole, Loop, Node, NodeKind, Parsed};
+use crate::value::{Record, Value};
+use crate::write::write;
+
+/// The text of the template at the index `template` of `set` with `values`.
+pub fn render(set: &Linked, template: usize, values: &Record, limits: Limits) -> Result<String, RenderError> {
+    let mut render = Render { templates: set.templates(), meter: Meter::new(limits) };
+    let scope = Scope { names: Names::Values(values), binding: None };
+    render.template(template, scope, None)?;
+    Ok(render.meter.into_text())
+}
+
+/// What stands around the nodes that are being rendered.
+#[derive(Clone, Copy)]
+struct Frame<'a> {
+    /// The template that was asked for: by the caller, an include, or a component. The blocks of it and
+    /// of its layouts fill the blocks of the layouts beyond them.
+    asked: usize,
+    /// The template that holds the nodes: the one asked for, or one of its layouts.
+    template: usize,
+    scope: Scope<'a>,
+    /// The component that asked for the template, if one did. Its fills go into the slots.
+    caller: Option<&'a Caller<'a>>,
+    /// The place of the hole that the nodes fill.
+    place: TextPlace,
+}
+
+/// A component and the frame it stands in, which its fills are rendered in.
+struct Caller<'a> {
+    call: &'a Call,
+    frame: Frame<'a>,
+}
+
+struct Render<'t> {
+    templates: &'t [Parsed],
+    meter: Meter,
+}
+
+impl<'t> Render<'t> {
+    /// Renders the template at the index `asked`: the outermost of its layouts, or its own text.
+    fn template<'a>(
+        &mut self,
+        asked: usize,
+        scope: Scope<'a>,
+        caller: Option<&'a Caller<'a>>,
+    ) -> Result<(), RenderError>
+    where
+        't: 'a,
+    {
+        let templates = self.templates;
+        let mut frame = Frame { asked, template: asked, scope, caller, place: TextPlace::Elements };
+        let mut layouts = 0;
+        loop {
+            match &templates[frame.template].content {
+                Content::Page(body) => {
+                    self.body(body, &frame)?;
+                    break;
+                }
+                Content::Extension(extension) => {
+                    self.enter(&frame, extension.offset)?;
+                    layouts += 1;
+                    frame.template = extension.layout;
+                }
+            }
+        }
+        for _ in 0..layouts {
+            self.meter.leave();
+        }
+        Ok(())
+    }
+
+    fn body<'a>(&mut self, body: &'a Body, frame: &Frame<'a>) -> Result<(), RenderError>
+    where
+        't: 'a,
+    {
+        for node in &body.nodes {
+            self.node(node, frame)?;
+        }
+        Ok(())
+    }
+
+    fn node<'a>(&mut self, node: &'a Node, frame: &Frame<'a>) -> Result<(), RenderError>
+    where
+        't: 'a,
+    {
+        self.step(frame, node.offset)?;
+        match &node.kind {
+            NodeKind::Static { end } => {
+                let text = &self.templates[frame.template].text[node.offset..*end];
+                return self.meter.write(text).map_err(|kind| self.fault(frame, node.offset, kind));
+            }
+            NodeKind::Value { value, place } => {
+                let written = self.evaluate(value, frame)?;
+                return write(written, place.within(frame.place), &mut self.meter)
+                    .map_err(|kind| self.fault(frame, value.offset, kind));
+            }
+            _ => {}
+        }
+        self.enter(frame, node.offset)?;
+        match &node.kind {
+            NodeKind::Static { .. } | NodeKind::Value { .. } => {}
+            NodeKind::If { branches, otherwise } => {
+                let mut chosen = otherwise;
+                for branch in branches {
+                    if is_true(self.evaluate(&branch.condition, frame)?) {
+                        chosen = &branch.body;
+                        break;
+                    }
+                }
+                self.body(chosen, frame)?;
+            }
+            NodeKind::For(pass) => self.run_loop(pass, node.offset, frame)?,
+            NodeKind::Block(hole) => self.block(hole, frame)?,
+            NodeKind::Slot(hole) => self.slot(hole, frame)?,
+            NodeKind::Include { template } => self.template(*template, frame.scope, None)?,
+            NodeKind::Component(call) => self.component(call, frame)?,
+        }
+        self.meter.leave();
+        Ok(())
+    }
+
+    /// Renders the passes of a loop, whose tag stands at `offset`.
+    fn run_loop<'a>(&mut self, pass: &'a Loop, offset: usize, frame: &Frame<'a>) -> Result<(), RenderError>
+    where
+        't: 'a,
+    {
+        let list = self.evaluate(&pass.list, frame)?;
+        match list {
+            Value::List(items) if !items.is_empty() => {
+                for (index, item) in items.iter().enumerate() {
+                    let key = pass.key.as_ref().map(|_| Value::from(index as u64));
+                    self.run_pass(pass, offset, key.as_ref(), item, frame)?;
+                }
+                Ok(())
+            }
+            Value::Record(record) if !record.fields().is_empty() => {
+                for (name, item) in record.fields() {
+                    let key = pass.key.as_ref().map(|_| Value::from(name.as_str()));
+                    self.run_pass(pass, offset, key.as_ref(), item, frame)?;
+                }
+                Ok(())
+            }
+            Value::Null | Value::List(_) | Value::Record(_) => self.body(&pass.otherwise, frame),
+            _ => Err(self.fault(frame, pass.list.offset, RenderErrorKind::NotIterable { found: list.kind() })),
+        }
+    }
+
+    /// Renders one pass with `item`, and with `key` as its index or key when the loop asks for it.
+    fn run_pass<'a>(
+        &mut self,
+        pass: &'a Loop,
+        offset: usize,
+        key: Option<&'a Value>,
+        item: &'a Value,
+        frame: &Frame<'a>,
+    ) -> Result<(), RenderError>
+    where
+        't: 'a,
+    {
+        self.step(frame, offset)?;
+        let key = match (&pass.key, key) {
+            (Some(name), Some(value)) => Some((name.as_str(), value)),
+            _ => None,
+        };
+        let binding = Binding { key, item: (pass.item.as_str(), item), outside: frame.scope.binding };
+        let scope = Scope { names: frame.scope.names, binding: Some(&binding) };
+        self.body(&pass.body, &Frame { scope, ..*frame })
+    }
+
+    /// Renders a block: with the fill of its name nearest to the template that was asked for, of those
+    /// between it and the template that holds the block.
+    fn block<'a>(&mut self, hole: &'a Hole, frame: &Frame<'a>) -> Result<(), RenderError>
+    where
+        't: 'a,
+    {
+        let templates = self.templates;
+        let mut current = frame.asked;
+        while current != frame.template {
+            let Content::Extension(extension) = &templates[current].content else {
+                break;
+            };
+            if let Some(fill) = find_fill(&extension.fills, &hole.name) {
+                return self.body(&fill.body, &Frame { template: current, place: hole.place, ..*frame });
+            }
+            current = extension.layout;
+        }
+        self.body(&hole.fallback, frame)
+    }
+
+    /// Renders a slot: with the fill of the component, which sees the names of the frame the component
+    /// stands in.
+    fn slot<'a>(&mut self, hole: &'a Hole, frame: &Frame<'a>) -> Result<(), RenderError>
+    where
+        't: 'a,
+    {
+        if let Some(caller) = frame.caller {
+            if let Some(fill) = find_fill(&caller.call.fills, &hole.name) {
+                return self.body(&fill.body, &Frame { place: hole.place, ..caller.frame });
+            }
+        }
+        self.body(&hole.fallback, frame)
+    }
+
+    fn component<'a>(&mut self, call: &'a Call, frame: &Frame<'a>) -> Result<(), RenderError>
+    where
+        't: 'a,
+    {
+        let mut arguments = Vec::with_capacity(call.arguments.len());
+        for (name, value) in &call.arguments {
+            arguments.push((name.as_str(), self.evaluate(value, frame)?));
+        }
+        arguments.sort_by(|left, right| left.0.cmp(right.0));
+        let scope = Scope { names: Names::Arguments(&arguments), binding: None };
+        let caller = Caller { call, frame: *frame };
+        self.template(call.template, scope, Some(&caller))
+    }
+
+    fn evaluate<'a>(&mut self, expression: &'a Expression, frame: &Frame<'a>) -> Result<&'a Value, RenderError> {
+        evaluate(expression, frame.scope, &mut self.meter)
+            .map_err(|fault: Fault| self.fault(frame, fault.offset, fault.kind))
+    }
+
+    fn step(&mut self, frame: &Frame<'_>, offset: usize) -> Result<(), RenderError> {
+        self.meter.step().map_err(|kind| self.fault(frame, offset, kind))
+    }
+
+    fn enter(&mut self, frame: &Frame<'_>, offset: usize) -> Result<(), RenderError> {
+        self.meter.enter().map_err(|kind| self.fault(frame, offset, kind))
+    }
+
+    /// The error of `kind` at `offset` in the template that holds the nodes of `frame`.
+    fn fault(&self, frame: &Frame<'_>, offset: usize, kind: RenderErrorKind) -> RenderError {
+        let template = &self.templates[frame.template];
+        RenderError { position: Position::of(&template.name, &template.text, offset), kind }
+    }
+}
+
+/// The fill for the holes of `name`, of `fills` sorted by name.
+fn find_fill<'a>(fills: &'a [Fill], name: &str) -> Option<&'a Fill> {
+    let index = fills.binary_search_by(|fill| fill.name.as_str().cmp(name)).ok()?;
+    Some(&fills[index])
+}

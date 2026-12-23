@@ -1,0 +1,246 @@
+#![dialect(Rust)]
+
+//! The value of an expression. It is always borrowed: from the values of the caller, from a loop, from
+//! a literal of the template, or from one of the two booleans.
+
+use std::cmp::Ordering;
+
+use rattlebell__json::Number;
+
+use crate::error::RenderErrorKind;
+use crate::meter::Meter;
+use crate::tree::{Comparison, Expression, ExpressionKind, Step, StepKind};
+use crate::value::{Record, Value, ValueKind};
+
+/// A fault of a render and its offset in the template that is being rendered.
+pub struct Fault {
+    pub offset: usize,
+    pub kind: RenderErrorKind,
+}
+
+impl Fault {
+    /// Whether the fault says that something is absent, so a `??` answers its right side.
+    fn is_absence(&self) -> bool {
+        matches!(
+            self.kind,
+            RenderErrorKind::UnknownName { .. }
+                | RenderErrorKind::UnknownField { .. }
+                | RenderErrorKind::UnknownIndex
+                | RenderErrorKind::NoFields { found: ValueKind::Null }
+        )
+    }
+}
+
+/// The names an expression can use.
+#[derive(Clone, Copy)]
+pub struct Scope<'a> {
+    pub names: Names<'a>,
+    /// The innermost open loop.
+    pub binding: Option<&'a Binding<'a>>,
+}
+
+/// The names outside every loop.
+#[derive(Clone, Copy)]
+pub enum Names<'a> {
+    /// The values of the caller.
+    Values(&'a Record),
+    /// The arguments of a component, sorted by name.
+    Arguments(&'a [(&'a str, &'a Value)]),
+}
+
+/// The names of one pass of a loop, and the loop around it.
+pub struct Binding<'a> {
+    pub key: Option<(&'a str, &'a Value)>,
+    pub item: (&'a str, &'a Value),
+    pub outside: Option<&'a Binding<'a>>,
+}
+
+impl<'a> Scope<'a> {
+    fn find(&self, name: &str) -> Option<&'a Value> {
+        let mut binding = self.binding;
+        while let Some(pass) = binding {
+            if pass.item.0 == name {
+                return Some(pass.item.1);
+            }
+            match pass.key {
+                Some((key, value)) if key == name => return Some(value),
+                _ => {}
+            }
+            binding = pass.outside;
+        }
+        match self.names {
+            Names::Values(values) => values.get(name),
+            Names::Arguments(arguments) => {
+                let index = arguments.binary_search_by(|argument| argument.0.cmp(name)).ok()?;
+                Some(arguments[index].1)
+            }
+        }
+    }
+}
+
+/// The value of `expression` with the names of `scope`.
+pub fn evaluate<'a>(expression: &'a Expression, scope: Scope<'a>, meter: &mut Meter) -> Result<&'a Value, Fault> {
+    let fault = |kind: RenderErrorKind| Fault { offset: expression.offset, kind };
+    meter.step().map_err(fault)?;
+    match &expression.kind {
+        ExpressionKind::Literal(value) => Ok(value),
+        ExpressionKind::Name(name) => match scope.find(name) {
+            Some(value) => Ok(value),
+            None => Err(fault(RenderErrorKind::UnknownName { name: name.clone() })),
+        },
+        ExpressionKind::Path { start, steps } => {
+            let mut value = evaluate_nested(start, scope, meter)?;
+            for step in steps {
+                value = look_up(value, step, scope, meter)?;
+            }
+            Ok(value)
+        }
+        ExpressionKind::Not(operand) => Ok(boolean(!is_true(evaluate_nested(operand, scope, meter)?))),
+        ExpressionKind::Compare { left, comparison, right } => {
+            let left = evaluate_nested(left, scope, meter)?;
+            let right = evaluate_nested(right, scope, meter)?;
+            match holds(*comparison, left, right) {
+                Some(answer) => Ok(boolean(answer)),
+                None => Err(fault(RenderErrorKind::NotComparable { left: left.kind(), right: right.kind() })),
+            }
+        }
+        ExpressionKind::Fallback(operands) => {
+            let mut last = Ok(&Value::Null);
+            for operand in operands {
+                last = evaluate_nested(operand, scope, meter);
+                let is_absent = match &last {
+                    Ok(value) => matches!(value, Value::Null),
+                    Err(fault) => fault.is_absence(),
+                };
+                if !is_absent {
+                    break;
+                }
+            }
+            last
+        }
+        ExpressionKind::And(operands) => {
+            for operand in operands {
+                if !is_true(evaluate_nested(operand, scope, meter)?) {
+                    return Ok(boolean(false));
+                }
+            }
+            Ok(boolean(true))
+        }
+        ExpressionKind::Or(operands) => {
+            for operand in operands {
+                if is_true(evaluate_nested(operand, scope, meter)?) {
+                    return Ok(boolean(true));
+                }
+            }
+            Ok(boolean(false))
+        }
+    }
+}
+
+/// Whether a condition with this value holds.
+pub fn is_true(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64() != 0.0,
+        Value::Text(text) => !text.is_empty(),
+        Value::Html(html) => !html.as_str().is_empty(),
+        Value::List(items) => !items.is_empty(),
+        Value::Record(record) => !record.fields().is_empty(),
+    }
+}
+
+/// The value of an expression inside another one. What it opened is closed also after a fault, since a
+/// `??` goes on after one.
+fn evaluate_nested<'a>(expression: &'a Expression, scope: Scope<'a>, meter: &mut Meter) -> Result<&'a Value, Fault> {
+    meter.enter().map_err(|kind| Fault { offset: expression.offset, kind })?;
+    let value = evaluate(expression, scope, meter);
+    meter.leave();
+    value
+}
+
+/// The field or the item of `value` that `step` names.
+fn look_up<'a>(value: &'a Value, step: &'a Step, scope: Scope<'a>, meter: &mut Meter) -> Result<&'a Value, Fault> {
+    let found = match &step.kind {
+        StepKind::Field(name) => field(value, name),
+        StepKind::Index(index) => item(value, evaluate_nested(index, scope, meter)?),
+    };
+    found.map_err(|kind| Fault { offset: step.offset, kind })
+}
+
+fn field<'a>(value: &'a Value, name: &str) -> Result<&'a Value, RenderErrorKind> {
+    match value {
+        Value::Record(record) => match record.get(name) {
+            Some(field) => Ok(field),
+            None => Err(RenderErrorKind::UnknownField { name: String::from(name) }),
+        },
+        _ => Err(RenderErrorKind::NoFields { found: value.kind() }),
+    }
+}
+
+fn item<'a>(value: &'a Value, index: &Value) -> Result<&'a Value, RenderErrorKind> {
+    let found = match (value, index) {
+        (Value::List(items), Value::Number(number)) if !number.is_f64() => match number.as_u64() {
+            Some(position) => usize::try_from(position).ok().and_then(|position| items.get(position)),
+            None => None,
+        },
+        (Value::Record(record), Value::Text(name)) => record.get(name),
+        (Value::List(_) | Value::Record(_), _) => {
+            return Err(RenderErrorKind::InvalidIndex { found: index.kind() });
+        }
+        _ => return Err(RenderErrorKind::NoFields { found: value.kind() }),
+    };
+    match found {
+        Some(item) => Ok(item),
+        None => Err(RenderErrorKind::UnknownIndex),
+    }
+}
+
+fn boolean(value: bool) -> &'static Value {
+    if value { &Value::Bool(true) } else { &Value::Bool(false) }
+}
+
+/// Whether the comparison of two values holds, or `None` when the operator takes no two values of
+/// their kinds.
+fn holds(comparison: Comparison, left: &Value, right: &Value) -> Option<bool> {
+    if let (Value::Number(left), Value::Number(right)) = (left, right) {
+        let order = compare(*left, *right)?;
+        return Some(match comparison {
+            Comparison::Equal => order == Ordering::Equal,
+            Comparison::NotEqual => order != Ordering::Equal,
+            Comparison::Less => order == Ordering::Less,
+            Comparison::LessOrEqual => order != Ordering::Greater,
+            Comparison::Greater => order == Ordering::Greater,
+            Comparison::GreaterOrEqual => order != Ordering::Less,
+        });
+    }
+    let is_equal = match (left, right) {
+        (Value::Null, Value::Null) => true,
+        (Value::Null, _) | (_, Value::Null) => false,
+        (Value::Bool(left), Value::Bool(right)) => left == right,
+        (Value::Text(left), Value::Text(right)) => left == right,
+        _ => return None,
+    };
+    match comparison {
+        Comparison::Equal => Some(is_equal),
+        Comparison::NotEqual => Some(!is_equal),
+        _ => None,
+    }
+}
+
+/// The order of two numbers by value: two integers exactly, any other pair as `f64`. A number is
+/// finite, so there is always one.
+fn compare(left: Number, right: Number) -> Option<Ordering> {
+    match (integer(left), integer(right)) {
+        (Some(left), Some(right)) => Some(left.cmp(&right)),
+        _ => left.as_f64().partial_cmp(&right.as_f64()),
+    }
+}
+
+/// The number as an integer wide enough for each one it can hold, or `None` for a float.
+fn integer(number: Number) -> Option<i128> {
+    match number.as_i64() {
+        Some(value) => Some(value as i128),
+        None => number.as_u64().map(|value| value as i128),
+    }
+}

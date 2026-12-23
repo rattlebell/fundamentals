@@ -1,0 +1,452 @@
+#![dialect(Rust)]
+
+//! The grammar of the tags of one text, and the place of each value and each piece in its HTML.
+
+use std::collections::BTreeSet;
+
+use crate::cursor::{is_whitespace, Cursor, Piece};
+use crate::error::{Expected, ParseError, ParseErrorKind};
+use crate::expression::{read_expression, Nesting};
+use crate::limits::Limits;
+use crate::markup::{Markup, TextPlace};
+use crate::tree::{Body, Branch, Call, Content, Expression, Extension, Fill, Hole, Loop, Node, NodeKind, Parsed};
+
+/// The slot that takes the content of a component outside its fills.
+const DEFAULT_SLOT: &str = "default";
+
+/// The names of a set of templates, each with its index in the set.
+pub struct Names {
+    /// Sorted by name.
+    sorted: Vec<(String, usize)>,
+}
+
+impl Names {
+    /// The names of `sources`, or as the `Err` the index of the first one that an earlier one has.
+    pub fn new(sources: &[(&str, &str)]) -> Result<Names, usize> {
+        let mut sorted: Vec<(String, usize)> =
+            sources.iter().enumerate().map(|(index, source)| (String::from(source.0), index)).collect();
+        // The sort is stable, so of equal names the earlier stands first.
+        sorted.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
+        let repeated = sorted.windows(2).filter(|pair| pair[0].0 == pair[1].0).map(|pair| pair[1].1).min();
+        match repeated {
+            Some(index) => Err(index),
+            None => Ok(Names { sorted }),
+        }
+    }
+
+    /// The index of the template `name`.
+    pub fn find(&self, name: &str) -> Option<usize> {
+        let place = self.sorted.binary_search_by(|entry| entry.0.as_str().cmp(name)).ok()?;
+        Some(self.sorted[place].1)
+    }
+}
+
+/// Reads the `text` of the template `name`, one of the set of `names`.
+pub fn parse_template(name: &str, text: &str, names: &Names, limits: Limits) -> Result<Parsed, ParseError> {
+    let mut parser = Parser { cursor: Cursor::new(name, text), markup: Markup::new(), names, blocks: BTreeSet::new() };
+    let content = parser.read_content(Nesting::new(limits))?;
+    Ok(Parsed { name: String::from(name), text: String::from(text), content })
+}
+
+/// A tag up to its name, behind which the cursor stands.
+#[derive(Clone, Copy)]
+struct Tag<'a> {
+    offset: usize,
+    name: &'a str,
+}
+
+struct Parser<'a> {
+    cursor: Cursor<'a>,
+    /// The HTML up to the cursor.
+    markup: Markup,
+    names: &'a Names,
+    /// The names of the blocks so far.
+    blocks: BTreeSet<&'a str>,
+}
+
+impl<'a> Parser<'a> {
+    fn read_content(&mut self, nesting: Nesting) -> Result<Content, ParseError> {
+        let mut body = empty_body();
+        match self.read_nodes(&mut body, nesting)? {
+            None if self.markup == Markup::new() => Ok(Content::Page(body)),
+            None => Err(self.cursor.fault(ParseErrorKind::UnfinishedMarkup, self.cursor.position())),
+            Some(tag) if tag.name == "extends" && self.is_blank(&body) => {
+                Ok(Content::Extension(self.read_extension(nesting)?))
+            }
+            Some(tag) => Err(self.unexpected(tag)),
+        }
+    }
+
+    /// Reads the rest of a template with a layout, from the name in its `extends`.
+    fn read_extension(&mut self, nesting: Nesting) -> Result<Extension, ParseError> {
+        let (offset, layout) = self.read_template_name()?;
+        self.read_tag_end()?;
+        let mut fills = Vec::new();
+        loop {
+            let (start, piece) = self.cursor.read_piece()?;
+            match piece {
+                Piece::End => break,
+                Piece::Static => {
+                    if let Some(index) = self.cursor.text_since(start).bytes().position(|byte| !is_whitespace(byte)) {
+                        return Err(self.cursor.fault(ParseErrorKind::ContentOutsideBlock, start + index));
+                    }
+                }
+                Piece::Value => return Err(self.cursor.fault(ParseErrorKind::ContentOutsideBlock, start)),
+                Piece::Tag => {
+                    let tag = self.read_tag(start)?;
+                    match tag.name {
+                        "block" => {
+                            let name = self.read_block_name(tag)?;
+                            fills.push(self.read_fill(tag, name, nesting)?);
+                        }
+                        "if" | "for" | "slot" | "include" | "component" | "extends" => {
+                            return Err(self.cursor.fault(ParseErrorKind::ContentOutsideBlock, start));
+                        }
+                        _ => return Err(self.unexpected(tag)),
+                    }
+                }
+            }
+        }
+        Ok(Extension { layout, offset, fills: sorted_by_name(fills) })
+    }
+
+    /// Reads nodes into `body` up to a tag that is none, such as the one that closes it, and answers that
+    /// tag, or `None` at the end of the text.
+    fn read_nodes(&mut self, body: &mut Body, nesting: Nesting) -> Result<Option<Tag<'a>>, ParseError> {
+        loop {
+            let (offset, piece) = self.cursor.read_piece()?;
+            let kind = match piece {
+                Piece::End => return Ok(None),
+                Piece::Static => self.read_static(offset, body)?,
+                Piece::Value => self.read_value(offset, nesting)?,
+                Piece::Tag => {
+                    let tag = self.read_tag(offset)?;
+                    match tag.name {
+                        "if" => self.read_if(tag, body, nesting)?,
+                        "for" => self.read_for(tag, body, nesting)?,
+                        "block" | "slot" | "include" | "component" => {
+                            body.is_plain = false;
+                            self.read_piece_tag(tag, nesting)?
+                        }
+                        _ => return Ok(Some(tag)),
+                    }
+                }
+            };
+            body.nodes.push(Node { offset, kind });
+        }
+    }
+
+    /// Takes the static text from `start` to the cursor as the next node of `body`.
+    fn read_static(&mut self, start: usize, body: &mut Body) -> Result<NodeKind, ParseError> {
+        let text = self.cursor.text_since(start);
+        if let Err((index, kind)) = self.markup.read(text) {
+            return Err(self.cursor.fault(kind, start + index));
+        }
+        if text.contains('<') {
+            body.is_plain = false;
+        }
+        Ok(NodeKind::Static { end: self.cursor.position() })
+    }
+
+    fn read_value(&mut self, offset: usize, nesting: Nesting) -> Result<NodeKind, ParseError> {
+        let place = match self.markup.take_value() {
+            Ok(place) => place,
+            Err(place) => return Err(self.cursor.fault(ParseErrorKind::UnsafePlace(place), offset)),
+        };
+        let value = read_expression(&mut self.cursor, nesting)?;
+        self.cursor.read_symbol("}}", Expected::ValueEnd)?;
+        Ok(NodeKind::Value { value, place })
+    }
+
+    fn read_if(&mut self, tag: Tag<'a>, around: &mut Body, nesting: Nesting) -> Result<NodeKind, ParseError> {
+        let nesting = nesting.deeper(&self.cursor, tag.offset)?;
+        let start = self.markup.clone();
+        let mut ends = Vec::new();
+        let mut branches = Vec::new();
+        let mut next = tag;
+        while next.name == "if" || next.name == "elif" {
+            let condition = self.read_condition(nesting)?;
+            self.markup = start.clone();
+            let (body, end) = self.read_branch(tag, nesting)?;
+            ends.push(self.markup.clone());
+            around.is_plain = around.is_plain && body.is_plain;
+            branches.push(Branch { condition, body });
+            next = end;
+        }
+        let (otherwise, end) = self.read_else(tag, next, start, nesting)?;
+        around.is_plain = around.is_plain && otherwise.is_plain;
+        self.read_end(tag, end)?;
+        for branch in ends {
+            self.markup = match self.markup.clone().join(branch) {
+                Some(joined) => joined,
+                None => return Err(self.cursor.fault(ParseErrorKind::BranchesDiffer, end.offset)),
+            };
+        }
+        Ok(NodeKind::If { branches, otherwise })
+    }
+
+    /// Reads the expression after `if` and `elif`, and the end of the tag.
+    fn read_condition(&mut self, nesting: Nesting) -> Result<Expression, ParseError> {
+        let condition = read_expression(&mut self.cursor, nesting)?;
+        self.read_tag_end()?;
+        Ok(condition)
+    }
+
+    fn read_for(&mut self, tag: Tag<'a>, around: &mut Body, nesting: Nesting) -> Result<NodeKind, ParseError> {
+        let nesting = nesting.deeper(&self.cursor, tag.offset)?;
+        let mut key = None;
+        let mut item = String::from(self.cursor.read_name()?);
+        if self.cursor.take_symbol(",") {
+            key = Some(item);
+            item = String::from(self.cursor.read_name()?);
+        }
+        if !self.cursor.take_word("in") {
+            return Err(self.cursor.expected(Expected::In));
+        }
+        let list = self.read_condition(nesting)?;
+
+        let start = self.markup.clone();
+        let (body, next) = self.read_branch(tag, nesting)?;
+        let is_steady = self.markup == start;
+        let (otherwise, end) = self.read_else(tag, next, start.clone(), nesting)?;
+        self.read_end(tag, end)?;
+        if !is_steady || self.markup != start {
+            return Err(self.cursor.fault(ParseErrorKind::BranchesDiffer, end.offset));
+        }
+        around.is_plain = around.is_plain && body.is_plain && otherwise.is_plain;
+        Ok(NodeKind::For(Loop { key, item, list, body, otherwise }))
+    }
+
+    /// Reads the content after an `else` that `next` may be, from the HTML at `start`. Without one the
+    /// content is empty. Answers it with the tag that ends it.
+    fn read_else(
+        &mut self,
+        opening: Tag<'a>,
+        next: Tag<'a>,
+        start: Markup,
+        nesting: Nesting,
+    ) -> Result<(Body, Tag<'a>), ParseError> {
+        self.markup = start;
+        if next.name != "else" {
+            return Ok((empty_body(), next));
+        }
+        self.read_tag_end()?;
+        self.read_branch(opening, nesting)
+    }
+
+    /// Reads content of the tag `opening` up to the next tag that is no node, and answers both.
+    fn read_branch(&mut self, opening: Tag<'a>, nesting: Nesting) -> Result<(Body, Tag<'a>), ParseError> {
+        let mut body = empty_body();
+        match self.read_nodes(&mut body, nesting)? {
+            Some(tag) => Ok((body, tag)),
+            None => Err(self.cursor.fault(ParseErrorKind::UnclosedTag, opening.offset)),
+        }
+    }
+
+    /// Reads the rest of `tag`, which has to close `opening`.
+    fn read_end(&mut self, opening: Tag<'a>, tag: Tag<'a>) -> Result<(), ParseError> {
+        if tag.name.strip_prefix("end") != Some(opening.name) {
+            return Err(self.unexpected(tag));
+        }
+        self.read_tag_end()
+    }
+
+    /// Reads a block, a slot, an include, or a component.
+    fn read_piece_tag(&mut self, tag: Tag<'a>, nesting: Nesting) -> Result<NodeKind, ParseError> {
+        let place = match (tag.name, self.markup.text_place()) {
+            ("block" | "slot", Some(place)) => place,
+            (_, Some(TextPlace::Elements)) => TextPlace::Elements,
+            _ => {
+                let kind = ParseErrorKind::MisplacedPiece { name: String::from(tag.name) };
+                return Err(self.cursor.fault(kind, tag.offset));
+            }
+        };
+        match tag.name {
+            "block" => {
+                let name = self.read_block_name(tag)?;
+                Ok(NodeKind::Block(self.read_hole(tag, name, place, nesting)?))
+            }
+            "slot" => {
+                let name = if self.cursor.is_at("%}") { DEFAULT_SLOT } else { self.cursor.read_name()? };
+                Ok(NodeKind::Slot(self.read_hole(tag, name, place, nesting)?))
+            }
+            "include" => {
+                let (_, template) = self.read_template_name()?;
+                self.read_tag_end()?;
+                Ok(NodeKind::Include { template })
+            }
+            _ => Ok(NodeKind::Component(self.read_component(tag, nesting)?)),
+        }
+    }
+
+    fn read_hole(
+        &mut self,
+        tag: Tag<'a>,
+        name: &str,
+        place: TextPlace,
+        nesting: Nesting,
+    ) -> Result<Hole, ParseError> {
+        let fallback = self.read_piece_content(tag, nesting)?;
+        Ok(Hole { name: String::from(name), place, fallback })
+    }
+
+    /// Reads a block of a template with a layout, or a `fill`: content for a hole that stands elsewhere,
+    /// read as standing between elements.
+    fn read_fill(&mut self, tag: Tag<'a>, name: &str, nesting: Nesting) -> Result<Fill, ParseError> {
+        let around = self.markup.clone();
+        self.markup = Markup::new();
+        let body = self.read_piece_content(tag, nesting)?;
+        self.markup = around;
+        Ok(Fill { name: String::from(name), offset: tag.offset, body })
+    }
+
+    /// Reads the end of `tag`, its content, which has to end where it starts in the HTML, and the tag
+    /// that closes it.
+    fn read_piece_content(&mut self, tag: Tag<'a>, nesting: Nesting) -> Result<Body, ParseError> {
+        let nesting = nesting.deeper(&self.cursor, tag.offset)?;
+        self.read_tag_end()?;
+        let start = self.markup.clone();
+        let (body, end) = self.read_branch(tag, nesting)?;
+        self.read_end(tag, end)?;
+        if self.markup != start {
+            return Err(self.cursor.fault(ParseErrorKind::UnfinishedMarkup, end.offset));
+        }
+        Ok(body)
+    }
+
+    fn read_component(&mut self, tag: Tag<'a>, nesting: Nesting) -> Result<Call, ParseError> {
+        let nesting = nesting.deeper(&self.cursor, tag.offset)?;
+        let (_, template) = self.read_template_name()?;
+        let arguments = self.read_arguments(nesting)?;
+        let around = self.markup.clone();
+        self.markup = Markup::new();
+        let fills = self.read_component_content(tag, nesting)?;
+        self.markup = around;
+        Ok(Call { template, arguments, fills: sorted_by_name(fills) })
+    }
+
+    /// Reads `name=value` pairs with commas between them, also after the last, and the end of the tag.
+    fn read_arguments(&mut self, nesting: Nesting) -> Result<Vec<(String, Expression)>, ParseError> {
+        let mut names = BTreeSet::new();
+        let mut arguments = Vec::new();
+        while !self.cursor.is_at("%}") {
+            let offset = self.cursor.position();
+            let name = self.cursor.read_name()?;
+            if !names.insert(name) {
+                return Err(self.cursor.fault(ParseErrorKind::DuplicateArgument { name: String::from(name) }, offset));
+            }
+            self.cursor.read_symbol("=", Expected::EqualsSign)?;
+            arguments.push((String::from(name), read_expression(&mut self.cursor, nesting)?));
+            if !self.cursor.take_symbol(",") {
+                break;
+            }
+        }
+        self.read_tag_end()?;
+        Ok(arguments)
+    }
+
+    /// Reads the content of the component `tag` and the tag that closes it: its fills, and what stands
+    /// beside them as the fill of the default slot.
+    fn read_component_content(&mut self, tag: Tag<'a>, nesting: Nesting) -> Result<Vec<Fill>, ParseError> {
+        let mut names = BTreeSet::new();
+        let mut fills: Vec<Fill> = Vec::new();
+        let mut beside = empty_body();
+        let end = loop {
+            match self.read_nodes(&mut beside, nesting)? {
+                None => return Err(self.cursor.fault(ParseErrorKind::UnclosedTag, tag.offset)),
+                Some(inner) if inner.name == "fill" => {
+                    let name = self.cursor.read_name()?;
+                    if !names.insert(name) {
+                        return Err(self.duplicate_fill(name, inner.offset));
+                    }
+                    fills.push(self.read_fill(inner, name, nesting)?);
+                }
+                Some(end) => break end,
+            }
+        };
+        self.read_end(tag, end)?;
+        if self.markup != Markup::new() {
+            return Err(self.cursor.fault(ParseErrorKind::UnfinishedMarkup, end.offset));
+        }
+        if !self.is_blank(&beside) {
+            if let Some(fill) = fills.iter().find(|fill| fill.name == DEFAULT_SLOT) {
+                return Err(self.duplicate_fill(DEFAULT_SLOT, fill.offset));
+            }
+            fills.push(Fill { name: String::from(DEFAULT_SLOT), offset: tag.offset, body: beside });
+        }
+        Ok(fills)
+    }
+
+    fn duplicate_fill(&self, name: &str, offset: usize) -> ParseError {
+        self.cursor.fault(ParseErrorKind::DuplicateFill { name: String::from(name) }, offset)
+    }
+
+    /// Reads the name of the block `tag`, which no other block of the template may have.
+    fn read_block_name(&mut self, tag: Tag<'a>) -> Result<&'a str, ParseError> {
+        let name = self.cursor.read_name()?;
+        if !self.blocks.insert(name) {
+            return Err(self.cursor.fault(ParseErrorKind::DuplicateBlock { name: String::from(name) }, tag.offset));
+        }
+        Ok(name)
+    }
+
+    /// Reads the name of a template in quotes, and answers its offset and the index of the template.
+    fn read_template_name(&mut self) -> Result<(usize, usize), ParseError> {
+        self.cursor.skip_whitespace();
+        let offset = self.cursor.position();
+        if self.cursor.peek() != Some(b'"') {
+            return Err(self.cursor.expected(Expected::TemplateName));
+        }
+        match self.cursor.read_literal()? {
+            rattlebell__json::Value::String(name) => match self.names.find(&name) {
+                Some(template) => Ok((offset, template)),
+                None => Err(self.cursor.fault(ParseErrorKind::UnknownTemplate { name }, offset)),
+            },
+            // Not reachable: a literal that starts with a quote is a text.
+            _ => Err(self.cursor.fault(ParseErrorKind::InvalidLiteral, offset)),
+        }
+    }
+
+    /// Reads the name of the tag that opens at `offset`.
+    fn read_tag(&mut self, offset: usize) -> Result<Tag<'a>, ParseError> {
+        let name = self.cursor.read_word()?;
+        if !is_tag_name(name) {
+            return Err(self.cursor.fault(ParseErrorKind::UnknownTag { name: String::from(name) }, offset));
+        }
+        Ok(Tag { offset, name })
+    }
+
+    fn read_tag_end(&mut self) -> Result<(), ParseError> {
+        self.cursor.read_symbol("%}", Expected::TagEnd)
+    }
+
+    fn unexpected(&self, tag: Tag<'a>) -> ParseError {
+        self.cursor.fault(ParseErrorKind::UnexpectedTag { name: String::from(tag.name) }, tag.offset)
+    }
+
+    /// Whether `body` holds nothing but whitespace; a comment leaves no node.
+    fn is_blank(&self, body: &Body) -> bool {
+        body.nodes.iter().all(|node| match node.kind {
+            NodeKind::Static { end } => self.cursor.text_between(node.offset, end).bytes().all(is_whitespace),
+            _ => false,
+        })
+    }
+}
+
+fn is_tag_name(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "elif" | "else" | "endif" | "for" | "endfor" | "block" | "endblock" | "slot" | "endslot" | "fill"
+            | "endfill" | "component" | "endcomponent" | "include" | "extends"
+    )
+}
+
+fn empty_body() -> Body {
+    Body { nodes: Vec::new(), is_plain: true }
+}
+
+/// The fills in the order of their names, in which the render looks them up.
+fn sorted_by_name(mut fills: Vec<Fill>) -> Vec<Fill> {
+    fills.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
+    fills
+}
