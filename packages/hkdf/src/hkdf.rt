@@ -1,0 +1,75 @@
+#![dialect(Rust)]
+
+use rattlebell__hmac::Hmac;
+use rattlebell__sha2::Digest;
+
+use crate::output_too_long::OutputTooLong;
+
+/// The most blocks one output has, since RFC 5869 numbers them with one byte from 1 on.
+const MAX_BLOCKS: usize = 255;
+
+/// The HKDF of RFC 5869 over the hash function `H`, holding one pseudorandom key.
+///
+/// `extract` makes the key, and each `expand` derives an output from it. The same `info` gives the
+/// same output, so each use of a derived key takes an info of its own.
+///
+/// The state is derived from the key, so it has no `Debug`, no comparison, and no `Hash`.
+#[derive(Clone)]
+pub struct Hkdf<H> {
+    /// HMAC keyed with the pseudorandom key, which each block of an output continues from a clone.
+    keyed: Hmac<H>,
+}
+
+impl<H: Digest> Hkdf<H> {
+    /// The step HKDF-Extract: the state of the pseudorandom key made from `input_key_material`.
+    ///
+    /// `salt` need not be secret and may be empty, which RFC 5869 defines as `H::OUTPUT_LEN` zero bytes;
+    /// a random one makes the derivation stronger.
+    pub fn extract(salt: &[u8], input_key_material: &[u8]) -> Hkdf<H> {
+        // HMAC pads a short key with zeros, so the empty salt is the salt of zeros already.
+        Hkdf::from_pseudo_random_key(&Hmac::<H>::mac(salt, input_key_material))
+    }
+
+    /// The state of a pseudorandom key the caller already has, such as one of `derive_key` or uniform
+    /// random bytes. It skips HKDF-Extract, so give it no key material of another kind.
+    pub fn from_pseudo_random_key(key: &H::Output) -> Hkdf<H> {
+        Hkdf { keyed: Hmac::new(key.as_ref()) }
+    }
+
+    /// The step HKDF-Expand: `length` bytes for the use that `info` names, or `OutputTooLong` for more
+    /// than 255 times `H::OUTPUT_LEN`.
+    pub fn expand(&self, info: &[u8], length: usize) -> Result<Vec<u8>, OutputTooLong> {
+        if length > MAX_BLOCKS * H::OUTPUT_LEN {
+            return Err(OutputTooLong);
+        }
+        let mut output = Vec::with_capacity(length);
+        let mut previous: Option<H::Output> = None;
+        let mut number: u8 = 0;
+        while output.len() < length {
+            // At most 255 blocks make up the length, so the number of the last one is 255.
+            number += 1;
+            let block = self.block(previous.as_ref(), info, number);
+            let bytes: &[u8] = block.as_ref();
+            output.extend_from_slice(&bytes[..bytes.len().min(length - output.len())]);
+            previous = Some(block);
+        }
+        Ok(output)
+    }
+
+    /// The first `H::OUTPUT_LEN` bytes of `expand` with `info`, which are never too long: a key as long
+    /// as the output of the hash, such as the pseudorandom key of a next step.
+    pub fn derive_key(&self, info: &[u8]) -> H::Output {
+        self.block(None, info, 1)
+    }
+
+    /// The block T(`number`) of RFC 5869, section 2.3, after the block `previous`.
+    fn block(&self, previous: Option<&H::Output>, info: &[u8], number: u8) -> H::Output {
+        let mut state = self.keyed.clone();
+        if let Some(previous) = previous {
+            state.update(previous.as_ref());
+        }
+        state.update(info);
+        state.update(&[number]);
+        state.finalize()
+    }
+}
