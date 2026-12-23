@@ -1,10 +1,11 @@
 #![dialect(Rust)]
 
-use rattlebell__aead::Aead;
-use rattlebell__sha2::Digest;
+use rattlebell__hkdf::Hkdf;
 
+use crate::cipher_suite::{SuiteCipher, SuiteHash};
 use crate::epoch::{Epoch, KeyedEpoch};
-use crate::error::{FinishedMismatch, OpenError, SealError};
+use crate::error::{FinishedMismatch, OpenRecordError, SealRecordError};
+use crate::label::expand_label_to_secret;
 use crate::transcript::TranscriptHash;
 
 /// The keys of one direction of a connection: they protect its records in order and make and check its Finished.
@@ -20,25 +21,27 @@ pub struct TrafficKeys {
 }
 
 impl TrafficKeys {
-    /// The keys of a traffic secret, before their first record.
-    pub(crate) fn new<const N: usize, H, A>(traffic_secret: &H::Output) -> TrafficKeys
+    /// The keys of the direction that `label` names, before their first record. Their traffic secret comes from the
+    /// secret of `stage` and the messages of `hash`.
+    pub(crate) fn new<const N: usize, H, A>(stage: &Hkdf<H>, label: &[u8], hash: &TranscriptHash) -> TrafficKeys
     where
-        H: Digest + Send + Sync + 'static,
-        A: Aead<Key = [u8; N]> + Send + Sync + 'static,
+        H: SuiteHash,
+        A: SuiteCipher<N>,
     {
-        TrafficKeys { epoch: Box::new(KeyedEpoch::<N, H, A>::new(traffic_secret)), sequence_number: 0 }
+        let traffic_secret = expand_label_to_secret(stage, label, hash.as_bytes());
+        TrafficKeys { epoch: Box::new(KeyedEpoch::<N, H, A>::new(&traffic_secret)), sequence_number: 0 }
     }
 
     /// Protects the next record: the ciphertext of `plaintext`, as long as it, and then a tag of 16 bytes.
     ///
     /// By RFC 8446, 5.2, `plaintext` is the content, its type, and the padding, and `associated_data` the header of
     /// the protected record, whose length counts the tag. After an `Err` the sequence number stands where it was.
-    pub fn seal(&mut self, associated_data: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+    pub fn seal(&mut self, associated_data: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SealRecordError> {
         let Some(next_number) = self.sequence_number.checked_add(1) else {
-            return Err(SealError::SequenceNumberEnded);
+            return Err(SealRecordError::SequenceNumberEnded);
         };
         let sealed = self.epoch.seal(self.sequence_number, associated_data, plaintext);
-        let sealed = sealed.map_err(SealError::MessageTooLong)?;
+        let sealed = sealed.map_err(SealRecordError::MessageTooLong)?;
         self.sequence_number = next_number;
         Ok(sealed)
     }
@@ -47,12 +50,12 @@ impl TrafficKeys {
     ///
     /// After an `Err` the sequence number stands where it was. RFC 8446, 5.2 ends the connection at a record that is
     /// not authentic.
-    pub fn open(&mut self, associated_data: &[u8], sealed: &[u8]) -> Result<Vec<u8>, OpenError> {
+    pub fn open(&mut self, associated_data: &[u8], sealed: &[u8]) -> Result<Vec<u8>, OpenRecordError> {
         let Some(next_number) = self.sequence_number.checked_add(1) else {
-            return Err(OpenError::SequenceNumberEnded);
+            return Err(OpenRecordError::SequenceNumberEnded);
         };
         let opened = self.epoch.open(self.sequence_number, associated_data, sealed);
-        let opened = opened.map_err(|_| OpenError::NotAuthentic)?;
+        let opened = opened.map_err(|_| OpenRecordError::NotAuthentic)?;
         self.sequence_number = next_number;
         Ok(opened)
     }

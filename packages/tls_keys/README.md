@@ -13,7 +13,7 @@ The end of a handshake at the client, which checks the Finished of the server an
 
 ```rust
 use rattlebell__tls_keys::{
-    ApplicationKeys, FinishedMismatch, MasterSecret, SealError, TrafficKeys, Transcript, TAG_LEN,
+    ApplicationKeys, FinishedMismatch, MasterSecret, SealRecordError, TrafficKeys, Transcript, TAG_LEN,
 };
 
 /// The keys of the application data, once `received` proves to be the Finished of the server.
@@ -31,7 +31,7 @@ fn finish(
 }
 
 /// A record of application data without padding, for `data` of at most 2^14 bytes.
-fn protect(keys: &mut TrafficKeys, data: &[u8]) -> Result<Vec<u8>, SealError> {
+fn protect(keys: &mut TrafficKeys, data: &[u8]) -> Result<Vec<u8>, SealRecordError> {
     let mut plaintext = data.to_vec();
     plaintext.push(23);
     let length = ((plaintext.len() + TAG_LEN) as u16).to_be_bytes();
@@ -54,24 +54,24 @@ fn protect(keys: &mut TrafficKeys, data: &[u8]) -> Result<Vec<u8>, SealError> {
   - `new(suite)`, `add(&mut self, message: &[u8])`, `hash(&self) -> TranscriptHash`.
   - `restart_with_message_hash(&mut self)`: for a HelloRetryRequest. Call it after the first ClientHello and before
     you add the HelloRetryRequest.
-- `TranscriptHash`: 32 or 48 bytes, answered by `as_bytes()`, with `Debug`, `Clone`, and the lawful `Eq`, `Ord`, and
-  `Hash`. `Transcript::hash` alone makes one.
-- `HandshakeKeys::new(suite, shared_secret: &[u8], hello_hash: &TranscriptHash) -> HandshakeKeys`: the fields `client`
-  and `server`, the `TrafficKeys` of what each side sends, and `master`, the `MasterSecret`. The hash is that of the
-  messages up to ServerHello.
+- `TranscriptHash`: 32 or 48 bytes, answered by `as_bytes()`, and the suite of the transcript, with `Debug`, `Clone`,
+  and the lawful `Eq`, `Ord`, and `Hash`. `Transcript::hash` alone makes one.
+- `HandshakeKeys::new(shared_secret: &[u8], hello_hash: &TranscriptHash) -> HandshakeKeys`: the fields `client` and
+  `server`, the `TrafficKeys` of what each side sends, and `master`, the `MasterSecret`. The hash is that of the
+  messages up to ServerHello, and the keys are for its suite.
 - `MasterSecret::into_application_keys(self, finished_hash: &TranscriptHash) -> ApplicationKeys`: the fields `client`
   and `server` for the application data. The hash is that of the messages up to the Finished of the server. It
   consumes the secret, so the keys are made once.
 - `TrafficKeys`: one direction, at one of its ends.
-  - `seal(&mut self, associated_data: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SealError>` and
-    `open(&mut self, associated_data: &[u8], sealed: &[u8]) -> Result<Vec<u8>, OpenError>`: the next record. What is
-    sealed is `TAG_LEN`, 16 bytes, longer than its plaintext.
+  - `seal(&mut self, associated_data: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SealRecordError>` and
+    `open(&mut self, associated_data: &[u8], sealed: &[u8]) -> Result<Vec<u8>, OpenRecordError>`: the next record.
+    What is sealed is `TAG_LEN`, 16 bytes, longer than its plaintext.
   - `sequence_number(&self) -> u64`: how many records the keys protected. It starts at zero and advances with each
     record that succeeds; after an `Err` it stands where it was.
   - `finished(&self, hash: &TranscriptHash) -> Vec<u8>` and `verify_finished(&self, hash: &TranscriptHash,
     received: &[u8]) -> Result<(), FinishedMismatch>`: the content of the Finished this direction sends.
   - `update(&mut self)`: the keys after a KeyUpdate, whose sequence number starts at zero again.
-- `SealError`: `SequenceNumberEnded`, or `MessageTooLong` with that of `rattlebell__aead`. `OpenError`:
+- `SealRecordError`: `SequenceNumberEnded`, or `MessageTooLong` with that of `rattlebell__aead`. `OpenRecordError`:
   `SequenceNumberEnded` or `NotAuthentic`, which does not tell what differs. `FinishedMismatch`: a unit struct. All
   have `Display` and the lawful `Eq`, `Ord`, and `Hash`.
 
@@ -87,7 +87,8 @@ fn protect(keys: &mut TrafficKeys, data: &[u8]) -> Result<Vec<u8>, SealError> {
   the encryption.
 - **The transcript holds every handshake message in its order**, of both sides, each with its type and its length and
   without the header of a record. A change_cipher_spec is none. A message left out gives other keys, and no error says
-  so before the next record or Finished fails. It also has the suite of the keys.
+  so before the next record or Finished fails. The hashes for `into_application_keys`, `finished`, and
+  `verify_finished` have to come from the transcript of the same connection.
 - **The associated data is the header of the record**, RFC 8446, 5.2: its 5 bytes as sent, whose length counts the tag.
   The plaintext is the content, its type, and the padding. The caller holds both to the lengths of a record.
 - **Update the keys before `sequence_number` reaches `max_records`.** Nothing here enforces that limit. The sender

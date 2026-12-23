@@ -2,14 +2,11 @@
 
 //! The key schedule of RFC 8446, 7.1, without a pre-shared key.
 
-use std::marker::PhantomData;
-
-use rattlebell__aead::Aead;
 use rattlebell__hkdf::Hkdf;
 use rattlebell__sha2::Digest;
 
-use crate::cipher_suite::CipherSuite;
-use crate::label::derive_secret;
+use crate::cipher_suite::{SuiteCipher, SuiteHash};
+use crate::label::expand_label_to_secret;
 use crate::traffic_keys::TrafficKeys;
 use crate::transcript::TranscriptHash;
 
@@ -27,12 +24,12 @@ pub struct HandshakeKeys {
 
 impl HandshakeKeys {
     /// The keys from the `shared_secret` of the key exchange and the hash of the messages from ClientHello to
-    /// ServerHello, whose transcript has to be of the same `suite`.
+    /// ServerHello, for the suite of its transcript.
     ///
     /// Make them once per connection: the same arguments give the same keys, whose numbers start at zero again, and
     /// a number used twice under one key breaks the encryption.
-    pub fn new(suite: CipherSuite, shared_secret: &[u8], hello_hash: &TranscriptHash) -> HandshakeKeys {
-        (suite.parts().handshake_keys)(shared_secret, hello_hash)
+    pub fn new(shared_secret: &[u8], hello_hash: &TranscriptHash) -> HandshakeKeys {
+        (hello_hash.suite.parts().handshake_keys)(shared_secret, hello_hash)
     }
 }
 
@@ -40,14 +37,15 @@ impl HandshakeKeys {
 ///
 /// It has no `Clone`, no `Debug`, no comparison, and no `Hash`, and shows nothing of the secret.
 pub struct MasterSecret {
-    stage: Box<dyn MasterStage + Send + Sync>,
+    /// Holds the secret, and what the suite does with it.
+    derive: Box<dyn FnOnce(&TranscriptHash) -> ApplicationKeys + Send + Sync>,
 }
 
 impl MasterSecret {
     /// The first keys of the application data, from the hash of the messages from ClientHello to the Finished of the
     /// server. It ends the secret, so no second set of the same keys can be made from it.
     pub fn into_application_keys(self, finished_hash: &TranscriptHash) -> ApplicationKeys {
-        self.stage.application_keys(finished_hash)
+        (self.derive)(finished_hash)
     }
 }
 
@@ -61,59 +59,30 @@ pub struct ApplicationKeys {
     pub server: TrafficKeys,
 }
 
-/// The master secret, whatever the suite is.
-trait MasterStage {
-    fn application_keys(&self, finished_hash: &TranscriptHash) -> ApplicationKeys;
-}
-
-/// The master secret over the hash function `H`, for keys of the cipher `A` with `N` bytes.
-struct Master<const N: usize, H, A> {
-    secret: Hkdf<H>,
-    cipher: PhantomData<A>,
-}
-
-impl<const N: usize, H, A> MasterStage for Master<N, H, A>
-where
-    H: Digest + Send + Sync + 'static,
-    A: Aead<Key = [u8; N]> + Send + Sync + 'static,
-{
-    fn application_keys(&self, finished_hash: &TranscriptHash) -> ApplicationKeys {
-        ApplicationKeys {
-            client: traffic_keys::<N, H, A>(&self.secret, b"c ap traffic", finished_hash),
-            server: traffic_keys::<N, H, A>(&self.secret, b"s ap traffic", finished_hash),
-        }
-    }
-}
-
 /// `HandshakeKeys::new` for the suite of the hash function `H` and the cipher `A`, whose keys have `N` bytes.
 pub(crate) fn handshake_keys<const N: usize, H, A>(shared_secret: &[u8], hello_hash: &TranscriptHash) -> HandshakeKeys
 where
-    H: Digest + Send + Sync + 'static,
-    A: Aead<Key = [u8; N]> + Send + Sync + 'static,
+    H: SuiteHash,
+    A: SuiteCipher<N>,
 {
     // Zeros as long as the hash stand where a stage has no input of its own.
     let zeros = vec![0; H::OUTPUT_LEN];
     let early = Hkdf::<H>::extract(b"", &zeros);
     let handshake = next_stage(&early, shared_secret);
     let master = next_stage(&handshake, &zeros);
+    let derive = move |finished_hash: &TranscriptHash| ApplicationKeys {
+        client: TrafficKeys::new::<N, H, A>(&master, b"c ap traffic", finished_hash),
+        server: TrafficKeys::new::<N, H, A>(&master, b"s ap traffic", finished_hash),
+    };
     HandshakeKeys {
-        client: traffic_keys::<N, H, A>(&handshake, b"c hs traffic", hello_hash),
-        server: traffic_keys::<N, H, A>(&handshake, b"s hs traffic", hello_hash),
-        master: MasterSecret { stage: Box::new(Master::<N, H, A> { secret: master, cipher: PhantomData }) },
+        client: TrafficKeys::new::<N, H, A>(&handshake, b"c hs traffic", hello_hash),
+        server: TrafficKeys::new::<N, H, A>(&handshake, b"s hs traffic", hello_hash),
+        master: MasterSecret { derive: Box::new(derive) },
     }
 }
 
 /// The secret of the stage after `stage`, which takes `input` in.
 fn next_stage<H: Digest>(stage: &Hkdf<H>, input: &[u8]) -> Hkdf<H> {
-    let salt = derive_secret(stage, b"derived", H::digest(b"").as_ref());
+    let salt = expand_label_to_secret(stage, b"derived", H::digest(b"").as_ref());
     Hkdf::extract(salt.as_ref(), input)
-}
-
-/// The keys of the direction and the stage that `label` names.
-fn traffic_keys<const N: usize, H, A>(stage: &Hkdf<H>, label: &[u8], hash: &TranscriptHash) -> TrafficKeys
-where
-    H: Digest + Send + Sync + 'static,
-    A: Aead<Key = [u8; N]> + Send + Sync + 'static,
-{
-    TrafficKeys::new::<N, H, A>(&derive_secret(stage, label, hash.as_bytes()))
 }
