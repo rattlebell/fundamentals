@@ -3,8 +3,8 @@
 //! The known answers come from two sources. RFC 7693 gives the output of "abc" in its appendix A and, in its appendix
 //! E, a hash over 48 outputs of four lengths, plain and keyed. The authors of BLAKE2 publish `blake2-kat.json`
 //! (https://github.com/BLAKE2/BLAKE2/tree/master/testvectors), which holds the 64-byte output of each message of 0 to
-//! 255 counting bytes, plain and under a key of 64 counting bytes: the outputs at the edges of a block stand below,
-//! and one SHA-256 over all 256 outputs holds the rest. Python's `hashlib.blake2b` gives the same outputs.
+//! 255 counting bytes, plain and under a key of 64 counting bytes: one SHA-256 over all 256 outputs holds each half.
+//! Python's `hashlib.blake2b` gives the same outputs.
 
 use rattlebell__blake2::{Blake2b, KeyLengthError, OutputLength, OutputLengthError, TagMismatch};
 use rattlebell__hex::encode;
@@ -26,17 +26,6 @@ const PLAIN_VECTORS_SHA256: &str = "edb6025a7aba90e4ad1d5ccfc7485d26f988929ca564
 /// SHA-256 of the 256 outputs of `blake2-kat.json` for the keyed BLAKE2b, one after the other.
 const KEYED_VECTORS_SHA256: &str = "1ea7031a5a7e30868be784ec976e5b9677f27f22079303b158623d277187d4b0";
 
-/// The keyed outputs of `blake2-kat.json` at the edges of a block of 128 bytes, as (length of the message, output).
-/// The empty message leaves the block of the key as the last one.
-const KEYED_BLOCK_EDGES: [(usize, &str); 6] = [
-    (0, "10ebb67700b1868efb4417987acf4690ae9d972fb7a590c2f02871799aaa4786b5e996e8f0f4eb981fc214b005f42d2ff4233499391653df7aefcbc13fc51568"),
-    (1, "961f6dd1e4dd30f63901690c512e78e4b45e4742ed197c3c5e45c549fd25f2e4187b0bc9fe30492b16b0d0bc4ef9b0f34c7003fac09a5ef1532e69430234cebd"),
-    (127, "76d2d819c92bce55fa8e092ab1bf9b9eab237a25267986cacf2b8ee14d214d730dc9a5aa2d7b596e86a1fd8fa0804c77402d2fcd45083688b218b1cdfa0dcbcb"),
-    (128, "72065ee4dd91c2d8509fa1fc28a37c7fc9fa7d5b3f8ad3d0d7a25626b57b1b44788d4caf806290425f9890a3a2a35a905ab4b37acfd0da6e4517b2525c9651e4"),
-    (129, "64475dfe7600d7171bea0b394e27c9b00d8e74dd1e416a79473682ad3dfdbb706631558055cfc8a40e07bd015a4540dcdea15883cbbf31412df1de1cd4152b91"),
-    (255, "142709d62e28fcccd0af97fad0f8465b971e82201dc51070faa0372aa43e92484be1c1e73ba10906d5d1853db6a4106e0a7bf9800d373d6dee2d46d62ef2a461"),
-];
-
 pub fn run() {
     let mut abc = Blake2b::new(OutputLength::BYTES_64);
     abc.update(b"abc");
@@ -44,10 +33,8 @@ pub fn run() {
     check_self_test();
     check_published_vectors();
 
-    for start in [
-        Blake2b::new(OutputLength::BYTES_32),
-        keyed(b"a key for every split", OutputLength::BYTES_64),
-    ] {
+    let keyed = Blake2b::keyed(b"a key for every split", OutputLength::BYTES_64).unwrap();
+    for start in [Blake2b::new(OutputLength::BYTES_32), keyed] {
         check_splits_and_forks(&start, Blake2b::update, Blake2b::finalize);
     }
     check_lengths();
@@ -60,11 +47,11 @@ pub fn run() {
 fn check_self_test() {
     let mut grand = Blake2b::new(OutputLength::BYTES_32);
     for output_bytes in [20, 32, 48, 64] {
-        let length = output_length(output_bytes);
+        let length = OutputLength::new(output_bytes).unwrap();
         for message_bytes in [0, 3, 128, 129, 255, 1024] {
             let message = self_test_sequence(message_bytes);
             grand.update(&output_of(Blake2b::new(length), &message));
-            grand.update(&output_of(keyed(&self_test_sequence(output_bytes), length), &message));
+            grand.update(&output_of(Blake2b::keyed(&self_test_sequence(output_bytes), length).unwrap(), &message));
         }
     }
     assert_eq!(encode(&grand.finalize()), SELF_TEST_ANSWER);
@@ -92,15 +79,10 @@ fn check_published_vectors() {
     for length in 0..256 {
         let message = &counting[..length];
         plain_outputs.update(&output_of(Blake2b::new(OutputLength::BYTES_64), message));
-        keyed_outputs.update(&output_of(keyed(&counting[..64], OutputLength::BYTES_64), message));
+        keyed_outputs.update(&output_of(Blake2b::keyed(&counting[..64], OutputLength::BYTES_64).unwrap(), message));
     }
     assert_eq!(encode(plain_outputs.finalize().as_ref()), PLAIN_VECTORS_SHA256);
     assert_eq!(encode(keyed_outputs.finalize().as_ref()), KEYED_VECTORS_SHA256);
-
-    for (length, answer) in KEYED_BLOCK_EDGES {
-        let state = keyed(&counting[..64], OutputLength::BYTES_64);
-        assert_eq!(encode(&output_of(state, &counting[..length])), answer);
-    }
 }
 
 /// Checks both ends of the two length limits, and that each output length gives an output of its own.
@@ -110,7 +92,7 @@ fn check_lengths() {
     assert_eq!(OutputLength::new(32), Ok(OutputLength::BYTES_32));
     assert_eq!(OutputLength::new(64), Ok(OutputLength::BYTES_64));
     for bytes in 1..=64 {
-        let length = output_length(bytes);
+        let length = OutputLength::new(bytes).unwrap();
         assert_eq!(length.bytes(), bytes);
         assert_eq!(Blake2b::new(length).finalize().len(), bytes);
     }
@@ -125,14 +107,14 @@ fn check_lengths() {
 
 /// Checks that `verify` takes the right tag and refuses each wrong one, the tag under another key among them.
 fn check_verify() {
-    let mut state = keyed(b"the key of verify", OutputLength::BYTES_32);
+    let mut state = Blake2b::keyed(b"the key of verify", OutputLength::BYTES_32).unwrap();
     state.update(b"the message of verify");
     let tag = state.clone().finalize();
     assert_eq!(state.clone().verify(&tag), Ok(()));
     for wrong in wrong_tags(&tag) {
         assert_eq!(state.clone().verify(&wrong), Err(TagMismatch));
     }
-    let other = output_of(keyed(b"another key", OutputLength::BYTES_32), b"the message of verify");
+    let other = output_of(Blake2b::keyed(b"another key", OutputLength::BYTES_32).unwrap(), b"the message of verify");
     assert_eq!(state.verify(&other), Err(TagMismatch));
 }
 
@@ -145,32 +127,14 @@ fn check_errors() {
     assert_eq!(format!("{}", key_error), "a key of BLAKE2b has 1 to 64 bytes, not 65");
     assert!(lawful::holds_laws(&KeyLengthError { length: 0 }, &KeyLengthError { length: 0 }, &key_error));
 
-    assert!(lawful::holds_laws(&OutputLength::BYTES_32, &output_length(32), &OutputLength::BYTES_64));
+    assert!(lawful::holds_laws(&OutputLength::BYTES_32, &OutputLength::new(32).unwrap(), &OutputLength::BYTES_64));
 
     assert_eq!(format!("{}", TagMismatch), "the tag does not match the message");
-    // TagMismatch has one value, so `lawful::holds_laws`, which needs a greater one, cannot take it (rule 4).
-    assert!(lawful::holds_equality_laws(&TagMismatch, &TagMismatch));
-    assert!(!lawful::is_less(&TagMismatch, &TagMismatch));
+    assert!(lawful::holds_laws_of_one_value(&TagMismatch));
 }
 
 /// The output of `state` once it took `message`.
 fn output_of(mut state: Blake2b, message: &[u8]) -> Vec<u8> {
     state.update(message);
     state.finalize()
-}
-
-/// A state under `key`, whose length BLAKE2b takes.
-fn keyed(key: &[u8], length: OutputLength) -> Blake2b {
-    match Blake2b::keyed(key, length) {
-        Ok(state) => state,
-        Err(error) => panic!("{}", error),
-    }
-}
-
-/// The output length of `bytes` bytes, which BLAKE2b takes.
-fn output_length(bytes: usize) -> OutputLength {
-    match OutputLength::new(bytes) {
-        Ok(length) => length,
-        Err(error) => panic!("{}", error),
-    }
 }
