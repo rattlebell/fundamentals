@@ -2,18 +2,16 @@
 
 use rattlebell__blake2::{Blake2b, OutputLength};
 
-use crate::algorithm::Algorithm;
+use crate::algorithm::{Algorithm, VERSION};
 use crate::block::BLOCK_BYTES;
 use crate::error::{ComputeError, DeriveError, HashError, SecretLengthError, VerifyError};
 use crate::memory;
 use crate::params::Params;
 use crate::password_hash::PasswordHash;
 use crate::salt::Salt;
+use crate::scheme::Scheme;
 use crate::tag::Tag;
 use crate::variable_hash::variable_hash;
-
-/// The version of Argon2, 0x13 of RFC 9106.
-const VERSION: u32 = 0x13;
 
 /// The shortest output of Argon2 in bytes.
 const MIN_OUTPUT_BYTES: u32 = 4;
@@ -24,8 +22,7 @@ const MIN_OUTPUT_BYTES: u32 = 4;
 /// secret. It may hold a secret, so it has no `Debug`, no comparison, and no `Hash`.
 #[derive(Clone)]
 pub struct Argon2 {
-    algorithm: Algorithm,
-    params: Params,
+    scheme: Scheme,
     /// The secret, empty for none.
     secret: Vec<u8>,
 }
@@ -33,7 +30,7 @@ pub struct Argon2 {
 impl Argon2 {
     /// Hashing with `algorithm` under `params`, without a secret.
     pub fn new(algorithm: Algorithm, params: Params) -> Argon2 {
-        Argon2 { algorithm, params, secret: Vec::new() }
+        Argon2 { scheme: Scheme { algorithm, params }, secret: Vec::new() }
     }
 
     /// This hashing with `secret` in every hash: the pepper of a server, kept apart from the stored hashes, without
@@ -57,9 +54,10 @@ impl Argon2 {
     /// RFC 9106.
     pub fn hash(&self, password: &[u8], salt: &[u8]) -> Result<PasswordHash, HashError> {
         let salt = Salt::new(salt).ok_or(HashError::SaltLength { length: salt.len() })?;
-        let final_block =
-            self.final_block(self.algorithm, self.params, password, salt.bytes(), b"", Tag::LENGTH.bytes() as u32)?;
-        Ok(PasswordHash::new(self.algorithm, self.params, salt, Tag::compute(&final_block)))
+        let final_block = self
+            .final_block(self.scheme, password, salt.bytes(), b"", Tag::LENGTH.bytes() as u32)
+            .map_err(HashError::Compute)?;
+        Ok(PasswordHash { scheme: self.scheme, salt, tag: Tag::compute(&final_block) })
     }
 
     /// `Ok(())` when `stored` is a hash of `password`, made under the secret of this hashing.
@@ -68,16 +66,10 @@ impl Argon2 {
     /// valid; `needs_rehash` says when to replace one. The time and the memory are those of `stored` too, which
     /// `PasswordHash::parse` bounds. The tags are compared in full, whatever their bytes are.
     pub fn verify(&self, password: &[u8], stored: &PasswordHash) -> Result<(), VerifyError> {
-        let tag = stored.tag();
-        let final_block = self.final_block(
-            stored.algorithm(),
-            stored.params(),
-            password,
-            stored.salt().bytes(),
-            b"",
-            tag.length().bytes() as u32,
-        )?;
-        tag.verify(&final_block).map_err(|_| VerifyError::Mismatch)
+        let final_block = self
+            .final_block(stored.scheme, password, stored.salt.bytes(), b"", stored.tag.length().bytes() as u32)
+            .map_err(VerifyError::Compute)?;
+        stored.tag.verify(&final_block).map_err(|_| VerifyError::Mismatch)
     }
 
     /// Whether `stored` was made with less than this hashing asks for: by another algorithm, with less memory, with
@@ -87,10 +79,10 @@ impl Argon2 {
     /// count, since they change how the memory is cut and not the work. A stored hash does not say which secret it was
     /// made under, so neither does this.
     pub fn needs_rehash(&self, stored: &PasswordHash) -> bool {
-        stored.algorithm() != self.algorithm
-            || stored.params().memory_kib() < self.params.memory_kib()
-            || stored.params().passes() < self.params.passes()
-            || stored.tag().length() < Tag::LENGTH
+        stored.scheme.algorithm != self.scheme.algorithm
+            || stored.scheme.params.memory_kib() < self.scheme.params.memory_kib()
+            || stored.scheme.params.passes() < self.scheme.params.passes()
+            || stored.tag.length() < Tag::LENGTH
     }
 
     /// The raw output of Argon2 for `output_len` bytes, 4 to 2^32 - 1: a key from a password, or a value another
@@ -110,22 +102,23 @@ impl Argon2 {
         if output_len < MIN_OUTPUT_BYTES {
             return Err(refused);
         }
-        let final_block =
-            self.final_block(self.algorithm, self.params, password, salt, associated_data, output_len)?;
-        Ok(variable_hash(output_len, &final_block)?)
+        let final_block = self
+            .final_block(self.scheme, password, salt, associated_data, output_len)
+            .map_err(DeriveError::Compute)?;
+        variable_hash(output_len, &final_block).map_err(DeriveError::Compute)
     }
 
     /// The final block of the memory, from which an output of `output_len` bytes is hashed. `hash` and `derive` give
-    /// the algorithm and the parameters of this hashing, `verify` those of the stored hash.
+    /// the scheme of this hashing, `verify` that of the stored hash.
     fn final_block(
         &self,
-        algorithm: Algorithm,
-        params: Params,
+        scheme: Scheme,
         password: &[u8],
         salt: &[u8],
         associated_data: &[u8],
         output_len: u32,
     ) -> Result<[u8; BLOCK_BYTES], ComputeError> {
+        let Scheme { algorithm, params } = scheme;
         // The initial hash H_0 of section 3.2.
         let mut state = Blake2b::new(OutputLength::BYTES_64);
         for number in
@@ -139,7 +132,7 @@ impl Argon2 {
             state.update(&length.to_le_bytes());
             state.update(input);
         }
-        memory::final_block(algorithm, params, &state.finalize())
+        memory::final_block(scheme, &state.finalize())
     }
 }
 
