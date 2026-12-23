@@ -1,21 +1,9 @@
 #![dialect(Rust)]
 
-//! SHA-256 and SHA-224 of FIPS 180-4 (sections 6.2 and 6.3): one engine over 32-bit words,
+//! SHA-256 and SHA-224 of FIPS 180-4 (sections 6.2 and 6.3): one compression over 32-bit words,
 //! started from the initial hash value of each form. SHA-224 keeps the first 7 of the 8 words.
 
-use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
-
-use crate::block::Compress;
-use crate::digest::Digest;
-
-/// The length of a block of SHA-224 and SHA-256 in bytes.
-const BLOCK_BYTES: usize = 64;
-
-/// The length of a digest of SHA-256 in bytes: the 8 words of the hash value.
-const SHA256_OUTPUT_BYTES: usize = 32;
-
-/// The length of a digest of SHA-224 in bytes: the first 7 words of the hash value.
-const SHA224_OUTPUT_BYTES: usize = 28;
+use crate::family::sha2_family;
 
 /// The round constants K of section 4.2.2.
 const ROUND_CONSTANTS: [u32; 64] = [
@@ -39,144 +27,22 @@ const SHA224_INITIAL: [u32; 8] = [
     0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939, 0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4,
 ];
 
-/// The state of SHA-224 and SHA-256: 8 words of 32 bits over blocks of `BLOCK_BYTES` bytes.
-type Engine = crate::block::Engine<[u32; 8], BLOCK_BYTES>;
+sha2_family! {
+    word: u32, word_bytes: 4, rounds: 64, round_constants: ROUND_CONSTANTS,
+    // Section 4.1.2.
+    big_sigma0: (2, 13, 22),
+    big_sigma1: (6, 11, 25),
+    small_sigma0: (7, 18, 3),
+    small_sigma1: (17, 19, 10);
 
-/// SHA-256 of FIPS 180-4: a digest of 32 bytes over blocks of 64 bytes.
-///
-/// A value is a hash in progress: `update` takes the message in parts of any length, and
-/// `finalize` answers the digest of all of them together.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Sha256 {
-    engine: Engine,
-}
+    /// SHA-256 of FIPS 180-4: a digest of 32 bytes over blocks of 64 bytes.
+    ///
+    /// A value is a hash in progress: `update` takes the message in parts of any length, and
+    /// `finalize` answers the digest of all of them together.
+    Sha256: SHA256_INITIAL, 32;
 
-/// SHA-224 of FIPS 180-4: SHA-256 from its own initial hash value, cut to a digest of 28 bytes.
-///
-/// A value is a hash in progress, as for `Sha256`.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Sha224 {
-    engine: Engine,
-}
-
-impl Digest for Sha256 {
-    const BLOCK_LEN: usize = BLOCK_BYTES;
-    const OUTPUT_LEN: usize = SHA256_OUTPUT_BYTES;
-    type Output = [u8; SHA256_OUTPUT_BYTES];
-
-    fn new() -> Sha256 {
-        Sha256 { engine: Engine::new(SHA256_INITIAL) }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        self.engine.update(data);
-    }
-
-    fn finalize(self) -> [u8; SHA256_OUTPUT_BYTES] {
-        let mut digest = [0; SHA256_OUTPUT_BYTES];
-        write_big_endian(&self.engine.finish(), &mut digest);
-        digest
-    }
-}
-
-impl Digest for Sha224 {
-    const BLOCK_LEN: usize = BLOCK_BYTES;
-    const OUTPUT_LEN: usize = SHA224_OUTPUT_BYTES;
-    type Output = [u8; SHA224_OUTPUT_BYTES];
-
-    fn new() -> Sha224 {
-        Sha224 { engine: Engine::new(SHA224_INITIAL) }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        self.engine.update(data);
-    }
-
-    fn finalize(self) -> [u8; SHA224_OUTPUT_BYTES] {
-        let mut digest = [0; SHA224_OUTPUT_BYTES];
-        write_big_endian(&self.engine.finish(), &mut digest);
-        digest
-    }
-}
-
-impl Compress for [u32; 8] {
-    const LENGTH_FIELD_BYTES: usize = 8;
-
-    /// Compresses one block of 64 bytes into this hash value: section 6.2.2, steps 1 to 4.
-    fn compress(&mut self, block: &[u8]) {
-        let mut schedule = [0u32; 64];
-        for t in 0..16 {
-            let at = 4 * t;
-            schedule[t] = u32::from_be_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]]);
-        }
-        for t in 16..64 {
-            schedule[t] = small_sigma1(schedule[t - 2])
-                .wrapping_add(schedule[t - 7])
-                .wrapping_add(small_sigma0(schedule[t - 15]))
-                .wrapping_add(schedule[t - 16]);
-        }
-
-        let mut a = self[0];
-        let mut b = self[1];
-        let mut c = self[2];
-        let mut d = self[3];
-        let mut e = self[4];
-        let mut f = self[5];
-        let mut g = self[6];
-        let mut h = self[7];
-        for t in 0..64 {
-            let t1 = h
-                .wrapping_add(big_sigma1(e))
-                .wrapping_add(choose(e, f, g))
-                .wrapping_add(ROUND_CONSTANTS[t])
-                .wrapping_add(schedule[t]);
-            let t2 = big_sigma0(a).wrapping_add(majority(a, b, c));
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-
-        let working = [a, b, c, d, e, f, g, h];
-        for index in 0..8 {
-            self[index] = self[index].wrapping_add(working[index]);
-        }
-    }
-}
-
-/// Fills `digest` with the leading bytes of the hash value, each word in big-endian order.
-fn write_big_endian(hash: &[u32; 8], digest: &mut [u8]) {
-    for index in 0..digest.len() {
-        digest[index] = hash[index / 4].to_be_bytes()[index % 4];
-    }
-}
-
-/// Ch of section 4.1.2: each bit of `y` where `x` is set, else of `z`.
-fn choose(x: u32, y: u32, z: u32) -> u32 {
-    (x & y) ^ (!x & z)
-}
-
-/// Maj of section 4.1.2: each bit set in at least two of the three words.
-fn majority(x: u32, y: u32, z: u32) -> u32 {
-    (x & y) ^ (x & z) ^ (y & z)
-}
-
-fn big_sigma0(x: u32) -> u32 {
-    x.rotate_right(2) ^ x.rotate_right(13) ^ x.rotate_right(22)
-}
-
-fn big_sigma1(x: u32) -> u32 {
-    x.rotate_right(6) ^ x.rotate_right(11) ^ x.rotate_right(25)
-}
-
-fn small_sigma0(x: u32) -> u32 {
-    x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3)
-}
-
-fn small_sigma1(x: u32) -> u32 {
-    x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10)
+    /// SHA-224 of FIPS 180-4: SHA-256 from its own initial hash value, cut to a digest of 28 bytes.
+    ///
+    /// A value is a hash in progress, as for `Sha256`.
+    Sha224: SHA224_INITIAL, 28;
 }

@@ -26,17 +26,26 @@ assert_eq!(state.finalize(), digest);
 ## API
 
 - `Digest`, the trait of every state:
-  - `const BLOCK_LEN: usize`: the block length in bytes, 64 or 128.
-  - `const OUTPUT_LEN: usize`: the digest length in bytes, 28, 32, 48, or 64.
+  - `const BLOCK_LEN: usize`: the block length in bytes.
+  - `const OUTPUT_LEN: usize`: the digest length in bytes, at most `BLOCK_LEN`.
   - `type Output: AsRef<[u8]> + Copy`: the digest, an array of `OUTPUT_LEN` bytes; `as_ref()` reads it as `&[u8]`.
   - `new() -> Self`: a hash of the empty message.
   - `update(&mut self, data: &[u8])`: takes the next part of the message.
   - `finalize(self) -> Self::Output`: the digest of every part taken, in order.
   - `digest(data: &[u8]) -> Self::Output`: the digest of `data` in one call.
 - `Sha224`, `Sha256`, `Sha384`, `Sha512`: the four states, with `Clone` and the lawful `Eq`, `Ord`, and `Hash`. The
-  digest is `[u8; 28]`, `[u8; 32]`, `[u8; 48]`, and `[u8; 64]`. A plain hash state is no secret, so it keeps the
-  lawful traits (rule 2 of CONTRIBUTING); it derives no `Debug`, which would print the buffered message bytes into
-  whatever logs it. The comparison of two states is not constant-time, so do not compare a state that took a secret.
+  digest is `[u8; 28]`, `[u8; 32]`, `[u8; 48]`, and `[u8; 64]`, and a block is 64 bytes for the first two and 128 for
+  the others. A plain hash state is no secret, so it keeps the lawful traits (rule 2 of CONTRIBUTING); it derives no
+  `Debug`, which would print the buffered message bytes into whatever logs it. The comparison of two states is not
+  constant-time, so do not compare a state that took a secret.
+- `Engine<H: Compress, const N: usize>`: a hash in progress, to build another hash function of FIPS 180-4 on. It cuts
+  the message into blocks of `N` bytes, 64 or 128, and pads its end as section 5.1 says. It has the traits of the four
+  states, as far as `H` has them.
+  - `new(initial: H) -> Engine<H, N>`: a hash of the empty message, from the initial hash value.
+  - `update(&mut self, data: &[u8])`: takes the next part of the message.
+  - `finish(self) -> H`: the hash value after the padded end of the message.
+- `Compress`, the trait of a hash value `H`:
+  - `compress(&mut self, block: &[u8])`: advances the hash value by `block`, which holds exactly one block.
 
 ## Limits
 
