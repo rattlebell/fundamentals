@@ -21,10 +21,14 @@ fn decrypt(state: &Aes256Gcm, place: &[u8], stored: &[u8]) -> Result<Vec<u8>, Op
     state.open(nonce, place, sealed)
 }
 
+// In a program, the key comes from a random generator and the nonce from a counter.
+let key = [7; 32];
+let nonce = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
 let state = Aes256Gcm::new(&key);
 let place = b"users/42/email";
 let mut stored = nonce.to_vec();
-stored.extend_from_slice(&state.seal(&nonce, place, b"ada@example.com")?);
+stored.extend_from_slice(&state.seal(&nonce, place, b"ada@example.com").unwrap());
 
 assert_eq!(decrypt(&state, place, &stored), Ok(b"ada@example.com".to_vec()));
 assert_eq!(decrypt(&state, b"users/43/email", &stored), Err(OpenError));
@@ -44,7 +48,8 @@ assert_eq!(decrypt(&state, b"users/43/email", &stored), Err(OpenError));
   implement it. Each holds its key or state derived from it, so it has `Clone`, but no `Debug`, no comparison, and no
   `Hash`.
 - `NONCE_LEN`, 12, and `TAG_LEN`, 16, are the same for all three.
-- `MessageTooLong`: the error of `seal`, `Plaintext { length, limit }` or `AssociatedData { length, limit }`.
+- `MessageTooLong { length: usize, limit: u64 }`: the error of `seal`, with the length of the plaintext and the longest
+  one of the algorithm, both in bytes.
 - `OpenError`: the error of `open`, a unit struct. It does not tell why: a wrong key, nonce, associated data, or tag, a
   changed ciphertext, and a message too short to hold a tag all give the same one.
 
@@ -83,8 +88,8 @@ value of the same place from the current one, unless a version is part of it.
 ## Limits
 
 - One nonce encrypts at most 274,877,906,880 bytes with ChaCha20-Poly1305 (RFC 8439, section 2.8) and 68,719,476,704
-  with AES-GCM (NIST SP 800-38D, section 5.2.1.1), whose associated data ends at 2^61 - 1 bytes. `seal` and `open`
-  check this before any work.
+  with AES-GCM (NIST SP 800-38D, section 5.2.1.1). `seal` and `open` check this before any work. No slice reaches the
+  limit of NIST for associated data, 2^61 - 1 bytes, so nothing checks that one.
 - `open` needs the whole message at once, since it answers no byte of a plaintext before the tag holds. Cut a large
   file into parts, seal each with a nonce of its own, and bind its number, and whether it is the last, by the
   associated data.

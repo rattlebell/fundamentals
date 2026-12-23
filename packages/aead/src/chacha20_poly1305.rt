@@ -1,10 +1,10 @@
 #![dialect(Rust)]
 
-use crate::aead::{Aead, NONCE_LEN, TAG_LEN};
+use crate::aead::{NONCE_LEN, TAG_LEN};
 use crate::chacha20;
-use crate::construction::{self, Authenticator, Construction};
-use crate::error::{MessageTooLong, OpenError};
+use crate::construction::{Authenticator, Construction, BATCH_BLOCKS};
 use crate::poly1305::Poly1305;
+use crate::words::{join_words, read_words};
 
 /// ChaCha20-Poly1305 of RFC 8439, section 2.8, with a key of 32 bytes.
 ///
@@ -16,50 +16,16 @@ pub struct ChaCha20Poly1305 {
     key: [u32; 8],
 }
 
-impl Aead for ChaCha20Poly1305 {
-    type Key = [u8; 32];
-
-    fn new(key: &[u8; 32]) -> Self {
-        let mut words = [0; 8];
-        for index in 0..8 {
-            words[index] = word_at(key, 4 * index);
-        }
-        ChaCha20Poly1305 { key: words }
-    }
-
-    fn seal(
-        &self,
-        nonce: &[u8; NONCE_LEN],
-        associated_data: &[u8],
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>, MessageTooLong> {
-        construction::seal(self, nonce, associated_data, plaintext)
-    }
-
-    fn open(
-        &self,
-        nonce: &[u8; NONCE_LEN],
-        associated_data: &[u8],
-        sealed: &[u8],
-    ) -> Result<Vec<u8>, OpenError> {
-        construction::open(self, nonce, associated_data, sealed)
-    }
-}
-
 impl ChaCha20Poly1305 {
-    /// Block `counter` of the key stream, as four numbers in little-endian order.
-    fn block(&self, nonce: &[u8; NONCE_LEN], counter: u32) -> [u128; 4] {
-        let nonce = [word_at(nonce, 0), word_at(nonce, 4), word_at(nonce, 8)];
-        let words = chacha20::block(&self.key, counter, &nonce);
-        let mut numbers = [0; 4];
-        for index in 0..4 {
-            let at = 4 * index;
-            numbers[index] = words[at] as u128
-                | (words[at + 1] as u128) << 32
-                | (words[at + 2] as u128) << 64
-                | (words[at + 3] as u128) << 96;
-        }
-        numbers
+    pub(crate) fn from_key(key: &[u8; 32]) -> Self {
+        ChaCha20Poly1305 { key: read_words(key) }
+    }
+
+    /// Block `counter` of the key stream, 64 bytes, as numbers in little-endian order.
+    fn block(&self, nonce: &[u8; NONCE_LEN], counter: u32) -> [u128; BATCH_BLOCKS] {
+        let words = chacha20::block(&self.key, counter, &read_words(nonce));
+        let (numbers, _) = words.as_chunks::<4>();
+        std::array::from_fn(|index| join_words(numbers[index]))
     }
 }
 
@@ -67,9 +33,7 @@ impl Construction for ChaCha20Poly1305 {
     /// 2^32 - 1 blocks of 64 bytes: block 0 is the key of the tag.
     const MAX_PLAINTEXT_LEN: u64 = 274_877_906_880;
 
-    const MAX_ASSOCIATED_DATA_LEN: u64 = u64::MAX;
-
-    fn key_stream(&self, nonce: &[u8; NONCE_LEN], batch: u32) -> [u128; 4] {
+    fn key_stream(&self, nonce: &[u8; NONCE_LEN], batch: u32) -> [u128; BATCH_BLOCKS] {
         self.block(nonce, batch.wrapping_add(1))
     }
 
@@ -82,9 +46,4 @@ impl Construction for ChaCha20Poly1305 {
         authenticator.absorb(&lengths.to_le_bytes());
         authenticator.finish().to_le_bytes()
     }
-}
-
-/// The little-endian word at `at` of `bytes`.
-fn word_at(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }

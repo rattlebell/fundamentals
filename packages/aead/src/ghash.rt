@@ -5,8 +5,8 @@
 //! A block is a `u128` in big-endian order, so its highest bit is the coefficient of x^0, as the standard
 //! numbers them. The product comes from integer products of words with holes, with no table and no branch.
 
-use crate::construction::Authenticator;
-use crate::wide::wide;
+use crate::construction::{Authenticator, BLOCK_LEN};
+use crate::words::multiply_wide;
 
 /// The bits a word keeps for one integer product: every fourth. The three holes between two of them take the
 /// carries, as long as at most 15 products of single bits fall on one place.
@@ -45,7 +45,7 @@ impl Ghash {
 }
 
 impl Authenticator for Ghash {
-    fn absorb(&mut self, block: &[u8; 16]) {
+    fn absorb(&mut self, block: &[u8; BLOCK_LEN]) {
         let factor = self.digest ^ u128::from_be_bytes(*block);
         let low = self.low.times(factor as u64);
         let high = self.high.times((factor >> 64) as u64);
@@ -54,7 +54,12 @@ impl Authenticator for Ghash {
     }
 }
 
-/// A word to multiply by, cut once into its four sets of every fourth bit.
+/// Cuts `word` into four parts: part `i` keeps every fourth bit from bit `i` on.
+fn cut_every_fourth(word: u64) -> [u64; 4] {
+    std::array::from_fn(|part| word & EVERY_FOURTH << part)
+}
+
+/// A word to multiply by, with its parts, which are cut once.
 #[derive(Clone)]
 struct Factor {
     word: u64,
@@ -63,39 +68,29 @@ struct Factor {
 
 impl Factor {
     fn new(word: u64) -> Self {
-        let parts = [
-            word & EVERY_FOURTH,
-            word & EVERY_FOURTH << 1,
-            word & EVERY_FOURTH << 2,
-            word & EVERY_FOURTH << 3,
-        ];
-        Factor { word, parts }
+        Factor { word, parts: cut_every_fourth(word) }
     }
 
     /// The product of the two words as polynomials over GF(2), without carries.
     ///
-    /// Part `i` of one and part `j` of the other meet at the places `i + j` modulo 4, so each of the four sums
-    /// keeps those of its own and drops the carries. A single bit times a word is a shift, which has none.
+    /// Part `i` of one and part `j` of the other meet at the places `i + j` modulo 4, so the sum of the four
+    /// products for one `place` keeps the bits there and drops the carries. A single bit times a word is a shift,
+    /// which has none.
     fn times(&self, other: u64) -> u128 {
-        let rest = other & !HIGHEST_FOUR;
-        let a = rest & EVERY_FOURTH;
-        let b = rest & EVERY_FOURTH << 1;
-        let c = rest & EVERY_FOURTH << 2;
-        let d = rest & EVERY_FOURTH << 3;
-        let [e, f, g, h] = self.parts;
-        let first = wide(a, e) ^ wide(b, h) ^ wide(c, g) ^ wide(d, f);
-        let second = wide(a, f) ^ wide(b, e) ^ wide(c, h) ^ wide(d, g);
-        let third = wide(a, g) ^ wide(b, f) ^ wide(c, e) ^ wide(d, h);
-        let fourth = wide(a, h) ^ wide(b, g) ^ wide(c, f) ^ wide(d, e);
-        let highest = wide(other & 1 << 60, self.word)
-            ^ wide(other & 1 << 61, self.word)
-            ^ wide(other & 1 << 62, self.word)
-            ^ wide(other & 1 << 63, self.word);
-        first & EVERY_FOURTH_WIDE
-            ^ second & EVERY_FOURTH_WIDE << 1
-            ^ third & EVERY_FOURTH_WIDE << 2
-            ^ fourth & EVERY_FOURTH_WIDE << 3
-            ^ highest
+        let parts = cut_every_fourth(other & !HIGHEST_FOUR);
+        let mut product = 0;
+        for place in 0..4 {
+            let mut sum = 0;
+            for part in 0..4 {
+                sum ^= multiply_wide(parts[part], self.parts[(place + 4 - part) % 4]);
+            }
+            product ^= sum & EVERY_FOURTH_WIDE << place;
+        }
+        // The compiler unrolls a loop over `usize`, and not one over the `i32` a bare range gives here.
+        for bit in 60..64usize {
+            product ^= multiply_wide(other & 1 << bit, self.word);
+        }
+        product
     }
 }
 
