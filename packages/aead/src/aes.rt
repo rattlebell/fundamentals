@@ -7,91 +7,81 @@
 //! branch taken by a key or a block. The bit of the byte in row `r` and column `c` of block `n` is at
 //! `16 * r + 4 * c + n` of its plane, so a row is 16 neighboring bits and a step down one row a rotation by 16.
 
-/// How many blocks the cipher takes at once.
-pub(crate) const BLOCKS: usize = 4;
+use crate::construction::{BATCH_BLOCKS, BLOCK_LEN};
+use crate::words::{join_words, read_words};
 
 /// Four blocks, bitsliced as the module says. Plane 0 holds the lowest bits.
 type Planes = [u64; 8];
 
-/// The key schedule of one key: 11 round keys for AES-128 and 15 for AES-256, each bitsliced four times over.
+/// The key schedule of one key, each round key bitsliced four times over: 11 of them for AES-128, whose `KEY_LEN`
+/// is 16, and 15 for AES-256, whose `KEY_LEN` is 32.
 #[derive(Clone)]
-pub(crate) struct Aes<const ROUND_KEYS: usize> {
+pub(crate) struct Aes<const KEY_LEN: usize, const ROUND_KEYS: usize> {
     round_keys: [Planes; ROUND_KEYS],
 }
 
-impl<const ROUND_KEYS: usize> Aes<ROUND_KEYS> {
-    /// Expands `key`, which holds `4 * (ROUND_KEYS - 7)` bytes: FIPS 197, section 5.2.
+impl<const KEY_LEN: usize, const ROUND_KEYS: usize> Aes<KEY_LEN, ROUND_KEYS> {
+    /// Expands `key`, which is the first round key or the first two: FIPS 197, section 5.2.
     ///
     /// A word is read in little-endian order, so the RotWord of the standard is a rotation to the right.
-    pub(crate) fn new(key: &[u8]) -> Self {
-        let key_words = ROUND_KEYS - 7;
-        let mut words = [[0u32; 4]; ROUND_KEYS];
-        for index in 0..key_words {
-            let at = 4 * index;
-            words[index / 4][index % 4] = u32::from_le_bytes([key[at], key[at + 1], key[at + 2], key[at + 3]]);
+    pub(crate) fn new(key: &[u8; KEY_LEN]) -> Self {
+        let mut round_words = [[0; 4]; ROUND_KEYS];
+        let (key_blocks, _) = key.as_chunks::<BLOCK_LEN>();
+        for (round, block) in key_blocks.iter().enumerate() {
+            round_words[round] = read_words(block);
         }
+
+        let key_words = KEY_LEN / 4;
+        let words = round_words.as_flattened_mut();
         let mut round_constant: u32 = 1;
-        for index in key_words..4 * ROUND_KEYS {
-            let mut word = words[(index - 1) / 4][(index - 1) % 4];
+        for index in key_words..words.len() {
+            let mut word = words[index - 1];
             if index % key_words == 0 {
                 word = substitute_word(word.rotate_right(8)) ^ round_constant;
                 round_constant = round_constant << 1 ^ (round_constant >> 7) * 0x11b;
             } else if key_words == 8 && index % key_words == 4 {
                 word = substitute_word(word);
             }
-            words[index / 4][index % 4] = words[(index - key_words) / 4][(index - key_words) % 4] ^ word;
+            words[index] = words[index - key_words] ^ word;
         }
-
-        let mut round_keys = [[0; 8]; ROUND_KEYS];
-        for round in 0..ROUND_KEYS {
-            let [first, second, third, fourth] = words[round];
-            let block =
-                first as u128 | (second as u128) << 32 | (third as u128) << 64 | (fourth as u128) << 96;
-            round_keys[round] = slice(&[block; BLOCKS]);
-        }
-        Aes { round_keys }
+        Aes { round_keys: round_words.map(|words| to_planes(&[join_words(words); BATCH_BLOCKS])) }
     }
 
     /// Encrypts four blocks, each a number whose lowest byte is the first of the block.
-    pub(crate) fn encrypt(&self, blocks: &[u128; BLOCKS]) -> [u128; BLOCKS] {
-        let mut planes = add_round_key(slice(blocks), &self.round_keys[0]);
+    pub(crate) fn encrypt(&self, blocks: &[u128; BATCH_BLOCKS]) -> [u128; BATCH_BLOCKS] {
+        let mut planes = add_round_key(to_planes(blocks), &self.round_keys[0]);
         for round in 1..ROUND_KEYS - 1 {
             planes = add_round_key(mix_columns(shift_rows(substitute(planes))), &self.round_keys[round]);
         }
-        unslice(add_round_key(shift_rows(substitute(planes)), &self.round_keys[ROUND_KEYS - 1]))
+        from_planes(add_round_key(shift_rows(substitute(planes)), &self.round_keys[ROUND_KEYS - 1]))
     }
 }
 
 /// SubWord of the key schedule, through the same circuit as the rounds.
 fn substitute_word(word: u32) -> u32 {
-    unslice(substitute(slice(&[word as u128, 0, 0, 0])))[0] as u32
+    from_planes(substitute(to_planes(&[word as u128, 0, 0, 0])))[0] as u32
 }
 
 /// The planes of four blocks. Columns 0 and 2 of a block, and columns 1 and 3, first interleave their bytes in
 /// one word each, which puts every byte at its row; then `transpose` puts every bit into its plane.
-fn slice(blocks: &[u128; BLOCKS]) -> Planes {
+fn to_planes(blocks: &[u128; BATCH_BLOCKS]) -> Planes {
     let mut words = [0; 8];
-    for index in 0..BLOCKS {
+    for index in 0..BATCH_BLOCKS {
         let block = blocks[index];
         words[index] = spread(block as u32) | spread((block >> 64) as u32) << 8;
-        words[index + 4] = spread((block >> 32) as u32) | spread((block >> 96) as u32) << 8;
+        words[index + BATCH_BLOCKS] = spread((block >> 32) as u32) | spread((block >> 96) as u32) << 8;
     }
     transpose(words)
 }
 
-/// The four blocks of `planes`, the inverse of `slice`.
-fn unslice(planes: Planes) -> [u128; BLOCKS] {
+/// The four blocks of `planes`, the inverse of `to_planes`.
+fn from_planes(planes: Planes) -> [u128; BATCH_BLOCKS] {
     let words = transpose(planes);
-    let mut blocks = [0; BLOCKS];
-    for index in 0..BLOCKS {
+    std::array::from_fn(|index| {
         let even = words[index];
-        let odd = words[index + 4];
-        blocks[index] = gather(even) as u128
-            | (gather(odd) as u128) << 32
-            | (gather(even >> 8) as u128) << 64
-            | (gather(odd >> 8) as u128) << 96;
-    }
-    blocks
+        let odd = words[index + BATCH_BLOCKS];
+        join_words([gather(even), gather(odd), gather(even >> 8), gather(odd >> 8)])
+    })
 }
 
 /// Moves byte `n` of `column` to byte `2 * n`, with zeros between.
@@ -109,21 +99,24 @@ fn gather(word: u64) -> u32 {
 
 /// Swaps bit `i` of byte `n` in word `j` with bit `j` of byte `n` in word `i`, for every `i`, `j`, and `n`. It
 /// is its own inverse.
+///
+/// Each step swaps one bit of `i` with that of `j`: the one worth 1, then 2, then 4.
 fn transpose(words: [u64; 8]) -> [u64; 8] {
-    let [a, b, c, d, e, f, g, h] = words;
-    let (a, b) = swap_bits(a, b, 1, 0x5555_5555_5555_5555);
-    let (c, d) = swap_bits(c, d, 1, 0x5555_5555_5555_5555);
-    let (e, f) = swap_bits(e, f, 1, 0x5555_5555_5555_5555);
-    let (g, h) = swap_bits(g, h, 1, 0x5555_5555_5555_5555);
-    let (a, c) = swap_bits(a, c, 2, 0x3333_3333_3333_3333);
-    let (b, d) = swap_bits(b, d, 2, 0x3333_3333_3333_3333);
-    let (e, g) = swap_bits(e, g, 2, 0x3333_3333_3333_3333);
-    let (f, h) = swap_bits(f, h, 2, 0x3333_3333_3333_3333);
-    let (a, e) = swap_bits(a, e, 4, 0x0f0f_0f0f_0f0f_0f0f);
-    let (b, f) = swap_bits(b, f, 4, 0x0f0f_0f0f_0f0f_0f0f);
-    let (c, g) = swap_bits(c, g, 4, 0x0f0f_0f0f_0f0f_0f0f);
-    let (d, h) = swap_bits(d, h, 4, 0x0f0f_0f0f_0f0f_0f0f);
-    [a, b, c, d, e, f, g, h]
+    let words = swap_across::<1>(words, 0x5555_5555_5555_5555);
+    let words = swap_across::<2>(words, 0x3333_3333_3333_3333);
+    swap_across::<4>(words, 0x0f0f_0f0f_0f0f_0f0f)
+}
+
+/// Swaps the bits between every two words that stand `DISTANCE` apart, by `swap_bits` over the same distance. It is
+/// a constant of the function, so that the compiler can drop the checks of the index and the shift.
+fn swap_across<const DISTANCE: usize>(mut words: [u64; 8], mask: u64) -> [u64; 8] {
+    for low in 0..8 {
+        if low & DISTANCE == 0 {
+            let high = low + DISTANCE;
+            (words[low], words[high]) = swap_bits(words[low], words[high], DISTANCE as u32, mask);
+        }
+    }
+    words
 }
 
 /// Swaps the bits of `low` above `mask`, `shift` places up, with those of `high` under it.
@@ -133,41 +126,20 @@ fn swap_bits(low: u64, high: u64, shift: u32, mask: u64) -> (u64, u64) {
 }
 
 fn add_round_key(planes: Planes, key: &Planes) -> Planes {
-    [
-        planes[0] ^ key[0],
-        planes[1] ^ key[1],
-        planes[2] ^ key[2],
-        planes[3] ^ key[3],
-        planes[4] ^ key[4],
-        planes[5] ^ key[5],
-        planes[6] ^ key[6],
-        planes[7] ^ key[7],
-    ]
+    std::array::from_fn(|index| planes[index] ^ key[index])
 }
 
 /// ShiftRows of FIPS 197, section 5.1.2: row `r` moves `r` columns to the left.
 fn shift_rows(planes: Planes) -> Planes {
-    let [a, b, c, d, e, f, g, h] = planes;
-    [
-        shift_plane(a),
-        shift_plane(b),
-        shift_plane(c),
-        shift_plane(d),
-        shift_plane(e),
-        shift_plane(f),
-        shift_plane(g),
-        shift_plane(h),
-    ]
-}
-
-fn shift_plane(plane: u64) -> u64 {
-    plane & 0x0000_0000_0000_ffff
-        | (plane & 0x0000_0000_fff0_0000) >> 4
-        | (plane & 0x0000_0000_000f_0000) << 12
-        | (plane & 0x0000_ff00_0000_0000) >> 8
-        | (plane & 0x0000_00ff_0000_0000) << 8
-        | (plane & 0xf000_0000_0000_0000) >> 12
-        | (plane & 0x0fff_0000_0000_0000) << 4
+    planes.map(|plane| {
+        plane & 0x0000_0000_0000_ffff
+            | (plane & 0x0000_0000_fff0_0000) >> 4
+            | (plane & 0x0000_0000_000f_0000) << 12
+            | (plane & 0x0000_ff00_0000_0000) >> 8
+            | (plane & 0x0000_00ff_0000_0000) << 8
+            | (plane & 0xf000_0000_0000_0000) >> 12
+            | (plane & 0x0fff_0000_0000_0000) << 4
+    })
 }
 
 /// MixColumns of FIPS 197, section 5.1.3. With `s` the sum of a byte and the one below it, the new byte is
