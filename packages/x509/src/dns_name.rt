@@ -1,0 +1,92 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::server_name::ServerNameError;
+
+/// The most characters of a name, without the dot of the root (RFC 1035, 2.3.4).
+const MAX_NAME_LEN: usize = 253;
+
+/// The most characters of a label (RFC 1035, 2.3.4).
+const MAX_LABEL_LEN: usize = 63;
+
+/// A host name in lower case: labels of ASCII letters, digits, `-`, and `_`, the last one not all digits,
+/// so that no address reads as a name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct DnsName {
+    text: String,
+}
+
+impl DnsName {
+    pub(crate) fn parse(text: &str) -> Result<DnsName, ServerNameError> {
+        if text.len() > MAX_NAME_LEN {
+            return Err(ServerNameError::TooLong);
+        }
+        if text.split('.').any(|label| label.is_empty() || label.len() > MAX_LABEL_LEN) {
+            return Err(ServerNameError::InvalidLabel);
+        }
+        if !text.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.')) {
+            return Err(ServerNameError::InvalidCharacter);
+        }
+        if has_numeric_end(text) {
+            return Err(ServerNameError::InvalidAddress);
+        }
+        Ok(DnsName { text: text.to_ascii_lowercase() })
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Whether the name is `base`, or `base` with labels added on its left (RFC 5280, 4.2.1.10).
+    pub(crate) fn is_within(&self, base: &DnsName) -> bool {
+        match self.text.strip_suffix(base.as_str()) {
+            Some(labels) => labels.is_empty() || labels.ends_with('.'),
+            None => false,
+        }
+    }
+}
+
+/// Whether the last label is all digits, which marks an IPv4 address and no name.
+fn has_numeric_end(text: &str) -> bool {
+    let last = text.rsplit('.').next().unwrap_or(text);
+    !last.is_empty() && last.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// The name of a dNSName in a certificate: a host name, or one whose leftmost label is the wildcard `*`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct DnsPattern {
+    /// Whether a wildcard stands in front of `name`.
+    has_wildcard: bool,
+    name: DnsName,
+}
+
+impl DnsPattern {
+    /// The pattern of `text`, or `None` for one that names no host, such as `*` and `a*.example.com`.
+    pub(crate) fn parse(text: &str) -> Option<DnsPattern> {
+        let after_wildcard = text.strip_prefix("*.");
+        let name = DnsName::parse(after_wildcard.unwrap_or(text)).ok()?;
+        Some(DnsPattern { has_wildcard: after_wildcard.is_some(), name })
+    }
+
+    /// The pattern that stands for `name` alone.
+    pub(crate) fn exact(name: DnsName) -> DnsPattern {
+        DnsPattern { has_wildcard: false, name }
+    }
+
+    /// Whether the pattern stands for `host` (RFC 9525, 6.3). A wildcard stands for exactly one label and
+    /// needs at least two after it, so `*.com` stands for nothing.
+    pub(crate) fn matches(&self, host: &DnsName) -> bool {
+        if !self.has_wildcard {
+            return self.name == *host;
+        }
+        self.name.as_str().contains('.')
+            && host.as_str().split_once('.').is_some_and(|(_, rest)| rest == self.name.as_str())
+    }
+
+    /// Whether every name the pattern stands for is within `base`. A `base` that holds only some of the
+    /// names of a wildcard does not count here: the check of the chain also asks for the name of the server.
+    pub(crate) fn is_within(&self, base: &DnsName) -> bool {
+        self.name.is_within(base)
+    }
+}

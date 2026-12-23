@@ -1,0 +1,386 @@
+//! Chains of the certificates of `made`, each good but for one rule of a path.
+
+use rattlebell__datetime::parse_rfc3339;
+use rattlebell__rsa::SizeLimits;
+use rattlebell__x509::{
+    verify_server_chain, Chain, ChainError, ChainErrorKind as Kind, ChainLimits, ServerName, TrustAnchor,
+    VerifiedServer,
+};
+
+use super::{anchor, certificate};
+
+/// A time in the validity of the certificates that are good.
+const TIME: &str = "2026-01-01T00:00:00Z";
+
+/// The fault of a chain as its depth and its kind, or `None` for a chain that verifies.
+type Fault = Option<(usize, Kind)>;
+
+pub fn run() {
+    check_algorithms();
+    check_end_entities();
+    check_issuers();
+    check_search();
+    check_validity();
+    check_presented_names();
+    check_dns_constraints();
+    check_address_constraints();
+    check_directory_constraints();
+    check_other_constraints();
+    check_which_names_are_constrained();
+    check_limits();
+}
+
+/// What the check says of the chain `root`, `others`, and `end_entity` for `name`.
+fn verify(
+    roots: &[&str],
+    others: &[&str],
+    end_entity: &str,
+    name: &str,
+    time: &str,
+    limits: ChainLimits,
+) -> Result<VerifiedServer, ChainError> {
+    let anchors: Vec<TrustAnchor> = roots.iter().map(|label| anchor(label)).collect();
+    let chain = Chain::new(certificate(end_entity), others.iter().map(|label| certificate(label)).collect());
+    verify_server_chain(&chain, &anchors, &ServerName::parse(name).unwrap(), parse_rfc3339(time).unwrap(), limits)
+}
+
+fn fault_of(verdict: Result<VerifiedServer, ChainError>) -> Fault {
+    verdict.err().map(|error| (error.depth, error.kind))
+}
+
+/// The fault of a chain for www.example.com at `TIME` with the default limits.
+fn fault(roots: &[&str], others: &[&str], end_entity: &str) -> Fault {
+    fault_of(verify(roots, others, end_entity, "www.example.com", TIME, ChainLimits::default()))
+}
+
+/// The server of the chain whose keys are all of the kind `kind`.
+pub fn verified_server_of(kind: &str) -> VerifiedServer {
+    let [root, intermediate, end_entity] = ["root", "intermediate", "leaf"].map(|role| format!("{role} {kind}"));
+    verify(&[&root], &[&intermediate], &end_entity, "www.example.com", TIME, ChainLimits::default()).unwrap()
+}
+
+/// Each kind of key as root, intermediate, and end entity, and each algorithm on an end entity.
+fn check_algorithms() {
+    for kind in ["rsa", "p256", "p384", "ed25519"] {
+        verified_server_of(kind);
+    }
+    for (root, algorithm, expected) in [
+        ("rsa", "rsa sha384", None),
+        ("rsa", "rsa sha512", None),
+        ("rsa", "rsa no parameters", None),
+        ("rsa", "pss sha256", None),
+        ("rsa", "pss sha384", None),
+        ("rsa", "pss sha512", None),
+        ("rsa", "pss salt 20", None),
+        ("rsa", "pss trailer", None),
+        ("p256", "p256 sha384", None),
+        ("p256", "p256 sha512", None),
+        ("p384", "p384 sha256", None),
+        ("p384", "p384 sha512", None),
+        ("rsa", "rsa sha1", Some((0, Kind::UnsupportedSignatureAlgorithm))),
+        ("rsa", "pss other mask", Some((0, Kind::UnsupportedSignatureAlgorithm))),
+        ("rsa", "pss sha1", Some((0, Kind::UnsupportedSignatureAlgorithm))),
+        ("rsa", "pss other trailer", Some((0, Kind::UnsupportedSignatureAlgorithm))),
+        ("p256", "ecdsa null", Some((0, Kind::UnsupportedSignatureAlgorithm))),
+    ] {
+        assert_eq!(fault(&[&format!("root {root}")], &[], &format!("leaf {algorithm}")), expected, "{algorithm}");
+    }
+}
+
+fn check_end_entities() {
+    for (label, expected) in [
+        ("leaf", None),
+        ("leaf unknown critical", Some((0, Kind::UnknownCriticalExtension))),
+        ("leaf critical policies", Some((0, Kind::UnknownCriticalExtension))),
+        ("leaf unknown not critical", None),
+        ("leaf for clients", Some((0, Kind::ExtendedKeyUsage))),
+        ("leaf for any", Some((0, Kind::ExtendedKeyUsage))),
+        ("leaf for both", None),
+        ("leaf for encipherment", Some((0, Kind::KeyUsage))),
+        ("leaf bare", None),
+        ("leaf authority", None),
+        ("leaf path length", None),
+        ("leaf without names", Some((0, Kind::NameMismatch))),
+        ("leaf serial zero", None),
+        ("leaf serial 20 bytes", None),
+        ("leaf by stray", Some((1, Kind::InvalidSignature))),
+        ("leaf p521", Some((0, Kind::UnsupportedPublicKey))),
+        ("leaf pss key", Some((0, Kind::UnsupportedPublicKey))),
+        ("leaf compressed", Some((0, Kind::UnsupportedPublicKey))),
+        ("leaf rsa 512", Some((0, Kind::UnsupportedPublicKey))),
+        ("leaf rsa 1024", Some((0, Kind::RsaKeySize))),
+    ] {
+        assert_eq!(fault(&["root"], &["intermediate"], label), expected, "{label}");
+    }
+}
+
+fn check_issuers() {
+    for (label, expected) in [
+        ("intermediate unknown critical", Some((1, Kind::UnknownCriticalExtension))),
+        ("intermediate for clients", Some((1, Kind::ExtendedKeyUsage))),
+        ("intermediate for servers", None),
+        ("intermediate no authority", Some((1, Kind::NotAnAuthority))),
+        ("intermediate without basic constraints", Some((1, Kind::NotAnAuthority))),
+        ("intermediate without cert sign", Some((1, Kind::KeyUsage))),
+        ("intermediate bare", None),
+        ("intermediate expired", Some((1, Kind::Expired))),
+        ("intermediate of the future", Some((1, Kind::NotYetValid))),
+        ("intermediate by stray", Some((2, Kind::InvalidSignature))),
+        ("intermediate other key", Some((1, Kind::InvalidSignature))),
+        ("intermediate sha1", Some((1, Kind::UnsupportedSignatureAlgorithm))),
+        ("intermediate self-issued", Some((1, Kind::UnknownIssuer))),
+    ] {
+        assert_eq!(fault(&["root"], &[label], "leaf"), expected, "{label}");
+    }
+    for (label, expected) in [
+        ("root unknown critical", Some((2, Kind::UnknownCriticalExtension))),
+        ("root for clients", Some((2, Kind::ExtendedKeyUsage))),
+        ("root no authority", Some((2, Kind::NotAnAuthority))),
+        ("root without cert sign", Some((2, Kind::KeyUsage))),
+        ("root expired", Some((2, Kind::Expired))),
+        ("root path length 0", Some((2, Kind::PathTooLong))),
+        ("root path length 1", None),
+        ("root sha1", None),
+    ] {
+        assert_eq!(fault(&[label], &["intermediate"], "leaf"), expected, "{label}");
+    }
+}
+
+/// Which certificates the search tries, and which fault it answers.
+fn check_search() {
+    let long = ["lower", "upper again", "upper"];
+    for (roots, others, end_entity, expected) in [
+        (&["root"][..], &[][..], "leaf", Some((0, Kind::UnknownIssuer))),
+        (&[], &["intermediate"], "leaf", Some((1, Kind::UnknownIssuer))),
+        (&["root ed25519", "root"], &["leaf", "root", "intermediate"], "leaf", None),
+        // A certificate the caller trusts is an anchor whether it is self-signed or not.
+        (&["intermediate"], &[], "leaf", None),
+        // An end entity that is an anchor itself is no path.
+        (&["leaf authority"], &[], "leaf authority", Some((0, Kind::UnknownIssuer))),
+        (&["leaf self-signed"], &["leaf self-signed"], "leaf self-signed", Some((0, Kind::UnknownIssuer))),
+        // Another issuer of the same name is tried after a fault, whatever comes first.
+        (&["root"], &["intermediate expired", "intermediate other key", "intermediate"], "leaf", None),
+        (&["root"], &["intermediate", "intermediate expired"], "leaf", None),
+        (&["root expired", "root"], &["intermediate"], "leaf", None),
+        // The fault of the path that got furthest, by the certificates first and then by the checks.
+        (&["root"], &["intermediate other key", "intermediate expired"], "leaf", Some((1, Kind::InvalidSignature))),
+        (&["root"], &["intermediate by stray", "intermediate other key"], "leaf", Some((2, Kind::InvalidSignature))),
+        (&["root expired", "root for clients"], &["intermediate"], "leaf", Some((2, Kind::ExtendedKeyUsage))),
+        // Path lengths leave out a self-issued certificate and the end entity.
+        (&["root"], &long, "leaf of lower", None),
+        (&["root path length 1"], &long, "leaf of lower", Some((4, Kind::PathTooLong))),
+        // Two authorities that sign each other end the search, with a way out and without one.
+        (&[], &["lower", "upper by lower"], "leaf of lower", Some((2, Kind::UnknownIssuer))),
+        (&["root"], &["upper by lower", "lower", "upper again", "upper"], "leaf of lower", None),
+        (&["root"], &["lower", "lower", "lower"], "leaf of lower", Some((1, Kind::UnknownIssuer))),
+    ] {
+        assert_eq!(fault(roots, others, end_entity), expected, "{roots:?} {others:?} {end_entity}");
+    }
+}
+
+/// The ends of the validity to the second, in both forms of a time.
+fn check_validity() {
+    for (label, time, expected) in [
+        ("leaf 1950 to 2049", "1949-12-31T23:59:59.999Z", Some((0, Kind::NotYetValid))),
+        ("leaf 1950 to 2049", "1950-01-01T00:00:00Z", None),
+        ("leaf 1950 to 2049", "2049-12-31T23:59:59.999Z", None),
+        ("leaf 1950 to 2049", "2050-01-01T00:00:00Z", Some((0, Kind::Expired))),
+        ("leaf 2050 to 9999", "2049-12-31T23:59:59Z", Some((0, Kind::NotYetValid))),
+        ("leaf 2050 to 9999", "2050-01-01T00:00:00Z", None),
+        ("leaf 2050 to 9999", "9999-12-31T23:59:59.999999999Z", None),
+        ("leaf 2026 to 2040", "2026-02-28T23:59:58Z", Some((0, Kind::NotYetValid))),
+        ("leaf 2026 to 2040", "2026-02-28T23:59:59Z", None),
+        ("leaf 2026 to 2040", "2040-02-29T00:00:00Z", None),
+        ("leaf 2026 to 2040", "2040-02-29T00:00:01Z", Some((0, Kind::Expired))),
+    ] {
+        let verdict = verify(&["root always"], &[], label, "www.example.com", time, ChainLimits::default());
+        assert_eq!(fault_of(verdict), expected, "{label} at {time}");
+    }
+}
+
+/// The name of the server against the names of one certificate, which has one of each form.
+fn check_presented_names() {
+    for (name, is_presented) in [
+        ("www.example.com", true),
+        ("WWW.example.COM", true),
+        ("example.com", false),
+        ("a.www.example.com", false),
+        ("a.wild.example.com", true),
+        ("a_b.wild.example.com", true),
+        ("wild.example.com", false),
+        ("a.b.wild.example.com", false),
+        ("example.com", false),
+        ("com", false),
+        ("foo.a.example.org", false),
+        ("ab.example.net", false),
+        ("ba.example.net", false),
+        ("a.b.example.net", false),
+        ("upper.example.org", true),
+        ("dot.example.org", false),
+        ("under_score.example.org", true),
+        ("mail.example.org", false),
+        ("uri.example.org", false),
+        ("directory.example.org", false),
+        // An address is no DNS name, and the common name is not looked at.
+        ("192.0.2.9", false),
+        ("leaf", false),
+        ("192.0.2.1", true),
+        ("192.0.2.2", false),
+        ("2001:db8::1", true),
+        ("2001:db8::2", false),
+        ("::ffff:192.0.2.1", false),
+    ] {
+        let verdict = verify(&["root"], &["intermediate"], "leaf names", name, TIME, ChainLimits::default());
+        let expected = if is_presented { None } else { Some((0, Kind::NameMismatch)) };
+        assert_eq!(fault_of(verdict), expected, "{name}");
+    }
+}
+
+/// Checks rows of an end entity, the name asked for, what the constraints of the intermediate say, and
+/// whether they permit the names.
+fn check_constraints(rows: &[(&str, &str, &str, bool)]) {
+    for (end_entity, name, constraints, is_permitted) in rows {
+        let intermediate = format!("intermediate {constraints}");
+        let verdict = verify(&["root"], &[&intermediate], end_entity, name, TIME, ChainLimits::default());
+        let expected = if *is_permitted { None } else { Some((1, Kind::NameNotPermitted)) };
+        assert_eq!(fault_of(verdict), expected, "{end_entity} below {constraints} as {name}");
+    }
+}
+
+fn check_dns_constraints() {
+    check_constraints(&[
+        ("leaf", "www.example.com", "permits dns", true),
+        ("leaf", "www.example.com", "permits dns of host", true),
+        ("leaf", "www.example.com", "permits other dns", false),
+        ("leaf", "www.example.com", "permits dns below", false),
+        ("leaf", "www.example.com", "permits two dns", true),
+        ("leaf", "www.example.com", "permits not critical", false),
+        ("leaf", "www.example.com", "permits every dns", true),
+        ("leaf", "www.example.com", "permits and excludes", false),
+        ("leaf", "www.example.com", "excludes dns", false),
+        ("leaf", "www.example.com", "excludes other dns", true),
+        ("leaf", "www.example.com", "excludes every dns", false),
+        ("leaf", "www.example.com", "empty name constraints", true),
+        // A wildcard is permitted with all its names, and excluded with the one that is asked for.
+        ("leaf wildcard", "www.example.com", "permits dns", true),
+        ("leaf wildcard", "www.example.com", "permits dns of host", false),
+        ("leaf wildcard", "www.example.com", "excludes bar", true),
+        ("leaf wildcard", "bar.example.com", "excludes bar", false),
+        ("leaf wildcard", "www.example.com", "excludes dns", false),
+        // A name that is no host name is not compared, so it counts against the chain.
+        ("leaf no host", "www.example.com", "permits dns", false),
+        ("leaf no host", "www.example.com", "excludes other dns", false),
+        ("leaf no host", "www.example.com", "permits every dns", true),
+    ]);
+}
+
+fn check_address_constraints() {
+    check_constraints(&[
+        ("leaf constrained", "192.0.2.1", "permits net", true),
+        ("leaf constrained", "192.0.2.1", "permits half net", true),
+        ("leaf constrained", "192.0.2.1", "permits other net", false),
+        ("leaf constrained", "192.0.2.1", "permits v6 net", false),
+        ("leaf constrained", "192.0.2.1", "excludes net", false),
+        ("leaf constrained", "192.0.2.1", "excludes all v4", false),
+        ("leaf constrained", "192.0.2.1", "excludes v6 net", true),
+        // An address that was not asked for counts too.
+        ("leaf constrained", "www.example.com", "excludes net", false),
+        ("leaf", "www.example.com", "permits other net", true),
+        ("leaf v6", "2001:db8::1", "permits v6 net", true),
+        ("leaf v6", "2001:db8::1", "permits net", false),
+        ("leaf v6", "2001:db8::1", "excludes v6 net", false),
+        ("leaf v6", "2001:db8::1", "excludes other v6 net", true),
+        ("leaf v6", "2001:db8::1", "excludes all v4", true),
+    ]);
+}
+
+fn check_directory_constraints() {
+    check_constraints(&[
+        ("leaf constrained", "www.example.com", "permits directory", true),
+        ("leaf constrained", "www.example.com", "permits other directory", false),
+        ("leaf constrained", "www.example.com", "permits subject alone", false),
+        ("leaf constrained", "www.example.com", "permits directory alone", false),
+        ("leaf constrained", "www.example.com", "permits longer directory", false),
+        ("leaf constrained", "www.example.com", "excludes directory", false),
+        ("leaf constrained", "www.example.com", "excludes subject", false),
+        ("leaf constrained", "www.example.com", "excludes other directory", true),
+        ("leaf empty subject", "www.example.com", "permits directory", true),
+        // Whether two texts beyond ASCII are the same is not known unless their encodings are.
+        ("leaf umlaut", "www.example.com", "excludes umlaut", false),
+        ("leaf umlaut", "www.example.com", "permits umlaut", true),
+        ("leaf constrained", "www.example.com", "excludes umlaut", true),
+        ("leaf umlaut", "www.example.com", "excludes wide", false),
+        ("leaf umlaut", "www.example.com", "excludes other wide", true),
+        ("leaf many values", "www.example.com", "excludes many values", false),
+        ("leaf many values", "www.example.com", "excludes one value", true),
+    ]);
+}
+
+/// Forms the package does not compare: a constraint of one refuses each name of the same form, and no other.
+fn check_other_constraints() {
+    check_constraints(&[
+        ("leaf mail", "www.example.com", "excludes mail", false),
+        ("leaf mail", "www.example.com", "permits mail", false),
+        ("leaf mail", "www.example.com", "excludes uri", true),
+        ("leaf uri", "www.example.com", "excludes uri", false),
+        ("leaf uri", "www.example.com", "excludes mail", true),
+        ("leaf other name", "www.example.com", "excludes other name", false),
+        ("leaf registered", "www.example.com", "excludes registered", false),
+        ("leaf", "www.example.com", "excludes mail", true),
+        ("leaf", "www.example.com", "excludes other name", true),
+    ]);
+}
+
+/// The constraints of an anchor hold for each certificate below it, but for a self-issued one that is not the
+/// end entity.
+fn check_which_names_are_constrained() {
+    let refused = Some((2, Kind::NameNotPermitted));
+    for (root, other, end_entity, expected) in [
+        ("root permits dns", "intermediate", "leaf", None),
+        ("root permits dns", "intermediate with excluded name", "leaf", None),
+        ("root excludes ca name", "intermediate with excluded name", "leaf", refused),
+        ("root excludes ca name", "self-issued with excluded name", "leaf of self-issued", None),
+        // The mail address of a subject counts where there is no subjectAltName.
+        ("root excludes mail", "mail authority", "leaf of mail authority", refused),
+        ("root excludes mail", "intermediate", "leaf", None),
+    ] {
+        assert_eq!(fault(&[root], &[other], end_entity), expected, "{end_entity} by {other} below {root}");
+    }
+    let verdict = verify(
+        &["root excludes ca name"],
+        &["self-issued with excluded name"],
+        "self-issued leaf with excluded name",
+        "ca.example.com",
+        TIME,
+        ChainLimits::default(),
+    );
+    assert_eq!(fault_of(verdict), refused);
+}
+
+/// Each limit at the value a chain needs, and one below it.
+fn check_limits() {
+    let limits = ChainLimits::default();
+    let sizes = |min, max| limits.with_rsa_sizes(SizeLimits::new(min, max).unwrap());
+    let long = &["lower", "upper again", "upper"][..];
+    // "permits two dns" has two constraints, of which the second one permits the name, and each is compared with the
+    // name of the server and with that of the certificate; both are compared with the subject.
+    let two = &["intermediate permits two dns"][..];
+    for (roots, others, end_entity, limits, expected) in [
+        ("root", long, "leaf of lower", limits.with_max_certificates(5), None),
+        ("root", long, "leaf of lower", limits.with_max_certificates(4), Some((4, Kind::TooManyCertificates))),
+        ("root", long, "leaf of lower", limits.with_max_certificates(0), Some((1, Kind::TooManyCertificates))),
+        ("root", long, "leaf of lower", limits.with_max_signature_checks(4), None),
+        ("root", long, "leaf of lower", limits.with_max_signature_checks(3), Some((4, Kind::TooManySignatureChecks))),
+        ("root", two, "leaf", limits.with_max_name_comparisons(6), None),
+        ("root", two, "leaf", limits.with_max_name_comparisons(5), Some((1, Kind::TooManyNameComparisons))),
+        ("root rsa", &["intermediate rsa"], "leaf rsa", sizes(2048, 2048), None),
+        ("root rsa", &["intermediate rsa"], "leaf rsa", sizes(2049, 8192), Some((0, Kind::RsaKeySize))),
+        ("root rsa", &["intermediate rsa"], "leaf rsa", sizes(1024, 2047), Some((0, Kind::RsaKeySize))),
+        ("root", &["intermediate"], "leaf rsa 1024", sizes(1024, 2048), None),
+        ("root rsa 1024", &[], "leaf of rsa 1024", sizes(1024, 1024), None),
+        ("root rsa 1024", &[], "leaf of rsa 1024", limits, Some((1, Kind::RsaKeySize))),
+    ] {
+        let verdict = verify(&[roots], others, end_entity, "www.example.com", TIME, limits);
+        assert_eq!(fault_of(verdict), expected, "{end_entity} with {limits:?}");
+    }
+}

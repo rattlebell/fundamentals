@@ -1,0 +1,196 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__datetime::DateTime;
+use rattlebell__der::{Limits, Reader, Tag};
+
+use crate::algorithm::{AlgorithmIdentifier, SignatureAlgorithm};
+use crate::certificate_error::CertificateError;
+use crate::constraints::SubjectName;
+use crate::distinguished_name::DistinguishedName;
+use crate::extensions::Extensions;
+use crate::general_name::RFC822_NAME;
+use crate::public_key::PublicKey;
+use crate::time::read_time;
+
+/// The version 3, as its number in the encoding.
+const VERSION_3: u64 = 2;
+
+/// The most bytes of a serial number (RFC 5280, 4.1.2.2).
+const MAX_SERIAL_NUMBER_LEN: usize = 20;
+
+/// A certificate of RFC 5280, version 3, parsed once.
+///
+/// It says what the certificate claims. Only `verify_server_chain` finds out whether the claims hold. It
+/// orders by the bytes of its encoding.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Certificate {
+    /// The whole encoding. It stands first, so that the derived order is that of the encodings: every other
+    /// field follows from it.
+    der: Vec<u8>,
+    /// Where the signed part starts and ends in `der`.
+    signed_start: usize,
+    signed_end: usize,
+    /// Where the signature starts, which ends with `der`.
+    signature_start: usize,
+    /// `None` for an algorithm that is not supported.
+    pub(crate) signature_algorithm: Option<SignatureAlgorithm>,
+    /// The encodings of the issuer and of the subject.
+    issuer: Vec<u8>,
+    subject: Vec<u8>,
+    /// The first and the last second of the validity.
+    pub(crate) not_before: DateTime,
+    pub(crate) not_after: DateTime,
+    public_key: Option<PublicKey>,
+    pub(crate) extensions: Extensions,
+    /// The subject as names the constraints of an issuer apply to beside those of subjectAltName.
+    subject_names: Vec<SubjectName>,
+}
+
+impl Certificate {
+    /// The certificate whose DER is `bytes`, with nothing after it.
+    ///
+    /// A key or a signature of a kind that is not supported, and a critical extension that is not known,
+    /// are no error here: `verify_server_chain` refuses them where the certificate stands on a path. The
+    /// work and the memory grow with the length of `bytes`, which the caller bounds.
+    pub fn from_der(bytes: &[u8]) -> Result<Certificate, CertificateError> {
+        let mut input = Reader::new(bytes, Limits::default());
+        let whole = input.clone().read_element()?;
+        let mut certificate = input.read_sequence()?;
+        input.finish()?;
+        let mut fields = certificate.clone().read_sequence()?;
+        let signed = certificate.read_element()?;
+        let outer_algorithm = AlgorithmIdentifier::read(&mut certificate)?;
+        let signature = certificate.read_bit_string()?;
+        certificate.finish()?;
+        if signature.unused_bits() != 0 {
+            return Err(CertificateError::InvalidSignatureBits);
+        }
+        // The signed part is the first field of the certificate, and the signature ends the last one.
+        let signed_start = bytes.len() - whole.contents.len();
+        let signed_end = signed_start + signed.encoding.len();
+        let signature_start = bytes.len() - signature.as_bytes().len();
+
+        // An absent version is 1.
+        if fields.peek_tag()? != Some(Tag::context_constructed(0)) {
+            return Err(CertificateError::UnsupportedVersion);
+        }
+        let mut version = fields.read_context_constructed(0)?;
+        if version.read_small_integer()? != VERSION_3 {
+            return Err(CertificateError::UnsupportedVersion);
+        }
+        version.finish()?;
+        check_serial_number(fields.read_unsigned_integer()?)?;
+        if AlgorithmIdentifier::read(&mut fields)?.encoding != outer_algorithm.encoding {
+            return Err(CertificateError::AlgorithmMismatch);
+        }
+
+        let (issuer, issuer_name) = read_name(&mut fields)?;
+        if issuer_name.is_empty() {
+            return Err(CertificateError::EmptyIssuer);
+        }
+        let mut validity = fields.read_sequence()?;
+        let not_before = read_time(&mut validity)?;
+        let not_after = read_time(&mut validity)?;
+        validity.finish()?;
+        let (subject, subject_name) = read_name(&mut fields)?;
+        let public_key = PublicKey::read(&mut fields)?;
+
+        // Unique identifiers, which 4.1.2.8 forbids, are an unexpected tag here.
+        let extensions = if fields.is_empty() {
+            Extensions::default()
+        } else {
+            let mut field = fields.read_context_constructed(3)?;
+            fields.finish()?;
+            let list = field.read_sequence()?;
+            field.finish()?;
+            Extensions::read(list, signed_end)?
+        };
+
+        Ok(Certificate {
+            der: bytes.to_vec(),
+            signed_start,
+            signed_end,
+            signature_start,
+            signature_algorithm: outer_algorithm.signature_algorithm()?,
+            issuer,
+            subject,
+            not_before,
+            not_after,
+            public_key,
+            subject_names: names_of_subject(subject_name, &extensions),
+            extensions,
+        })
+    }
+
+    /// The bytes `from_der` took.
+    pub fn as_der(&self) -> &[u8] {
+        &self.der
+    }
+
+    /// The public key, or `None` for one of a kind, a curve, or a size that is not supported.
+    pub fn public_key(&self) -> Option<&PublicKey> {
+        self.public_key.as_ref()
+    }
+
+    /// The names of subjectAltName.
+    pub(crate) fn alternative_names(&self) -> &[SubjectName] {
+        self.extensions.subject_alt_names.as_deref().unwrap_or_default()
+    }
+
+    /// Every name the constraints of an issuer apply to (4.2.1.10).
+    pub(crate) fn constrained_names(&self) -> impl Iterator<Item = &SubjectName> {
+        self.subject_names.iter().chain(self.alternative_names())
+    }
+
+    /// Whether the issuer has the name of the subject (4.1.2.4), byte by byte.
+    pub(crate) fn is_self_issued(&self) -> bool {
+        self.issuer == self.subject
+    }
+
+    /// Whether the certificate names `issuer` as its issuer, byte by byte.
+    pub(crate) fn names_as_issuer(&self, issuer: &Certificate) -> bool {
+        self.issuer == issuer.subject
+    }
+
+    /// Whether `key` made the signature of the certificate.
+    pub(crate) fn is_signed_by(&self, key: &PublicKey) -> bool {
+        let signed = &self.der[self.signed_start..self.signed_end];
+        let signature = &self.der[self.signature_start..];
+        self.signature_algorithm.is_some_and(|algorithm| key.verify(algorithm, signed, signature).is_ok())
+    }
+}
+
+/// Reads a Name and answers its encoding beside it.
+fn read_name(fields: &mut Reader<'_>) -> Result<(Vec<u8>, DistinguishedName), CertificateError> {
+    let name = DistinguishedName::read(&mut fields.clone())?;
+    Ok((fields.read_element()?.encoding.to_vec(), name))
+}
+
+/// Checks the magnitude of a serial number, which has one byte more in its encoding when its first bit is
+/// set.
+///
+/// Zero passes, since roots in use have it. RFC 5280, 4.1.2.2: "Non-conforming CAs may issue certificates
+/// with serial numbers that are negative or zero. Certificate users SHOULD be prepared to gracefully handle
+/// such certificates."
+fn check_serial_number(magnitude: &[u8]) -> Result<(), CertificateError> {
+    let length = magnitude.len() + (magnitude[0] >> 7) as usize;
+    if length > MAX_SERIAL_NUMBER_LEN {
+        return Err(CertificateError::SerialNumberTooLong);
+    }
+    Ok(())
+}
+
+/// The names the subject itself stands for: the distinguished name where it is not empty, and, without a
+/// subjectAltName, the mail address in it (4.2.1.10).
+fn names_of_subject(subject: DistinguishedName, extensions: &Extensions) -> Vec<SubjectName> {
+    let mut names = Vec::new();
+    if extensions.subject_alt_names.is_none() && subject.has_email_address() {
+        names.push(SubjectName::Other(RFC822_NAME));
+    }
+    if !subject.is_empty() {
+        names.push(SubjectName::Directory(subject));
+    }
+    names
+}
