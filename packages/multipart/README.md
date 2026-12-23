@@ -14,7 +14,7 @@ use rattlebell__multipart::{Boundary, Event, Limits, Part, ReadError, Reader, Wr
 
 fn read_form(content_type: &str, chunks: &[&[u8]]) -> Result<Vec<(String, Vec<u8>)>, ReadError> {
     let boundary = Boundary::from_content_type(content_type).unwrap();
-    let mut reader = Reader::with_limits(&boundary, Limits { max_parts: 10, ..Limits::default() });
+    let mut reader = Reader::with_limits(&boundary, Limits::default().with_max_parts(10));
     let mut fields = Vec::new();
     let mut data = Vec::new();
     for chunk in chunks {
@@ -72,13 +72,15 @@ Every type has the lawful `Eq`, `Ord`, and `Hash`, and every error has `Display`
     those still waiting.
 - `Event<'a>`: `Part(Part)`, then `Data(&'a [u8])` any number of times, then `PartEnd`.
 - `Part`: `name: String`, `file_name: Option<String>`, `content_type: Option<String>`.
-- `Limits`, each with its default: `max_parts` 1000, `max_header_bytes` 8 KiB per part, `max_part_bytes` 8 MiB,
-  `max_body_bytes` 32 MiB for every byte pushed.
+- `Limits`, each bound with its default: `with_max_parts` 1000, `with_max_header_bytes` 8 KiB per part,
+  `with_max_part_bytes` 8 MiB, `with_max_body_bytes` 32 MiB for every byte pushed, and a getter for each, such as
+  `max_parts`.
 - `ReadError { kind: ReadErrorKind, offset: u64 }`: the first fault the reader meets and its place in the whole body,
   the same however the body was cut. Within one header line, a control character or a passed limit comes before the
-  other faults of the line. The kinds are `UnexpectedEnd`, `MalformedDelimiter`, `MalformedHeader`, `InvalidUtf8`,
-  `RepeatedHeader`, `MissingDisposition`, `MalformedDisposition`, `MissingName`, `UnsupportedTransferEncoding`,
-  `TooManyParts`, `HeadersTooLarge`, `PartTooLarge`, and `BodyTooLarge`.
+  other faults of the line, and bytes that are not UTF-8 before the rest. The kinds are `UnexpectedEnd`,
+  `MalformedDelimiter`, `MalformedHeader`, `InvalidUtf8`, `RepeatedHeader`, `MissingDisposition`,
+  `MalformedDisposition`, `MissingName`, `UnsupportedTransferEncoding`, `TooManyParts`, `HeadersTooLarge`,
+  `PartTooLarge`, and `BodyTooLarge`.
 - `Writer`, whose methods append to a buffer the caller sends and clears as it likes:
   - `Writer::new(&boundary)`.
   - `start_part(&mut self, part: &Part, out: &mut Vec<u8>) -> Result<(), WriteError>`.
