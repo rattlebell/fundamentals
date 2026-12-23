@@ -1,0 +1,281 @@
+//! The checks of `rattlebell__rsa`: the vectors of Wycheproof, the CertificateVerify of RFC 8448, signatures
+//! made for the sizes and the salts those lack, and the edges of each limit.
+
+mod made;
+mod pkcs1_2048;
+mod pkcs1_3072;
+mod pkcs1_4096;
+mod pkcs1_8192;
+mod pss_2048;
+mod pss_4096;
+mod pss_misc;
+mod rfc8448;
+
+use rattlebell__hex::decode;
+use rattlebell__rsa::{InvalidSignature, KeyError, Pkcs1Digest, PublicKey, SizeLimits, SizeLimitsError};
+use rattlebell__sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
+
+use crate::lawful;
+use crate::vectors::check_rows;
+
+/// The exponent 65537.
+const EXPONENT: [u8; 3] = [1, 0, 1];
+
+pub fn run() {
+    check_wycheproof();
+    check_rfc8448();
+    check_made_signatures();
+    check_hostile_input();
+    check_modulus();
+    check_exponent();
+    check_size_limits();
+    check_laws();
+}
+
+fn check_wycheproof() {
+    assert_eq!(check_pkcs1::<Sha256>(pkcs1_2048::ROWS_KEY, &pkcs1_2048::ROWS), 257);
+    assert_eq!(check_pkcs1::<Sha256>(pkcs1_2048::SMALL_SIGNATURE_KEY, &pkcs1_2048::SMALL_SIGNATURE), 1);
+    assert_eq!(check_pkcs1::<Sha256>(pkcs1_2048::LARGE_SIGNATURE_KEY, &pkcs1_2048::LARGE_SIGNATURE), 1);
+    assert_eq!(check_pkcs1::<Sha384>(pkcs1_3072::ROWS_KEY, &pkcs1_3072::ROWS), 259);
+    assert_eq!(check_pkcs1::<Sha512>(pkcs1_4096::ROWS_KEY, &pkcs1_4096::ROWS), 259);
+    assert_eq!(check_pkcs1::<Sha256>(pkcs1_8192::ROWS_KEY, &pkcs1_8192::ROWS), 18);
+
+    assert_eq!(check_pss::<Sha256>(pss_2048::ROWS_KEY, &pss_2048::ROWS, 32), 108);
+    assert_eq!(check_pss::<Sha512>(pss_4096::ROWS_KEY, &pss_4096::ROWS, 64), 179);
+    assert_eq!(check_pss_salts::<Sha224>(&pss_misc::SHA224), 6);
+    assert_eq!(check_pss_salts::<Sha256>(&pss_misc::SHA256), 6);
+    assert_eq!(check_pss_salts::<Sha384>(&pss_misc::SHA384), 6);
+    assert_eq!(check_pss_salts::<Sha512>(&pss_misc::SHA512), 6);
+}
+
+fn check_pkcs1<D: Pkcs1Digest>(key: [&str; 2], parts: &[&str]) -> usize {
+    let key = key_of(key);
+    check_rows(parts, |[message, signature], is_valid| {
+        has_verdict(is_valid, signature, |signature| key.verify_pkcs1_v15::<D>(message, signature))
+    })
+}
+
+fn check_pss<D: Digest>(key: [&str; 2], parts: &[&str], salt_length: usize) -> usize {
+    let key = key_of(key);
+    check_rows(parts, |[message, signature], is_valid| {
+        has_verdict(is_valid, signature, |signature| key.verify_pss::<D>(message, signature, salt_length))
+    })
+}
+
+/// Checks rows of `pss_misc`, which name the length of their salt.
+fn check_pss_salts<D: Digest>(parts: &[&str]) -> usize {
+    let key = key_of(pss_misc::KEY);
+    check_rows(parts, |[salt_length, message, signature], is_valid| {
+        has_verdict(is_valid, signature, |signature| key.verify_pss::<D>(message, signature, number(salt_length)))
+    })
+}
+
+/// Whether `verify` answers what `is_valid` says, and refuses a valid signature that is one byte longer or
+/// shorter.
+fn has_verdict(is_valid: bool, signature: &[u8], verify: impl Fn(&[u8]) -> Result<(), InvalidSignature>) -> bool {
+    if !is_valid {
+        return verify(signature) == Err(InvalidSignature);
+    }
+    let zero_before = [&[0], signature].concat();
+    let zero_after = [signature, &[0]].concat();
+    verify(signature) == Ok(())
+        && [&zero_before[..], &zero_after[..], &signature[1..], &signature[..signature.len() - 1]]
+            .iter()
+            .all(|other| verify(other) == Err(InvalidSignature))
+}
+
+/// The CertificateVerify of RFC 8448, section 3, over the content RFC 8446, 4.4.3, prescribes.
+fn check_rfc8448() {
+    let key = key_of(rfc8448::SERVER_KEY);
+    let mut transcript = Sha256::new();
+    for message in [
+        rfc8448::CLIENT_HELLO,
+        rfc8448::SERVER_HELLO,
+        rfc8448::ENCRYPTED_EXTENSIONS,
+        rfc8448::CERTIFICATE,
+    ] {
+        transcript.update(&decode(message).unwrap());
+    }
+    let mut content = vec![0x20; 64];
+    content.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+    content.extend_from_slice(transcript.finalize().as_ref());
+
+    let signature = decode(rfc8448::SIGNATURE).unwrap();
+    assert_eq!(key.verify_pss::<Sha256>(&content, &signature, 32), Ok(()));
+    content[0] ^= 1;
+    assert_eq!(key.verify_pss::<Sha256>(&content, &signature, 32), Err(InvalidSignature));
+}
+
+fn check_made_signatures() {
+    let keys = made::KEYS.map(key_of);
+    assert_eq!(check_made_pkcs1::<Sha256>(&keys, &made::PKCS1_SHA256), 10);
+    assert_eq!(check_made_pkcs1::<Sha384>(&keys, &made::PKCS1_SHA384), 7);
+    assert_eq!(check_made_pkcs1::<Sha512>(&keys, &made::PKCS1_SHA512), 7);
+    assert_eq!(check_made_pss::<Sha224>(&keys, &made::PSS_SHA224), 14);
+    assert_eq!(check_made_pss::<Sha256>(&keys, &made::PSS_SHA256), 30);
+    assert_eq!(check_made_pss::<Sha384>(&keys, &made::PSS_SHA384), 14);
+    assert_eq!(check_made_pss::<Sha512>(&keys, &made::PSS_SHA512), 13);
+}
+
+fn check_made_pkcs1<D: Pkcs1Digest>(keys: &[PublicKey], parts: &[&str]) -> usize {
+    check_rows(parts, |[key, message, signature], is_valid| {
+        let key = &keys[number(key)];
+        has_verdict(is_valid, signature, |signature| key.verify_pkcs1_v15::<D>(message, signature))
+    })
+}
+
+fn check_made_pss<D: Digest>(keys: &[PublicKey], parts: &[&str]) -> usize {
+    check_rows(parts, |[key, salt_length, message, signature], is_valid| {
+        let key = &keys[number(key)];
+        has_verdict(is_valid, signature, |signature| key.verify_pss::<D>(message, signature, number(salt_length)))
+    })
+}
+
+/// Salts, digests, and signatures no key can hold, which end in the error and in no panic.
+fn check_hostile_input() {
+    let modulus = decode(rfc8448::SERVER_KEY[0]).unwrap();
+    let key = key_of(rfc8448::SERVER_KEY);
+    let signature = decode(rfc8448::SIGNATURE).unwrap();
+    for salt_length in [62, 63, 64, 128, usize::MAX - 65, usize::MAX - 1, usize::MAX] {
+        assert_eq!(key.verify_pss::<Sha512>(b"", &signature, salt_length), Err(InvalidSignature));
+    }
+    for signature in [&[][..], &[0], &modulus, &[0; 128], &[0xff; 128], &[1; 4096]] {
+        assert_eq!(key.verify_pkcs1_v15::<Sha512>(b"", signature), Err(InvalidSignature));
+        assert_eq!(key.verify_pss::<Sha512>(b"", signature, 0), Err(InvalidSignature));
+        assert_eq!(key.verify_pkcs1_v15::<LongDigest>(b"", signature), Err(InvalidSignature));
+        assert_eq!(key.verify_pss::<LongDigest>(b"", signature, 0), Err(InvalidSignature));
+    }
+
+    // The number 1 is its own power, so a signature 1 reaches the encoding with the least number there is.
+    let mut one = [0; 128];
+    one[127] = 1;
+    assert_eq!(key.verify_pkcs1_v15::<Sha256>(b"", &one), Err(InvalidSignature));
+    assert_eq!(key.verify_pss::<Sha256>(b"", &one, 32), Err(InvalidSignature));
+    assert_eq!(key.verify_pkcs1_v15::<LongDigest>(b"", &one), Err(InvalidSignature));
+    assert_eq!(key.verify_pss::<LongDigest>(b"", &one, 0), Err(InvalidSignature));
+}
+
+/// A hash function whose digest of 128 bytes no key of 1024 bits can hold.
+#[derive(Clone)]
+struct LongDigest;
+
+impl Digest for LongDigest {
+    const BLOCK_LEN: usize = 128;
+    const OUTPUT_LEN: usize = 128;
+    type Output = [u8; 128];
+
+    fn new() -> LongDigest {
+        LongDigest
+    }
+
+    fn update(&mut self, _data: &[u8]) {}
+
+    fn finalize(self) -> [u8; 128] {
+        [0; 128]
+    }
+}
+
+impl Pkcs1Digest for LongDigest {
+    const DIGEST_INFO_PREFIX: [u8; 19] = [0; 19];
+}
+
+/// What `new` takes and refuses as a modulus, and that leading zeros change nothing.
+fn check_modulus() {
+    let widest = SizeLimits::widest();
+    let refusal = |modulus: &[u8], limits| PublicKey::new(modulus, &EXPONENT, limits).err();
+    for (bits, by_widest, by_default) in [
+        (1023, Some(KeyError::ModulusSize), Some(KeyError::ModulusSize)),
+        (1024, None, Some(KeyError::ModulusSize)),
+        (1025, None, Some(KeyError::ModulusSize)),
+        (2047, None, Some(KeyError::ModulusSize)),
+        (2048, None, None),
+        (2049, None, None),
+        (8191, None, None),
+        (8192, None, None),
+        (8193, Some(KeyError::ModulusSize), Some(KeyError::ModulusSize)),
+    ] {
+        assert_eq!(refusal(&odd_number(bits), widest), by_widest);
+        assert_eq!(refusal(&odd_number(bits), SizeLimits::default()), by_default);
+        if by_widest.is_none() {
+            let key = PublicKey::new(&odd_number(bits), &EXPONENT, widest).unwrap();
+            assert!(key.is_within(widest));
+            assert_eq!(key.is_within(SizeLimits::default()), by_default.is_none());
+            assert!(key.is_within(SizeLimits::new(bits, bits).unwrap()));
+        }
+    }
+    let mut even = odd_number(2048);
+    even[255] = 2;
+    assert_eq!(refusal(&even, widest), Some(KeyError::EvenModulus));
+    assert_eq!(refusal(&[], widest), Some(KeyError::ModulusSize));
+    assert_eq!(refusal(&[0; 256], widest), Some(KeyError::ModulusSize));
+
+    let modulus = odd_number(2048);
+    let padded = [&[0; 2000], &modulus[..]].concat();
+    assert_eq!(
+        PublicKey::new(&padded, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1], widest),
+        PublicKey::new(&modulus, &EXPONENT, widest),
+    );
+}
+
+fn check_exponent() {
+    let modulus = odd_number(2048);
+    let refusal = |exponent: &[u8]| PublicKey::new(&modulus, exponent, SizeLimits::default()).err();
+    assert_eq!(refusal(&[]), Some(KeyError::ExponentTooSmall));
+    assert_eq!(refusal(&[0; 20]), Some(KeyError::ExponentTooSmall));
+    assert_eq!(refusal(&[1]), Some(KeyError::ExponentTooSmall));
+    assert_eq!(refusal(&[2]), Some(KeyError::ExponentTooSmall));
+    assert_eq!(refusal(&[3]), None);
+    assert_eq!(refusal(&[4]), Some(KeyError::EvenExponent));
+    assert_eq!(refusal(&[1, 0, 0]), Some(KeyError::EvenExponent));
+    assert_eq!(refusal(&[0xff; 8]), None);
+    assert_eq!(refusal(&[1, 0, 0, 0, 0, 0, 0, 0, 1]), Some(KeyError::ExponentTooLarge));
+}
+
+fn check_size_limits() {
+    assert_eq!(SizeLimits::new(1024, 8192), Ok(SizeLimits::widest()));
+    assert_eq!(SizeLimits::new(2048, 8192), Ok(SizeLimits::default()));
+    assert!(SizeLimits::new(8192, 8192).is_ok());
+    assert!(SizeLimits::new(1024, 1024).is_ok());
+    assert_eq!(SizeLimits::new(1023, 8192), Err(SizeLimitsError::OutOfRange));
+    assert_eq!(SizeLimits::new(1024, 8193), Err(SizeLimitsError::OutOfRange));
+    assert_eq!(SizeLimits::new(0, usize::MAX), Err(SizeLimitsError::OutOfRange));
+    assert_eq!(SizeLimits::new(2049, 2048), Err(SizeLimitsError::MinimumAboveMaximum));
+}
+
+fn check_laws() {
+    // The greater modulus has more bits and a lesser first byte, so the order is that of the numbers.
+    let [lesser, lesser_again, greater] = [2048, 2048, 2049].map(|bits| {
+        PublicKey::new(&odd_number(bits), &EXPONENT, SizeLimits::default()).unwrap()
+    });
+    assert!(lawful::holds_laws(&lesser, &lesser_again, &greater));
+    assert!(lawful::holds_laws(&SizeLimits::widest(), &SizeLimits::widest(), &SizeLimits::default()));
+    assert!(lawful::holds_laws(&KeyError::ModulusSize, &KeyError::ModulusSize, &KeyError::EvenExponent));
+    assert!(lawful::holds_laws(
+        &SizeLimitsError::MinimumAboveMaximum,
+        &SizeLimitsError::MinimumAboveMaximum,
+        &SizeLimitsError::OutOfRange,
+    ));
+    assert!(lawful::holds_laws_of_one_value(&InvalidSignature));
+
+    assert_eq!(InvalidSignature.to_string(), "the signature is not one of the message under the key");
+    assert_eq!(KeyError::ExponentTooSmall.to_string(), "the exponent is below 3");
+    assert_eq!(SizeLimitsError::OutOfRange.to_string(), "the limits reach outside 1024 to 8192 bits");
+}
+
+/// The key of a modulus and an exponent in hexadecimal.
+fn key_of([modulus, exponent]: [&str; 2]) -> PublicKey {
+    PublicKey::new(&decode(modulus).unwrap(), &decode(exponent).unwrap(), SizeLimits::widest()).unwrap()
+}
+
+/// The number 2^(`bits` - 1) + 1.
+fn odd_number(bits: usize) -> Vec<u8> {
+    let mut bytes = vec![0; bits.div_ceil(8)];
+    bytes[0] = 1 << ((bits - 1) % 8);
+    bytes[bits.div_ceil(8) - 1] |= 1;
+    bytes
+}
+
+/// The number of a short field.
+fn number(bytes: &[u8]) -> usize {
+    bytes.iter().fold(0, |number, &byte| number * 256 + byte as usize)
+}
