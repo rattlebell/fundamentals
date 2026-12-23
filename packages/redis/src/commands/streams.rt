@@ -3,7 +3,7 @@
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use super::{add_pairs, read_parts, read_unsigned, Wait};
+use super::{add_pairs, read_parts, read_string_pair, read_unsigned, Wait};
 use crate::command::Command;
 use crate::number::parse_unsigned;
 use crate::reply::{Reply, ReplyError};
@@ -290,7 +290,7 @@ impl ReadOptions {
             command = command.arg(b"COUNT").number(count);
         }
         if let Some(wait) = self.wait {
-            command = wait.add_milliseconds_to(command.arg(b"BLOCK"));
+            command = command.arg(b"BLOCK").number(wait.milliseconds());
         }
         command
     }
@@ -340,9 +340,12 @@ pub struct PendingEntry {
     pub deliveries: u64,
 }
 
-/// Reads the answer of `xrange`.
+/// Reads the answer of `xrange`, empty also for the null a server answers to `COUNT 0`.
 pub fn read_entries(reply: Reply) -> Result<Vec<StreamEntry>, ReplyError> {
-    reply.into_items()?.into_iter().map(read_entry).collect()
+    if reply.is_null() {
+        return Ok(Vec::new());
+    }
+    read_each_entry(reply.into_items()?)
 }
 
 /// Reads the answer of `xread` and `xreadgroup`, empty after a timeout and when there is no entry. A
@@ -353,7 +356,7 @@ pub fn read_streams(reply: Reply) -> Result<Vec<StreamBatch>, ReplyError> {
     }
     let mut batches = Vec::new();
     for (stream, entries) in reply.into_pairs()? {
-        batches.push(StreamBatch { stream: stream.into_bytes()?, entries: read_entries(entries)? });
+        batches.push(StreamBatch { stream: stream.into_bytes()?, entries: read_each_entry(entries.into_items()?)? });
     }
     Ok(batches)
 }
@@ -367,7 +370,7 @@ pub fn read_claimed(reply: Reply) -> Result<Claimed, ReplyError> {
     };
     let next = read_id(next)?;
     let present = entries.into_items()?.into_iter().filter(|entry| !entry.is_null()).collect();
-    let entries = read_entries(Reply::Array(present))?;
+    let entries = read_each_entry(present)?;
     let deleted = match deleted {
         Some(ids) => ids.into_items()?.into_iter().map(read_id).collect::<Result<Vec<StreamId>, ReplyError>>()?,
         None => Vec::new(),
@@ -390,17 +393,18 @@ fn read_pending_entry(reply: Reply) -> Result<PendingEntry, ReplyError> {
     })
 }
 
+fn read_each_entry(entries: Vec<Reply>) -> Result<Vec<StreamEntry>, ReplyError> {
+    entries.into_iter().map(read_entry).collect()
+}
+
 fn read_entry(reply: Reply) -> Result<StreamEntry, ReplyError> {
     let [id, fields] = read_parts(reply, "an entry of a stream")?;
     let id = read_id(id)?;
     if fields.is_null() {
         return Ok(StreamEntry { id, fields: None });
     }
-    let mut pairs = Vec::new();
-    for (field, value) in fields.into_pairs()? {
-        pairs.push((field.into_bytes()?, value.into_bytes()?));
-    }
-    Ok(StreamEntry { id, fields: Some(pairs) })
+    let fields = fields.into_pairs()?.into_iter().map(read_string_pair).collect::<Result<_, ReplyError>>()?;
+    Ok(StreamEntry { id, fields: Some(fields) })
 }
 
 fn read_id(reply: Reply) -> Result<StreamId, ReplyError> {
