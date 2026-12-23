@@ -6,7 +6,7 @@ use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use crate::cursor::Cursor;
-use crate::local_type::{is_utc_offset, LocalTimeType, MAX_DESIGNATION_LENGTH};
+use crate::local_type::{Designation, LocalTimeType, UtcOffset, MAX_DESIGNATION_LENGTH};
 use crate::rule::Rule;
 use crate::tz_string::{parse_rule, TzStringErrorKind};
 use crate::zone::{TimeZone, Transition};
@@ -21,8 +21,8 @@ const VERSION_4: u8 = b'4';
 const UNUSED_LENGTH: usize = 15;
 
 /// The bytes of a time in the first data block, and in the second one of a later version.
-const SHORT_TIME: usize = 4;
-const LONG_TIME: usize = 8;
+const SHORT_TIME_LENGTH: usize = 4;
+const LONG_TIME_LENGTH: usize = 8;
 
 /// The most local time types, since one byte names the type of a transition.
 const MAX_TYPES: usize = 256;
@@ -79,6 +79,7 @@ pub enum TzifErrorKind {
     /// A header does not start with the four bytes `TZif`. The index is where they are due.
     NotTzif,
     /// The version of a header is none of 1 to 4, or the second header has another one than the first.
+    /// The index is the version byte.
     UnknownVersion,
     /// A count of a header contradicts the others or the format. The index is the count.
     InvalidCount,
@@ -89,7 +90,7 @@ pub enum TzifErrorKind {
     /// The offset of a local time type lies outside `LocalTimeType::MIN_UTC_OFFSET` to
     /// `MAX_UTC_OFFSET`. The index is the offset.
     OffsetOutOfRange,
-    /// The daylight flag of a local time type is neither 0 nor 1.
+    /// The daylight flag of a local time type is neither 0 nor 1. The index is the flag.
     InvalidDaylightFlag,
     /// The designation of a local time type starts outside the designations of the file, or has no
     /// NUL after it. The index is the byte that says where it starts.
@@ -122,17 +123,17 @@ impl TimeZone {
         let mut reader = Reader { cursor: Cursor::new(bytes) };
         let first = reader.header()?;
         let (block, footer) = if first.version == VERSION_1 {
-            (reader.block(&first, SHORT_TIME)?, None)
+            (reader.block(&first, SHORT_TIME_LENGTH)?, None)
         } else {
             // The first block is for readers of version 1. What its counts say is not checked, as section
             // 4 asks: they only lead over it.
-            let length = reader.block_length(&first, SHORT_TIME)?;
+            let length = reader.block_length(&first, SHORT_TIME_LENGTH)?;
             reader.take(length)?;
             let second = reader.header()?;
             if second.version != first.version {
                 return Err(fault(TzifErrorKind::UnknownVersion, second.version_at));
             }
-            (reader.block(&second, LONG_TIME)?, reader.footer()?)
+            (reader.block(&second, LONG_TIME_LENGTH)?, reader.footer()?)
         };
         let zone = block.zone(footer)?;
         if reader.cursor.peek().is_some() {
@@ -195,11 +196,11 @@ impl Header {
     }
 }
 
-/// What a data block says, with its times in Unix seconds.
+/// What a data block says.
 struct Block {
-    types: Vec<LocalTimeType>,
-    /// The time of each transition and the index of its type in `types`.
-    transitions: Vec<(i64, usize)>,
+    /// The first local time type, which holds before the first transition.
+    first: LocalTimeType,
+    transitions: Vec<Transition>,
 }
 
 /// The rule of a TZ string and the index at which that starts in the file.
@@ -209,27 +210,25 @@ struct Footer {
 }
 
 impl Block {
-    fn zone(&self, footer: Option<Footer>) -> Result<TimeZone, TzifError> {
-        // The parse holds a block to one type at least.
-        let first = &self.types[0];
-        let rule = match (footer, self.transitions.last()) {
-            (Some(footer), Some(&(at, type_index))) => {
-                if footer.rule.local_type_at(at) != &self.types[type_index] {
+    /// The zone of this block and the footer after it, whose rule gives the local time of the last
+    /// transition.
+    fn zone(mut self, footer: Option<Footer>) -> Result<TimeZone, TzifError> {
+        let rule = match (footer, self.transitions.last_mut()) {
+            (Some(footer), Some(last)) => {
+                if footer.rule.period_at(last.at).local_type != &last.local_type {
                     return Err(fault(TzifErrorKind::FooterMismatch, footer.at));
                 }
                 footer.rule
             }
             (Some(footer), None) => footer.rule,
-            (None, None) => Rule::Fixed(first.clone()),
+            (None, None) => Rule::Fixed(self.first.clone()),
             // Section 3.2 leaves the local time from the last transition on unspecified.
-            (None, Some(_)) => Rule::Fixed(LocalTimeType::unspecified()),
+            (None, Some(last)) => {
+                last.local_type = LocalTimeType::unspecified();
+                Rule::Fixed(LocalTimeType::unspecified())
+            }
         };
-        let transitions = self
-            .transitions
-            .iter()
-            .map(|&(at, type_index)| Transition { at, local_type: self.types[type_index].clone() })
-            .collect();
-        Ok(TimeZone::from_transitions(first.clone(), transitions, rule))
+        Ok(TimeZone::from_transitions(self.first, self.transitions, rule))
     }
 }
 
@@ -273,7 +272,7 @@ impl<'a> Reader<'a> {
 
     /// A time of 4 or 8 bytes in two's complement.
     fn time(&mut self, length: usize) -> Result<i64, TzifError> {
-        if length == SHORT_TIME {
+        if length == SHORT_TIME_LENGTH {
             Ok(self.signed()? as i64)
         } else {
             Ok(self.unsigned(length)? as i64)
@@ -351,8 +350,13 @@ impl<'a> Reader<'a> {
         self.take(header.standard_indicators.value)?;
         self.take(header.ut_indicators.value)?;
 
-        let times = without_leap_seconds(times, &leap_seconds);
-        Ok(Block { types, transitions: times.into_iter().zip(type_indices).collect() })
+        let transitions = without_leap_seconds(times, &leap_seconds)
+            .into_iter()
+            .zip(type_indices)
+            .map(|(at, type_index)| Transition { at, local_type: types[type_index].clone() })
+            .collect();
+        // The check of the counts holds a block to one type at least.
+        Ok(Block { first: types[0].clone(), transitions })
     }
 
     /// The local time types, and the designations after them that they name.
@@ -360,10 +364,9 @@ impl<'a> Reader<'a> {
         let mut records = Vec::with_capacity(header.types.value);
         for _ in 0..header.types.value {
             let at = self.cursor.index();
-            let utc_offset = self.signed()?;
-            if !is_utc_offset(utc_offset) {
+            let Some(utc_offset) = UtcOffset::new(self.signed()?) else {
                 return Err(fault(TzifErrorKind::OffsetOutOfRange, at));
-            }
+            };
             let at = self.cursor.index();
             let daylight_flag = self.byte()?;
             if daylight_flag > 1 {
@@ -388,7 +391,9 @@ impl<'a> Reader<'a> {
                 .take(MAX_DESIGNATION_LENGTH + 1)
                 .take_while(|&byte| byte != 0)
                 .collect();
-            types.push(LocalTimeType::new(utc_offset, is_dst, &name));
+            let designation =
+                Designation::new(&name).unwrap_or_else(|| Designation::of_offset(utc_offset));
+            types.push(LocalTimeType::new(utc_offset, is_dst, designation));
         }
         Ok(types)
     }
