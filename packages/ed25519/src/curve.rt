@@ -1,0 +1,227 @@
+#![dialect(Rust)]
+
+//! The curve edwards25519 of RFC 8032, section 5.1: -x^2 + y^2 = 1 + d x^2 y^2 modulo p = 2^255 - 19.
+//! Every number here is big-endian but the encoding of a point.
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__modular::{sum_of_multiples, Modulus, Residue};
+
+use crate::byte_order::reversed;
+
+/// The prime p = 2^255 - 19.
+const PRIME: [u8; 32] = [
+    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xed,
+];
+
+/// (p - 5) / 8 = 2^252 - 3: the power by it gives the candidate of a square root (RFC 8032, 5.1.3).
+const ROOT_EXPONENT: [u8; 32] = [
+    0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfd,
+];
+
+/// 2^((p - 1) / 4), a square root of -1.
+const ROOT_OF_MINUS_ONE: [u8; 32] = [
+    0x2b, 0x83, 0x24, 0x80, 0x4f, 0xc1, 0xdf, 0x0b, 0x2b, 0x4d, 0x00, 0x99, 0x3d, 0xfb, 0xd7, 0xa7, 0x2f, 0x43, 0x18,
+    0x06, 0xad, 0x2f, 0xe4, 0x78, 0xc4, 0xee, 0x1b, 0x27, 0x4a, 0x0e, 0xa0, 0xb0,
+];
+
+/// The constant d of the curve, -121665/121666.
+const D: [u8; 32] = [
+    0x52, 0x03, 0x6c, 0xee, 0x2b, 0x6f, 0xfe, 0x73, 0x8c, 0xc7, 0x40, 0x79, 0x77, 0x79, 0xe8, 0x98, 0x00, 0x70, 0x0a,
+    0x4d, 0x41, 0x41, 0xd8, 0xab, 0x75, 0xeb, 0x4d, 0xca, 0x13, 0x59, 0x78, 0xa3,
+];
+
+/// The base point B: its `y` is 4/5, and its `x` is even.
+pub(crate) const BASE: Coordinates = Coordinates {
+    x: [
+        0x21, 0x69, 0x36, 0xd3, 0xcd, 0x6e, 0x53, 0xfe, 0xc0, 0xa4, 0xe2, 0x31, 0xfd, 0xd6, 0xdc, 0x5c, 0x69, 0x2c,
+        0xc7, 0x60, 0x95, 0x25, 0xa7, 0xb2, 0xc9, 0x56, 0x2d, 0x60, 0x8f, 0x25, 0xd5, 0x1a,
+    ],
+    y: [
+        0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+        0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x58,
+    ],
+};
+
+/// The bit of the first big-endian byte of an encoding that holds the lowest bit of `x`.
+const SIGN_BIT: u8 = 0x80;
+
+/// Names the modulus p.
+struct Field;
+
+/// The two coordinates of a point of the curve, each below p.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Coordinates {
+    x: [u8; 32],
+    y: [u8; 32],
+}
+
+/// Why 32 bytes are no `PublicKey`: they are not the encoding of a point by RFC 8032, 5.1.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeyError {
+    /// The coordinate `y` is not below 2^255 - 19.
+    YNotReduced,
+    /// The curve has no point with this `y`.
+    NotOnCurve,
+    /// The coordinate `x` is 0 and the sign bit is set.
+    NegativeZero,
+}
+
+/// A point in the extended coordinates of RFC 8032, 5.1.4: `x = X/Z`, `y = Y/Z`, and `x * y = T/Z`.
+#[derive(Clone, Copy)]
+pub(crate) struct Point {
+    x: Residue<Field, 4>,
+    y: Residue<Field, 4>,
+    z: Residue<Field, 4>,
+    t: Residue<Field, 4>,
+}
+
+/// The field of the curve with its constant, over which the points add.
+pub(crate) struct Curve {
+    field: Modulus<Field, 4>,
+    d: Residue<Field, 4>,
+    twice_d: Residue<Field, 4>,
+}
+
+impl Curve {
+    pub(crate) fn new() -> Curve {
+        // The prime is odd and fits four limbs, so this never panics.
+        let field = Modulus::from_be_bytes(&PRIME).unwrap();
+        let d = field.reduce(&D);
+        Curve { field, d, twice_d: field.add(&d, &d) }
+    }
+
+    /// The point whose encoding is `encoding`, by the steps of RFC 8032, 5.1.3.
+    pub(crate) fn decode(&self, encoding: &[u8; 32]) -> Result<Coordinates, KeyError> {
+        let field = &self.field;
+        let mut y_bytes = reversed(*encoding);
+        let is_odd = y_bytes[0] & SIGN_BIT != 0;
+        y_bytes[0] &= !SIGN_BIT;
+        let y = field.residue(&y_bytes).map_err(|_| KeyError::YNotReduced)?;
+
+        // x^2 = u/v, and v is never 0, since -1/d is no square.
+        let y_squared = field.square(&y);
+        let u = field.subtract(&y_squared, &field.one());
+        let v = field.add(&field.multiply(&self.d, &y_squared), &field.one());
+        let mut x = self.root_of_fraction(&u, &v).ok_or(KeyError::NotOnCurve)?;
+
+        if is_odd && x.is_equal(&field.zero()) {
+            return Err(KeyError::NegativeZero);
+        }
+        if self.is_odd(&x) != is_odd {
+            x = field.subtract(&field.zero(), &x);
+        }
+        Ok(Coordinates { x: self.to_bytes(&x), y: y_bytes })
+    }
+
+    /// A square root of `u / v`, or `None` where that is no square.
+    fn root_of_fraction(&self, u: &Residue<Field, 4>, v: &Residue<Field, 4>) -> Option<Residue<Field, 4>> {
+        let field = &self.field;
+        let v_cubed = field.multiply(&field.square(v), v);
+        let v_to_the_7 = field.multiply(&field.square(&v_cubed), v);
+        let power = field.power(&field.multiply(u, &v_to_the_7), &ROOT_EXPONENT);
+        let candidate = field.multiply(&field.multiply(u, &v_cubed), &power);
+
+        // Where u/v is a square, the square of the candidate is u/v or -u/v.
+        let is_root = |root: &Residue<Field, 4>| field.multiply(v, &field.square(root)).is_equal(u);
+        if is_root(&candidate) {
+            return Some(candidate);
+        }
+        let turned = field.multiply(&candidate, &field.reduce(&ROOT_OF_MINUS_ONE));
+        is_root(&turned).then_some(turned)
+    }
+
+    /// The encoding of `point` by RFC 8032, 5.1.2.
+    pub(crate) fn encode(&self, point: &Point) -> [u8; 32] {
+        let field = &self.field;
+        let inverse = field.inverse_modulo_prime(&point.z);
+        let mut bytes = self.to_bytes(&field.multiply(&point.y, &inverse));
+        if self.is_odd(&field.multiply(&point.x, &inverse)) {
+            bytes[0] |= SIGN_BIT;
+        }
+        reversed(bytes)
+    }
+
+    pub(crate) fn point(&self, coordinates: &Coordinates) -> Point {
+        let x = self.field.reduce(&coordinates.x);
+        let y = self.field.reduce(&coordinates.y);
+        Point { x, y, z: self.field.one(), t: self.field.multiply(&x, &y) }
+    }
+
+    pub(crate) fn negate(&self, point: &Point) -> Point {
+        let zero = self.field.zero();
+        Point { x: self.field.subtract(&zero, &point.x), t: self.field.subtract(&zero, &point.t), ..*point }
+    }
+
+    /// The sum of each point times its public big-endian number.
+    pub(crate) fn sum_of_multiples(&self, terms: &[(Point, &[u8])]) -> Point {
+        let (zero, one) = (self.field.zero(), self.field.one());
+        let identity = Point { x: zero, y: one, z: one, t: zero };
+        sum_of_multiples(identity, terms, |left, right| self.add(left, right), |point| self.double(point))
+    }
+
+    /// `left + right` by the formulas of RFC 8032, 5.1.4, which hold for every two points of the curve.
+    fn add(&self, left: &Point, right: &Point) -> Point {
+        let field = &self.field;
+        let a = field.multiply(&field.subtract(&left.y, &left.x), &field.subtract(&right.y, &right.x));
+        let b = field.multiply(&field.add(&left.y, &left.x), &field.add(&right.y, &right.x));
+        let c = field.multiply(&field.multiply(&left.t, &self.twice_d), &right.t);
+        let z = field.multiply(&left.z, &right.z);
+        let d = field.add(&z, &z);
+        self.point_of_factors(
+            &field.subtract(&b, &a),
+            &field.subtract(&d, &c),
+            &field.add(&d, &c),
+            &field.add(&b, &a),
+        )
+    }
+
+    /// `point + point` by the formulas of RFC 8032, 5.1.4, with fewer products than `add`.
+    fn double(&self, point: &Point) -> Point {
+        let field = &self.field;
+        let a = field.square(&point.x);
+        let b = field.square(&point.y);
+        let z_squared = field.square(&point.z);
+        let c = field.add(&z_squared, &z_squared);
+        let h = field.add(&a, &b);
+        let e = field.subtract(&h, &field.square(&field.add(&point.x, &point.y)));
+        let g = field.subtract(&a, &b);
+        self.point_of_factors(&e, &field.add(&c, &g), &g, &h)
+    }
+
+    /// The point both formulas end in, from the values the RFC calls E, F, G, and H.
+    fn point_of_factors(
+        &self,
+        e: &Residue<Field, 4>,
+        f: &Residue<Field, 4>,
+        g: &Residue<Field, 4>,
+        h: &Residue<Field, 4>,
+    ) -> Point {
+        let field = &self.field;
+        Point { x: field.multiply(e, f), y: field.multiply(g, h), z: field.multiply(f, g), t: field.multiply(e, h) }
+    }
+
+    /// Whether the number of `residue` is odd, which RFC 8032 calls negative.
+    fn is_odd(&self, residue: &Residue<Field, 4>) -> bool {
+        self.to_bytes(residue)[31] & 1 == 1
+    }
+
+    fn to_bytes(&self, residue: &Residue<Field, 4>) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        bytes.copy_from_slice(&self.field.to_be_bytes(residue));
+        bytes
+    }
+}
+
+impl fmt::Display for KeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            KeyError::YNotReduced => write!(f, "the coordinate y of the key is not below 2^255 - 19"),
+            KeyError::NotOnCurve => write!(f, "the curve has no point with the coordinate y of the key"),
+            KeyError::NegativeZero => write!(f, "the coordinate x of the key is 0 and its sign bit is set"),
+        }
+    }
+}
