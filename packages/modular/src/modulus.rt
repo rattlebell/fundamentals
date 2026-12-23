@@ -13,7 +13,9 @@ use crate::walk::sum_of_multiples;
 /// `M` is a marker type the caller declares, one per modulus, such as `struct Field;`. It holds
 /// nothing; it keeps the residues of two moduli apart. Two values of one `Modulus<M, N>` with
 /// different moduli share their residue type, so use one marker for one modulus at a time.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// It has no order: a derived one would compare the lowest limb first, which is no order of numbers.
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Modulus<M, const N: usize> {
     /// The modulus m.
     modulus: [u64; N],
@@ -88,8 +90,8 @@ impl<M, const N: usize> Modulus<M, N> {
     /// depend on the length of `bytes` alone.
     pub fn residue(&self, bytes: &[u8]) -> Result<Residue<M, N>, NotReduced> {
         let number = limbs::from_be_bytes(bytes).ok_or(NotReduced)?;
-        let (_, is_below) = limbs::subtract(&number, &self.modulus);
-        if is_below == 0 {
+        let (_, borrow) = limbs::subtract(&number, &self.modulus);
+        if !borrow {
             return Err(NotReduced);
         }
         Ok(Residue::from_montgomery_form(self.multiply_limbs(&number, &self.r_squared)))
@@ -98,11 +100,12 @@ impl<M, const N: usize> Modulus<M, N> {
     /// The number whose big-endian bytes are `bytes`, of any length, modulo the modulus; the empty one
     /// is 0. The steps depend on the length of `bytes` alone.
     pub fn reduce(&self, bytes: &[u8]) -> Residue<M, N> {
-        let (head, rest) = bytes.split_at(bytes.len() % (8 * N));
-        let mut sum = self.chunk(head);
-        for chunk in rest.chunks(8 * N) {
-            let shifted = self.multiply_limbs(&sum, &self.r_squared);
-            sum = self.add_limbs(&shifted, &self.chunk(chunk));
+        // The Montgomery form of the number read so far is that number times R, so the next chunk is
+        // added to it as it stands, and one product with R^2 makes the Montgomery form of the two.
+        let mut sum = [0; N];
+        for chunk in bytes.rchunks(8 * N).rev() {
+            let number = limbs::from_be_bytes(chunk).unwrap_or([0; N]);
+            sum = self.multiply_limbs(&self.add_limbs(&sum, &number), &self.r_squared);
         }
         Residue::from_montgomery_form(sum)
     }
@@ -148,47 +151,40 @@ impl<M, const N: usize> Modulus<M, N> {
         )
     }
 
-    /// The Montgomery form of the number of at most `8 * N` bytes, which may be at or above the
-    /// modulus: the product needs only one factor below it.
-    fn chunk(&self, bytes: &[u8]) -> [u64; N] {
-        let number = limbs::from_be_bytes(bytes).unwrap_or([0; N]);
-        self.multiply_limbs(&number, &self.r_squared)
-    }
-
+    /// `left + right`, less the modulus once where the sum is not below it. With `left` below the modulus
+    /// the answer is below R, and with `right` below it too the answer is below the modulus.
     fn add_limbs(&self, left: &[u64; N], right: &[u64; N]) -> [u64; N] {
         let (sum, carry) = limbs::add(left, right);
         self.subtract_modulus_once(&sum, carry)
     }
 
-    /// `left * right / R` modulo the modulus, for a product below the modulus times R: the Montgomery
-    /// product, with one step of the reduction after each limb of `left`.
+    /// `left * right / R` modulo the modulus, for `right` below the modulus and any `left`: the
+    /// Montgomery product, with one step of the reduction after each limb of `left`.
     fn multiply_limbs(&self, left: &[u64; N], right: &[u64; N]) -> [u64; N] {
+        // `sum`, with `top` as the bit above it, stays below twice the modulus.
         let mut sum = [0; N];
-        let mut top = 0;
+        let mut top = false;
         for &factor in left {
-            let mut carry = 0;
+            let mut high = 0;
             for index in 0..N {
-                (sum[index], carry) = multiply_add(factor, right[index], sum[index], carry);
+                (sum[index], high) = factor.carrying_mul_add(right[index], sum[index], high);
             }
-            let high = top as u128 + carry as u128;
 
             // The multiple of the modulus that makes the lowest limb 0, which the shift then drops.
             let multiple = sum[0].wrapping_mul(self.negative_inverse);
-            (_, carry) = multiply_add(multiple, self.modulus[0], sum[0], 0);
+            let (_, mut carry) = multiple.carrying_mul_add(self.modulus[0], sum[0], 0);
             for index in 1..N {
-                (sum[index - 1], carry) = multiply_add(multiple, self.modulus[index], sum[index], carry);
+                (sum[index - 1], carry) = multiple.carrying_mul_add(self.modulus[index], sum[index], carry);
             }
-            let high = high + carry as u128;
-            sum[N - 1] = high as u64;
-            top = (high >> 64) as u64;
+            (sum[N - 1], top) = high.carrying_add(carry, top);
         }
         self.subtract_modulus_once(&sum, top)
     }
 
-    /// The number `carry * R + number`, which is below twice the modulus, modulo the modulus.
-    fn subtract_modulus_once(&self, number: &[u64; N], carry: u64) -> [u64; N] {
+    /// `number`, with `carry` as the bit above it, less the modulus once where it is not below it.
+    fn subtract_modulus_once(&self, number: &[u64; N], carry: bool) -> [u64; N] {
         let (difference, borrow) = limbs::subtract(number, &self.modulus);
-        let is_below = borrow & (carry ^ 1);
+        let is_below = borrow & !carry;
         limbs::select(is_below, number, &difference)
     }
 }
@@ -200,12 +196,6 @@ impl<M, const N: usize> Clone for Modulus<M, N> {
 }
 
 impl<M, const N: usize> Copy for Modulus<M, N> {}
-
-/// The low and the high limb of `left * right + addend + carry`, which never exceeds two limbs.
-fn multiply_add(left: u64, right: u64, addend: u64, carry: u64) -> (u64, u64) {
-    let wide = left as u128 * right as u128 + addend as u128 + carry as u128;
-    (wide as u64, (wide >> 64) as u64)
-}
 
 /// How many bits `number` has without its leading zeros.
 fn bit_length<const N: usize>(number: &[u64; N]) -> usize {
