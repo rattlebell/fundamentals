@@ -1,0 +1,153 @@
+# @rattlebell/serialize
+
+Rattle types to values of a format and back. `#[derive(Serialize, Deserialize)]` writes the impls for a struct or an
+enum, `#[serialize(..)]` renames, skips, and defaults its fields, and JSON, over `@rattlebell/json`, is the first
+format; two traits open the package for others. A value that does not fit its type is an `Err` that names the path to
+it, such as `items[3].price`. Bad input is an `Err`, never a panic, and no function does IO.
+
+Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+
+## Example
+
+```rust
+use rattlebell__serialize::{json, Deserialize, Patch, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serialize(deny_unknown_fields)]
+struct Order {
+    #[serialize(rename = "orderId")]
+    id: u64,
+    items: Vec<Item>,
+    note: Option<String>,
+    #[serialize(default = 3)]
+    retries: u8,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Item {
+    price: f64,
+    size: Size,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum Size {
+    Small,
+    Custom { width: u32, height: u32 },
+}
+
+let text = r#"{"orderId":7,"items":[{"price":1.5,"size":"Small"}]}"#;
+let order: Order = json::from_str(text).unwrap();
+assert_eq!((order.id, order.retries), (7, 3));
+assert_eq!(json::to_string(&order.items).unwrap(), r#"[{"price":1.5,"size":"Small"}]"#);
+
+let text = r#"{"orderId":7,"items":[{"price":"1.5","size":"Small"}]}"#;
+let error = json::from_str::<Order>(text).unwrap_err();
+assert_eq!(error.to_string(), "items[0].price: expected a float, found a text");
+
+// A partial update tells a field that is not there from one that is null.
+#[derive(Debug, Serialize, Deserialize)]
+struct Change {
+    note: Patch<String>,
+    retries: Patch<u8>,
+}
+
+let change: Change = json::from_str(r#"{"note":null}"#).unwrap();
+assert!(matches!(change, Change { note: Patch::Null, retries: Patch::Missing }));
+assert_eq!(json::to_string(&change).unwrap(), r#"{"note":null}"#);
+```
+
+## The derives
+
+`Serialize` and `Deserialize` are each a trait and a derive of the same name. The derives work in a module of the Rust
+dialect and of plain Rattle alike.
+
+| Type                                    | In the format                                                      |
+| --------------------------------------- | ------------------------------------------------------------------ |
+| `struct Item { price: f64 }`            | a map, `{"price":1.5}`                                             |
+| `struct Id(u64)`                        | its one field, `7`                                                 |
+| `struct Pair(u8, u8)`, two to twelve    | a list, `[1,2]`                                                    |
+| `Size::Small`, which holds nothing      | the name, `"Small"`                                                |
+| `Size::Custom { .. }`, `Size::Other(9)` | a map of the name to the content, `{"Custom":{..}}`, `{"Other":9}` |
+
+Lifetimes, type parameters with bounds, const parameters, and a `where` clause are taken; each type parameter gets the
+derived trait as a further bound. A raw identifier, `r#type`, is `type` in the format.
+
+| Argument of `#[serialize(..)]` | Stands on                | Meaning                                                  |
+| ------------------------------ | ------------------------ | -------------------------------------------------------- |
+| `rename = ".."`                | a named field, a variant | its name in the format, in both directions               |
+| `skip`                         | a named field            | neither written nor read; reading gives it its default   |
+| `default`                      | a named field            | `Default::default()` where the field is not there        |
+| `default = expr`               | a named field            | the value of the expression where the field is not there |
+| `deny_unknown_fields`          | a struct, an enum        | a key that no named field has is an error                |
+
+- Several arguments stand in one attribute or in several. One that is unknown, repeated, or in the wrong place fails
+  the build at the derive.
+- A field that is not there and has no default is an error, but for an `Option`, which is `None`, and a `Patch`, which
+  is `Patch::Missing`.
+- The type of a skipped field needs neither trait.
+- `deny_unknown_fields` holds for the fields of the type itself, on an enum for those of each of its variants, and not
+  for the types of the fields.
+
+## API
+
+- `json`, the format JSON:
+  - `from_str<T: Deserialize>(text: &str) -> Result<T, ReadError>`: a text nested at most 128 deep.
+  - `from_str_with<T: Deserialize>(text: &str, limits: Limits) -> Result<T, ReadError>`: the same under given limits.
+  - `from_value<T: Deserialize>(value: &Value) -> Result<T, Error>`: a value parsed before.
+  - `to_string<T: Serialize>(value: &T) -> Result<String, Error>`: compact text.
+  - `ReadError`: `Syntax(ParseError)`, the text is no JSON, repeats a key, or nests too deep; `Value(Error)`, its value
+    does not fit the type.
+  - `Limits`, `ParseError`, and `Value` are those of `@rattlebell/json`.
+- `Patch<T>`: `Missing`, `Null`, or `Value(T)`, for a field or a member of a map; `Missing` is its `Default`.
+- `Serialize`: `serialize(&self, sink)`, and `is_missing(&self)`, by which a field leaves itself out.
+- `Deserialize`: `deserialize(source)`, and `missing()`, the value of a field that is not there.
+- `Error`: `kind()`, `path()`, and for impls written by hand `new(kind)`, `custom(message)`, and `in_key(key)` and
+  `in_index(index)`, which put a step before the path. `Display` gives `path: kind`.
+- `ErrorKind`: `Missing`, `UnknownField`, `Duplicate`, `ExpectedVariant`, `UnknownVariant { expected }`,
+  `UnexpectedContent`, `WrongKind { expected, found }`, `OutOfRange`, `WrongLength { expected }`, `NotFinite`,
+  `OutOfStep`, `Custom(String)`.
+- `Path`: `segments()`, each a `Segment::Key(String)` or `Segment::Index(usize)`, and `Display`. A key that is no plain
+  name is shown quoted and escaped, as `["a b"]`.
+- `Source`, `Node`, `Kind`, and `Sink`: what a format implements, below.
+
+Both traits are there for `bool`, `i8` to `i64`, `isize`, `u8` to `u64`, `usize`, `f32`, `f64`, `String`, `Option<T>`,
+`Vec<T>`, `Box<T>`, tuples of one to twelve, and `BTreeMap<String, T>`; `Serialize` alone for `&T`, `&str`, `&[T]`, and
+`HashMap<String, T>`. Of the maps both the lawful and the loose ones are taken.
+
+## Another format
+
+A format reads by an impl of `Source` for its parsed value, which says whether it is null and takes itself apart into a
+`Node`: null, a bool, an integer, a float, a text, a list, or a map with texts as keys. `into_node` is told the kind the
+type asks for, so a format whose values are all text, as a form or a query, can read `42` as a number where one is due.
+It writes by an impl of `Sink`, which takes a value as a series of events. The format brings its own entry functions, as
+`json` does.
+
+## Limits
+
+- **The caller brings the text and bounds its length.** Reading takes time and memory in proportion to it. The nesting
+  is bounded by `Limits`, 128 by default. Reading, writing, and dropping a value recurse once per level, so raise the
+  depth only as far as the stack of the caller allows.
+- An error names keys, kinds, and the names a type declares, and never a value of the input. A key can come from the
+  input too, as that of a map or of an unknown field.
+- An integer that does not fit its type is `OutOfRange`. A float is no integer, `1.0` neither; an integer reads as the
+  nearest float. An `f32` is written with the shortest digits that read back to it.
+- JSON has no form for NaN and the infinities, so writing one is `NotFinite`, not `null`.
+- A `Patch::Missing` outside a field or a member of a map has no key to leave out, so writing it is `Missing`.
+- A `HashMap` is not read: its seed is fixed unless its type names another hasher, so keys chosen to collide would make
+  the reading quadratic. Read a `BTreeMap`.
+- The derives take no struct without a body (write `struct Name {}`), no enum without variants, no tuple struct or
+  variant without a field or with more than twelve, no default of a type parameter, and no `#[serialize(..)]` on a
+  field without a name.
+- The compiler shows where a derive refuses a type, and not the message of the derive.
+- Two fields or variants of one name in the format are not found by the derive: the first one takes the value.
+- Not taken yet: a tag inside the map of an enum, a rule that renames every field, 128-bit integers, `char`, arrays,
+  sets, text borrowed from the input, and a format that does not say of which kind a value is.
+
+## Lawful traits
+
+`Error`, `ErrorKind`, `Path`, `Segment`, `Kind`, `Patch`, and `json::ReadError` derive the lawful `Eq`, `Ord`, and
+`Hash`. `Node` derives none, since it holds a float and the iterators of its format.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).

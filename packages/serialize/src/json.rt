@@ -1,0 +1,212 @@
+#![dialect(Rust)]
+
+//! The format JSON, over the parser and the values of `@rattlebell/json`.
+//!
+//! `from_str` reads a type from a text and `to_string` writes it as compact JSON. A kind of the data
+//! model is the JSON value of the same nature, a list an array and a map an object; a number is an
+//! integer when its literal has neither a fraction nor an exponent.
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__json::{parse_with, Members, Number};
+
+use crate::error::{Error, ErrorKind};
+use crate::sink::{Serialize, Sink};
+use crate::source::{Deserialize, Kind, Node, Source};
+
+pub use rattlebell__json::{Limits, ParseError, Value};
+
+/// Why a text was not read as a type.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReadError {
+    /// The text is no JSON, repeats a key, or nests deeper than the limit.
+    Syntax(ParseError),
+    /// The text is JSON, and its value does not fit the type.
+    Value(Error),
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReadError::Syntax(error) => write!(f, "{}", error),
+            ReadError::Value(error) => write!(f, "{}", error),
+        }
+    }
+}
+
+/// The value of the type `T` in a JSON text that nests at most 128 deep.
+pub fn from_str<T: Deserialize>(text: &str) -> Result<T, ReadError> {
+    from_str_with(text, Limits::default())
+}
+
+/// The value of the type `T` in a JSON text, under limits of the caller. Reading and dropping a
+/// value recurse once per level of nesting, so raise the depth only as far as the stack allows.
+pub fn from_str_with<T: Deserialize>(text: &str, limits: Limits) -> Result<T, ReadError> {
+    let value = parse_with(text, limits).map_err(ReadError::Syntax)?;
+    from_value(&value).map_err(ReadError::Value)
+}
+
+/// The value of the type `T` in a JSON value.
+pub fn from_value<T: Deserialize>(value: &Value) -> Result<T, Error> {
+    T::deserialize(value)
+}
+
+/// The compact JSON text of `value`. NaN, the infinities, and an integer beyond `i64` and `u64` are
+/// an error, because `json` reads none of them back.
+pub fn to_string<T: Serialize>(value: &T) -> Result<String, Error> {
+    let mut sink = TextSink { text: String::new(), due: vec![Due::Value] };
+    value.serialize(&mut sink)?;
+    if sink.due.is_empty() {
+        Ok(sink.text)
+    } else {
+        Err(Error::new(ErrorKind::OutOfStep))
+    }
+}
+
+impl<'a> Source for &'a Value {
+    type Text = &'a str;
+    type Items = std::slice::Iter<'a, Value>;
+    type Members = Members<'a>;
+
+    fn is_null(&self) -> bool {
+        Value::is_null(self)
+    }
+
+    fn into_node(self, _wanted: Kind) -> Node<&'a Value> {
+        match self {
+            Value::Null => Node::Null,
+            Value::Bool(value) => Node::Bool(*value),
+            Value::Number(number) => match (number.as_i64(), number.as_u64()) {
+                (Some(value), _) => Node::Integer(value as i128),
+                (None, Some(value)) => Node::Integer(value as i128),
+                (None, None) => Node::Float(number.as_f64()),
+            },
+            Value::String(text) => Node::Text(text.as_str()),
+            Value::Array(items) => Node::List(items.iter()),
+            Value::Object(object) => Node::Map(object.iter()),
+        }
+    }
+}
+
+/// The JSON text of a value, as far as the value is written.
+///
+/// An event it refuses changes nothing, so the text is the start of a JSON text at any time, and
+/// also an impl that passes over an error never gets a broken one.
+struct TextSink {
+    text: String,
+    /// What is due next, the innermost last; empty once the whole value is written.
+    due: Vec<Due>,
+}
+
+/// What a text takes next at one level of its nesting.
+enum Due {
+    /// A value: the whole one, or that of the key just written.
+    Value,
+    /// An element of an open array, or its end.
+    Item { is_first: bool },
+    /// A key of an open object, or its end.
+    Member { is_first: bool },
+}
+
+impl TextSink {
+    /// Takes the place of the next value, with the comma before it.
+    fn begin_value(&mut self) -> Result<(), Error> {
+        match self.due.last_mut() {
+            Some(Due::Value) => {
+                self.due.pop();
+            }
+            Some(Due::Item { is_first }) => separate(&mut self.text, is_first),
+            Some(Due::Member { .. }) | None => return Err(Error::new(ErrorKind::OutOfStep)),
+        }
+        Ok(())
+    }
+
+    /// Writes `token` in the place of the next value: a scalar, or the opening bracket of a value.
+    fn write_token(&mut self, token: &str) -> Result<(), Error> {
+        self.begin_value()?;
+        self.text.push_str(token);
+        Ok(())
+    }
+
+    /// Closes the innermost level with `bracket`, if its end `is_due`.
+    fn close(&mut self, is_due: bool, bracket: char) -> Result<(), Error> {
+        if !is_due {
+            return Err(Error::new(ErrorKind::OutOfStep));
+        }
+        self.due.pop();
+        self.text.push(bracket);
+        Ok(())
+    }
+}
+
+/// Writes the comma before an element or a member that is not the first.
+fn separate(text: &mut String, is_first: &mut bool) {
+    if !*is_first {
+        text.push(',');
+    }
+    *is_first = false;
+}
+
+impl Sink for TextSink {
+    fn write_null(&mut self) -> Result<(), Error> {
+        self.write_token("null")
+    }
+
+    fn write_bool(&mut self, value: bool) -> Result<(), Error> {
+        self.write_token(if value { "true" } else { "false" })
+    }
+
+    fn write_integer(&mut self, value: i128) -> Result<(), Error> {
+        let number = match (i64::try_from(value), u64::try_from(value)) {
+            (Ok(value), _) => Number::from(value),
+            (Err(_), Ok(value)) => Number::from(value),
+            (Err(_), Err(_)) => return Err(Error::new(ErrorKind::OutOfRange)),
+        };
+        self.write_token(&number.to_string())
+    }
+
+    fn write_float(&mut self, value: f64) -> Result<(), Error> {
+        match Number::from_f64(value) {
+            Some(number) => self.write_token(&number.to_string()),
+            None => Err(Error::new(ErrorKind::NotFinite)),
+        }
+    }
+
+    fn write_text(&mut self, text: &str) -> Result<(), Error> {
+        self.write_token(&Value::from(text).to_string())
+    }
+
+    fn begin_list(&mut self) -> Result<(), Error> {
+        self.write_token("[")?;
+        self.due.push(Due::Item { is_first: true });
+        Ok(())
+    }
+
+    fn end_list(&mut self) -> Result<(), Error> {
+        let is_due = matches!(self.due.last(), Some(Due::Item { .. }));
+        self.close(is_due, ']')
+    }
+
+    fn begin_map(&mut self) -> Result<(), Error> {
+        self.write_token("{")?;
+        self.due.push(Due::Member { is_first: true });
+        Ok(())
+    }
+
+    fn write_key(&mut self, key: &str) -> Result<(), Error> {
+        let Some(Due::Member { is_first }) = self.due.last_mut() else {
+            return Err(Error::new(ErrorKind::OutOfStep));
+        };
+        separate(&mut self.text, is_first);
+        self.text.push_str(&Value::from(key).to_string());
+        self.text.push(':');
+        self.due.push(Due::Value);
+        Ok(())
+    }
+
+    fn end_map(&mut self) -> Result<(), Error> {
+        let is_due = matches!(self.due.last(), Some(Due::Member { .. }));
+        self.close(is_due, '}')
+    }
+}

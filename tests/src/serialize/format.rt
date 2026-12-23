@@ -1,0 +1,210 @@
+//! A second format, a form as `name=ann&tags=a,b&size=3`: every value is a text, so a number is one
+//! only because the type asks for it. It shows that `Source` and `Sink` take a format of another
+//! crate, and it lets a key stand twice, which JSON refuses before a type sees it.
+
+use std::collections::BTreeMap;
+
+use rattlebell__serialize::{Deserialize, Error, ErrorKind, Kind, Node, Patch, Serialize, Sink, Source};
+
+pub fn run() {
+    reads();
+    refuses();
+    writes();
+}
+
+/// A form, or one of its values.
+enum Form {
+    Fields(Vec<(String, Form)>),
+    Value(String),
+}
+
+impl Source for Form {
+    type Text = String;
+    type Items = std::vec::IntoIter<Form>;
+    type Members = std::vec::IntoIter<(String, Form)>;
+
+    fn is_null(&self) -> bool {
+        matches!(self, Form::Value(text) if text.is_empty())
+    }
+
+    fn into_node(self, wanted: Kind) -> Node<Form> {
+        let text = match self {
+            Form::Fields(fields) => return Node::Map(fields.into_iter()),
+            Form::Value(text) => text,
+        };
+        let node = match wanted {
+            Kind::Bool => text.parse().ok().map(Node::Bool),
+            Kind::Integer => text.parse().ok().map(Node::Integer),
+            Kind::Float => text.parse().ok().map(Node::Float),
+            Kind::List => Some(Node::List(values(&text).into_iter())),
+            Kind::Null | Kind::Text | Kind::Map => None,
+        };
+        node.unwrap_or(Node::Text(text))
+    }
+}
+
+fn values(text: &str) -> Vec<Form> {
+    let mut values = Vec::new();
+    for part in text.split(',') {
+        values.push(Form::Value(String::from(part)));
+    }
+    values
+}
+
+fn read<T: Deserialize>(text: &str) -> Result<T, Error> {
+    let mut fields = Vec::new();
+    for field in text.split('&') {
+        let (key, value) = field.split_once('=').unwrap_or((field, ""));
+        fields.push((String::from(key), Form::Value(String::from(value))));
+    }
+    T::deserialize(Form::Fields(fields))
+}
+
+/// Writes a form: one map whose values are scalars or lists of them.
+struct FormSink {
+    text: String,
+    is_in_form: bool,
+    /// Whether the next value is an element of a list that is not its first.
+    needs_comma: bool,
+}
+
+impl FormSink {
+    fn put(&mut self, text: &str) -> Result<(), Error> {
+        if self.needs_comma {
+            self.text.push(',');
+        }
+        self.text.push_str(text);
+        self.needs_comma = true;
+        Ok(())
+    }
+}
+
+impl Sink for FormSink {
+    fn write_null(&mut self) -> Result<(), Error> {
+        self.put("")
+    }
+
+    fn write_bool(&mut self, value: bool) -> Result<(), Error> {
+        self.put(&value.to_string())
+    }
+
+    fn write_integer(&mut self, value: i128) -> Result<(), Error> {
+        self.put(&value.to_string())
+    }
+
+    fn write_float(&mut self, value: f64) -> Result<(), Error> {
+        self.put(&value.to_string())
+    }
+
+    fn write_text(&mut self, text: &str) -> Result<(), Error> {
+        self.put(text)
+    }
+
+    fn begin_list(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn end_list(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn begin_map(&mut self) -> Result<(), Error> {
+        if self.is_in_form {
+            return Err(Error::custom("a form holds no map in a map"));
+        }
+        self.is_in_form = true;
+        Ok(())
+    }
+
+    fn write_key(&mut self, key: &str) -> Result<(), Error> {
+        if !self.text.is_empty() {
+            self.text.push('&');
+        }
+        self.text.push_str(key);
+        self.text.push('=');
+        self.needs_comma = false;
+        Ok(())
+    }
+
+    fn end_map(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+fn write<T: Serialize>(value: &T) -> Result<String, Error> {
+    let mut sink = FormSink { text: String::new(), is_in_form: false, needs_comma: false };
+    value.serialize(&mut sink)?;
+    Ok(sink.text)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+enum Size {
+    Small,
+    Large,
+    Other(u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Query {
+    name: String,
+    tags: Vec<String>,
+    page: u32,
+    ratio: f64,
+    exact: bool,
+    size: Size,
+    after: Option<i64>,
+    #[serialize(rename = "by")]
+    order: Patch<String>,
+}
+
+const QUERY: &str = "name=7&tags=a,b&page=3&ratio=2&exact=true&size=Large&after=-9";
+
+fn query() -> Query {
+    Query {
+        name: String::from("7"),
+        tags: vec![String::from("a"), String::from("b")],
+        page: 3,
+        ratio: 2.0,
+        exact: true,
+        size: Size::Large,
+        after: Some(-9),
+        order: Patch::Missing,
+    }
+}
+
+fn reads() {
+    assert_eq!(read::<Query>(QUERY), Ok(query()));
+    let text = "ratio=0.5&exact=false&size=Small&page=0&tags=&name=&after=&by=";
+    let least = read::<Query>(text).unwrap();
+    assert_eq!((least.ratio, least.exact, least.size), (0.5, false, Size::Small));
+    assert_eq!((least.after, least.order, least.tags), (None, Patch::Null, vec![String::new()]));
+}
+
+fn refuses() {
+    for (from, to, message) in [
+        ("page=3", "page=x", "page: expected an integer, found a text"),
+        ("page=3", "page=-1", "page: number out of range"),
+        ("exact=true", "exact=1", "exact: expected a bool, found a text"),
+        ("size=Large", "size=Other", "size.Other: missing value"),
+        ("name=7", "name=7&name=8", "name: repeated key"),
+        ("name=7", "by=a&name=7&by=", "by: repeated key"),
+        ("name=7&", "", "name: missing value"),
+    ] {
+        assert_eq!(read::<Query>(&QUERY.replace(from, to)).unwrap_err().to_string(), message);
+    }
+    // A key no field has may stand twice, as it may stand at all.
+    assert_eq!(read::<Query>(&format!("{}&x=1&x=2", QUERY)), Ok(query()));
+
+    let map = read::<BTreeMap<String, u8>>("a=1&b=2").unwrap();
+    assert_eq!((map.len(), map.get("a"), map.get("b")), (2, Some(&1), Some(&2)));
+    let error = read::<BTreeMap<String, u8>>("a=1&b=2&a=1").unwrap_err();
+    assert_eq!((error.kind(), error.to_string().as_str()), (&ErrorKind::Duplicate, "a: repeated key"));
+    let error = read::<std::lang::rust::native::BTreeMap<String, u8>>("a=1&a=x").unwrap_err();
+    assert_eq!(error.to_string(), "a: repeated key");
+}
+
+fn writes() {
+    assert_eq!(write(&query()).unwrap(), QUERY);
+    let error = write(&Query { size: Size::Other(1), ..query() }).unwrap_err();
+    assert_eq!(error.to_string(), "size: a form holds no map in a map");
+}

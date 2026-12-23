@@ -1,0 +1,389 @@
+use std::collections::BTreeMap;
+
+use rattlebell__serialize::{json, Deserialize, Serialize};
+
+use super::{holds_text, plain, read, refusal};
+
+pub fn run() {
+    structs();
+    enums();
+    field_attributes();
+    defaults();
+    unknown_fields();
+    generics();
+    names_of_the_expansion();
+    raw_identifiers();
+    recursion();
+    many_fields();
+    plain_rattle();
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Item {
+    price: f64,
+    count: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Empty {}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Id(u64);
+
+/// Docs and attributes of other derives stand on every part.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+struct Triple(
+    /// The first field.
+    u8,
+    #[doc = "The second field."] pub String,
+    pub(crate) Vec<bool>,
+);
+
+fn structs() {
+    holds_text(Item { price: 1.5, count: -2 }, r#"{"price":1.5,"count":-2}"#);
+    assert_eq!(read::<Item>(r#" { "count" : 1, "price" : 2 } "#), Item { price: 2.0, count: 1 });
+    holds_text(Empty {}, "{}");
+    holds_text(Id(7), "7");
+    holds_text(Triple(1, String::from("x"), vec![true]), r#"[1,"x",[true]]"#);
+    assert_eq!(refusal::<Triple>(r#"[1,"x"]"#), "expected a list of length 3");
+    assert_eq!(refusal::<Triple>(r#"[1,"x",[],2]"#), "expected a list of length 3");
+    assert_eq!(refusal::<Triple>("[]"), "expected a list of length 3");
+    assert_eq!(refusal::<Triple>(r#"[1,"x",[true,0]]"#), "[2][1]: expected a bool, found an integer");
+    assert_eq!(refusal::<Item>("[1.5,2]"), "expected a map, found a list");
+    assert_eq!(refusal::<Id>(r#"{"0":7}"#), "expected an integer, found a map");
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+enum Shape {
+    Empty,
+    /// A variant with a name of its own.
+    #[serialize(rename = "circle")]
+    Circle {
+        radius: f64,
+        #[serialize(default)]
+        label: String,
+    },
+    Named(String),
+    Line(i32, i32),
+    Tree(Box<Shape>),
+    Nothing {},
+    #[serialize(rename = "")]
+    Unnamed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[repr(u8)]
+enum Level {
+    Low = 1,
+    #[serialize(rename = "top")]
+    High = 7,
+}
+
+fn enums() {
+    holds_text(Shape::Empty, r#""Empty""#);
+    let circle = Shape::Circle { radius: 2.0, label: String::from("r") };
+    holds_text(circle, r#"{"circle":{"radius":2.0,"label":"r"}}"#);
+    holds_text(Shape::Named(String::from("n")), r#"{"Named":"n"}"#);
+    holds_text(Shape::Line(1, -2), r#"{"Line":[1,-2]}"#);
+    holds_text(Shape::Tree(Box::new(Shape::Line(3, 4))), r#"{"Tree":{"Line":[3,4]}}"#);
+    holds_text(Shape::Tree(Box::new(Shape::Empty)), r#"{"Tree":"Empty"}"#);
+    holds_text(Shape::Nothing {}, r#"{"Nothing":{}}"#);
+    holds_text(Shape::Unnamed, r#""""#);
+    holds_text(vec![Level::Low, Level::High], r#"["Low","top"]"#);
+    assert_eq!(refusal::<Shape>(r#"{"Circle":{"radius":2}}"#), refusal::<Shape>(r#""Gone""#));
+}
+
+fn port() -> u16 {
+    80
+}
+
+/// Each argument alone and with others, in one attribute and in several.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Server {
+    #[serialize(rename = "Host")]
+    host: String,
+    #[serialize(default)]
+    tags: Vec<String>,
+    /// Its default is a function with the name of the field.
+    #[serialize(default = port())]
+    port: u16,
+    #[serialize(default = 2 + 1, rename = "tries")]
+    retries: u8,
+    #[serialize(rename = "wait",)]
+    #[serialize(default = Some(1.5))]
+    pause: Option<f64>,
+    #[serialize(skip)]
+    seen: Option<Unwritten>,
+    #[serialize(skip, default = port())]
+    bound: u16,
+}
+
+/// A type with neither trait, which only a skipped field can have.
+#[derive(Debug, Clone, PartialEq)]
+struct Unwritten;
+
+fn field_attributes() {
+    let server = Server {
+        host: String::from("h"),
+        tags: vec![String::from("t")],
+        port: 1,
+        retries: 0,
+        pause: None,
+        seen: Some(Unwritten),
+        bound: 9,
+    };
+    let text = r#"{"Host":"h","tags":["t"],"port":1,"tries":0,"wait":null}"#;
+    assert_eq!(json::to_string(&server).unwrap(), text);
+    assert_eq!(read::<Server>(text), Server { seen: None, bound: 80, ..server });
+    assert_eq!(refusal::<Server>(r#"{"host":"h"}"#), "Host: missing value");
+}
+
+/// Defaults that name a parameter, a constant of the type, and another function.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Defaults<T: Default> {
+    #[serialize(default = T::default())]
+    value: T,
+    #[serialize(default = Self::SIZE)]
+    size: usize,
+    #[serialize(default = String::from("size"))]
+    name: String,
+}
+
+impl<T: Default> Defaults<T> {
+    const SIZE: usize = 4;
+}
+
+fn defaults() {
+    let server = read::<Server>(r#"{"Host":"h"}"#);
+    assert_eq!(server.tags, Vec::<String>::new());
+    assert_eq!((server.port, server.retries, server.pause, server.bound), (80, 3, Some(1.5), 80));
+    assert_eq!(server.seen, None);
+    let defaults = read::<Defaults<u8>>("{}");
+    assert_eq!(defaults, Defaults { value: 0, size: 4, name: String::from("size") });
+    assert_eq!(refusal::<Server>(r#"{"Host":"h","tags":null}"#), "tags: expected a list, found null");
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serialize(deny_unknown_fields)]
+struct Strict {
+    #[serialize(rename = "a")]
+    first: u8,
+    #[serialize(skip)]
+    hidden: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serialize(deny_unknown_fields)]
+enum StrictShape {
+    Point { x: u8 },
+    Item(Item),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serialize(deny_unknown_fields)]
+struct StrictEmpty {}
+
+fn unknown_fields() {
+    assert_eq!(read::<Item>(r#"{"x":[{}],"price":1,"count":2,"y":null}"#), Item { price: 1.0, count: 2 });
+    assert_eq!(read::<Strict>(r#"{"a":1}"#), Strict { first: 1, hidden: 0 });
+    assert_eq!(refusal::<Strict>(r#"{"a":1,"first":2}"#), "first: unknown field");
+    assert_eq!(refusal::<Strict>(r#"{"hidden":1,"a":1}"#), "hidden: unknown field");
+    assert_eq!(refusal::<StrictEmpty>(r#"{"":1}"#), r#"[""]: unknown field"#);
+    assert_eq!(refusal::<StrictShape>(r#"{"Point":{"x":1,"y":2}}"#), "Point.y: unknown field");
+    let item = StrictShape::Item(Item { price: 1.0, count: 2 });
+    assert_eq!(read::<StrictShape>(r#"{"Item":{"price":1,"count":2,"y":2}}"#), item);
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Page<T> {
+    items: Vec<T>,
+    next: Option<Id>,
+}
+
+/// Bounds with brackets of their own, and a `where` clause.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Pair<A: Clone + Into<Option<A>>, B>
+where
+    B: Clone,
+{
+    a: A,
+    b: B,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Buffer<const N: usize, T> {
+    values: Vec<T>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Wrapped<T: Into<Option<T>>>(T, Option<T>)
+where
+    T: Clone;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Bare<T,>(T);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+enum Either<L, R: Clone>
+where
+    L: Clone,
+{
+    Left(L),
+    Right { right: R },
+    Both(L, R),
+    Neither,
+}
+
+/// A view that borrows, which only writes.
+#[derive(Serialize)]
+struct View<'a, 'b: 'a, T: 'b> {
+    name: &'a str,
+    value: &'b T,
+    rest: &'a [T],
+}
+
+#[derive(Serialize)]
+struct Names<'a>(&'a str, &'a [&'a str]);
+
+#[derive(Serialize)]
+enum Borrowed<'a, T> {
+    One(&'a T),
+    Text { text: &'a str },
+}
+
+fn generics() {
+    holds_text(Page { items: vec![Id(1)], next: Some(Id(2)) }, r#"{"items":[1],"next":2}"#);
+    holds_text(Pair { a: 1u8, b: String::from("b") }, r#"{"a":1,"b":"b"}"#);
+    holds_text(Buffer::<4, bool> { values: vec![true] }, r#"{"values":[true]}"#);
+    holds_text(Wrapped(1u8, None), "[1,null]");
+    holds_text(Bare(Bare(vec![1u8])), "[1]");
+    holds_text(Either::Left::<u8, bool>(1), r#"{"Left":1}"#);
+    holds_text(Either::Right::<u8, bool> { right: true }, r#"{"Right":{"right":true}}"#);
+    holds_text(Either::Both(1u8, true), r#"{"Both":[1,true]}"#);
+    holds_text(Either::Neither::<u8, bool>, r#""Neither""#);
+    let ids = [Id(1), Id(2)];
+    let view = View { name: "n", value: &ids[0], rest: &ids[1..] };
+    assert_eq!(json::to_string(&view).unwrap(), r#"{"name":"n","value":1,"rest":[2]}"#);
+    assert_eq!(json::to_string(&Names("a", &["b", "c"])).unwrap(), r#"["a",["b","c"]]"#);
+    assert_eq!(json::to_string(&Borrowed::One(&ids[0])).unwrap(), r#"{"One":1}"#);
+    assert_eq!(json::to_string(&Borrowed::<Id>::Text { text: "t" }).unwrap(), r#"{"Text":{"text":"t"}}"#);
+}
+
+/// Fields and variants with the names the expansion uses itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Clash {
+    source: u8,
+    sink: u8,
+    key: u8,
+    value: u8,
+    a: u8,
+    variant: u8,
+    content: u8,
+    error: u8,
+    #[serialize(default = 1)]
+    slot: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+enum Clashes<K, S> {
+    One { source: K, sink: S, variant: u8, a: u8, content: u8 },
+    Two(K, S),
+    None,
+    Some(u8),
+    Ok,
+    Err(u8),
+}
+
+fn names_of_the_expansion() {
+    holds_text(
+        Clash { source: 1, sink: 2, key: 3, value: 4, a: 5, variant: 6, content: 7, error: 8, slot: 9 },
+        r#"{"source":1,"sink":2,"key":3,"value":4,"a":5,"variant":6,"content":7,"error":8,"slot":9}"#,
+    );
+    holds_text(
+        Clashes::One { source: 1u8, sink: true, variant: 2, a: 3, content: 4 },
+        r#"{"One":{"source":1,"sink":true,"variant":2,"a":3,"content":4}}"#,
+    );
+    holds_text(Clashes::Two(1u8, true), r#"{"Two":[1,true]}"#);
+    holds_text(vec![Clashes::None::<u8, u8>, Clashes::Ok], r#"["None","Ok"]"#);
+    holds_text(vec![Clashes::Some::<u8, u8>(1), Clashes::Err(2)], r#"[{"Some":1},{"Err":2}]"#);
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Raw {
+    r#type: String,
+    #[serialize(rename = "r#match")]
+    r#match: u8,
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+enum RawNames {
+    r#type,
+    r#match(u8),
+}
+
+fn raw_identifiers() {
+    holds_text(Raw { r#type: String::from("t"), r#match: 1 }, r##"{"type":"t","r#match":1}"##);
+    holds_text(vec![RawNames::r#type, RawNames::r#match(1)], r#"["type",{"match":1}]"#);
+    assert_eq!(refusal::<Raw>("{}"), "type: missing value");
+    assert_eq!(refusal::<RawNames>(r#""x""#), "unknown variant, expected one of type, match");
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Folder {
+    folders: BTreeMap<String, Folder>,
+    parent: Option<Box<Folder>>,
+}
+
+fn recursion() {
+    let leaf = Folder { folders: BTreeMap::new(), parent: None };
+    let mut folders = BTreeMap::new();
+    folders.insert(String::from("leaf"), leaf.clone());
+    holds_text(
+        Folder { folders, parent: Some(Box::new(leaf)) },
+        r#"{"folders":{"leaf":{"folders":{},"parent":null}},"parent":{"folders":{},"parent":null}}"#,
+    );
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Twelve(u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Wide {
+    f00: u8, f01: u8, f02: u8, f03: u8, f04: u8, f05: u8, f06: u8, f07: u8, f08: u8, f09: u8,
+    f10: u8, f11: u8, f12: u8, f13: u8, f14: u8, f15: u8, f16: u8, f17: u8, f18: u8, f19: u8,
+    f20: u8, f21: u8, f22: u8, f23: u8, f24: u8, f25: u8, f26: u8, f27: u8, f28: u8, f29: u8,
+    f30: u8, f31: u8, f32: u8, f33: u8, f34: u8, f35: u8, f36: u8, f37: u8, f38: u8, f39: u8,
+}
+
+fn many_fields() {
+    holds_text(Twelve(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12), "[1,2,3,4,5,6,7,8,9,10,11,12]");
+    let mut text = String::from("{");
+    for field in 0..40 {
+        text.push_str(&format!("{}\"f{:02}\":{}", if field > 0 { "," } else { "" }, field, field));
+    }
+    text.push('}');
+    let wide = read::<Wide>(&text);
+    assert_eq!((wide.f00, wide.f21, wide.f39), (0, 21, 39));
+    assert_eq!(json::to_string(&wide).unwrap(), text);
+}
+
+fn plain_rattle() {
+    for (text, written) in [
+        (r#""Nothing""#, r#""Nothing""#),
+        (r#"{"One":{"ID":1,"items":[2]}}"#, r#"{"One":{"ID":1,"items":[2],"size":5}}"#),
+        (r#"{"Two":[1,[-2,null]]}"#, r#"{"Two":[1,[-2,null]]}"#),
+        (r#"{"Named":{"a":3}}"#, r#"{"Named":{"a":3}}"#),
+    ] {
+        assert_eq!(plain::write(&plain::read(text).unwrap()).unwrap(), written);
+    }
+    for (text, message) in [
+        (r#"{"One":{"ID":1,"items":[],"seen":true}}"#, "One.seen: unknown field"),
+        (r#"{"One":{"ID":-1}}"#, "One.ID: number out of range"),
+        (r#"{"Two":[1]}"#, "Two: expected a list of length 2"),
+        (r#"{"Two":[1,[]]}"#, "Two[1]: expected a list of length 2"),
+        (r#"{"Named":{}}"#, "Named.a: missing value"),
+    ] {
+        assert_eq!(plain::read(text).unwrap_err().to_string(), message);
+    }
+}

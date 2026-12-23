@@ -1,0 +1,281 @@
+#![dialect(Rust)]
+
+//! The types of `std` that are read and written.
+
+use std::collections::{BTreeMap, HashMap};
+use std::lang::rust::native;
+
+use crate::error::{Error, ErrorKind};
+use crate::items::{ItemReader, ItemWriter};
+use crate::members::{open_members, read_member, repeated_key, write_member};
+use crate::sink::{Serialize, Sink};
+use crate::source::{Deserialize, Kind, Node, Source};
+
+impl Serialize for bool {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+        sink.write_bool(*self)
+    }
+}
+
+impl Deserialize for bool {
+    fn deserialize<S: Source>(source: S) -> Result<bool, Error> {
+        match source.into_node(Kind::Bool) {
+            Node::Bool(value) => Ok(value),
+            other => Err(other.wrong_kind(Kind::Bool)),
+        }
+    }
+}
+
+macro_rules! integers {
+    ($($integer:ident)*) => {$(
+        impl Serialize for $integer {
+            fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+                sink.write_integer(*self as i128)
+            }
+        }
+
+        impl Deserialize for $integer {
+            fn deserialize<S: Source>(source: S) -> Result<$integer, Error> {
+                match source.into_node(Kind::Integer) {
+                    Node::Integer(value) => match $integer::try_from(value) {
+                        Ok(value) => Ok(value),
+                        Err(_) => Err(Error::new(ErrorKind::OutOfRange)),
+                    },
+                    other => Err(other.wrong_kind(Kind::Integer)),
+                }
+            }
+        }
+    )*};
+}
+
+integers! { i8 i16 i32 i64 isize u8 u16 u32 u64 usize }
+
+impl Serialize for f64 {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+        sink.write_float(*self)
+    }
+}
+
+/// Reads an integer too, as the nearest `f64`: a format may write 2.0 as `2`.
+impl Deserialize for f64 {
+    fn deserialize<S: Source>(source: S) -> Result<f64, Error> {
+        match source.into_node(Kind::Float) {
+            Node::Float(value) => Ok(value),
+            Node::Integer(value) => Ok(value as f64),
+            other => Err(other.wrong_kind(Kind::Float)),
+        }
+    }
+}
+
+/// Writes the shortest digits that read back to the same `f32`, as `0.1`, where the digits of the
+/// widened number would be `0.10000000149011612`.
+impl Serialize for f32 {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+        let shortest = match format!("{}", self).parse::<f64>() {
+            Ok(value) if value as f32 == *self => value,
+            _ => *self as f64,
+        };
+        sink.write_float(shortest)
+    }
+}
+
+/// Reads the nearest `f32`; a number beyond its range is an error.
+impl Deserialize for f32 {
+    fn deserialize<S: Source>(source: S) -> Result<f32, Error> {
+        let wide = f64::deserialize(source)?;
+        let value = wide as f32;
+        if value.is_infinite() && wide.is_finite() {
+            return Err(Error::new(ErrorKind::OutOfRange));
+        }
+        Ok(value)
+    }
+}
+
+impl Serialize for &str {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+        sink.write_text(self)
+    }
+}
+
+impl Serialize for String {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+        sink.write_text(self.as_str())
+    }
+}
+
+impl Deserialize for String {
+    fn deserialize<S: Source>(source: S) -> Result<String, Error> {
+        match source.into_node(Kind::Text) {
+            Node::Text(text) => Ok(text.into()),
+            other => Err(other.wrong_kind(Kind::Text)),
+        }
+    }
+}
+
+impl<T: Serialize> Serialize for &T {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+        T::serialize(self, sink)
+    }
+
+    fn is_missing(&self) -> bool {
+        T::is_missing(self)
+    }
+}
+
+impl<T: Serialize> Serialize for Box<T> {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+        T::serialize(self, sink)
+    }
+
+    fn is_missing(&self) -> bool {
+        T::is_missing(self)
+    }
+}
+
+impl<T: Deserialize> Deserialize for Box<T> {
+    fn deserialize<S: Source>(source: S) -> Result<Box<T>, Error> {
+        Ok(Box::new(T::deserialize(source)?))
+    }
+
+    fn missing() -> Option<Box<T>> {
+        T::missing().map(Box::new)
+    }
+}
+
+/// `None` is null.
+impl<T: Serialize> Serialize for Option<T> {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+        match self {
+            None => sink.write_null(),
+            Some(value) => value.serialize(sink),
+        }
+    }
+}
+
+/// Null is `None`, and so is a field that is not there.
+impl<T: Deserialize> Deserialize for Option<T> {
+    fn deserialize<S: Source>(source: S) -> Result<Option<T>, Error> {
+        if source.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(T::deserialize(source)?))
+    }
+
+    fn missing() -> Option<Option<T>> {
+        Some(None)
+    }
+}
+
+impl<T: Serialize> Serialize for &[T] {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+        let mut items = ItemWriter::open(sink)?;
+        for item in self.iter() {
+            items.write(item)?;
+        }
+        items.close()
+    }
+}
+
+impl<T: Serialize> Serialize for Vec<T> {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+        self.as_slice().serialize(sink)
+    }
+}
+
+impl<T: Deserialize> Deserialize for Vec<T> {
+    fn deserialize<S: Source>(source: S) -> Result<Vec<T>, Error> {
+        let mut items = ItemReader::open(source)?;
+        let mut values = Vec::new();
+        while let Some(value) = items.next()? {
+            values.push(value);
+        }
+        Ok(values)
+    }
+}
+
+/// A tuple is a list of exactly its length. The derives read and write fields without names through
+/// these impls.
+macro_rules! tuples {
+    ($(($($item:ident)+))*) => {$(
+        impl<$($item: Serialize),+> Serialize for ($($item,)+) {
+            fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+                let ($($item,)+) = self;
+                let mut items = ItemWriter::open(sink)?;
+                $(items.write($item)?;)+
+                items.close()
+            }
+        }
+
+        impl<$($item: Deserialize),+> Deserialize for ($($item,)+) {
+            fn deserialize<S: Source>(source: S) -> Result<($($item,)+), Error> {
+                let length = [$(stringify!($item)),+].len();
+                let mut items = ItemReader::open(source)?;
+                let values = ($(items.next_of::<$item>(length)?,)+);
+                items.end_of(length)?;
+                Ok(values)
+            }
+        }
+    )*};
+}
+
+tuples! {
+    (T1)
+    (T1 T2)
+    (T1 T2 T3)
+    (T1 T2 T3 T4)
+    (T1 T2 T3 T4 T5)
+    (T1 T2 T3 T4 T5 T6)
+    (T1 T2 T3 T4 T5 T6 T7)
+    (T1 T2 T3 T4 T5 T6 T7 T8)
+    (T1 T2 T3 T4 T5 T6 T7 T8 T9)
+    (T1 T2 T3 T4 T5 T6 T7 T8 T9 T10)
+    (T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11)
+    (T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12)
+}
+
+macro_rules! written_maps {
+    ($($map:ty)*) => {$(
+        impl<T: Serialize> Serialize for $map {
+            fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+                sink.begin_map()?;
+                for (key, value) in self {
+                    write_member(sink, key, value)?;
+                }
+                sink.end_map()
+            }
+        }
+    )*};
+}
+
+written_maps! {
+    BTreeMap<String, T>
+    HashMap<String, T>
+    native::BTreeMap<String, T>
+    native::HashMap<String, T>
+}
+
+/// No `HashMap` is read: its seed is fixed unless its type names another hasher, so keys chosen to
+/// collide would make the reading quadratic.
+macro_rules! read_maps {
+    ($($map:ty)*) => {$(
+        impl<T: Deserialize> Deserialize for $map {
+            fn deserialize<S: Source>(source: S) -> Result<$map, Error> {
+                let mut map = <$map>::new();
+                for (key, value) in open_members(source)? {
+                    let key: String = key.into();
+                    if map.contains_key(&key) {
+                        return Err(repeated_key(&key));
+                    }
+                    let value = read_member(&key, value)?;
+                    map.insert(key, value);
+                }
+                Ok(map)
+            }
+        }
+    )*};
+}
+
+read_maps! {
+    BTreeMap<String, T>
+    native::BTreeMap<String, T>
+}

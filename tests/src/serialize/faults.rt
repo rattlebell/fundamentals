@@ -1,0 +1,331 @@
+use std::collections::BTreeMap;
+
+use rattlebell__json::ErrorKind as SyntaxKind;
+use rattlebell__serialize::json::{self, Limits, ParseError, ReadError};
+use rattlebell__serialize::{Deserialize, Error, ErrorKind, Kind, Segment, Serialize, Sink, Source};
+
+use super::{read, refusal};
+
+pub fn run() {
+    kinds();
+    kinds_of_variants();
+    paths();
+    syntax();
+    cut_and_changed_texts();
+    depth();
+    unwritable_numbers();
+    handwritten_impls();
+    events_out_of_step();
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Order {
+    #[serialize(rename = "orderId")]
+    id: u64,
+    items: Vec<Item>,
+    note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serialize(deny_unknown_fields)]
+struct Item {
+    price: f64,
+    kind: Shape,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+enum Shape {
+    Empty,
+    Line(i32, i32),
+    #[serialize(rename = "circle")]
+    Circle { radius: f64 },
+}
+
+fn fault<T: Deserialize>(text: &str) -> Error {
+    match json::from_str::<T>(text) {
+        Err(ReadError::Value(error)) => error,
+        Err(ReadError::Syntax(error)) => panic!("{} is no JSON: {}", text, error),
+        Ok(_) => panic!("{} was read", text),
+    }
+}
+
+fn holds_fault(error: &Error, kind: ErrorKind, text: &str) {
+    assert_eq!(error.kind(), &kind);
+    assert_eq!(error.to_string(), text);
+}
+
+fn kinds() {
+    let error = fault::<Order>(r#"{"orderId":1,"items":[{"price":1,"kind":"Empty"},{"price":"1"}]}"#);
+    let kind = ErrorKind::WrongKind { expected: Kind::Float, found: Kind::Text };
+    holds_fault(&error, kind, "items[1].price: expected a float, found a text");
+    assert_eq!(
+        error.path().segments(),
+        &[Segment::Key(String::from("items")), Segment::Index(1), Segment::Key(String::from("price"))]
+    );
+    assert_eq!(error.path().to_string(), "items[1].price");
+
+    let error = fault::<Order>(r#"{"items":[]}"#);
+    holds_fault(&error, ErrorKind::Missing, "orderId: missing value");
+    let error = fault::<Item>(r#"{"cost":1}"#);
+    holds_fault(&error, ErrorKind::UnknownField, "cost: unknown field");
+    holds_fault(&fault::<u8>("256"), ErrorKind::OutOfRange, "number out of range");
+    let kind = ErrorKind::WrongLength { expected: 2 };
+    holds_fault(&fault::<(u8, u8)>("[1]"), kind, "expected a list of length 2");
+
+    for (text, found) in [
+        ("null", "null"),
+        ("true", "a bool"),
+        ("1", "an integer"),
+        ("1.5", "a float"),
+        (r#""1""#, "a text"),
+        ("[1]", "a list"),
+    ] {
+        assert_eq!(refusal::<BTreeMap<String, u8>>(text), format!("expected a map, found {}", found));
+    }
+    assert_eq!(refusal::<Vec<u8>>("{}"), "expected a list, found a map");
+}
+
+fn kinds_of_variants() {
+    for text in ["null", "1", "[]", "{}", r#"{"Empty":null,"Line":[1,2]}"#] {
+        let message = "expected the name of a variant, or a map of that name to its content";
+        holds_fault(&fault::<Shape>(text), ErrorKind::ExpectedVariant, message);
+    }
+    for text in [r#""empty""#, r#"{"Circle":{"radius":1}}"#, r#""""#] {
+        let kind = ErrorKind::UnknownVariant { expected: vec!["Empty", "Line", "circle"] };
+        let message = "unknown variant, expected one of Empty, Line, circle";
+        holds_fault(&fault::<Shape>(text), kind, message);
+    }
+    for text in [r#"{"Empty":null}"#, r#"{"Empty":{}}"#] {
+        let message = "Empty: content of a variant that holds nothing";
+        holds_fault(&fault::<Shape>(text), ErrorKind::UnexpectedContent, message);
+    }
+    assert_eq!(refusal::<Shape>(r#""Line""#), "Line: missing value");
+    assert_eq!(refusal::<Shape>(r#""circle""#), "circle: missing value");
+    assert_eq!(refusal::<Shape>(r#"{"circle":{}}"#), "circle.radius: missing value");
+    assert_eq!(refusal::<Shape>(r#"{"Line":[1,2.5]}"#), "Line[1]: expected an integer, found a float");
+}
+
+/// A key that is no plain name is quoted and escaped, so no key can pass for another path or break
+/// the line of a log.
+fn paths() {
+    type Maps = BTreeMap<String, BTreeMap<String, Vec<u8>>>;
+    for (text, path) in [
+        (r#"{"a":{"b-c_1":[true]}}"#, "a.b-c_1[0]"),
+        (r#"{"a.b":{"c":[true]}}"#, r#"["a.b"].c[0]"#),
+        (r#"{"a":{"":[1,true]}}"#, r#"a[""][1]"#),
+        (r#"{"a b":{"\"]\n":[true]}}"#, r#"["a b"]["\"]\n"][0]"#),
+        ("{\"\u{e9}\":{\"1\":[true]}}", "\u{e9}.1[0]"),
+    ] {
+        assert_eq!(fault::<Maps>(text).path().to_string(), path);
+    }
+    assert_eq!(fault::<u8>("[]").path().to_string(), "");
+    assert!(fault::<u8>("[]").path().segments().is_empty());
+}
+
+fn syntax() {
+    for (text, kind, offset) in [
+        ("", SyntaxKind::UnexpectedEnd, 0),
+        (r#""Empty" 1"#, SyntaxKind::TrailingContent, 8),
+        (r#"{"Line":[1,2],"Line":[1,2]}"#, SyntaxKind::DuplicateKey, 14),
+    ] {
+        let expected = ParseError { kind, offset, line: 1, column: offset + 1 };
+        assert_eq!(json::from_str::<Shape>(text), Err(ReadError::Syntax(expected)));
+    }
+    let message = "expected a comma or a closing bracket at line 1, column 4 (byte 3)";
+    assert_eq!(refusal::<Shape>("[1 2]"), message);
+}
+
+const ORDER: &str = r#"{"orderId":12,"items":[
+    {"price":1.5,"kind":{"Line":[1,-2]}},
+    {"price":2,"kind":"Empty"},
+    {"price":0.5,"kind":{"circle":{"radius":1e3}}}
+],"note":"\u00e9\n"}"#;
+
+fn cut_and_changed_texts() {
+    let order = read::<Order>(ORDER);
+    assert_eq!(order.items.len(), 3);
+    assert_eq!(read::<Order>(&json::to_string(&order).unwrap()), order);
+    for length in 0..ORDER.len() {
+        assert!(matches!(json::from_str::<Order>(&ORDER[..length]), Err(ReadError::Syntax(_))));
+    }
+    // One byte replaced: whatever comes out, it is an answer, and what is read can be written.
+    for index in 0..ORDER.len() {
+        for byte in ["\"", "0", "9", "-", ".", "}", "]", "[", "{", ",", ":", "n", " "] {
+            let text = format!("{}{}{}", &ORDER[..index], byte, &ORDER[index + 1..]);
+            if let Ok(changed) = json::from_str::<Order>(&text) {
+                assert_eq!(read::<Order>(&json::to_string(&changed).unwrap()), changed);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Nest(Vec<Nest>);
+
+fn nested(depth: usize) -> String {
+    format!("{}{}", "[".repeat(depth), "]".repeat(depth))
+}
+
+fn depth() {
+    // The bracket past the limit is the fault, so its offset is the limit.
+    let holds_limit = |max_depth: usize, read: &dyn Fn(&str) -> Result<Nest, ReadError>| {
+        let text = nested(max_depth);
+        assert_eq!(json::to_string(&read(&text).unwrap()).unwrap(), text);
+        match read(&nested(max_depth + 1)) {
+            Err(ReadError::Syntax(ParseError { kind: SyntaxKind::DepthLimit, offset, .. })) => {
+                assert_eq!(offset, max_depth);
+            }
+            other => panic!("{:?}", other),
+        }
+    };
+    holds_limit(128, &|text| json::from_str(text));
+    for max_depth in [1, 3, 128, 2000] {
+        let limits = Limits::default().with_max_depth(max_depth);
+        holds_limit(max_depth, &|text| json::from_str_with(text, limits));
+    }
+    // The path of a deep fault names every level.
+    let text = format!("{}0{}", "[".repeat(100), "]".repeat(100));
+    assert_eq!(fault::<Nest>(&text).path().segments().len(), 100);
+}
+
+/// An integer wider than any `Serialize` of the package writes.
+struct Wide(i128);
+
+impl Serialize for Wide {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+        sink.write_integer(self.0)
+    }
+}
+
+fn unwritable_numbers() {
+    let mut map = BTreeMap::new();
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        map.insert(String::from("k"), vec![0.0, value]);
+        let error = json::to_string(&map).unwrap_err();
+        holds_fault(&error, ErrorKind::NotFinite, "k[1]: number that is not finite");
+        assert_eq!(json::to_string(&(value as f32)).unwrap_err().kind(), &ErrorKind::NotFinite);
+    }
+    assert_eq!(json::to_string(&Wide(u64::MAX as i128)).unwrap(), "18446744073709551615");
+    assert_eq!(json::to_string(&Wide(i64::MIN as i128)).unwrap(), "-9223372036854775808");
+    for value in [u64::MAX as i128 + 1, i64::MIN as i128 - 1, i128::MAX, i128::MIN] {
+        let error = json::to_string(&vec![Wide(value)]).unwrap_err();
+        holds_fault(&error, ErrorKind::OutOfRange, "[0]: number out of range");
+    }
+}
+
+/// A type that holds its own rule.
+#[derive(Debug, PartialEq)]
+struct Even(u8);
+
+impl Deserialize for Even {
+    fn deserialize<S: Source>(source: S) -> Result<Even, Error> {
+        let value = u8::deserialize(source)?;
+        if value % 2 == 1 {
+            return Err(Error::custom("expected an even number"));
+        }
+        Ok(Even(value))
+    }
+}
+
+fn handwritten_impls() {
+    assert_eq!(read::<Vec<Even>>("[2,4]"), vec![Even(2), Even(4)]);
+    let kind = ErrorKind::Custom(String::from("expected an even number"));
+    holds_fault(&fault::<Vec<Even>>("[2,3]"), kind, "[1]: expected an even number");
+    let error = Error::new(ErrorKind::Duplicate).in_index(2).in_key("a").in_key("b");
+    holds_fault(&error, ErrorKind::Duplicate, "b.a[2]: repeated key");
+}
+
+#[derive(Clone, Copy)]
+enum Event {
+    Null,
+    BeginList,
+    EndList,
+    BeginMap,
+    Key,
+    EndMap,
+}
+
+/// A `Serialize` that writes the events it holds, in step or not. Where it `goes_on`, it passes over
+/// each error, as an impl written by hand could.
+struct Script {
+    events: Vec<Event>,
+    goes_on: bool,
+}
+
+impl Serialize for Script {
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+        for event in &self.events {
+            let result = match event {
+                Event::Null => sink.write_null(),
+                Event::BeginList => sink.begin_list(),
+                Event::EndList => sink.end_list(),
+                Event::BeginMap => sink.begin_map(),
+                Event::Key => sink.write_key("k"),
+                Event::EndMap => sink.end_map(),
+            };
+            if !self.goes_on {
+                result?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn events_out_of_step() {
+    use Event::{BeginList, BeginMap, EndList, EndMap, Key, Null};
+
+    let write = |events: &[Event], goes_on: bool| {
+        json::to_string(&Script { events: events.to_vec(), goes_on })
+    };
+    for (events, text) in [
+        (vec![Null], "null"),
+        (vec![BeginList, Null, BeginMap, EndMap, EndList], "[null,{}]"),
+        (vec![BeginMap, Key, BeginList, EndList, Key, Null, EndMap], r#"{"k":[],"k":null}"#),
+    ] {
+        assert_eq!(write(&events, false).unwrap(), text);
+    }
+    for events in [
+        vec![],
+        vec![Null, Null],
+        vec![Key],
+        vec![EndList],
+        vec![EndMap],
+        vec![BeginList],
+        vec![BeginMap],
+        vec![BeginMap, Key],
+        vec![BeginMap, Null],
+        vec![BeginMap, BeginList],
+        vec![BeginMap, Key, Key],
+        vec![BeginMap, Key, EndMap],
+        vec![BeginMap, EndList],
+        vec![BeginList, EndMap],
+        vec![BeginList, Key],
+        vec![BeginList, EndList, EndList],
+        vec![BeginMap, EndMap, Null],
+    ] {
+        assert_eq!(write(&events, false).unwrap_err().kind(), &ErrorKind::OutOfStep);
+    }
+
+    // Every script of up to six events that passes over its errors: a text it gets is JSON.
+    let all = [Null, BeginList, EndList, BeginMap, Key, EndMap];
+    let mut scripts: Vec<Vec<Event>> = vec![vec![]];
+    for _ in 0..6 {
+        let mut longer = Vec::new();
+        for script in &scripts {
+            if let Ok(text) = write(script, true) {
+                let is_json = match rattlebell__json::parse(&text) {
+                    Ok(_) => true,
+                    // The key of the scripts is always the same, which only the reader refuses.
+                    Err(error) => error.kind == SyntaxKind::DuplicateKey,
+                };
+                assert!(is_json, "{}", text);
+            }
+            for event in all {
+                let mut next = script.clone();
+                next.push(event);
+                longer.push(next);
+            }
+        }
+        scripts = longer;
+    }
+}

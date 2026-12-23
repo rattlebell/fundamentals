@@ -1,0 +1,117 @@
+#![dialect(Rust)]
+
+/// Reads the fields of a struct or a variant and builds the value: named ones from a map, others
+/// from the tuple they are.
+///
+/// While the members of the map run through, each named field is bound to a slot, a pair of the value
+/// read so far and the function that gives its default. All slots are bound by one `let`, so a default
+/// sees the names of the caller alone, also a function with the name of a field.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __serialize_read {
+    ($source:ident $deny:tt [$($path:tt)*] $names:tt {
+        $($(#[$($attr:tt)*])* $vis:vis $field:ident : $ty:ty),* $(,)?
+    }) => {{
+        let ($(mut $field,)*) = ($(
+            $crate::__serialize_attributes!(
+                field { __serialize_open_slot [stringify!($field)] [[$ty]] } $(#[$($attr)*])*
+            ),
+        )*);
+        for (key, value) in $crate::support::open_members($source)? {
+            $($crate::__serialize_attributes! {
+                field { __serialize_fill_slot [stringify!($field)] [$field key value] } $(#[$($attr)*])*
+            })*
+            $crate::__serialize_end_member! { $deny key }
+        }
+        ::std::result::Result::Ok($($path)* {
+            $($field: $crate::__serialize_attributes!(
+                field { __serialize_end_slot [stringify!($field)] [$field] } $(#[$($attr)*])*
+            )),*
+        })
+    }};
+    ($source:ident $deny:tt $path:tt $names:tt ($($(#[$($attr:tt)*])* $vis:vis $ty:ty),* $(,)?)) => {{
+        $($crate::__serialize_attributes! { unnamed $(#[$($attr)*])* })*
+        match <($($ty),*) as $crate::Deserialize>::deserialize($source)? {
+            $crate::__serialize_bind!([] $names ($($ty),*)) => {
+                ::std::result::Result::Ok($crate::__serialize_bind!($path $names ($($ty),*)))
+            }
+        }
+    }};
+}
+
+/// The slot of a named field, before any member is read.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __serialize_open_slot {
+    ([$ty:ty] $name:tt [] []) => { (::std::option::Option::None::<$ty>, ()) };
+    ([$ty:ty] $name:tt [] [$default:expr]) => { (::std::option::Option::None::<$ty>, || -> $ty { $default }) };
+    ([$ty:ty] $name:tt [skip] [$default:expr]) => { ((), || -> $ty { $default }) };
+}
+
+/// Reads a member into the slot of the field it is the value of, and goes on with the next member.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __serialize_fill_slot {
+    ($field:ident $key:ident $value:ident $name:tt [skip] $default:tt) => {};
+    ($field:ident $key:ident $value:ident [$name:expr] [] $default:tt) => {
+        if $crate::support::is_name(&$key, $name) {
+            $crate::support::read_field(&mut $field.0, $name, $value)?;
+            continue;
+        }
+    };
+}
+
+/// Ends a member that no field took.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __serialize_end_member {
+    ([] $key:ident) => {};
+    ([deny] $key:ident) => { return ::std::result::Result::Err($crate::support::unknown_field(&$key)); };
+}
+
+/// The value of a named field, once every member is read.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __serialize_end_slot {
+    ($field:ident [$name:expr] [] []) => { $crate::support::end_field($field.0, $name)? };
+    ($field:ident $name:tt [] $default:tt) => {
+        match $field.0 {
+            ::std::option::Option::Some(value) => value,
+            ::std::option::Option::None => ($field.1)(),
+        }
+    };
+    ($field:ident $name:tt [skip] $default:tt) => { ($field.1)() };
+}
+
+/// Reads one variant, if the value names it.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __serialize_read_variant {
+    ($variant:ident $deny:tt [$($path:tt)*] $names:tt [] [$name:expr] $skip:tt $default:tt) => {
+        if $variant.is($name) {
+            $variant.end($name)?;
+            return ::std::result::Result::Ok($($path)*);
+        }
+    };
+    ($variant:ident $deny:tt $path:tt $names:tt [$body:tt] [$name:expr] $skip:tt $default:tt) => {
+        if $variant.is($name) {
+            return $variant.read($name, |content| $crate::__serialize_read!(content $deny $path $names $body));
+        }
+    };
+}
+
+/// The value of a struct whose field is not there: fields without names are what their tuple is, and
+/// a struct with named ones has none.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __serialize_missing {
+    ($path:tt $names:tt {$($named:tt)*}) => { ::std::option::Option::None };
+    ($path:tt $names:tt ($($(#[$($attr:tt)*])* $vis:vis $ty:ty),* $(,)?)) => {
+        match <($($ty),*) as $crate::Deserialize>::missing() {
+            ::std::option::Option::Some($crate::__serialize_bind!([] $names ($($ty),*))) => {
+                ::std::option::Option::Some($crate::__serialize_bind!($path $names ($($ty),*)))
+            }
+            ::std::option::Option::None => ::std::option::Option::None,
+        }
+    };
+}

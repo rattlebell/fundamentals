@@ -1,0 +1,176 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::source::Kind;
+
+/// Why a value was not read or not written, and where in it the fault is.
+///
+/// It names keys, kinds, and the names a type declares, and never a value of the input, so it can
+/// go into a log.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Error {
+    path: Path,
+    kind: ErrorKind,
+}
+
+impl Error {
+    /// The error of this kind at the value itself.
+    pub fn new(kind: ErrorKind) -> Error {
+        Error { path: Path { segments: Vec::new() }, kind }
+    }
+
+    /// The error of a rule of its own, for an impl written by hand.
+    pub fn custom(message: &str) -> Error {
+        Error::new(ErrorKind::Custom(String::from(message)))
+    }
+
+    /// The same error seen from the map that holds the value under `key`.
+    pub fn in_key(self, key: &str) -> Error {
+        self.inside(Segment::Key(String::from(key)))
+    }
+
+    /// The same error seen from the list that holds the value at `index`, counted from 0.
+    pub fn in_index(self, index: usize) -> Error {
+        self.inside(Segment::Index(index))
+    }
+
+    /// The kind of the fault.
+    pub fn kind(&self) -> &ErrorKind {
+        &self.kind
+    }
+
+    /// The way from the outermost value to the fault.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn inside(mut self, segment: Segment) -> Error {
+        self.path.segments.insert(0, segment);
+        self
+    }
+}
+
+/// The way from a value to a value inside it. `Display` shows it as `items[3].price`, and a key that
+/// is no plain name in quotes, as `["a b"]`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Path {
+    segments: Vec<Segment>,
+}
+
+impl Path {
+    /// The steps, the outermost first; none for the value itself.
+    pub fn segments(&self) -> &[Segment] {
+        self.segments.as_slice()
+    }
+}
+
+/// One step of a `Path`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Segment {
+    /// Into the member of a map with this key.
+    Key(String),
+    /// Into the element of a list at this index, counted from 0.
+    Index(usize),
+}
+
+/// The kind of fault that makes a value unreadable as its type, or unwritable in a format.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ErrorKind {
+    /// A value is due and not there: a field with no default, the content of a variant, or on
+    /// writing a `Patch::Missing` outside a field.
+    Missing,
+    /// No field has this key, and the type refuses unknown fields.
+    UnknownField,
+    /// A map has this key a second time.
+    Duplicate,
+    /// An enum is due, and the value is neither a text nor a map of one member.
+    ExpectedVariant,
+    /// An enum has no variant of the name the value gives.
+    UnknownVariant {
+        /// The names of the variants.
+        expected: Vec<&'static str>,
+    },
+    /// A variant that holds nothing has content.
+    UnexpectedContent,
+    /// The value is of another kind than the type takes.
+    WrongKind {
+        /// The kind the type takes.
+        expected: Kind,
+        /// The kind of the value.
+        found: Kind,
+    },
+    /// A number is beyond the range of its type, or on writing beyond that of the format.
+    OutOfRange,
+    /// A list has more or fewer elements than the type.
+    WrongLength {
+        /// The number of elements of the type.
+        expected: usize,
+    },
+    /// The format has no form for NaN and the infinities.
+    NotFinite,
+    /// A `Serialize` written by hand wrote no value, more than one, a value without its key, or
+    /// closed what was not open.
+    OutOfStep,
+    /// A rule of an impl written by hand, in its own words.
+    Custom(String),
+}
+
+/// The path and the kind, as `items[3].price: expected a float, found a text`; the kind alone for a
+/// fault at the value itself.
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.path.segments.is_empty() {
+            write!(f, "{}", self.kind)
+        } else {
+            write!(f, "{}: {}", self.path, self.kind)
+        }
+    }
+}
+
+impl fmt::Display for Path {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut is_first = true;
+        for segment in &self.segments {
+            match segment {
+                Segment::Index(index) => write!(f, "[{}]", index)?,
+                Segment::Key(key) if !is_plain(key) => write!(f, "[{:?}]", key)?,
+                Segment::Key(key) if is_first => write!(f, "{}", key)?,
+                Segment::Key(key) => write!(f, ".{}", key)?,
+            }
+            is_first = false;
+        }
+        Ok(())
+    }
+}
+
+/// Whether a path shows `key` without quotes, because nothing in it can be taken for its own marks.
+fn is_plain(key: &str) -> bool {
+    !key.is_empty() && key.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+}
+
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ErrorKind::Missing => write!(f, "missing value"),
+            ErrorKind::UnknownField => write!(f, "unknown field"),
+            ErrorKind::Duplicate => write!(f, "repeated key"),
+            ErrorKind::ExpectedVariant => {
+                write!(f, "expected the name of a variant, or a map of that name to its content")
+            }
+            ErrorKind::UnknownVariant { expected } => {
+                write!(f, "unknown variant, expected one of {}", expected.join(", "))
+            }
+            ErrorKind::UnexpectedContent => write!(f, "content of a variant that holds nothing"),
+            ErrorKind::WrongKind { expected, found } => {
+                write!(f, "expected {}, found {}", expected, found)
+            }
+            ErrorKind::OutOfRange => write!(f, "number out of range"),
+            ErrorKind::WrongLength { expected } => write!(f, "expected a list of length {}", expected),
+            ErrorKind::NotFinite => write!(f, "number that is not finite"),
+            ErrorKind::OutOfStep => write!(f, "value written out of step"),
+            ErrorKind::Custom(message) => write!(f, "{}", message),
+        }
+    }
+}
