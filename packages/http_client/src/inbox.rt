@@ -1,3 +1,107 @@
 #![dialect(Rust)]
 
 //! The received bytes not yet read, handed out as whole lines or as the bytes of a body.
+
+use crate::error::ResponseError;
+
+/// What ends a line (RFC 9112, section 2.2).
+const LINE_END: &[u8] = b"\r\n";
+
+/// The bytes received on a connection, and how far they are read.
+pub(crate) struct Inbox {
+    bytes: Vec<u8>,
+    /// The offset of the first unread byte.
+    read: usize,
+    /// How many of the unread bytes are known to hold no LF, so that a line that comes in many parts is
+    /// searched once and not once per part.
+    searched: usize,
+    has_received: bool,
+}
+
+impl Inbox {
+    pub(crate) fn new() -> Inbox {
+        Inbox { bytes: Vec::new(), read: 0, searched: 0, has_received: false }
+    }
+
+    /// Adds received bytes after the others.
+    pub(crate) fn receive(&mut self, data: &[u8]) {
+        // Dropping the read bytes moves the unread ones, so it waits until it moves no more than it drops.
+        if self.read >= self.unread().len() {
+            self.bytes.drain(..self.read);
+            self.read = 0;
+        }
+        self.bytes.extend_from_slice(data);
+        self.has_received |= !data.is_empty();
+    }
+
+    /// Whether a byte was ever received, read or not.
+    pub(crate) fn has_received(&self) -> bool {
+        self.has_received
+    }
+
+    /// Whether every received byte is read.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.unread().is_empty()
+    }
+
+    /// The next line without its CRLF, or `None` while its LF is still to come.
+    ///
+    /// A line of more than `max_bytes`, its line end included, is `too_long`, also before its LF is there.
+    /// A line that ends in a bare LF or holds another CR is `InvalidLineEnd`.
+    pub(crate) fn take_line(
+        &mut self,
+        max_bytes: usize,
+        too_long: ResponseError,
+    ) -> Result<Option<&[u8]>, ResponseError> {
+        let unread = self.unread();
+        let line_feed = unread[self.searched..].iter().position(|byte| *byte == b'\n');
+        let length = match line_feed {
+            Some(offset) => self.searched + offset + 1,
+            None => unread.len(),
+        };
+        if length > max_bytes {
+            return Err(too_long);
+        }
+        if line_feed.is_none() {
+            self.searched = length;
+            return Ok(None);
+        }
+        match self.advance(length).strip_suffix(LINE_END) {
+            Some(line) if !line.contains(&b'\r') => Ok(Some(line)),
+            _ => Err(ResponseError::InvalidLineEnd),
+        }
+    }
+
+    /// The next bytes of a body, as many as are there but at most `max_bytes`.
+    pub(crate) fn take_bytes(&mut self, max_bytes: u64) -> &[u8] {
+        let length = max_bytes.min(self.unread().len() as u64);
+        // It is no more than the length of a slice, so the cast keeps it.
+        self.advance(length as usize)
+    }
+
+    /// Steps over the CRLF after the data of a chunk, and answers whether it is there already. Any other
+    /// byte in its place is `InvalidChunk`.
+    pub(crate) fn take_chunk_end(&mut self) -> Result<bool, ResponseError> {
+        if self.unread().starts_with(LINE_END) {
+            self.advance(LINE_END.len());
+            return Ok(true);
+        }
+        if LINE_END.starts_with(self.unread()) {
+            return Ok(false);
+        }
+        Err(ResponseError::InvalidChunk)
+    }
+
+    /// The bytes not yet read.
+    pub(crate) fn unread(&self) -> &[u8] {
+        &self.bytes[self.read..]
+    }
+
+    /// Steps over the next `length` unread bytes, which are there, and answers them.
+    fn advance(&mut self, length: usize) -> &[u8] {
+        let start = self.read;
+        self.read += length;
+        self.searched = 0;
+        &self.bytes[start..self.read]
+    }
+}

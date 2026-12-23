@@ -1,3 +1,145 @@
 //! The body of a request on the wire, and what it leaves of the connection.
 
-pub fn run() {}
+use rattlebell__http_client::{Body, Connection, Exchange, Limits, Method, Request, SendError, Tunnel};
+
+use super::{answers, request, Server};
+
+pub fn run() {
+    check_sized();
+    check_chunked();
+    check_without_a_body_to_send();
+    check_largest_length();
+    check_finish_with_an_unfinished_body();
+}
+
+fn check_sized() {
+    let (mut exchange, head) = started(Body::Sized(5));
+    assert_eq!(text(&head), "POST /form HTTP/1.1\r\nhost: www.example.com\r\ncontent-length: 5\r\n\r\n");
+    assert_eq!(exchange.send_body(b"hello"), Ok(b"hello".to_vec()));
+    assert_eq!(exchange.finish_body(), Ok(Vec::new()));
+
+    // An error changes nothing, so the right part goes out after it.
+    let (mut exchange, _) = started(Body::Sized(5));
+    assert_eq!(exchange.finish_body(), Err(SendError::BodyTooShort { missing: 5 }));
+    assert_eq!(exchange.send_body(b"he"), Ok(b"he".to_vec()));
+    assert_eq!(exchange.send_body(b""), Ok(Vec::new()));
+    assert_eq!(exchange.send_body(b"llo, world"), Err(SendError::BodyTooLong { excess: 7 }));
+    assert_eq!(exchange.finish_body(), Err(SendError::BodyTooShort { missing: 3 }));
+    assert_eq!(exchange.send_body(b"llo"), Ok(b"llo".to_vec()));
+    assert_eq!(exchange.send_body(b"!"), Err(SendError::BodyTooLong { excess: 1 }));
+    assert_eq!(exchange.finish_body(), Ok(Vec::new()));
+    assert_eq!(exchange.finish_body(), Ok(Vec::new()));
+    assert_eq!(finished(exchange), Connection::Reusable);
+
+    // The declared length alone makes a body whole.
+    let (mut exchange, _) = started(Body::Sized(2));
+    assert_eq!(exchange.send_body(b"ok"), Ok(b"ok".to_vec()));
+    assert_eq!(finished(exchange), Connection::Reusable);
+}
+
+/// The chunks of RFC 9112, section 7.1.
+fn check_chunked() {
+    let (mut exchange, head) = started(Body::Chunked);
+    assert_eq!(text(&head), "POST /form HTTP/1.1\r\nhost: www.example.com\r\ntransfer-encoding: chunked\r\n\r\n");
+    assert_eq!(exchange.send_body(b"hello"), Ok(b"5\r\nhello\r\n".to_vec()));
+    // An empty chunk would end the body.
+    assert_eq!(exchange.send_body(b""), Ok(Vec::new()));
+    assert_eq!(exchange.send_body(b"a line\r\nand one"), Ok(b"f\r\na line\r\nand one\r\n".to_vec()));
+    let long = [b'x'; 256];
+    match exchange.send_body(&long) {
+        Ok(bytes) => {
+            assert_eq!(bytes.len(), 263);
+            assert!(bytes.starts_with(b"100\r\nx") && bytes.ends_with(b"x\r\n"));
+        }
+        Err(error) => panic!("a chunk of 256 bytes is refused: {}", error),
+    }
+    assert_eq!(exchange.finish_body(), Ok(b"0\r\n\r\n".to_vec()));
+    assert_eq!(exchange.finish_body(), Ok(Vec::new()));
+    assert_eq!(exchange.send_body(b""), Ok(Vec::new()));
+    assert_eq!(exchange.send_body(b"more"), Err(SendError::BodyTooLong { excess: 4 }));
+    assert_eq!(finished(exchange), Connection::Reusable);
+
+    let (mut exchange, _) = started(Body::Chunked);
+    assert_eq!(exchange.finish_body(), Ok(b"0\r\n\r\n".to_vec()));
+    assert_eq!(finished(exchange), Connection::Reusable);
+}
+
+fn check_without_a_body_to_send() {
+    let (mut exchange, bytes) = started(Body::Whole(b"a=1".to_vec()));
+    assert_eq!(text(&bytes), "POST /form HTTP/1.1\r\nhost: www.example.com\r\ncontent-length: 3\r\n\r\na=1");
+    assert_eq!(exchange.send_body(b"&b"), Err(SendError::BodyTooLong { excess: 2 }));
+    assert_eq!(exchange.finish_body(), Ok(Vec::new()));
+    assert_eq!(finished(exchange), Connection::Reusable);
+
+    let (mut exchange, _) = started(Body::Empty);
+    assert_eq!(exchange.send_body(b"a"), Err(SendError::BodyTooLong { excess: 1 }));
+    assert_eq!(exchange.send_body(b""), Ok(Vec::new()));
+    assert_eq!(finished(exchange), Connection::Reusable);
+}
+
+fn check_largest_length() {
+    let (mut exchange, _) = started(Body::Sized(u64::MAX));
+    assert_eq!(exchange.send_body(b"hello"), Ok(b"hello".to_vec()));
+    assert_eq!(exchange.finish_body(), Err(SendError::BodyTooShort { missing: u64::MAX - 5 }));
+}
+
+/// The server may answer before the body is sent, and what follows on the connection would then be read
+/// as the rest of the body.
+fn check_finish_with_an_unfinished_body() {
+    let upgraded = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\nhi";
+    let handed_over = Connection::HandedOver { received: b"hi".to_vec() };
+    for body in [Body::Sized(2), Body::Chunked] {
+        let request = match posted(body.clone()).with_header("upgrade", "websocket") {
+            Ok(request) => request,
+            Err(error) => panic!("the upgrade is refused: {}", error),
+        };
+        let start = || Exchange::start(&request, Limits::default()).0;
+
+        assert_eq!(finished(start()), Connection::MustClose, "{:?}", body);
+        assert_eq!(finished_after(start(), upgraded), Connection::MustClose, "{:?}", body);
+
+        let mut exchange = start();
+        assert!(exchange.send_body(b"o").is_ok());
+        assert_eq!(finished(exchange), Connection::MustClose, "{:?}", body);
+
+        let mut exchange = start();
+        assert!(exchange.send_body(b"ok").is_ok());
+        assert!(exchange.finish_body().is_ok());
+        assert_eq!(finished_after(exchange, upgraded), handed_over, "{:?}", body);
+    }
+
+    // A tunnel has no body, so it is whole from its start.
+    let tunnel = Tunnel::new(posted(Body::Empty).endpoint());
+    let (mut exchange, _) = Exchange::connect(&tunnel, Limits::default());
+    assert_eq!(exchange.send_body(b"hello"), Err(SendError::BodyTooLong { excess: 5 }));
+    assert_eq!(exchange.finish_body(), Ok(Vec::new()));
+    assert_eq!(finished_after(exchange, "HTTP/1.1 200 OK\r\n\r\nhi"), handed_over);
+}
+
+/// The exchange of a `POST` with `body`, and the first bytes to write.
+fn started(body: Body) -> (Exchange, Vec<u8>) {
+    Exchange::start(&posted(body), Limits::default())
+}
+
+fn posted(body: Body) -> Request {
+    match request(Method::Post, "http://www.example.com/form").with_body(body) {
+        Ok(request) => request,
+        Err(error) => panic!("the body is refused: {}", error),
+    }
+}
+
+/// What the connection is good for after a whole response that keeps it open.
+fn finished(exchange: Exchange) -> Connection {
+    finished_after(exchange, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+}
+
+fn finished_after(exchange: Exchange, response: &str) -> Connection {
+    match answers(exchange, &[response.as_bytes()], Server::StaysOpen) {
+        (_, Ok(connection)) => connection,
+        (events, Err(error)) => panic!("{:?} fails after {:?}: {}", response, events, error),
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).to_string()
+}
