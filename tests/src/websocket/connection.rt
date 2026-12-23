@@ -1,3 +1,850 @@
-//! The checks of the frames and the connection.
+//! The checks of the frames and the connection, by RFC 6455. The frames a peer sends are written out by
+//! `frame`, which knows nothing of the package.
 
-pub fn run() {}
+use rattlebell__websocket::{
+    Client, CloseCode, CloseReason, Connection, Limits, Message, ReceiveError, Role, SendError, Server, State,
+};
+
+use crate::lawful;
+use crate::splits::same_however_cut;
+
+/// The masking key of the examples in section 5.7.
+const KEY: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
+
+const CONTINUATION: u8 = 0x0;
+const TEXT: u8 = 0x1;
+const BINARY: u8 = 0x2;
+const CLOSE: u8 = 0x8;
+const PING: u8 = 0x9;
+const PONG: u8 = 0xa;
+
+/// The bit of the first byte that ends a message.
+const FIN: u8 = 0x80;
+
+pub fn run() {
+    examples();
+    streams_however_cut();
+    masks_across_cuts();
+    length_edges();
+    longer_length_forms();
+    header_faults();
+    faults_at_their_byte();
+    fragments();
+    empty_input();
+    frame_limits();
+    message_limits();
+    limits_as_values();
+    declared_lengths();
+    close_payloads();
+    close_codes();
+    error_codes_and_texts();
+    invalid_utf8();
+    cut_characters();
+    utf8_at_its_byte();
+    states_after_receiving();
+    states_after_errors();
+    states_after_sending();
+    sends_of_each_state();
+    control_lengths();
+    replies();
+    whole_connections();
+    lawful_traits();
+}
+
+fn text(text: &str) -> Message {
+    Message::Text(String::from(text))
+}
+
+fn close(code: u16, text: &str) -> Message {
+    Message::Close(Some(CloseReason { code: code_of(code), text: String::from(text) }))
+}
+
+fn code_of(code: u16) -> CloseCode {
+    match CloseCode::new(code) {
+        Some(code) => code,
+        None => panic!("{} is no close code", code),
+    }
+}
+
+/// The bytes 0, 1, 2, and so on, `length` of them.
+fn counted(length: usize) -> Vec<u8> {
+    (0..length).map(|index| (index % 251) as u8).collect()
+}
+
+/// A frame with `first` as its first byte, its length in the shortest form, and masked if there is a `key`.
+fn frame(first: u8, payload: &[u8], key: Option<[u8; 4]>) -> Vec<u8> {
+    let mask: u8 = if key.is_some() { 0x80 } else { 0 };
+    let length = payload.len();
+    let mut bytes = vec![first];
+    if length < 126 {
+        bytes.push(mask | length as u8);
+    } else if length < 65_536 {
+        bytes.push(mask | 126);
+        bytes.extend_from_slice(&(length as u16).to_be_bytes());
+    } else {
+        bytes.push(mask | 127);
+        bytes.extend_from_slice(&(length as u64).to_be_bytes());
+    }
+    if let Some(key) = key {
+        bytes.extend_from_slice(&key);
+    }
+    for (index, byte) in payload.iter().enumerate() {
+        bytes.push(match key {
+            Some(key) => byte ^ key[index % 4],
+            None => *byte,
+        });
+    }
+    bytes
+}
+
+/// The frames of `parts`, each a first byte and a payload, one after the other.
+fn stream(parts: &[(u8, &[u8])], key: Option<[u8; 4]>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (first, payload) in parts {
+        bytes.extend_from_slice(&frame(*first, payload, key));
+    }
+    bytes
+}
+
+fn server() -> Connection<Server> {
+    Connection::<Server>::new(Limits::default())
+}
+
+fn client() -> Connection<Client> {
+    Connection::<Client>::new(Limits::default())
+}
+
+/// What came of a stream: its messages, its error, and the state and the reply it leaves.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    messages: Vec<Message>,
+    error: Option<ReceiveError>,
+    state: State,
+    reply: Option<Message>,
+}
+
+/// Hands `parts` to `connection` one after the other, also those after an error.
+fn receive_parts<R: Role>(connection: &mut Connection<R>, parts: &[&[u8]]) -> Outcome {
+    let mut messages = Vec::new();
+    let mut error = None;
+    for part in parts {
+        let mut input: &[u8] = *part;
+        loop {
+            match connection.receive(&mut input) {
+                Ok(Some(message)) => messages.push(message),
+                Ok(None) => break,
+                Err(fault) => {
+                    assert!(error.is_none());
+                    error = Some(fault);
+                }
+            }
+        }
+        assert!(input.is_empty());
+    }
+    Outcome { messages, error, state: connection.state(), reply: connection.take_reply() }
+}
+
+/// What came of `bytes`, which is the same however they are cut.
+fn outcome<R: Role>(limits: Limits, bytes: &[u8]) -> Outcome {
+    same_however_cut(bytes, |parts| receive_parts(&mut Connection::<R>::new(limits), parts))
+}
+
+/// The messages of `bytes`, which hold no error.
+fn messages<R: Role>(bytes: &[u8]) -> Vec<Message> {
+    let outcome = outcome::<R>(Limits::default(), bytes);
+    assert_eq!(outcome.error, None);
+    outcome.messages
+}
+
+/// The error that ends `bytes`.
+fn error_under<R: Role>(limits: Limits, bytes: &[u8]) -> ReceiveError {
+    match outcome::<R>(limits, bytes).error {
+        Some(error) => error,
+        None => panic!("no error"),
+    }
+}
+
+fn server_error(bytes: &[u8]) -> ReceiveError {
+    error_under::<Server>(Limits::default(), bytes)
+}
+
+fn client_error(bytes: &[u8]) -> ReceiveError {
+    error_under::<Client>(Limits::default(), bytes)
+}
+
+/// The one answer of `receive` to `bytes`.
+fn receive<R: Role>(connection: &mut Connection<R>, bytes: &[u8]) -> Result<Option<Message>, ReceiveError> {
+    let mut input = bytes;
+    connection.receive(&mut input)
+}
+
+/// The examples of section 5.7.
+fn examples() {
+    let hello: &[u8] = &[0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f];
+    assert_eq!(messages::<Client>(hello), vec![text("Hello")]);
+    assert_eq!(server().send(&text("Hello")), Ok(hello.to_vec()));
+
+    let masked_hello: &[u8] = &[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
+    assert_eq!(messages::<Server>(masked_hello), vec![text("Hello")]);
+    assert_eq!(client().send(&text("Hello"), KEY), Ok(masked_hello.to_vec()));
+
+    let fragments = [0x01, 0x03, 0x48, 0x65, 0x6c, 0x80, 0x02, 0x6c, 0x6f];
+    assert_eq!(messages::<Client>(&fragments), vec![text("Hello")]);
+
+    let ping: &[u8] = &[0x89, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f];
+    assert_eq!(messages::<Client>(ping), vec![Message::Ping(b"Hello".to_vec())]);
+    assert_eq!(server().send(&Message::Ping(b"Hello".to_vec())), Ok(ping.to_vec()));
+
+    let masked_pong: &[u8] = &[0x8a, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
+    assert_eq!(messages::<Server>(masked_pong), vec![Message::Pong(b"Hello".to_vec())]);
+    assert_eq!(client().send(&Message::Pong(b"Hello".to_vec()), KEY), Ok(masked_pong.to_vec()));
+
+    let mut short = vec![0x82, 0x7e, 0x01, 0x00];
+    short.extend_from_slice(&counted(256));
+    assert_eq!(messages::<Client>(&short), vec![Message::Binary(counted(256))]);
+    assert_eq!(server().send(&Message::Binary(counted(256))), Ok(short));
+
+    let mut long = vec![0x82, 0x7f, 0, 0, 0, 0, 0, 1, 0, 0];
+    long.extend_from_slice(&counted(65_536));
+    assert_eq!(receive(&mut client(), &long), Ok(Some(Message::Binary(counted(65_536)))));
+    assert_eq!(server().send(&Message::Binary(counted(65_536))), Ok(long));
+}
+
+/// A whole connection of a peer: a fragmented text of characters of 2, 3, and 4 bytes, each cut by a
+/// fragment, with control frames between, a binary message, and a Close.
+fn streams_however_cut() {
+    let words = "é€😀".as_bytes();
+    let mut reason = 1000_u16.to_be_bytes().to_vec();
+    reason.extend_from_slice("tschüß".as_bytes());
+    let parts: [(u8, &[u8]); 9] = [
+        (TEXT, &words[..1]),
+        (FIN | PING, b"one"),
+        (CONTINUATION, &words[1..4]),
+        (CONTINUATION, b""),
+        (FIN | PONG, b""),
+        (FIN | CONTINUATION, &words[4..]),
+        (FIN | BINARY, &[0, 0xff, 0x80]),
+        (FIN | CLOSE, &reason),
+        (FIN | TEXT, b"after the close"),
+    ];
+    let expected = || Outcome {
+        messages: vec![
+            Message::Ping(b"one".to_vec()),
+            Message::Pong(Vec::new()),
+            text("é€😀"),
+            Message::Binary(vec![0, 0xff, 0x80]),
+            close(1000, "tschüß"),
+        ],
+        error: None,
+        state: State::CloseDue,
+        reply: Some(close(1000, "")),
+    };
+    assert_eq!(outcome::<Server>(Limits::default(), &stream(&parts, Some(KEY))), expected());
+    assert_eq!(outcome::<Client>(Limits::default(), &stream(&parts, None)), expected());
+
+    let broken: [(u8, &[u8]); 4] = [
+        (FIN | TEXT, b"good"),
+        (TEXT, &words[..3]),
+        (CONTINUATION, b"\xff and more"),
+        (FIN | TEXT, b"after the error"),
+    ];
+    let expected = || Outcome {
+        messages: vec![text("good")],
+        error: Some(ReceiveError::InvalidUtf8),
+        state: State::CloseDue,
+        reply: Some(close(1007, "")),
+    };
+    assert_eq!(outcome::<Server>(Limits::default(), &stream(&broken, Some(KEY))), expected());
+    assert_eq!(outcome::<Client>(Limits::default(), &stream(&broken, None)), expected());
+}
+
+/// The mask of a frame starts anew with the frame and goes on over a cut in it.
+fn masks_across_cuts() {
+    let parts: [(u8, &[u8]); 3] =
+        [(BINARY, &[1, 2, 3, 4, 5]), (CONTINUATION, &[6]), (FIN | CONTINUATION, &[7, 8, 9, 10, 11, 12, 13])];
+    assert_eq!(messages::<Server>(&stream(&parts, Some(KEY))), vec![Message::Binary((1..=13).collect())]);
+}
+
+/// Each length at the edge of its form, written and read by both sides.
+fn length_edges() {
+    let edges: [(usize, &[u8]); 7] = [
+        (0, &[0]),
+        (1, &[1]),
+        (125, &[125]),
+        (126, &[126, 0, 126]),
+        (127, &[126, 0, 127]),
+        (65_535, &[126, 0xff, 0xff]),
+        (65_536, &[127, 0, 0, 0, 0, 0, 1, 0, 0]),
+    ];
+    for (length, form) in edges {
+        let message = Message::Binary(counted(length));
+        let mut unmasked = vec![FIN | BINARY];
+        unmasked.extend_from_slice(form);
+        unmasked.extend_from_slice(&counted(length));
+        assert_eq!(server().send(&message), Ok(unmasked.clone()));
+        assert_eq!(receive(&mut client(), &unmasked), Ok(Some(message.clone())));
+
+        let masked = frame(FIN | BINARY, &counted(length), Some(KEY));
+        assert_eq!(client().send(&message, KEY), Ok(masked.clone()));
+        assert_eq!(receive(&mut server(), &masked), Ok(Some(message)));
+    }
+}
+
+fn longer_length_forms() {
+    let forms: [&[u8]; 7] = [
+        &[126, 0, 0],
+        &[126, 0, 124],
+        &[126, 0, 125],
+        &[127, 0, 0, 0, 0, 0, 0, 0, 0],
+        &[127, 0, 0, 0, 0, 0, 0, 0, 125],
+        &[127, 0, 0, 0, 0, 0, 0, 0, 126],
+        &[127, 0, 0, 0, 0, 0, 0, 0xff, 0xff],
+    ];
+    for form in forms {
+        let mut bytes = vec![FIN | BINARY];
+        bytes.extend_from_slice(form);
+        assert_eq!(client_error(&bytes), ReceiveError::LengthNotShortest);
+        bytes[1] |= 0x80;
+        bytes.extend_from_slice(&KEY);
+        assert_eq!(server_error(&bytes), ReceiveError::LengthNotShortest);
+    }
+}
+
+fn header_faults() {
+    for bit in [0x40_u8, 0x20, 0x10] {
+        assert_eq!(client_error(&frame(FIN | bit | TEXT, b"", None)), ReceiveError::ReservedBits);
+    }
+    for opcode in [3_u8, 4, 5, 6, 7, 11, 12, 13, 14, 15] {
+        let error = ReceiveError::UnknownOpcode { opcode };
+        assert_eq!(client_error(&frame(FIN | opcode, b"", None)), error);
+        assert_eq!(server_error(&frame(opcode, b"", Some(KEY))), error);
+    }
+    for opcode in [CLOSE, PING, PONG] {
+        assert_eq!(client_error(&frame(opcode, b"", None)), ReceiveError::FragmentedControl);
+        assert_eq!(client_error(&frame(FIN | opcode, &counted(126), None)), ReceiveError::ControlTooLong);
+        assert_eq!(client_error(&frame(FIN | opcode, &counted(65_536)[..], None)[..10]), ReceiveError::ControlTooLong);
+    }
+    for opcode in [TEXT, BINARY, PING, PONG, CLOSE] {
+        assert_eq!(server_error(&frame(FIN | opcode, b"", None)), ReceiveError::MissingMask);
+        assert_eq!(client_error(&frame(FIN | opcode, b"", Some(KEY))), ReceiveError::UnexpectedMask);
+    }
+    for highest in [0x80_u8, 0xff] {
+        let bytes = [FIN | BINARY, 127, highest, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(client_error(&bytes), ReceiveError::LengthOutOfRange);
+    }
+}
+
+/// Checks that a client takes all of `bytes` but the last without an answer and refuses the last.
+fn fails_at_last_byte(bytes: &[u8], error: ReceiveError) {
+    let mut connection = client();
+    let last = bytes.len() - 1;
+    assert_eq!(receive(&mut connection, &bytes[..last]), Ok(None));
+    assert_eq!(receive(&mut connection, &bytes[last..]), Err(error));
+}
+
+/// An error comes with the byte that shows it, not once the header is whole.
+fn faults_at_their_byte() {
+    fails_at_last_byte(&[FIN | 0x40 | TEXT], ReceiveError::ReservedBits);
+    fails_at_last_byte(&[FIN | 3], ReceiveError::UnknownOpcode { opcode: 3 });
+    fails_at_last_byte(&[PING], ReceiveError::FragmentedControl);
+    fails_at_last_byte(&[CONTINUATION], ReceiveError::UnexpectedContinuation);
+    fails_at_last_byte(&[TEXT, 0, FIN | TEXT], ReceiveError::UnfinishedMessage);
+    fails_at_last_byte(&[FIN | TEXT, 0x80], ReceiveError::UnexpectedMask);
+    fails_at_last_byte(&[FIN | PING, 126], ReceiveError::ControlTooLong);
+    fails_at_last_byte(&[FIN | TEXT, 126, 0, 125], ReceiveError::LengthNotShortest);
+    fails_at_last_byte(&[FIN | TEXT, 127, 0, 0, 0, 0, 0, 0], ReceiveError::LengthNotShortest);
+    fails_at_last_byte(&[FIN | TEXT, 127, 0x80], ReceiveError::LengthOutOfRange);
+    assert_eq!(receive(&mut server(), &[FIN | TEXT, 0]), Err(ReceiveError::MissingMask));
+}
+
+fn fragments() {
+    for first in [FIN | CONTINUATION, CONTINUATION] {
+        assert_eq!(server_error(&frame(first, b"x", Some(KEY))), ReceiveError::UnexpectedContinuation);
+    }
+    // The end of one message leaves none begun.
+    let after_the_end: [(u8, &[u8]); 3] =
+        [(TEXT, b"a"), (FIN | CONTINUATION, b"b"), (FIN | CONTINUATION, b"c")];
+    assert_eq!(client_error(&stream(&after_the_end, None)), ReceiveError::UnexpectedContinuation);
+    for first in [TEXT, BINARY, FIN | TEXT, FIN | BINARY] {
+        let parts: [(u8, &[u8]); 2] = [(TEXT, b"a"), (first, b"b")];
+        assert_eq!(client_error(&stream(&parts, None)), ReceiveError::UnfinishedMessage);
+    }
+    for (first, empty) in [(TEXT, text("")), (BINARY, Message::Binary(Vec::new()))] {
+        let parts: [(u8, &[u8]); 3] = [(first, b""), (CONTINUATION, b""), (FIN | CONTINUATION, b"")];
+        assert_eq!(messages::<Client>(&stream(&parts, None)), vec![empty.clone()]);
+        assert_eq!(messages::<Server>(&stream(&parts, Some(KEY))), vec![empty]);
+    }
+}
+
+/// A frame without payload is whole with its header, and an input without bytes is no end.
+fn empty_input() {
+    let mut connection = client();
+    assert_eq!(receive(&mut connection, &[]), Ok(None));
+    assert_eq!(receive(&mut connection, &[FIN | TEXT, 0]), Ok(Some(text(""))));
+    assert_eq!(receive(&mut connection, &[FIN | PING, 0]), Ok(Some(Message::Ping(Vec::new()))));
+    assert_eq!(receive(&mut connection, &[]), Ok(None));
+    assert_eq!(connection.state(), State::Open);
+
+    // Each call takes the bytes of one message and leaves the rest.
+    let bytes = stream(&[(FIN | TEXT, b"a"), (FIN | TEXT, b"b")], None);
+    let mut input: &[u8] = &bytes;
+    assert_eq!(connection.receive(&mut input), Ok(Some(text("a"))));
+    assert_eq!(input, &bytes[3..]);
+    assert_eq!(connection.receive(&mut input), Ok(Some(text("b"))));
+    assert_eq!(connection.receive(&mut input), Ok(None));
+}
+
+fn frame_limits() {
+    let limits = Limits::default().with_max_frame_bytes(4);
+    let too_long = ReceiveError::FrameTooLong { limit: 4 };
+    let whole = outcome::<Server>(limits, &frame(FIN | BINARY, &counted(4), Some(KEY)));
+    assert_eq!(whole.messages, vec![Message::Binary(counted(4))]);
+    assert_eq!(error_under::<Server>(limits, &frame(FIN | BINARY, &counted(5), Some(KEY))), too_long);
+
+    // The limit holds for each fragment alone, and for no control frame.
+    let at_limit: [(u8, &[u8]); 3] = [(TEXT, b"abcd"), (FIN | PING, b"longer"), (FIN | CONTINUATION, b"efgh")];
+    let whole = outcome::<Client>(limits, &stream(&at_limit, None));
+    assert_eq!(whole.messages, vec![Message::Ping(b"longer".to_vec()), text("abcdefgh")]);
+    let past_limit: [(u8, &[u8]); 2] = [(TEXT, b"abcd"), (FIN | CONTINUATION, b"efghi")];
+    assert_eq!(error_under::<Client>(limits, &stream(&past_limit, None)), too_long);
+
+    let nothing = Limits::default().with_max_frame_bytes(0);
+    assert_eq!(outcome::<Client>(nothing, &[FIN | TEXT, 0]).messages, vec![text("")]);
+    assert_eq!(error_under::<Client>(nothing, &[FIN | TEXT, 1]), ReceiveError::FrameTooLong { limit: 0 });
+}
+
+fn message_limits() {
+    let limits = Limits::default().with_max_message_bytes(6);
+    let too_long = ReceiveError::MessageTooLong { limit: 6 };
+    let whole = outcome::<Client>(limits, &frame(FIN | TEXT, b"abcdef", None));
+    assert_eq!(whole.messages, vec![text("abcdef")]);
+    assert_eq!(error_under::<Client>(limits, &frame(FIN | TEXT, b"abcdefg", None)), too_long);
+
+    for first in [TEXT, BINARY] {
+        // The Ping counts for nothing, and the message after the first starts at 0 again.
+        let at_limit: [(u8, &[u8]); 5] = [
+            (first, b"abc"),
+            (FIN | PING, b"a longer one"),
+            (CONTINUATION, b"def"),
+            (FIN | CONTINUATION, b""),
+            (FIN | BINARY, b"ghijkl"),
+        ];
+        assert_eq!(outcome::<Server>(limits, &stream(&at_limit, Some(KEY))).messages.len(), 3);
+        let past_limit: [(u8, &[u8]); 3] = [(first, b"abc"), (CONTINUATION, b"def"), (FIN | CONTINUATION, b"g")];
+        assert_eq!(error_under::<Server>(limits, &stream(&past_limit, Some(KEY))), too_long);
+    }
+
+    // A frame past both limits is told as such.
+    let both = limits.with_max_frame_bytes(6);
+    let error = error_under::<Client>(both, &frame(FIN | TEXT, b"abcdefg", None));
+    assert_eq!(error, ReceiveError::FrameTooLong { limit: 6 });
+}
+
+fn limits_as_values() {
+    assert_eq!(Limits::default().max_frame_bytes(), 1_048_576);
+    assert_eq!(Limits::default().max_message_bytes(), 1_048_576);
+    let limits = Limits::default().with_max_frame_bytes(1).with_max_message_bytes(2);
+    assert_eq!((limits.max_frame_bytes(), limits.max_message_bytes()), (1, 2));
+
+    let frame_error = ReceiveError::FrameTooLong { limit: 1_048_576 };
+    assert_eq!(receive(&mut client(), &[FIN | BINARY, 127, 0, 0, 0, 0, 0, 0x10, 0, 0]), Ok(None));
+    assert_eq!(receive(&mut client(), &[FIN | BINARY, 127, 0, 0, 0, 0, 0, 0x10, 0, 1]), Err(frame_error));
+}
+
+/// The longest length a header can declare, with nothing behind the header.
+fn declared_lengths() {
+    let mut bytes = vec![FIN | BINARY, 127, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    let frame_error = ReceiveError::FrameTooLong { limit: 1_048_576 };
+    assert_eq!(client_error(&bytes), frame_error);
+    let wide = Limits::default().with_max_frame_bytes(usize::MAX);
+    assert_eq!(error_under::<Client>(wide, &bytes), ReceiveError::MessageTooLong { limit: 1_048_576 });
+    // Without a limit it only waits, and reserves nothing.
+    let unlimited = wide.with_max_message_bytes(usize::MAX);
+    assert_eq!(receive(&mut Connection::<Client>::new(unlimited), &bytes), Ok(None));
+
+    bytes[1] |= 0x80;
+    bytes.extend_from_slice(&KEY);
+    assert_eq!(server_error(&bytes), frame_error);
+}
+
+fn close_payloads() {
+    assert_eq!(messages::<Client>(&[FIN | CLOSE, 0]), vec![Message::Close(None)]);
+    assert_eq!(messages::<Client>(&[FIN | CLOSE, 2, 0x03, 0xe8]), vec![close(1000, "")]);
+    assert_eq!(messages::<Client>(&[FIN | CLOSE, 5, 0x03, 0xe9, b'b', b'y', b'e']), vec![close(1001, "bye")]);
+    assert_eq!(client_error(&[FIN | CLOSE, 1, 0x03]), ReceiveError::InvalidClosePayload);
+    assert_eq!(client_error(&[FIN | CLOSE, 3, 0x03, 0xe8, 0xff]), ReceiveError::InvalidUtf8);
+    assert_eq!(client_error(&[FIN | CLOSE, 3, 0x03, 0xe8, 0xc3]), ReceiveError::InvalidUtf8);
+    assert_eq!(client_error(&[FIN | CLOSE, 3, 0, 0, 0xff]), ReceiveError::InvalidCloseCode { code: 0 });
+}
+
+/// The codes at the edges of the ranges of sections 7.4.1 and 7.4.2 and of the registry of IANA.
+fn close_codes() {
+    for code in [1000_u16, 1003, 1007, 1014, 3000, 4999] {
+        assert_eq!(code_of(code).value(), code);
+        assert_eq!(messages::<Server>(&frame(FIN | CLOSE, &code.to_be_bytes(), Some(KEY))), vec![close(code, "")]);
+    }
+    for code in [0_u16, 999, 1004, 1005, 1006, 1015, 1016, 2999, 5000, 65_535] {
+        assert_eq!(CloseCode::new(code), None);
+        let error = server_error(&frame(FIN | CLOSE, &code.to_be_bytes(), Some(KEY)));
+        assert_eq!(error, ReceiveError::InvalidCloseCode { code });
+    }
+    let named = [
+        (CloseCode::NORMAL_CLOSURE, 1000),
+        (CloseCode::GOING_AWAY, 1001),
+        (CloseCode::PROTOCOL_ERROR, 1002),
+        (CloseCode::UNSUPPORTED_DATA, 1003),
+        (CloseCode::INVALID_PAYLOAD, 1007),
+        (CloseCode::POLICY_VIOLATION, 1008),
+        (CloseCode::MESSAGE_TOO_BIG, 1009),
+        (CloseCode::MANDATORY_EXTENSION, 1010),
+        (CloseCode::INTERNAL_ERROR, 1011),
+        (CloseCode::SERVICE_RESTART, 1012),
+        (CloseCode::TRY_AGAIN_LATER, 1013),
+        (CloseCode::BAD_GATEWAY, 1014),
+    ];
+    for (code, value) in named {
+        assert_eq!(CloseCode::new(value), Some(code));
+    }
+}
+
+fn error_codes_and_texts() {
+    let errors = [
+        (ReceiveError::ReservedBits, 1002, "reserved bit set in a frame"),
+        (ReceiveError::UnknownOpcode { opcode: 11 }, 1002, "unknown opcode 11"),
+        (ReceiveError::FragmentedControl, 1002, "fragmented control frame"),
+        (ReceiveError::ControlTooLong, 1002, "control frame of more than 125 bytes"),
+        (ReceiveError::LengthNotShortest, 1002, "length of a frame not in its shortest form"),
+        (ReceiveError::LengthOutOfRange, 1002, "length of a frame beyond 63 bits"),
+        (ReceiveError::MissingMask, 1002, "frame of a client without a mask"),
+        (ReceiveError::UnexpectedMask, 1002, "frame of a server with a mask"),
+        (ReceiveError::UnexpectedContinuation, 1002, "continuation frame with no message begun"),
+        (ReceiveError::UnfinishedMessage, 1002, "new message before the end of the last one"),
+        (ReceiveError::InvalidClosePayload, 1002, "payload of one byte in a close frame"),
+        (ReceiveError::InvalidCloseCode { code: 1005 }, 1002, "invalid close code 1005"),
+        (ReceiveError::InvalidUtf8, 1007, "text that is not UTF-8"),
+        (ReceiveError::FrameTooLong { limit: 7 }, 1009, "frame longer than the limit of 7 bytes"),
+        (ReceiveError::MessageTooLong { limit: 8 }, 1009, "message longer than the limit of 8 bytes"),
+    ];
+    for (error, code, message) in errors {
+        assert_eq!(error.close_code().value(), code);
+        assert_eq!(format!("{}", error), message);
+    }
+    let refused = |state: State| format!("{}", SendError::NotOpen { state });
+    assert_eq!(refused(State::Open), "message refused by a connection that is open");
+    assert_eq!(refused(State::Closing), "message refused by a connection that is closing");
+    assert_eq!(refused(State::CloseDue), "message refused by a connection that is due to send its close");
+    assert_eq!(refused(State::Closed), "message refused by a connection that is closed");
+    let too_long = SendError::ControlTooLong { length: 126 };
+    assert_eq!(format!("{}", too_long), "control message of 126 bytes, more than 125");
+}
+
+/// The forms RFC 3629 names as invalid in its sections 3, 4, and 10.
+fn invalid_utf8() {
+    let invalid: [&[u8]; 14] = [
+        // A continuation byte with no first byte, and two bytes no text holds.
+        b"\x80",
+        b"\xbf",
+        b"\xfe",
+        b"\xff",
+        // Overlong forms of "/", of U+007F, of U+07FF, and of U+FFFF.
+        b"\xc0\xaf",
+        b"\xc1\xbf",
+        b"\xe0\x9f\xbf",
+        b"\xf0\x8f\xbf\xbf",
+        // The surrogates U+D800 and U+DFFF, and U+D834 U+DD1E as a pair.
+        b"\xed\xa0\x80",
+        b"\xed\xbf\xbf",
+        b"\xed\xa0\xb4\xed\xb4\x9e",
+        // U+110000, and the first byte of a character beyond it.
+        b"\xf4\x90\x80\x80",
+        b"\xf5\x80\x80\x80",
+        // A character of two bytes without its second.
+        b"\xc3a",
+    ];
+    for bytes in invalid {
+        let mut payload = b"ok ".to_vec();
+        payload.extend_from_slice(bytes);
+        payload.extend_from_slice(b" ok");
+        assert_eq!(server_error(&frame(FIN | TEXT, &payload, Some(KEY))), ReceiveError::InvalidUtf8);
+        assert_eq!(client_error(&frame(FIN | TEXT, &payload, None)), ReceiveError::InvalidUtf8);
+        assert_eq!(messages::<Client>(&frame(FIN | BINARY, &payload, None)), vec![Message::Binary(payload)]);
+    }
+    let edges = "\u{0}\u{7f}\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{ffff}\u{10000}\u{10ffff}";
+    assert_eq!(messages::<Server>(&frame(FIN | TEXT, edges.as_bytes(), Some(KEY))), vec![text(edges)]);
+}
+
+/// A character cut by the end of a message is no UTF-8, also when the last fragment is empty.
+fn cut_characters() {
+    for cut in ["é".as_bytes(), "€".as_bytes(), "😀".as_bytes()] {
+        for length in 1..cut.len() {
+            let start = &cut[..length];
+            assert_eq!(client_error(&frame(FIN | TEXT, start, None)), ReceiveError::InvalidUtf8);
+            let parts: [(u8, &[u8]); 2] = [(TEXT, start), (FIN | CONTINUATION, b"")];
+            assert_eq!(client_error(&stream(&parts, None)), ReceiveError::InvalidUtf8);
+            let parts: [(u8, &[u8]); 2] = [(TEXT, start), (FIN | CONTINUATION, &cut[length..])];
+            assert_eq!(messages::<Client>(&stream(&parts, None)).len(), 1);
+        }
+    }
+}
+
+/// A bad byte is refused by the call that brings it, with most of its frame still to come.
+fn utf8_at_its_byte() {
+    let bad: [&[u8]; 6] = [b"ok\x80", b"\xc3a", b"\xe0\x9f", b"\xed\xa0", b"\xf0\x8f", b"\xf4\x90"];
+    for payload in bad {
+        let mut bytes = vec![TEXT, 100];
+        bytes.extend_from_slice(payload);
+        fails_at_last_byte(&bytes, ReceiveError::InvalidUtf8);
+    }
+}
+
+/// A client that sent its Close.
+fn closing() -> Connection<Client> {
+    let mut connection = client();
+    assert_eq!(connection.send(&Message::Close(None), KEY), Ok(vec![FIN | CLOSE, 0x80, 0x37, 0xfa, 0x21, 0x3d]));
+    assert_eq!(connection.state(), State::Closing);
+    connection
+}
+
+/// A client that received a Close and has not answered it.
+fn close_due() -> Connection<Client> {
+    let mut connection = client();
+    let reason = [FIN | CLOSE, 5, 0x0f, 0xa0, b'b', b'y', b'e'];
+    assert_eq!(receive(&mut connection, &reason), Ok(Some(close(4000, "bye"))));
+    assert_eq!(connection.state(), State::CloseDue);
+    connection
+}
+
+/// A client that sent and received a Close.
+fn closed() -> Connection<Client> {
+    let mut connection = closing();
+    assert_eq!(receive(&mut connection, &[FIN | CLOSE, 0]), Ok(Some(Message::Close(None))));
+    assert_eq!(connection.state(), State::Closed);
+    connection
+}
+
+/// The column "Close received" of the table of states.
+fn states_after_receiving() {
+    let mut connection = close_due();
+    assert_eq!(connection.take_reply(), Some(close(4000, "")));
+    assert_eq!(connection.take_reply(), None);
+    assert_eq!(connection.state(), State::CloseDue);
+
+    let mut connection = client();
+    assert_eq!(receive(&mut connection, &[FIN | CLOSE, 0]), Ok(Some(Message::Close(None))));
+    assert_eq!(connection.take_reply(), Some(Message::Close(None)));
+
+    // Data and control frames still arrive between the two Closes.
+    let mut connection = closing();
+    assert_eq!(receive(&mut connection, &[FIN | TEXT, 1, b'a']), Ok(Some(text("a"))));
+    assert_eq!(receive(&mut connection, &[FIN | PING, 1, b'b']), Ok(Some(Message::Ping(b"b".to_vec()))));
+    assert_eq!(connection.state(), State::Closing);
+    // The Close of the peer drops the Pong that is due.
+    assert_eq!(receive(&mut connection, &[FIN | CLOSE, 0]), Ok(Some(Message::Close(None))));
+    assert_eq!(connection.state(), State::Closed);
+    assert_eq!(connection.take_reply(), None);
+
+    let hello = [FIN | TEXT, 1, b'a'];
+    for (mut connection, state) in [(close_due(), State::CloseDue), (closed(), State::Closed)] {
+        for bytes in [&hello[..], &[0xff, 0xff], &[FIN | PING, 0], &[FIN | CLOSE, 0]] {
+            let mut input = bytes;
+            assert_eq!(connection.receive(&mut input), Ok(None));
+            assert!(input.is_empty());
+            assert_eq!(connection.state(), state);
+        }
+    }
+
+    // What stands behind the Close in one input stays until the next call, which drops it.
+    let mut connection = client();
+    let mut input: &[u8] = &[FIN | CLOSE, 0, FIN | TEXT, 0];
+    assert_eq!(connection.receive(&mut input), Ok(Some(Message::Close(None))));
+    assert_eq!(input.len(), 2);
+    assert_eq!(connection.receive(&mut input), Ok(None));
+    assert!(input.is_empty());
+}
+
+/// The column "ReceiveError" of the table of states.
+fn states_after_errors() {
+    let mut connection = client();
+    assert_eq!(receive(&mut connection, &[FIN | PING, 0]), Ok(Some(Message::Ping(Vec::new()))));
+    assert_eq!(receive(&mut connection, &[0xff]), Err(ReceiveError::ReservedBits));
+    assert_eq!(connection.state(), State::CloseDue);
+    assert_eq!(connection.take_reply(), Some(close(1002, "")));
+    assert_eq!(receive(&mut connection, &[0xff]), Ok(None));
+
+    let mut connection = closing();
+    assert_eq!(receive(&mut connection, &[FIN | PING, 0]), Ok(Some(Message::Ping(Vec::new()))));
+    assert_eq!(receive(&mut connection, &[0xff]), Err(ReceiveError::ReservedBits));
+    assert_eq!(connection.state(), State::Closed);
+    assert_eq!(connection.take_reply(), None);
+}
+
+/// The column "own Close sent" of the table of states.
+fn states_after_sending() {
+    // The Pong that is due stays so, since the peer reads until it sent its own Close.
+    let mut connection = client();
+    assert_eq!(receive(&mut connection, &[FIN | PING, 1, b'a']), Ok(Some(Message::Ping(b"a".to_vec()))));
+    assert!(connection.send(&close(1000, "done"), KEY).is_ok());
+    assert_eq!(connection.state(), State::Closing);
+    assert_eq!(connection.take_reply(), Some(Message::Pong(b"a".to_vec())));
+
+    // A Close of the caller takes the place of the reply.
+    let mut connection = close_due();
+    assert_eq!(connection.send(&close(1001, ""), KEY), Ok(frame(FIN | CLOSE, &[0x03, 0xe9], Some(KEY))));
+    assert_eq!(connection.state(), State::Closed);
+    assert_eq!(connection.take_reply(), None);
+
+    for (mut connection, state) in [(closing(), State::Closing), (closed(), State::Closed)] {
+        assert_eq!(connection.send(&Message::Close(None), KEY), Err(SendError::NotOpen { state }));
+        assert_eq!(connection.state(), state);
+    }
+}
+
+fn sends_of_each_state() {
+    let data = [text("a"), Message::Binary(vec![1])];
+    let control = [Message::Ping(vec![1]), Message::Pong(vec![1])];
+    for message in data.iter().chain(control.iter()) {
+        let mut connection = client();
+        assert!(connection.send(message, KEY).is_ok());
+        assert_eq!(connection.state(), State::Open);
+    }
+    for message in &control {
+        assert!(closing().send(message, KEY).is_ok());
+        assert_eq!(close_due().send(message, KEY), Err(SendError::NotOpen { state: State::CloseDue }));
+        assert_eq!(closed().send(message, KEY), Err(SendError::NotOpen { state: State::Closed }));
+    }
+    for message in &data {
+        assert_eq!(closing().send(message, KEY), Err(SendError::NotOpen { state: State::Closing }));
+        assert_eq!(close_due().send(message, KEY), Err(SendError::NotOpen { state: State::CloseDue }));
+        assert_eq!(closed().send(message, KEY), Err(SendError::NotOpen { state: State::Closed }));
+    }
+    // A refusal leaves the reply due.
+    let mut connection = close_due();
+    assert!(connection.send(&text("a"), KEY).is_err());
+    assert_eq!(connection.take_reply(), Some(close(4000, "")));
+}
+
+fn control_lengths() {
+    let too_long = Err(SendError::ControlTooLong { length: 126 });
+    let reason = |length: usize| close(1000, &"a".repeat(length));
+    let mut connection = server();
+    assert_eq!(connection.send(&Message::Ping(counted(125))), Ok(frame(FIN | PING, &counted(125), None)));
+    assert_eq!(connection.send(&Message::Pong(counted(125))), Ok(frame(FIN | PONG, &counted(125), None)));
+    assert_eq!(connection.send(&Message::Ping(counted(126))), too_long);
+    assert_eq!(connection.send(&Message::Pong(counted(126))), too_long);
+    // A Close that is refused starts no closing handshake.
+    assert_eq!(connection.send(&reason(124)), too_long);
+    assert_eq!(connection.state(), State::Open);
+    let longest = match connection.send(&reason(123)) {
+        Ok(bytes) => bytes,
+        Err(error) => panic!("{}", error),
+    };
+    assert_eq!(connection.state(), State::Closing);
+    assert_eq!(messages::<Client>(&longest), vec![reason(123)]);
+    // The state is looked at before the length.
+    assert_eq!(connection.send(&reason(124)), Err(SendError::NotOpen { state: State::Closing }));
+
+    assert_eq!(messages::<Client>(&frame(FIN | PING, &counted(125), None)), vec![Message::Ping(counted(125))]);
+}
+
+fn replies() {
+    let mut connection = server();
+    assert_eq!(connection.take_reply(), None);
+    // A flood of pings leaves the Pong of the latest.
+    let mut flood = Vec::new();
+    for index in 0..1000_u32 {
+        flood.extend_from_slice(&frame(FIN | PING, &index.to_be_bytes(), Some(KEY)));
+    }
+    let outcome = receive_parts(&mut connection, &[&flood]);
+    assert_eq!(outcome.messages.len(), 1000);
+    assert_eq!(outcome.reply, Some(Message::Pong(999_u32.to_be_bytes().to_vec())));
+    assert_eq!(connection.take_reply(), None);
+
+    // A Pong, a text, and a binary message make nothing due.
+    let parts: [(u8, &[u8]); 3] = [(FIN | PONG, b"a"), (FIN | TEXT, b"b"), (FIN | BINARY, b"c")];
+    assert_eq!(receive_parts(&mut connection, &[&stream(&parts, Some(KEY))]).reply, None);
+}
+
+/// Hands `bytes` of a `send` to `receiver`, which has to answer `message` alone.
+fn deliver<R: Role>(bytes: Result<Vec<u8>, SendError>, receiver: &mut Connection<R>, message: &Message) {
+    match bytes {
+        Ok(bytes) => {
+            let mut input: &[u8] = &bytes;
+            assert_eq!(receiver.receive(&mut input), Ok(Some(message.clone())));
+            assert!(input.is_empty());
+        }
+        Err(error) => panic!("{}", error),
+    }
+}
+
+/// The reply that is due to `connection`.
+fn due<R: Role>(connection: &mut Connection<R>) -> Message {
+    match connection.take_reply() {
+        Some(reply) => reply,
+        None => panic!("no reply is due"),
+    }
+}
+
+/// A client and a server from the first message to the end, closed by either of them.
+fn whole_connections() {
+    for client_closes in [true, false] {
+        let mut client = client();
+        let mut server = server();
+        for message in [text("Grüße 😀"), text(""), Message::Binary(counted(70_000))] {
+            deliver(client.send(&message, KEY), &mut server, &message);
+            deliver(server.send(&message), &mut client, &message);
+        }
+
+        let ping = Message::Ping(b"still there".to_vec());
+        deliver(client.send(&ping, KEY), &mut server, &ping);
+        let pong = due(&mut server);
+        deliver(server.send(&pong), &mut client, &pong);
+        deliver(server.send(&ping), &mut client, &ping);
+        let pong = due(&mut client);
+        deliver(client.send(&pong, KEY), &mut server, &pong);
+
+        let goodbye = close(1000, "done");
+        let echo = if client_closes {
+            deliver(client.send(&goodbye, KEY), &mut server, &goodbye);
+            assert_eq!((client.state(), server.state()), (State::Closing, State::CloseDue));
+            let echo = due(&mut server);
+            deliver(server.send(&echo), &mut client, &echo);
+            echo
+        } else {
+            deliver(server.send(&goodbye), &mut client, &goodbye);
+            assert_eq!((client.state(), server.state()), (State::CloseDue, State::Closing));
+            let echo = due(&mut client);
+            deliver(client.send(&echo, KEY), &mut server, &echo);
+            echo
+        };
+        assert_eq!(echo, close(1000, ""));
+        assert_eq!((client.state(), server.state()), (State::Closed, State::Closed));
+        assert_eq!((client.take_reply(), server.take_reply()), (None, None));
+    }
+
+    // Both close at once, so neither owes an echo.
+    let mut client = client();
+    let mut server = server();
+    let from_client = client.send(&close(1001, ""), KEY);
+    let from_server = server.send(&close(1012, ""));
+    deliver(from_client, &mut server, &close(1001, ""));
+    deliver(from_server, &mut client, &close(1012, ""));
+    assert_eq!((client.state(), server.state()), (State::Closed, State::Closed));
+    assert_eq!((client.take_reply(), server.take_reply()), (None, None));
+}
+
+fn lawful_traits() {
+    let limits = |bytes: usize| Limits::default().with_max_frame_bytes(bytes);
+    assert!(lawful::holds_laws(&limits(1), &limits(1), &limits(2)));
+    assert!(lawful::holds_laws(&code_of(1000), &code_of(1000), &code_of(1001)));
+    let reason = |text: &str| CloseReason { code: code_of(1000), text: String::from(text) };
+    assert!(lawful::holds_laws(&reason("a"), &reason("a"), &reason("b")));
+    assert!(lawful::holds_laws(&text("a"), &text("a"), &Message::Close(None)));
+    let too_long = |limit: usize| ReceiveError::FrameTooLong { limit };
+    assert!(lawful::holds_laws(&too_long(1), &too_long(1), &too_long(2)));
+    assert!(lawful::holds_laws(&State::Open, &State::Open, &State::Closed));
+    let refused = |state: State| SendError::NotOpen { state };
+    assert!(lawful::holds_laws(&refused(State::Closing), &refused(State::Closing), &refused(State::Closed)));
+    assert!(lawful::holds_laws(&client(), &client(), &closing()));
+    assert!(lawful::holds_equality_laws(&Server, &Server));
+    assert!(lawful::holds_equality_laws(&Client, &Client));
+}

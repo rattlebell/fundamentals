@@ -1,14 +1,211 @@
 #![dialect(Rust)]
 
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::marker::PhantomData;
 
-/// A connection after the handshake, from the side of the role `R`.
+use crate::close::{self, CloseCode, CloseReason};
+use crate::frame::{write_frame, Opcode, MAX_CONTROL_BYTES};
+use crate::limits::Limits;
+use crate::message::Message;
+use crate::reader::Reader;
+use crate::receive_error::ReceiveError;
+use crate::role::{Client, Role, Server};
+
+/// Where a connection stands in its closing handshake (RFC 6455, sections 1.4 and 7), and what the caller
+/// does there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum State {
+    /// Messages go both ways. Go on: receive, send, and send the reply that is due.
+    Open,
+    /// This side sent its Close, and the one of the peer is due. Go on receiving, and end the TCP
+    /// connection if the Close does not arrive by a deadline of your own. Only a Ping and a Pong are sent.
+    Closing,
+    /// The peer sent its Close, or bytes that are a `ReceiveError`, and the Close of this side is due.
+    /// Send the reply of `take_reply`, or a Close of your own in its place. Nothing else is sent, and
+    /// nothing is read any more.
+    CloseDue,
+    /// Nothing is sent or read any more. Once the bytes of the last `send` are written, a server ends the
+    /// TCP connection at once, and a client waits for the server to end it, by a deadline of its own.
+    Closed,
+}
+
+impl fmt::Display for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            State::Open => "open",
+            State::Closing => "closing",
+            State::CloseDue => "due to send its close",
+            State::Closed => "closed",
+        };
+        write!(f, "{}", text)
+    }
+}
+
+/// Why a message is not sent. There are no bytes for it, and the connection stands as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SendError {
+    /// The connection does not send this message in its state.
+    NotOpen {
+        /// The state.
+        state: State,
+    },
+    /// The payload of a Ping, a Pong, or a Close has more than 125 bytes. That of a Close is 2 bytes for
+    /// its code and then its text.
+    ControlTooLong {
+        /// The length of the payload in bytes.
+        length: usize,
+    },
+}
+
+impl fmt::Display for SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SendError::NotOpen { state } => write!(f, "message refused by a connection that is {}", state),
+            SendError::ControlTooLong { length } => {
+                write!(f, "control message of {} bytes, more than {}", length, MAX_CONTROL_BYTES)
+            }
+        }
+    }
+}
+
+/// A connection after the handshake, from the side of the role `R`, without its socket.
+///
+/// The caller moves the bytes. It hands what the socket received to `receive` until that answers `None`,
+/// sends what `take_reply` answers, and writes the bytes of each `send` to the socket in the order of the
+/// calls. `state` says when to end the TCP connection.
+///
+/// It may hold a part of a message, so it has no `Debug`.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Connection<R> {
+    state: State,
+    reader: Reader,
+    /// The Pong or the Close that is due. `State::Closed` has none.
+    reply: Option<Message>,
     role: PhantomData<R>,
 }
 
-/// Where a connection stands in its closing handshake.
-pub enum State {}
+impl<R: Role> Connection<R> {
+    /// An open connection, which holds what it receives to `limits`. Hand it every byte that follows the
+    /// handshake, also those the socket received together with it.
+    pub fn new(limits: Limits) -> Connection<R> {
+        Connection { state: State::Open, reader: Reader::new(limits), reply: None, role: PhantomData }
+    }
 
-/// Why a message cannot be sent.
-pub enum SendError {}
+    /// Takes bytes off the front of `input` until one message is whole, and answers it. `None` says that
+    /// `input` is used up, so call it until then, and again with what the socket receives next.
+    ///
+    /// A Ping and a Close make a reply due, which `take_reply` answers. A `ReceiveError` makes a Close due
+    /// too. After a Close or an error every call drops the whole `input` and answers `None`, as RFC 6455,
+    /// section 1.4, asks for.
+    pub fn receive(&mut self, input: &mut &[u8]) -> Result<Option<Message>, ReceiveError> {
+        match self.state {
+            State::Open | State::Closing => {}
+            State::CloseDue | State::Closed => {
+                *input = &[];
+                return Ok(None);
+            }
+        }
+        let read = self.reader.read(input, R::RECEIVES_MASKED);
+        match &read {
+            Ok(Some(Message::Ping(payload))) => self.reply = Some(Message::Pong(payload.clone())),
+            Ok(Some(Message::Close(reason))) => self.end_reading(reason.as_ref().map(|reason| reason.code)),
+            Ok(Some(Message::Text(_) | Message::Binary(_) | Message::Pong(_)) | None) => {}
+            Err(error) => self.end_reading(Some(error.close_code())),
+        }
+        read
+    }
+
+    /// The reply that is due, handed out once: `send` it before any other message. It is the Pong of the
+    /// latest Ping, which RFC 6455, section 5.5.3, allows in place of one for each, or in
+    /// `State::CloseDue` the Close. Ask after each `receive`, or once before each write to the socket.
+    pub fn take_reply(&mut self) -> Option<Message> {
+        self.reply.take()
+    }
+
+    /// Where the connection stands in its closing handshake.
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    /// Takes the end of what the peer sends, by its Close or by an error. A Close of this side that is
+    /// still due carries `code`.
+    fn end_reading(&mut self, code: Option<CloseCode>) {
+        self.reader.clear();
+        if matches!(self.state, State::Open) {
+            self.state = State::CloseDue;
+            self.reply = Some(Message::Close(code.map(|code| CloseReason { code, text: String::new() })));
+        } else {
+            self.state = State::Closed;
+            self.reply = None;
+        }
+    }
+
+    /// The bytes of `message` in one frame, masked if there is a `masking_key`, and the state after it.
+    fn write(&mut self, message: &Message, masking_key: Option<[u8; 4]>) -> Result<Vec<u8>, SendError> {
+        if !self.sends(message) {
+            return Err(SendError::NotOpen { state: self.state });
+        }
+        let close_payload;
+        let (opcode, payload): (Opcode, &[u8]) = match message {
+            Message::Text(text) => (Opcode::Text, text.as_bytes()),
+            Message::Binary(bytes) => (Opcode::Binary, bytes),
+            Message::Ping(bytes) => (Opcode::Ping, bytes),
+            Message::Pong(bytes) => (Opcode::Pong, bytes),
+            Message::Close(reason) => {
+                close_payload = close::write_payload(reason.as_ref());
+                (Opcode::Close, &close_payload)
+            }
+        };
+        if opcode.is_control() && payload.len() > MAX_CONTROL_BYTES {
+            return Err(SendError::ControlTooLong { length: payload.len() });
+        }
+        let frame = write_frame(opcode, payload, masking_key);
+        if matches!(message, Message::Close(_)) {
+            self.close_sent();
+        }
+        Ok(frame)
+    }
+
+    /// Whether the state lets this side send `message`.
+    fn sends(&self, message: &Message) -> bool {
+        match self.state {
+            State::Open => true,
+            State::Closing => matches!(message, Message::Ping(_) | Message::Pong(_)),
+            State::CloseDue => matches!(message, Message::Close(_)),
+            State::Closed => false,
+        }
+    }
+
+    /// Notes that this side sent its Close. A Pong that is due stays so while the peer may still read it.
+    fn close_sent(&mut self) {
+        if matches!(self.state, State::Open) {
+            self.state = State::Closing;
+        } else {
+            self.state = State::Closed;
+            self.reply = None;
+        }
+    }
+}
+
+impl Connection<Server> {
+    /// The bytes that send `message` as one frame, unmasked. Write them to the socket whole, after those of
+    /// every `send` before. A Close starts the closing handshake or ends it, as `state` then says.
+    pub fn send(&mut self, message: &Message) -> Result<Vec<u8>, SendError> {
+        self.write(message, None)
+    }
+}
+
+impl Connection<Client> {
+    /// The bytes that send `message` as one frame, masked with `masking_key`. Write them to the socket
+    /// whole, after those of every `send` before. A Close starts the closing handshake or ends it, as
+    /// `state` then says.
+    ///
+    /// Each call needs a `masking_key` of 4 fresh random bytes that no one can foresee, from a generator for
+    /// cryptography. A script on a page chooses the payload. If it could foresee the key too, it would
+    /// choose the bytes on the wire, and could make them look like an HTTP request to a proxy that reads
+    /// them, whose cache it would then fill (RFC 6455, section 10.3).
+    pub fn send(&mut self, message: &Message, masking_key: [u8; 4]) -> Result<Vec<u8>, SendError> {
+        self.write(message, Some(masking_key))
+    }
+}
