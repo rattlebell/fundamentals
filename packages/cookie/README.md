@@ -50,7 +50,7 @@ assert_eq!(insecure, Err(SetCookieError::SecureRequired));
 - `SetCookie`, with `Display` as the value of a `Set-Cookie` header:
   - `SetCookie::new(name: &str, value: &str, attributes: &Attributes) -> Result<SetCookie, SetCookieError>`.
   - `SetCookie::removal(name: &str, attributes: &Attributes) -> Result<SetCookie, SetCookieError>` deletes the cookie of
-    that name, path, and domain, so give the attributes it was set with.
+    that name, path, domain, and partition, so give the attributes it was set with.
   - `name()` and `value()`.
 - `Attributes`, public fields and a `Default` that writes none: `path`, `domain`, `max_age` in seconds, `expires` (a
   `DateTime` of `rattlebell__datetime`), `secure`, `http_only`, `same_site` (`SameSite::Strict`, `Lax`, or `None`), and
@@ -87,13 +87,17 @@ So a value signed for one cookie fails under the name of another.
 - `Cookies` has no limit to set: nothing nests, nothing is copied or kept, and a read is one pass over bytes the caller
   holds. Bound the length of the header where you receive it.
 - A sibling domain or a longer path can send a second cookie of one name, and no server may rely on their order. A name
-  with `__Host-` has no second one in a browser that follows the draft.
+  with `__Host-` has a second one, in a browser that follows the draft, only when the site set it both with and without
+  `Partitioned`. So keep to one of the two for each name; else read `pairs`, and delete both, each in a response of its
+  own.
 - `Debug` shows every value as `***`. `Display` of a `SetCookie` writes it in full, so do not log it.
 - `==` on a value takes no constant time. Check a secret with `Signer` or by a look-up, not with `==`.
 - A signature hides nothing: the client can decode the value. It has no end either: put the time into the value when you
   need one.
 - Whether a browser takes a `Domain` also depends on the host that answers and on the public suffix list, which this
   package does not know.
+- In the response to a request from another site that opens no page, such as that of an embedded frame, a browser keeps
+  only a cookie with `SameSite::None`.
 - Left out: reading `Set-Cookie` and writing `Cookie`, the side of a client; decoding a value, such as percent escapes
   or quotes; the prefixes `__Http-` and `__Host-Http-` of a later draft; encryption.
 
