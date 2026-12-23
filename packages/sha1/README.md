@@ -35,16 +35,13 @@ assert_eq!(state.finalize(), digest);
   is 64 bytes. It derives no `Debug`, which would print the buffered message bytes into whatever logs it. The comparison
   of two states is not constant-time, so do not compare a state that took a secret.
 - `Digest`: the trait of `rattlebell__sha2`, exported here too, so a user of `Sha1` alone needs no second dependency.
-  - `new() -> Self`: a hash of the empty message.
-  - `update(&mut self, data: &[u8])`: takes the next part of the message.
-  - `finalize(self) -> Self::Output`: the digest of every part taken, in order.
-  - `digest(data: &[u8]) -> Self::Output`: the digest of `data` in one call.
+  The README of [`@rattlebell/sha2`](../sha2) lists its items.
 
 ## Limits
 
-FIPS 180-4 takes messages shorter than 2^64 bits, which is every message up to 2^61 - 1 bytes. Past that the length wraps
-instead of aborting, and the digest is not one the standard defines. Nothing refuses input: every byte string within
-that length is a message.
+FIPS 180-4 takes messages shorter than 2^64 bits, which is every message up to 2^61 - 1 bytes. Past that the length
+wraps instead of aborting, and the digest is not one the standard defines. Nothing refuses input: every byte string
+within that length is a message.
 
 ## License
 
