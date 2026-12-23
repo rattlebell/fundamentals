@@ -1,0 +1,314 @@
+#![dialect(Rust)]
+
+//! The forward cipher of AES, FIPS 197, which is all that counter mode needs.
+//!
+//! It is bitsliced: four blocks stand in eight planes of 64 bits, plane `b` holding bit `b` of each of their
+//! 64 bytes, and every step is a gate, a shift, or a rotation over whole planes. No table is read and no
+//! branch taken by a key or a block. The bit of the byte in row `r` and column `c` of block `n` is at
+//! `16 * r + 4 * c + n` of its plane, so a row is 16 neighboring bits and a step down one row a rotation by 16.
+
+/// How many blocks the cipher takes at once.
+pub(crate) const BLOCKS: usize = 4;
+
+/// Four blocks, bitsliced as the module says. Plane 0 holds the lowest bits.
+type Planes = [u64; 8];
+
+/// The key schedule of one key: 11 round keys for AES-128 and 15 for AES-256, each bitsliced four times over.
+#[derive(Clone)]
+pub(crate) struct Aes<const ROUND_KEYS: usize> {
+    round_keys: [Planes; ROUND_KEYS],
+}
+
+impl<const ROUND_KEYS: usize> Aes<ROUND_KEYS> {
+    /// Expands `key`, which holds `4 * (ROUND_KEYS - 7)` bytes: FIPS 197, section 5.2.
+    ///
+    /// A word is read in little-endian order, so the RotWord of the standard is a rotation to the right.
+    pub(crate) fn new(key: &[u8]) -> Self {
+        let key_words = ROUND_KEYS - 7;
+        let mut words = [[0u32; 4]; ROUND_KEYS];
+        for index in 0..key_words {
+            let at = 4 * index;
+            words[index / 4][index % 4] = u32::from_le_bytes([key[at], key[at + 1], key[at + 2], key[at + 3]]);
+        }
+        let mut round_constant: u32 = 1;
+        for index in key_words..4 * ROUND_KEYS {
+            let mut word = words[(index - 1) / 4][(index - 1) % 4];
+            if index % key_words == 0 {
+                word = substitute_word(word.rotate_right(8)) ^ round_constant;
+                round_constant = round_constant << 1 ^ (round_constant >> 7) * 0x11b;
+            } else if key_words == 8 && index % key_words == 4 {
+                word = substitute_word(word);
+            }
+            words[index / 4][index % 4] = words[(index - key_words) / 4][(index - key_words) % 4] ^ word;
+        }
+
+        let mut round_keys = [[0; 8]; ROUND_KEYS];
+        for round in 0..ROUND_KEYS {
+            let [first, second, third, fourth] = words[round];
+            let block =
+                first as u128 | (second as u128) << 32 | (third as u128) << 64 | (fourth as u128) << 96;
+            round_keys[round] = slice(&[block; BLOCKS]);
+        }
+        Aes { round_keys }
+    }
+
+    /// Encrypts four blocks, each a number whose lowest byte is the first of the block.
+    pub(crate) fn encrypt(&self, blocks: &[u128; BLOCKS]) -> [u128; BLOCKS] {
+        let mut planes = add_round_key(slice(blocks), &self.round_keys[0]);
+        for round in 1..ROUND_KEYS - 1 {
+            planes = add_round_key(mix_columns(shift_rows(substitute(planes))), &self.round_keys[round]);
+        }
+        unslice(add_round_key(shift_rows(substitute(planes)), &self.round_keys[ROUND_KEYS - 1]))
+    }
+}
+
+/// SubWord of the key schedule, through the same circuit as the rounds.
+fn substitute_word(word: u32) -> u32 {
+    unslice(substitute(slice(&[word as u128, 0, 0, 0])))[0] as u32
+}
+
+/// The planes of four blocks. Columns 0 and 2 of a block, and columns 1 and 3, first interleave their bytes in
+/// one word each, which puts every byte at its row; then `transpose` puts every bit into its plane.
+fn slice(blocks: &[u128; BLOCKS]) -> Planes {
+    let mut words = [0; 8];
+    for index in 0..BLOCKS {
+        let block = blocks[index];
+        words[index] = spread(block as u32) | spread((block >> 64) as u32) << 8;
+        words[index + 4] = spread((block >> 32) as u32) | spread((block >> 96) as u32) << 8;
+    }
+    transpose(words)
+}
+
+/// The four blocks of `planes`, the inverse of `slice`.
+fn unslice(planes: Planes) -> [u128; BLOCKS] {
+    let words = transpose(planes);
+    let mut blocks = [0; BLOCKS];
+    for index in 0..BLOCKS {
+        let even = words[index];
+        let odd = words[index + 4];
+        blocks[index] = gather(even) as u128
+            | (gather(odd) as u128) << 32
+            | (gather(even >> 8) as u128) << 64
+            | (gather(odd >> 8) as u128) << 96;
+    }
+    blocks
+}
+
+/// Moves byte `n` of `column` to byte `2 * n`, with zeros between.
+fn spread(column: u32) -> u64 {
+    let halves = (column as u64 | (column as u64) << 16) & 0x0000_ffff_0000_ffff;
+    (halves | halves << 8) & 0x00ff_00ff_00ff_00ff
+}
+
+/// Moves byte `2 * n` of `word` to byte `n` and drops the others, the inverse of `spread`.
+fn gather(word: u64) -> u32 {
+    let bytes = word & 0x00ff_00ff_00ff_00ff;
+    let halves = (bytes | bytes >> 8) & 0x0000_ffff_0000_ffff;
+    (halves | halves >> 16) as u32
+}
+
+/// Swaps bit `i` of byte `n` in word `j` with bit `j` of byte `n` in word `i`, for every `i`, `j`, and `n`. It
+/// is its own inverse.
+fn transpose(words: [u64; 8]) -> [u64; 8] {
+    let [a, b, c, d, e, f, g, h] = words;
+    let (a, b) = swap_bits(a, b, 1, 0x5555_5555_5555_5555);
+    let (c, d) = swap_bits(c, d, 1, 0x5555_5555_5555_5555);
+    let (e, f) = swap_bits(e, f, 1, 0x5555_5555_5555_5555);
+    let (g, h) = swap_bits(g, h, 1, 0x5555_5555_5555_5555);
+    let (a, c) = swap_bits(a, c, 2, 0x3333_3333_3333_3333);
+    let (b, d) = swap_bits(b, d, 2, 0x3333_3333_3333_3333);
+    let (e, g) = swap_bits(e, g, 2, 0x3333_3333_3333_3333);
+    let (f, h) = swap_bits(f, h, 2, 0x3333_3333_3333_3333);
+    let (a, e) = swap_bits(a, e, 4, 0x0f0f_0f0f_0f0f_0f0f);
+    let (b, f) = swap_bits(b, f, 4, 0x0f0f_0f0f_0f0f_0f0f);
+    let (c, g) = swap_bits(c, g, 4, 0x0f0f_0f0f_0f0f_0f0f);
+    let (d, h) = swap_bits(d, h, 4, 0x0f0f_0f0f_0f0f_0f0f);
+    [a, b, c, d, e, f, g, h]
+}
+
+/// Swaps the bits of `low` above `mask`, `shift` places up, with those of `high` under it.
+fn swap_bits(low: u64, high: u64, shift: u32, mask: u64) -> (u64, u64) {
+    let difference = (low >> shift ^ high) & mask;
+    (low ^ difference << shift, high ^ difference)
+}
+
+fn add_round_key(planes: Planes, key: &Planes) -> Planes {
+    [
+        planes[0] ^ key[0],
+        planes[1] ^ key[1],
+        planes[2] ^ key[2],
+        planes[3] ^ key[3],
+        planes[4] ^ key[4],
+        planes[5] ^ key[5],
+        planes[6] ^ key[6],
+        planes[7] ^ key[7],
+    ]
+}
+
+/// ShiftRows of FIPS 197, section 5.1.2: row `r` moves `r` columns to the left.
+fn shift_rows(planes: Planes) -> Planes {
+    let [a, b, c, d, e, f, g, h] = planes;
+    [
+        shift_plane(a),
+        shift_plane(b),
+        shift_plane(c),
+        shift_plane(d),
+        shift_plane(e),
+        shift_plane(f),
+        shift_plane(g),
+        shift_plane(h),
+    ]
+}
+
+fn shift_plane(plane: u64) -> u64 {
+    plane & 0x0000_0000_0000_ffff
+        | (plane & 0x0000_0000_fff0_0000) >> 4
+        | (plane & 0x0000_0000_000f_0000) << 12
+        | (plane & 0x0000_ff00_0000_0000) >> 8
+        | (plane & 0x0000_00ff_0000_0000) << 8
+        | (plane & 0xf000_0000_0000_0000) >> 12
+        | (plane & 0x0fff_0000_0000_0000) << 4
+}
+
+/// MixColumns of FIPS 197, section 5.1.3. With `s` the sum of a byte and the one below it, the new byte is
+/// `2 * s`, plus the byte below, plus the `s` two rows down; doubling moves each plane up by one and folds the
+/// top plane into those of the polynomial 0x1b.
+fn mix_columns(planes: Planes) -> Planes {
+    let [a, b, c, d, e, f, g, h] = planes;
+    let top = h ^ h.rotate_right(16);
+    let (a, carry) = mix_plane(a, top);
+    let (b, carry) = mix_plane(b, carry ^ top);
+    let (c, carry) = mix_plane(c, carry);
+    let (d, carry) = mix_plane(d, carry ^ top);
+    let (e, carry) = mix_plane(e, carry ^ top);
+    let (f, carry) = mix_plane(f, carry);
+    let (g, carry) = mix_plane(g, carry);
+    let (h, _) = mix_plane(h, carry);
+    [a, b, c, d, e, f, g, h]
+}
+
+/// The mixed `plane`, given the plane that doubling moves into it, and the sum it hands to the next.
+fn mix_plane(plane: u64, doubled: u64) -> (u64, u64) {
+    let below = plane.rotate_right(16);
+    let sum = plane ^ below;
+    (doubled ^ below ^ sum.rotate_right(32), sum)
+}
+
+/// SubBytes of FIPS 197, section 5.1.1: the S-box as the circuit of J. Boyar and R. Peralta, "A new combinational
+/// logic minimization technique with applications to cryptology" (https://eprint.iacr.org/2009/191). It has 32
+/// AND gates and 83 XOR gates, 4 of them with an inverted output. The wires have the names of the paper, whose
+/// `u0` and `s0` are the highest bits; a wire that feeds one gate alone stands inside it.
+///
+/// A linear layer in front makes the `y`, the inversion in GF(2^8) in the middle holds the AND gates, and a
+/// linear layer behind makes the `s`.
+fn substitute(planes: Planes) -> Planes {
+    let [u7, u6, u5, u4, u3, u2, u1, u0] = planes;
+
+    let y14 = u3 ^ u5;
+    let y13 = u0 ^ u6;
+    let y9 = u0 ^ u3;
+    let y8 = u0 ^ u5;
+    let t0 = u1 ^ u2;
+    let y1 = t0 ^ u7;
+    let y4 = y1 ^ u3;
+    let y12 = y13 ^ y14;
+    let y2 = y1 ^ u0;
+    let y5 = y1 ^ u6;
+    let y3 = y5 ^ y8;
+    let t1 = u4 ^ y12;
+    let y15 = t1 ^ u5;
+    let y20 = t1 ^ u1;
+    let y6 = y15 ^ u7;
+    let y10 = y15 ^ t0;
+    let y11 = y20 ^ y9;
+    let y7 = u7 ^ y11;
+    let y17 = y10 ^ y11;
+    let y19 = y10 ^ y8;
+    let y16 = t0 ^ y11;
+    let y21 = y13 ^ y16;
+    let y18 = u0 ^ y16;
+
+    let t2 = y12 & y15;
+    let t4 = y3 & y6 ^ t2;
+    let t6 = y4 & u7 ^ t2;
+    let t7 = y13 & y16;
+    let t9 = y5 & y1 ^ t7;
+    let t11 = y2 & y7 ^ t7;
+    let t12 = y9 & y11;
+    let t14 = y14 & y17 ^ t12;
+    let t16 = y8 & y10 ^ t12;
+    let t21 = t4 ^ t14 ^ y20;
+    let t22 = t6 ^ t16 ^ y19;
+    let t23 = t9 ^ t14 ^ y21;
+    let t24 = t11 ^ t16 ^ y18;
+
+    let t25 = t21 ^ t22;
+    let t26 = t21 & t23;
+    let t27 = t24 ^ t26;
+    let t29 = t25 & t27 ^ t22;
+    let t30 = t23 ^ t24;
+    let t31 = t22 ^ t26;
+    let t33 = t31 & t30 ^ t24;
+    let t34 = t23 ^ t33;
+    let t35 = t27 ^ t33;
+    let t36 = t24 & t35;
+    let t37 = t36 ^ t34;
+    let t38 = t27 ^ t36;
+    let t40 = t25 ^ t29 & t38;
+    let t41 = t40 ^ t37;
+    let t42 = t29 ^ t33;
+    let t43 = t29 ^ t40;
+    let t44 = t33 ^ t37;
+    let t45 = t42 ^ t41;
+
+    let z0 = t44 & y15;
+    let z1 = t37 & y6;
+    let z2 = t33 & u7;
+    let z3 = t43 & y16;
+    let z4 = t40 & y1;
+    let z5 = t29 & y7;
+    let z6 = t42 & y11;
+    let z7 = t45 & y17;
+    let z8 = t41 & y10;
+    let z9 = t44 & y12;
+    let z10 = t37 & y3;
+    let z11 = t33 & y4;
+    let z12 = t43 & y13;
+    let z13 = t40 & y5;
+    let z14 = t29 & y2;
+    let z15 = t42 & y9;
+    let z16 = t45 & y14;
+    let z17 = t41 & y8;
+
+    let t46 = z15 ^ z16;
+    let t47 = z10 ^ z11;
+    let t48 = z5 ^ z13;
+    let t49 = z9 ^ z10;
+    let t50 = z2 ^ z12;
+    let t51 = z2 ^ z5;
+    let t52 = z7 ^ z8;
+    let t53 = z0 ^ z3;
+    let t54 = z6 ^ z7;
+    let t55 = z16 ^ z17;
+    let t56 = z12 ^ t48;
+    let t57 = t50 ^ t53;
+    let t58 = z4 ^ t46;
+    let t59 = z3 ^ t54;
+    let t60 = t46 ^ t57;
+    let t61 = z14 ^ t57;
+    let t62 = t52 ^ t58;
+    let t63 = t49 ^ t58;
+    let t64 = z4 ^ t59;
+    let t65 = t61 ^ t62;
+    let t66 = z1 ^ t63;
+    let t67 = t64 ^ t65;
+    let s0 = t59 ^ t63;
+    let s3 = t53 ^ t66;
+    let s1 = !(t64 ^ s3);
+    let s2 = !(t55 ^ t67);
+    let s4 = t51 ^ t66;
+    let s5 = t47 ^ t65;
+    let s6 = !(t56 ^ t62);
+    let s7 = !(t48 ^ t60);
+    [s7, s6, s5, s4, s3, s2, s1, s0]
+}
