@@ -1,0 +1,161 @@
+//! The texts the parser refuses for their syntax, each with its place, and the text of the errors.
+
+use rattlebell__template::{parse, Expected, Html, ParseErrorKind, Record, Value};
+
+use super::refused;
+
+pub fn run() {
+    unfinished();
+    values();
+    tags();
+    unmatched();
+    positions();
+    shown();
+    cut_anywhere();
+}
+
+fn unfinished() {
+    for (text, column) in [("{{", 3), ("{{ x", 5), ("{{ \"a", 6), ("{% ", 4), ("{% if", 6), ("{% if x", 8), ("{# a", 5)] {
+        assert_eq!(refused(text), (ParseErrorKind::UnexpectedEnd, 1, column), "{}", text);
+    }
+}
+
+fn values() {
+    use Expected::*;
+
+    let expected = [
+        ("{{ }}", Expression, 4),
+        ("{{ 'a' }}", Expression, 4),
+        ("{{ and }}", Expression, 4),
+        ("{{ x and }}", Expression, 10),
+        ("{{ not }}", Expression, 8),
+        ("{{ x == }}", Expression, 9),
+        ("{{ x ?? }}", Expression, 9),
+        ("{{ x y }}", ValueEnd, 6),
+        ("{{ x % y }}", ValueEnd, 6),
+        ("{{ 1 + 2 }}", ValueEnd, 6),
+        ("{{ x | upper }}", ValueEnd, 6),
+        ("{{ a < b < c }}", ValueEnd, 10),
+        ("{{ x.  }}", Name, 8),
+        ("{{ x.1 }}", Name, 6),
+        ("{{ x[0 }}", ClosingBracket, 8),
+        ("{{ (x }}", ClosingParenthesis, 7),
+    ];
+    for (text, due, column) in expected {
+        assert_eq!(refused(text), (ParseErrorKind::Expected(due), 1, column), "{}", text);
+    }
+    for text in ["{{ 01 }}", "{{ - }}", "{{ 1. }}", "{{ 1e999 }}", "{{ \"\\x\" }}", "{{ \"\n\" }}", "{{ \"\\ud800\" }}"] {
+        assert_eq!(refused(text), (ParseErrorKind::InvalidLiteral, 1, 4), "{}", text);
+    }
+}
+
+fn tags() {
+    use Expected::*;
+
+    let expected = [
+        ("{% %}", Name, 4),
+        ("{% 1 %}", Name, 4),
+        ("{% if %}", Expression, 7),
+        ("{% if x y %}", TagEnd, 9),
+        ("{% if x %}{% endif x %}", TagEnd, 20),
+        ("{% for %}", Name, 8),
+        ("{% for a x %}", In, 10),
+        ("{% for a, in x %}", Name, 11),
+        ("{% for a in %}", Expression, 13),
+        ("{% include %}", TemplateName, 12),
+        ("{% include x %}", TemplateName, 12),
+        ("{% include \"page\" x %}", TagEnd, 19),
+        ("{% block %}", Name, 10),
+        ("{% block a b %}", TagEnd, 12),
+        ("{% component \"page\" a %}", EqualsSign, 23),
+        ("{% component \"page\" a= %}", Expression, 24),
+        ("{% component \"page\" a=1 b=2 %}", TagEnd, 25),
+    ];
+    for (text, due, column) in expected {
+        assert_eq!(refused(text), (ParseErrorKind::Expected(due), 1, column), "{}", text);
+    }
+    assert_eq!(refused("{% iff x %}"), (ParseErrorKind::UnknownTag { name: String::from("iff") }, 1, 1));
+}
+
+fn unmatched() {
+    for (text, line, column) in [
+        ("{% if x %}", 1, 1),
+        ("a\n {% for a in x %}b", 2, 2),
+        ("{% if x %}{% for a in x %}", 1, 11),
+        ("{% block a %}{% if x %}{% endif %}", 1, 1),
+    ] {
+        assert_eq!(refused(text), (ParseErrorKind::UnclosedTag, line, column), "{}", text);
+    }
+    for (text, name, column) in [
+        ("{% endif %}", "endif", 1),
+        ("{% else %}", "else", 1),
+        ("{% if x %}{% endfor %}", "endfor", 11),
+        ("{% if x %}{% else %}{% else %}{% endif %}", "else", 21),
+        ("{% if x %}{% else %}{% elif x %}{% endif %}", "elif", 21),
+        ("{% for a in x %}{% elif x %}", "elif", 17),
+        ("{% block a %}{% else %}", "else", 14),
+    ] {
+        assert_eq!(refused(text), (ParseErrorKind::UnexpectedTag { name: String::from(name) }, 1, column), "{}", text);
+    }
+}
+
+/// A line feed alone starts a line, and a column counts characters.
+fn positions() {
+    let due = ParseErrorKind::Expected(Expected::Expression);
+    assert_eq!(refused("\u{e9}\u{1f600}\n\u{e9}{{ }}"), (due.clone(), 2, 5));
+    assert_eq!(refused("a\r\n{{ }}"), (due.clone(), 2, 4));
+    assert_eq!(refused("a\r{{ }}"), (due.clone(), 1, 6));
+    assert_eq!(refused("{#\n\n#}{{\n}}"), (due, 4, 1));
+}
+
+fn shown() {
+    let refusal = |text: &str| parse(&[("page", text)]).err().unwrap().to_string();
+    assert_eq!(
+        refusal("<p>\n{{ x y }}"),
+        "expected \"}}\", in template \"page\" at line 2, column 6"
+    );
+    assert_eq!(
+        refusal("{% include \"a\\\"\\n\" %}"),
+        "no template is named \"a\\\"\\n\", in template \"page\" at line 1, column 12"
+    );
+
+    let templates = parse(&[("page", "{{ user.name }}")]).unwrap();
+    let stop = |user: Value| {
+        let values = Record::new().with("user", user);
+        templates.get("page").unwrap().render(&values).err().unwrap().to_string()
+    };
+    assert_eq!(
+        stop(Value::from(Record::new())),
+        "the record has no field \"name\", in template \"page\" at line 1, column 8"
+    );
+    assert_eq!(
+        stop(Value::from("secret")),
+        "a text has nothing to look up, in template \"page\" at line 1, column 8"
+    );
+    assert_eq!(
+        stop(Value::from(Record::new().with("name", vec![Value::from("secret")]))),
+        "a list cannot be written here, in template \"page\" at line 1, column 4"
+    );
+}
+
+/// No text makes a parse or a render panic: a template cut at every character, and without each one.
+fn cut_anywhere() {
+    let text = "{# \u{e9} #}<!-- a --!><title>{% block a %}\u{e9}{{ x }}{% endblock %}</title>\
+        <a href=\"/{{ x }}?a={{ 1 }}\" {% if not (x == \"\\\"\u{e9}\") %}b{% elif x ?? y[0].z %}c{% endif %}>\
+        {% for i, item in list %}{{ item[\"k\"] }}{% else %}-1.5e3{% endfor %}\
+        {% component \"part\" a=-1.5e3, b=x %}{% fill s %}{% slot t %}{% endslot %}{% endfill %}d{% endcomponent %}\
+        <script type=\"application/json\">{\"a\\\"\": {{ x }}}</script><SCRIPT>a</b</SCRIPT>{% include \"part\" %}";
+    let part = ("part", "{{ a ?? null }}{% slot %}{% endslot %}{% slot s %}{% endslot %}");
+    let list = vec![Value::from(Record::new().with("k", Html::from_trusted("<b>")))];
+    let values = Record::new().with("x", "\u{e9}<").with("list", list);
+    let attempt = |text: &str| match parse(&[("page", text), part]) {
+        Ok(templates) => templates.get("page").unwrap().render(&values).is_ok(),
+        Err(_) => false,
+    };
+    assert!(attempt(text));
+    for (start, character) in text.char_indices() {
+        attempt(&text[..start]);
+        attempt(&text[start..]);
+        attempt(&format!("{}{}", &text[..start], &text[start + character.len_utf8()..]));
+    }
+}

@@ -1,0 +1,357 @@
+#![dialect(Rust)]
+
+//! The faults of a set of templates and of a render, each with its place in a template.
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::value::ValueKind;
+
+/// A place in the text of a template.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Position {
+    /// The name of the template.
+    pub template: String,
+    /// The line, counted from 1. Only a line feed starts a new line.
+    pub line: usize,
+    /// The column in the line, counted in characters from 1.
+    pub column: usize,
+}
+
+impl Position {
+    /// The place of the byte at `offset` in the `text` of `template`.
+    pub(crate) fn of(template: &str, text: &str, offset: usize) -> Position {
+        let mut line = 1;
+        let mut column = 1;
+        for byte in text.bytes().take(offset) {
+            let continues_character = byte & 0b1100_0000 == 0b1000_0000;
+            if byte == b'\n' {
+                line += 1;
+                column = 1;
+            } else if !continues_character {
+                column += 1;
+            }
+        }
+        Position { template: String::from(template), line, column }
+    }
+}
+
+impl fmt::Display for Position {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "template {:?} at line {}, column {}", self.template, self.line, self.column)
+    }
+}
+
+/// Why and where a set of templates is refused: the first fault of the set.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ParseError {
+    /// Where the fault stands.
+    pub position: Position,
+    /// The kind of the fault.
+    pub kind: ParseErrorKind,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}, in {}", self.kind, self.position)
+    }
+}
+
+/// The kind of fault for which a set of templates is refused. Each kind says where it stands, if
+/// not at the tag or the character it is about.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ParseErrorKind {
+    /// The text ends inside a `{{ }}`, a `{% %}`, or a `{# #}`. It stands at the end of the text.
+    UnexpectedEnd,
+    /// Something else stands where this was due.
+    Expected(Expected),
+    /// A text or a number breaks the grammar of JSON, or a number is beyond the range of `f64`.
+    InvalidLiteral,
+    /// No tag has this name.
+    UnknownTag {
+        /// The name as written.
+        name: String,
+    },
+    /// A tag stands where it cannot, such as an `endif` with no `if`, a `fill` outside a component,
+    /// or an `extends` after other content.
+    UnexpectedTag {
+        /// The name of the tag.
+        name: String,
+    },
+    /// A tag with a body is never closed. It stands at the opening tag.
+    UnclosedTag,
+    /// Two templates of the set have one name. It stands at the start of the second.
+    DuplicateTemplate,
+    /// No template of the set has the name an `extends`, an `include`, or a `component` gives. It
+    /// stands at that name.
+    UnknownTemplate {
+        /// The name as written.
+        name: String,
+    },
+    /// The layouts of a template lead back to one of them. It stands at the name in `extends`.
+    CircularLayout,
+    /// A template with a layout holds something beside blocks, whitespace, and comments.
+    ContentOutsideBlock,
+    /// A template has two blocks of one name. It stands at the second.
+    DuplicateBlock {
+        /// The name of the block.
+        name: String,
+    },
+    /// No layout of the template has a block of this name.
+    UnknownBlock {
+        /// The name of the block.
+        name: String,
+    },
+    /// A component fills one slot twice.
+    DuplicateFill {
+        /// The name of the slot.
+        name: String,
+    },
+    /// The template a component renders has no slot of this name. For content outside a `fill` the
+    /// name is `default`, and it stands at the component.
+    UnknownSlot {
+        /// The name of the slot.
+        name: String,
+    },
+    /// A component gives one argument twice. It stands at the second.
+    DuplicateArgument {
+        /// The name of the argument.
+        name: String,
+    },
+    /// A value stands where no escaping makes it safe.
+    UnsafePlace(UnsafePlace),
+    /// A block or a slot stands neither between elements nor in `title` or `textarea`, or an include
+    /// or a component not between elements.
+    MisplacedPiece {
+        /// The name of the tag.
+        name: String,
+    },
+    /// The branches of an `if` end in different places of the HTML, a pass of a loop ends elsewhere than
+    /// it starts, or a name of an attribute that only one branch writes goes on after the `if`. It
+    /// stands at the closing tag, or where the name goes on.
+    BranchesDiffer,
+    /// A template or the content of a tag ends inside a tag, a comment, or an element that holds text
+    /// alone. It stands at that end.
+    UnfinishedMarkup,
+    /// A tag, a comment, a block, a slot, an include, or a component stands in `title` or `textarea`,
+    /// where only text can, or in the content that fills a block or a slot there. In content it stands
+    /// at the tag that gives it.
+    MarkupInText,
+    /// A `<!--` stands in a `script`, after which a browser reads past the next `</script>`.
+    CommentInScript,
+    /// More is open at once, or more layouts lead on from one template, than `Limits::max_depth`.
+    DepthLimit,
+}
+
+impl fmt::Display for ParseErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ParseErrorKind::UnexpectedEnd => write!(f, "unexpected end of the text"),
+            ParseErrorKind::Expected(expected) => write!(f, "expected {}", expected),
+            ParseErrorKind::InvalidLiteral => write!(f, "invalid text or number"),
+            ParseErrorKind::UnknownTag { name } => write!(f, "no tag is named {:?}", name),
+            ParseErrorKind::UnexpectedTag { name } => write!(f, "the tag {:?} cannot stand here", name),
+            ParseErrorKind::UnclosedTag => write!(f, "a tag that is never closed"),
+            ParseErrorKind::DuplicateTemplate => write!(f, "a second template of this name"),
+            ParseErrorKind::UnknownTemplate { name } => write!(f, "no template is named {:?}", name),
+            ParseErrorKind::CircularLayout => write!(f, "the layouts lead back to one of them"),
+            ParseErrorKind::ContentOutsideBlock => write!(f, "content outside the blocks of a template with a layout"),
+            ParseErrorKind::DuplicateBlock { name } => write!(f, "a second block {:?}", name),
+            ParseErrorKind::UnknownBlock { name } => write!(f, "no layout has a block {:?}", name),
+            ParseErrorKind::DuplicateFill { name } => write!(f, "a second content for the slot {:?}", name),
+            ParseErrorKind::UnknownSlot { name } => write!(f, "the component has no slot {:?}", name),
+            ParseErrorKind::DuplicateArgument { name } => write!(f, "a second argument {:?}", name),
+            ParseErrorKind::UnsafePlace(place) => write!(f, "a value has no safe escaping {}", place),
+            ParseErrorKind::MisplacedPiece { name } => {
+                write!(f, "the tag {:?} cannot stand at this place of the HTML", name)
+            }
+            ParseErrorKind::BranchesDiffer => write!(f, "the branches end in different places of the HTML"),
+            ParseErrorKind::UnfinishedMarkup => {
+                write!(f, "the HTML ends inside a tag, a comment, or an element of text")
+            }
+            ParseErrorKind::MarkupInText => write!(f, "markup in an element that holds text alone"),
+            ParseErrorKind::CommentInScript => write!(f, "a comment opens inside a script"),
+            ParseErrorKind::DepthLimit => write!(f, "nesting deeper than the limit"),
+        }
+    }
+}
+
+/// What a template lacks where something else stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Expected {
+    /// An expression.
+    Expression,
+    /// A name.
+    Name,
+    /// The name of a template, as a text in double quotes.
+    TemplateName,
+    /// The `in` of a loop.
+    In,
+    /// The `=` after the name of an argument.
+    EqualsSign,
+    /// A closing parenthesis.
+    ClosingParenthesis,
+    /// A closing bracket.
+    ClosingBracket,
+    /// The `}}` that ends a value.
+    ValueEnd,
+    /// The `%}` that ends a tag.
+    TagEnd,
+}
+
+impl fmt::Display for Expected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            Expected::Expression => "an expression",
+            Expected::Name => "a name",
+            Expected::TemplateName => "the name of a template in double quotes",
+            Expected::In => "\"in\"",
+            Expected::EqualsSign => "\"=\"",
+            Expected::ClosingParenthesis => "\")\"",
+            Expected::ClosingBracket => "\"]\"",
+            Expected::ValueEnd => "\"}}\"",
+            Expected::TagEnd => "\"%}\"",
+        };
+        write!(f, "{}", text)
+    }
+}
+
+/// A place in the HTML where no escaping makes a value safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UnsafePlace {
+    /// The name of a tag, or right after a `<` or a `</`.
+    TagName,
+    /// Inside a tag but outside a quoted attribute, such as in the name of an attribute.
+    Tag,
+    /// The value of an attribute without quotes.
+    UnquotedAttribute,
+    /// An attribute whose name starts with `on`, which holds JavaScript.
+    EventHandler,
+    /// The attribute `style`, which holds CSS.
+    Style,
+    /// The attribute `srcdoc`, which holds a page of its own.
+    Srcdoc,
+    /// The `type` of a `script`, which decides how its text is read.
+    ScriptType,
+    /// The JavaScript of a `script`.
+    Script,
+    /// The text of `style`, `xmp`, `iframe`, `noembed`, or `noframes`, where a browser reads no character
+    /// reference.
+    RawElement,
+    /// A comment or a declaration.
+    Comment,
+    /// A string of the JSON of a `script`: a value stands there as a whole, with its quotes.
+    JsonString,
+    /// A URL whose text before the value has another scheme than `http`, `https`, `mailto`, and `tel`, or
+    /// hides its scheme in a character reference.
+    UrlScheme,
+}
+
+impl fmt::Display for UnsafePlace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            UnsafePlace::TagName => "in the name of a tag",
+            UnsafePlace::Tag => "in a tag outside a quoted attribute",
+            UnsafePlace::UnquotedAttribute => "in an unquoted attribute",
+            UnsafePlace::EventHandler => "in an event handler",
+            UnsafePlace::Style => "in a style attribute",
+            UnsafePlace::Srcdoc => "in a srcdoc attribute",
+            UnsafePlace::ScriptType => "in the type of a script",
+            UnsafePlace::Script => "in JavaScript",
+            UnsafePlace::RawElement => "in an element of raw text",
+            UnsafePlace::Comment => "in a comment or a declaration",
+            UnsafePlace::JsonString => "in a string of JSON",
+            UnsafePlace::UrlScheme => "in a URL whose scheme is not safe",
+        };
+        write!(f, "{}", text)
+    }
+}
+
+/// Why and where a render stopped. The text it had written is dropped.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RenderError {
+    /// Where the fault stands, in the template that holds it, which can be a layout, an include, or a
+    /// component of the one that was asked for.
+    pub position: Position,
+    /// The kind of the fault.
+    pub kind: RenderErrorKind,
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}, in {}", self.kind, self.position)
+    }
+}
+
+/// The kind of fault that stops a render. It names what the template holds and the kinds of the
+/// values, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RenderErrorKind {
+    /// No value, no loop, and no argument has this name. A component sees its arguments alone.
+    UnknownName {
+        /// The name.
+        name: String,
+    },
+    /// A record has no field of the name after a point. It stands at the point.
+    UnknownField {
+        /// The name of the field.
+        name: String,
+    },
+    /// A list has no item, or a record no field, for the value in brackets. It stands at the bracket.
+    UnknownIndex,
+    /// A value that is no record is asked for a field, or one that is neither a list nor a record for
+    /// an index. It stands at the point or the bracket.
+    NoFields {
+        /// The kind of that value.
+        found: ValueKind,
+    },
+    /// The value in brackets is no integer for a list, or no text for a record. It stands at the
+    /// bracket.
+    InvalidIndex {
+        /// The kind of the value in brackets.
+        found: ValueKind,
+    },
+    /// A loop runs over a value that is no list, no record, and not null.
+    NotIterable {
+        /// The kind of that value.
+        found: ValueKind,
+    },
+    /// The operator takes no two values of these kinds. It stands at the operator.
+    NotComparable {
+        /// The kind of the value before the operator.
+        left: ValueKind,
+        /// The kind of the value after it.
+        right: ValueKind,
+    },
+    /// A value of this kind cannot be written at its place of the HTML.
+    NotWritable {
+        /// The kind of that value.
+        found: ValueKind,
+    },
+    /// More is open at once than `Limits::max_depth`.
+    DepthLimit,
+    /// The text would grow longer than `Limits::max_output`.
+    OutputLimit,
+    /// The render takes more steps than `Limits::max_steps`.
+    StepLimit,
+}
+
+impl fmt::Display for RenderErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RenderErrorKind::UnknownName { name } => write!(f, "nothing is named {:?}", name),
+            RenderErrorKind::UnknownField { name } => write!(f, "the record has no field {:?}", name),
+            RenderErrorKind::UnknownIndex => write!(f, "nothing stands at this index"),
+            RenderErrorKind::NoFields { found } => write!(f, "{} has nothing to look up", found),
+            RenderErrorKind::InvalidIndex { found } => write!(f, "{} is no index of this value", found),
+            RenderErrorKind::NotIterable { found } => write!(f, "a loop cannot run over {}", found),
+            RenderErrorKind::NotComparable { left, right } => {
+                write!(f, "the operator does not compare {} and {}", left, right)
+            }
+            RenderErrorKind::NotWritable { found } => write!(f, "{} cannot be written here", found),
+            RenderErrorKind::DepthLimit => write!(f, "nesting deeper than the limit"),
+            RenderErrorKind::OutputLimit => write!(f, "output longer than the limit"),
+            RenderErrorKind::StepLimit => write!(f, "more steps than the limit"),
+        }
+    }
+}

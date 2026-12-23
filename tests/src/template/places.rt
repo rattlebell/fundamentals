@@ -1,0 +1,415 @@
+//! The places a value stands in: what is written there, and the places a template is refused for.
+//! The reading of the HTML follows the tokenizer of the HTML standard, section 13.2.5.
+
+use rattlebell__template::{Html, ParseErrorKind, Record, RenderErrorKind, UnsafePlace, Value, ValueKind};
+
+use super::{failure, refused, refused_set, rendered, shown};
+
+const HOSTILE: &str = "\"><script>alert('1')</script>&";
+const HOSTILE_ESCAPED: &str = "&quot;&gt;&lt;script&gt;alert(&#39;1&#39;)&lt;/script&gt;&amp;";
+
+pub fn run() {
+    text_and_attributes();
+    trusted_html();
+    whole_urls();
+    parts_of_urls();
+    json();
+    unsafe_places();
+    unsafe_urls();
+    raw_elements();
+    tokenizer();
+    branches();
+    pieces();
+    plain_pieces();
+}
+
+fn text_and_attributes() {
+    assert_eq!(shown("<p>{{ x }}</p>", HOSTILE), format!("<p>{}</p>", HOSTILE_ESCAPED));
+    assert_eq!(shown("<p title=\"{{ x }}\">", HOSTILE), format!("<p title=\"{}\">", HOSTILE_ESCAPED));
+    assert_eq!(shown("<p title='{{ x }}'>", HOSTILE), format!("<p title='{}'>", HOSTILE_ESCAPED));
+    assert_eq!(shown("<p class=\"a {{ x }} b\">", "c"), "<p class=\"a c b\">");
+    assert_eq!(shown("<title>{{ x }}</title>", HOSTILE), format!("<title>{}</title>", HOSTILE_ESCAPED));
+    assert_eq!(shown("<textarea>{{ x }}</textarea>", HOSTILE), format!("<textarea>{}</textarea>", HOSTILE_ESCAPED));
+    assert_eq!(shown("{{ x }}", "\u{e9}\u{1f600} `+=\u{0}"), "\u{e9}\u{1f600} `+=\u{0}");
+    assert_eq!(shown("a < b {{ x }}", "c"), "a < b c");
+    assert_eq!(shown("a <3 {{ x }}", "c"), "a <3 c");
+}
+
+fn trusted_html() {
+    let bold = || Value::Html(Html::from_trusted("<b>1</b>"));
+    assert_eq!(shown("<p>{{ x }}</p>", bold()), "<p><b>1</b></p>");
+    let nowhere_else = [
+        "<p title=\"{{ x }}\">",
+        "<a href=\"{{ x }}\">",
+        "<a href=\"/{{ x }}\">",
+        "<title>{{ x }}</title>",
+        "<textarea>{{ x }}</textarea>",
+        "<script type=\"application/json\">{{ x }}</script>",
+    ];
+    for text in nowhere_else {
+        let (kind, _, line, _) = failure(&[("page", text)], &Record::new().with("x", bold()));
+        assert_eq!((kind, line), (RenderErrorKind::NotWritable { found: ValueKind::Html }, 1), "{}", text);
+    }
+}
+
+/// A value that starts a URL attribute, and what is written for it.
+fn whole_urls() {
+    let safe = [
+        ("https://a.example/b?c=d&e#f", "https://a.example/b?c=d&amp;e#f"),
+        ("HTTP://a", "HTTP://a"),
+        ("mailto:a@b.example", "mailto:a@b.example"),
+        ("tel:+49", "tel:+49"),
+        (" https://a", " https://a"),
+        ("/a:b", "/a:b"),
+        ("?a:b", "?a:b"),
+        ("#a:b", "#a:b"),
+        ("../a b", "../a b"),
+        ("./report 12:30.pdf", "./report 12:30.pdf"),
+        ("", ""),
+        ("//a.example", "//a.example"),
+        ("javascript&colon;a", "javascript&amp;colon;a"),
+        ("\"onclick=\"a", "&quot;onclick=&quot;a"),
+    ];
+    for (value, written) in safe {
+        assert_eq!(shown("<a href=\"{{ x }}\">", value), format!("<a href=\"{}\">", written));
+        assert_eq!(shown("<form action='{{ x }}'>", value), format!("<form action='{}'>", written));
+        assert_eq!(shown("<a href=\"\n {{ x }}\">", value), format!("<a href=\"\n {}\">", written));
+    }
+
+    let many_spaces = format!("{}javascript:alert(1)", " ".repeat(40));
+    let many_tabs = format!("java{}script:alert(1)", "\t".repeat(40));
+    let long_scheme = format!("{}:a", "a".repeat(40));
+    let unsafe_values = [
+        "javascript:alert(1)",
+        "JavaScript:alert(1)",
+        " javascript:alert(1)",
+        "\u{1}javascript:alert(1)",
+        "java\nscript:alert(1)",
+        "java\tscript\r:alert(1)",
+        "data:text/html,<script>",
+        "vbscript:a",
+        "https\u{0}:a",
+        "\u{a0}javascript:a",
+        ":a",
+        "report 12:30.pdf",
+        "a&b:c",
+        many_spaces.as_str(),
+        many_tabs.as_str(),
+        long_scheme.as_str(),
+    ];
+    for value in unsafe_values {
+        assert_eq!(shown("<a href=\"{{ x }}\">", value), "<a href=\"about:invalid#unsafe-url\">", "{:?}", value);
+    }
+    assert_eq!(shown("<a href=\"{{ x }}\">", 12i64), "<a href=\"12\">");
+    assert_eq!(shown("<a href=\"{{ x }}\">", Value::Null), "<a href=\"\">");
+}
+
+/// A value after the start of a URL attribute is one component of the URL.
+fn parts_of_urls() {
+    let part = "a/b?c=d&e#f:'\"%2e\u{e9} ";
+    let encoded = "a%2Fb%3Fc%3Dd%26e%23f%3A%27%22%252e%C3%A9%20";
+    let long = format!("<a href=\"{}{{{{ x }}}}\">", "a".repeat(40));
+    let templates = [
+        "<a href=\"/{{ x }}\">",
+        "<a href=\"/a?b={{ x }}&amp;c=d\">",
+        "<a href=\"#{{ x }}\">",
+        "<a href=\"a{{ x }}\">",
+        "<a href=\"a&amp;b{{ x }}\">",
+        "<a href=\"/&eacute;{{ x }}\">",
+        "<a href=\"https://a.example/{{ x }}\">",
+        "<a href=\"mailto:{{ x }}\">",
+        "<a href=\"\thtt\nps:{{ x }}\">",
+        "<img src=\"/{{ x }}\">",
+        "<use xlink:href=\"/{{ x }}\">",
+        "<A HREF=\"/{{ x }}\">",
+        long.as_str(),
+    ];
+    for text in templates {
+        assert_eq!(shown(text, part), text.replace("{{ x }}", encoded), "{}", text);
+    }
+    for attribute in [
+        "action", "background", "cite", "codebase", "data", "formaction", "href", "longdesc", "manifest", "poster", "profile",
+        "src", "usemap", "xlink:href",
+    ] {
+        assert_eq!(shown(&format!("<a {}=\"/{{{{ x }}}}\">", attribute), "/"), format!("<a {}=\"/%2F\">", attribute));
+    }
+
+    assert_eq!(shown("<a href=\"{{ x }}{{ x }}\">", "a:"), "<a href=\"about:invalid#unsafe-urla%3A\">");
+    assert_eq!(shown("<a href=\"{{ x }}/{{ x }}\">", "a/b"), "<a href=\"a/b/a%2Fb\">");
+    assert_eq!(shown("<a href=\"{{ x }}&amp;c={{ x }}\">", "?a=b"), "<a href=\"?a=b&amp;c=%3Fa%3Db\">");
+    assert_eq!(shown("<a href=\"java{{ x }}\">", "script:alert(1)"), "<a href=\"javascript%3Aalert%281%29\">");
+    assert_eq!(shown("<a href=\"/{{ x }}\">", -12i64), "<a href=\"/-12\">");
+    assert_eq!(shown("<a href=\"/{{ x }}\">", true), "<a href=\"/true\">");
+}
+
+fn json() {
+    let written = |value: Value| shown("<script type=\"application/json\">{{ x }}</script>", value);
+    let around = |json: &str| format!("<script type=\"application/json\">{}</script>", json);
+    assert_eq!(written(Value::Null), around("null"));
+    assert_eq!(written(Value::from(true)), around("true"));
+    assert_eq!(written(Value::from(-1i64)), around("-1"));
+    assert_eq!(
+        written(Value::from("</script><!--&\"\\\u{2028}\u{2029}\n'")),
+        around("\"\\u003c/script\\u003e\\u003c!--\\u0026\\\"\\\\\\u2028\\u2029\\n'\"")
+    );
+    let list = vec![Value::from(1i64), Value::Null];
+    let record = Record::new().with("b", list).with("a<", Record::new()).with("c", Vec::new());
+    assert_eq!(written(Value::from(record)), around("{\"a\\u003c\":{},\"b\":[1,null],\"c\":[]}"));
+
+    assert_eq!(
+        shown("<script type=\"application/ld+json\">{\"a\\\"\": {{ x }}, \"b\": [{{ x }}]}</script>{{ x }}", "<"),
+        "<script type=\"application/ld+json\">{\"a\\\"\": \"\\u003c\", \"b\": [\"\\u003c\"]}</script>&lt;"
+    );
+    let taken = [
+        "<script type=application/json>{{ x }}</script>",
+        "<script type=' Application/JSON '>{{ x }}</script>",
+        "<script id=\"a\" type='text/json' data-b=\"{{ x }}\">{{ x }}</script>",
+        "<script type=\"application/json\" type=\"module\">{{ x }}</script>",
+        "<SCRIPT TYPE=\"application/json\">{{ x }}</SCRIPT >",
+    ];
+    for text in taken {
+        assert_eq!(shown(text, 1i64), text.replace("{{ x }}", "1"));
+    }
+}
+
+/// The reason, line, and column for which `text` is refused.
+fn unsafe_place(text: &str) -> (UnsafePlace, usize, usize) {
+    match refused(text) {
+        (ParseErrorKind::UnsafePlace(place), line, column) => (place, line, column),
+        other => panic!("{:?} is refused for {:?}", text, other),
+    }
+}
+
+fn unsafe_places() {
+    use UnsafePlace::*;
+
+    assert_eq!(unsafe_place("<{{ x }}>"), (TagName, 1, 2));
+    assert_eq!(unsafe_place("</{{ x }}>"), (TagName, 1, 3));
+    assert_eq!(unsafe_place("<h{{ x }}>"), (TagName, 1, 3));
+    assert_eq!(unsafe_place("<title>a <{{ x }}</title>"), (TagName, 1, 11));
+    assert_eq!(unsafe_place("<p {{ x }}>"), (Tag, 1, 4));
+    assert_eq!(unsafe_place("<p a{{ x }}>"), (Tag, 1, 5));
+    assert_eq!(unsafe_place("<p a {{ x }}>"), (Tag, 1, 6));
+    assert_eq!(unsafe_place("<p a=\"b\"{{ x }}>"), (Tag, 1, 9));
+    assert_eq!(unsafe_place("<p =\"{{ x }}\">"), (Tag, 1, 6));
+    assert_eq!(unsafe_place("<p\n a={{ x }}>"), (UnquotedAttribute, 2, 4));
+    assert_eq!(unsafe_place("<p a= {{ x }}>"), (UnquotedAttribute, 1, 7));
+    assert_eq!(unsafe_place("<p a=b{{ x }}>"), (UnquotedAttribute, 1, 7));
+    assert_eq!(unsafe_place("<p onclick=\"a({{ x }})\">"), (EventHandler, 1, 15));
+    assert_eq!(unsafe_place("<p ONLOAD='{{ x }}'>"), (EventHandler, 1, 12));
+    assert_eq!(unsafe_place("<p onwebkitplaybacktargetavailabilitychanged='{{ x }}'>"), (EventHandler, 1, 47));
+    assert_eq!(unsafe_place("<p style=\"color: {{ x }}\">"), (Style, 1, 18));
+    assert_eq!(unsafe_place("<style>a { color: {{ x }} }</style>"), (RawElement, 1, 19));
+    assert_eq!(unsafe_place("<iframe srcdoc=\"{{ x }}\">"), (Srcdoc, 1, 17));
+    assert_eq!(unsafe_place("<script type=\"{{ x }}\">"), (ScriptType, 1, 15));
+    assert_eq!(unsafe_place("<script type=\"application/{{ x }}\">"), (ScriptType, 1, 27));
+    assert_eq!(unsafe_place("<script>let a = {{ x }}</script>"), (Script, 1, 17));
+    assert_eq!(unsafe_place("<script>let a = \"{{ x }}\"</script>"), (Script, 1, 18));
+    assert_eq!(unsafe_place("<script type=\"module\">{{ x }}</script>"), (Script, 1, 23));
+    assert_eq!(unsafe_place("<script type>{{ x }}</script>"), (Script, 1, 14));
+    assert_eq!(unsafe_place("<script type=importmap>{{ x }}</script>"), (Script, 1, 24));
+    assert_eq!(unsafe_place("<script type='module' type='application/json'>{{ x }}</script>"), (Script, 1, 47));
+    assert_eq!(unsafe_place("<script a='application/json'>{{ x }}</script>"), (Script, 1, 30));
+    assert_eq!(unsafe_place("<script type=\"application/json\">\"{{ x }}\"</script>"), (JsonString, 1, 34));
+    assert_eq!(unsafe_place("<script type=\"application/json\">\"a\\\"{{ x }}\"</script>"), (JsonString, 1, 37));
+    assert_eq!(unsafe_place("<!-- {{ x }} -->"), (Comment, 1, 6));
+    assert_eq!(unsafe_place("<!DOCTYPE {{ x }}>"), (Comment, 1, 11));
+    assert_eq!(unsafe_place("<?xml {{ x }}>"), (Comment, 1, 7));
+}
+
+fn unsafe_urls() {
+    let after = |start: &str| format!("<a href=\"{}{{{{ x }}}}\">", start);
+    let starts = [
+        String::from("javascript:"),
+        String::from("javascript:a('"),
+        String::from("data:text/html,"),
+        String::from(" java\nscript:"),
+        String::from("&#106;avascript:"),
+        String::from("javascript&colon;"),
+        String::from("javascript&ampcolon;"),
+        String::from("report 12:"),
+        String::from("{{ x }}:"),
+        String::from("java{{ x }}:"),
+        String::from("{{ x }}&colon;"),
+        String::from("{{ x }}&amp;a:"),
+        String::from("{% if x %}javascript:{% endif %}"),
+        format!("{}javascript:", " ".repeat(33)),
+        format!("java{}script:", "\n".repeat(33)),
+        format!("{}:", "a".repeat(40)),
+    ];
+    for start in starts {
+        assert_eq!(unsafe_place(&after(&start)).0, UnsafePlace::UrlScheme, "{}", start);
+    }
+    assert_eq!(unsafe_place("<object data=\"data:{{ x }}\">").0, UnsafePlace::UrlScheme);
+    assert_eq!(unsafe_place("<svg><a xlink:href=\"javascript:{{ x }}\">").0, UnsafePlace::UrlScheme);
+    assert_eq!(shown("<a href=\"javascript:void(0)\">{{ x }}</a>", "a"), "<a href=\"javascript:void(0)\">a</a>");
+    assert_eq!(shown("<p data-href=\"a:{{ x }}\">", "b"), "<p data-href=\"a:b\">");
+}
+
+/// The elements whose text a browser reads by rules of its own, up to their end tag.
+fn raw_elements() {
+    for element in ["style", "xmp", "iframe", "noembed", "noframes"] {
+        let text = format!("<{}><p a=\"{{{{ x }}}}\"></{}>", element, element);
+        assert_eq!(unsafe_place(&text).0, UnsafePlace::RawElement);
+        let text = format!("<{}></{}x></ {}</{}\n a>{{{{ x }}}}", element, element, element, element);
+        assert_eq!(shown(&text, "<"), text.replace("{{ x }}", "&lt;"));
+    }
+    let after_script = [
+        "<script>if (a</b/) {}</script>{{ x }}",
+        "<script></scrip</script>{{ x }}",
+        "<script><</script/>{{ x }}",
+        "<script/></script>{{ x }}",
+        "<script src=\"/a.js\"></SCRIPT>{{ x }}",
+    ];
+    for text in after_script {
+        assert_eq!(shown(text, "<"), text.replace("{{ x }}", "&lt;"));
+    }
+    assert_eq!(refused("<script>a<!-- </script>"), (ParseErrorKind::CommentInScript, 1, 10));
+    assert_eq!(refused("<script type=\"application/json\">\"<!--\"</script>"), (ParseErrorKind::CommentInScript, 1, 34));
+
+    assert_eq!(refused("<title><b></title>"), (ParseErrorKind::MarkupInText, 1, 8));
+    assert_eq!(refused("<textarea>\n</p></textarea>"), (ParseErrorKind::MarkupInText, 2, 1));
+    assert_eq!(refused("<title><!-- a --></title>"), (ParseErrorKind::MarkupInText, 1, 8));
+    assert_eq!(refused("<title></titles></title>"), (ParseErrorKind::MarkupInText, 1, 8));
+    assert_eq!(shown("<title>a < b <3</title>{{ x }}", "c"), "<title>a < b <3</title>c");
+}
+
+/// Turns of the tokenizer that a reading by eye gets wrong.
+fn tokenizer() {
+    let texts = [
+        "<!-->{{ x }}",
+        "<!--->{{ x }}",
+        "<!-- a --!>{{ x }}",
+        "<!-- a ---->{{ x }}",
+        "<!-- a -- > -> --!a --!-->{{ x }}",
+        "<!-- <!-- -->{{ x }}",
+        "<!a>{{ x }}",
+        "<!->{{ x }}",
+        "<?a>{{ x }}",
+        "</ a>{{ x }}",
+        "</>{{ x }}",
+        "<p a=>{{ x }}",
+        "<p a='>'>{{ x }}",
+        "<p a=b/>{{ x }}",
+        "<p a=b\">{{ x }}",
+        "<p =a>{{ x }}",
+        "<p/a>{{ x }}",
+        "<p a\"b'>{{ x }}",
+        "<p a = 'b'c=\"d\">{{ x }}",
+        "</p a='>'>{{ x }}",
+        "<<p>{{ x }}",
+        "<a-b.c>{{ x }}",
+        "<titles>{{ x }}",
+        "<p title>{{ x }}",
+    ];
+    for text in texts {
+        assert_eq!(shown(text, "<"), text.replace("{{ x }}", "&lt;"), "{}", text);
+    }
+    let quoted = ["<p a='\"{{ x }}'>", "<p a=\"'{{ x }}\">", "<p a=\">{{ x }}\">", "<p/a=\"{{ x }}\">", "<p b a\n=\n\"{{ x }}\">"];
+    for text in quoted {
+        assert_eq!(shown(text, "'"), text.replace("{{ x }}", "&#39;"), "{}", text);
+    }
+}
+
+fn branches() {
+    let shown_twice = |text: &str, with: &str, without: &str| {
+        assert_eq!(shown(text, true), with, "{}", text);
+        assert_eq!(shown(text, false), without, "{}", text);
+    };
+    shown_twice("<p {% if x %}class=\"a\"{% endif %}>", "<p class=\"a\">", "<p >");
+    shown_twice("<option {% if x %}selected{% endif %}>", "<option selected>", "<option >");
+    shown_twice("<p {% if x %}a {% else %}b{% endif %} c=\"{{ x }}\">", "<p a  c=\"true\">", "<p b c=\"false\">");
+    shown_twice("<p {% if x %}a{% endif %}{% if x %} b{% endif %}/>", "<p a b/>", "<p />");
+    shown_twice("<p {% if x %}a{% else %}b{% endif %}>", "<p a>", "<p b>");
+    shown_twice("<script>{% if x %}a{% endif %}</script>", "<script>a</script>", "<script></script>");
+    shown_twice("<a href=\"{% if x %}/a{% endif %}?b\">", "<a href=\"/a?b\">", "<a href=\"?b\">");
+    let differing_urls = "<a href=\"{% if x %}/{% else %}{{ x }}{% endif %}{{ x }}\">";
+    shown_twice(differing_urls, "<a href=\"/true\">", "<a href=\"falsefalse\">");
+    assert_eq!(shown("<p a=\"{% for a in x %}{{ a }} {% endfor %}\">", vec![Value::from("b")]), "<p a=\"b \">");
+
+    let differ = [
+        ("{% if x %}<p{% endif %}>", 13),
+        ("{% if x %}<!--{% endif %}", 15),
+        ("{% if x %}<title>{% endif %}", 18),
+        ("<p a=\"{% if x %}\"{% endif %}", 18),
+        ("<p {% if x %}a={% endif %}", 16),
+        ("<script {% if x %}type=\"text/json\"{% endif %}>", 35),
+        ("<p{% if x %} a=\"b\"{% endif %}>", 19),
+        ("{% for a in x %}<p {% endfor %}", 20),
+        ("<p {% for a in x %}b{% endfor %}>", 21),
+        ("<p {% if x %}on{% endif %}click=\"{{ x }}\">", 27),
+        ("<p {% if x %}onclick{% endif %}=\"{{ x }}\">", 32),
+        ("<p {% if x %}onclick{% endif %} =\"{{ x }}\">", 33),
+    ];
+    for (text, column) in differ {
+        assert_eq!(refused(text), (ParseErrorKind::BranchesDiffer, 1, column), "{}", text);
+    }
+    let scheme = "<a href=\"{% if x %}java{% else %}http{% endif %}:{{ x }}\">";
+    assert_eq!(refused(scheme).0, ParseErrorKind::UnsafePlace(UnsafePlace::UrlScheme));
+}
+
+fn pieces() {
+    let page = ("page", "<p>{% include \"part\" %}</p>");
+    let part = ("part", "<i>{{ x }}</i>");
+    assert_eq!(rendered(&[page, part], &Record::new().with("x", "<")), "<p><i>&lt;</i></p>");
+
+    let misplaced = [
+        ("<title>{% include \"page\" %}</title>", "include", 8),
+        ("<title>{% component \"page\" %}{% endcomponent %}</title>", "component", 8),
+        ("<p a=\"{% include \"page\" %}\">", "include", 7),
+        ("<p {% slot %}{% endslot %}>", "slot", 4),
+        ("<p a=\"{% block a %}{% endblock %}\">", "block", 7),
+        ("<script>{% block a %}{% endblock %}</script>", "block", 9),
+        ("<!-- {% block a %}{% endblock %} -->", "block", 6),
+        ("<{% block a %}{% endblock %}", "block", 2),
+    ];
+    for (text, name, column) in misplaced {
+        assert_eq!(refused(text), (ParseErrorKind::MisplacedPiece { name: String::from(name) }, 1, column), "{}", text);
+    }
+
+    for text in ["<p", "<p a=\"", "<!-- ", "<title>", "<script>a", "<style>", "a <", "</", "<p a"] {
+        assert_eq!(refused(text), (ParseErrorKind::UnfinishedMarkup, 1, text.len() + 1), "{}", text);
+    }
+    assert_eq!(refused("{% block a %}<p{% endblock %}>"), (ParseErrorKind::UnfinishedMarkup, 1, 16));
+    let component = "{% component \"page\" %}<p{% endcomponent %}";
+    assert_eq!(refused(component), (ParseErrorKind::UnfinishedMarkup, 1, 25));
+}
+
+/// What fills a block or a slot in `title` or `textarea` is text alone.
+fn plain_pieces() {
+    let layout = ("layout", "<title>{% block title %}{% endblock %}</title>");
+    let values = Record::new().with("x", "<").with("html", Html::from_trusted("<b>"));
+    let taken = "{% extends \"layout\" %}{% block title %}\
+        {% if x %}{{ x }}{% endif %}{% for a in null %}{% endfor %}{% endblock %}";
+    assert_eq!(rendered(&[("page", taken), layout], &values), "<title>&lt;</title>");
+    for title in [
+        "<b></b>",
+        "<a href=\"{{ x }}\">",
+        "{% if x %}a < b{% endif %}",
+        "{% include \"layout\" %}",
+        "{% if x %}{% block a %}{% endblock %}{% endif %}",
+        "{% slot %}{% endslot %}",
+    ] {
+        let text = format!("{{% extends \"layout\" %}}{{% block title %}}{}{{% endblock %}}", title);
+        let (kind, template, _, column) = refused_set(&[("page", &text), layout]);
+        assert_eq!((kind, column), (ParseErrorKind::MarkupInText, 23), "{}", title);
+        assert_eq!(template, "page");
+    }
+    let page = ("page", "{% extends \"layout\" %}{% block title %}<a href={{ x }}>{% endblock %}");
+    assert_eq!(refused_set(&[page, layout]).0, ParseErrorKind::UnsafePlace(UnsafePlace::UnquotedAttribute));
+    let page = ("page", "{% extends \"layout\" %}{% block title %}{{ html }}{% endblock %}");
+    let not_writable = RenderErrorKind::NotWritable { found: ValueKind::Html };
+    assert_eq!(failure(&[page, layout], &values), (not_writable.clone(), String::from("page"), 1, 43));
+
+    let field = ("field", "<textarea>{% slot %}a{% endslot %}</textarea>{% slot after %}{% endslot %}");
+    let page = ("page", "{% component \"field\" %}{{ x }}{% fill after %}{{ html }}{% endfill %}{% endcomponent %}");
+    assert_eq!(rendered(&[page, field], &values), "<textarea>&lt;</textarea><b>");
+    let page = ("page", "{% component \"field\" %}{{ html }}{% endcomponent %}");
+    assert_eq!(failure(&[page, field], &values).0, not_writable);
+    let page = ("page", "{% component \"field\" %}<b>{% endcomponent %}");
+    assert_eq!(refused_set(&[page, field]).0, ParseErrorKind::MarkupInText);
+
+    let twice = ("twice", "{% slot %}{% endslot %}<title>{% slot %}{% endslot %}</title>");
+    let page = ("page", "{% component \"twice\" %}{{ html }}{% endcomponent %}");
+    assert_eq!(failure(&[page, twice], &values).0, not_writable);
+}

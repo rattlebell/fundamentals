@@ -1,0 +1,216 @@
+//! Templates that build on each other: layouts with blocks, includes, and components with slots.
+
+use rattlebell__template::{parse, ParseErrorKind, Record, RenderErrorKind, Value};
+
+use super::{failure, refused, refused_set, rendered};
+
+pub fn run() {
+    layouts();
+    layout_faults();
+    includes();
+    components();
+    component_faults();
+    several_renders();
+}
+
+fn layouts() {
+    let layout = ("layout", "<title>{% block title %}Site{% endblock %}</title>[{% block main %}none{% endblock %}]{{ x }}");
+    let values = Record::new().with("x", "<");
+    assert_eq!(rendered(&[layout], &values), "<title>Site</title>[none]&lt;");
+
+    let page = ("page", "{# c #}\n{% extends \"layout\" %}\n{% block main %}<p>{{ x }}</p>{% endblock %}\n{# d #}");
+    assert_eq!(rendered(&[page, layout], &values), "<title>Site</title>[<p>&lt;</p>]&lt;");
+
+    let middle_text = "{% extends \"layout\" %}\
+        {% block main %}({% block side %}s{% endblock %}|{% block inner %}i{% endblock %}){% endblock %}";
+    let middle = ("middle", middle_text);
+    assert_eq!(rendered(&[middle, layout], &values), "<title>Site</title>[(s|i)]&lt;");
+    let leaf_text = "{% extends \"middle\" %}\
+        {% block inner %}{{ x }}{% endblock %}{% block title %}T{{ x }}{% endblock %}";
+    let leaf = ("leaf", leaf_text);
+    assert_eq!(rendered(&[leaf, middle, layout], &values), "<title>T&lt;</title>[(s|&lt;)]&lt;");
+    let whole = ("whole", "{% extends \"middle\" %}{% block main %}m{% endblock %}");
+    assert_eq!(rendered(&[whole, middle, layout], &values), "<title>Site</title>[m]&lt;");
+    let empty = ("empty", "{% extends \"middle\" %}");
+    assert_eq!(rendered(&[empty, middle, layout], &values), "<title>Site</title>[(s|i)]&lt;");
+
+    let list = ("list", "{% for item in x %}{% block row %}{{ item }}{% endblock %}{% endfor %}");
+    let rows = ("rows", "{% extends \"list\" %}{% block row %}<li>{{ item }}</li>{% endblock %}");
+    let values = Record::new().with("x", vec![Value::from("a"), Value::from("b")]);
+    assert_eq!(rendered(&[rows, list], &values), "<li>a</li><li>b</li>");
+}
+
+fn layout_faults() {
+    use ParseErrorKind::*;
+
+    let layout = ("layout", "{% block a %}{% endblock %}");
+    let named = |name: &str| String::from(name);
+    let refused_page = |text: &'static str| {
+        let (kind, template, line, column) = refused_set(&[("page", text), layout]);
+        assert_eq!((template.as_str(), line), ("page", 1));
+        (kind, column)
+    };
+    assert_eq!(refused_page("{% extends \"missing\" %}"), (UnknownTemplate { name: named("missing") }, 12));
+    assert_eq!(
+        refused_page("{% extends \"layout\" %}{% block b %}{% endblock %}"),
+        (UnknownBlock { name: named("b") }, 23)
+    );
+    assert_eq!(refused_page("{% extends \"layout\" %} a"), (ContentOutsideBlock, 24));
+    assert_eq!(refused_page("{% extends \"layout\" %}{{ x }}"), (ContentOutsideBlock, 23));
+    assert_eq!(refused_page("{% extends \"layout\" %}{% if x %}{% endif %}"), (ContentOutsideBlock, 23));
+    assert_eq!(refused_page("{% extends \"layout\" %}{% extends \"layout\" %}"), (ContentOutsideBlock, 23));
+    assert_eq!(refused_page("a{% extends \"layout\" %}"), (UnexpectedTag { name: named("extends") }, 2));
+    let twice = "{% extends \"layout\" %}{% block a %}{% endblock %}{% block a %}{% endblock %}";
+    assert_eq!(refused_page(twice), (DuplicateBlock { name: named("a") }, 50));
+    let nested = "{% extends \"layout\" %}{% block a %}{% block a %}{% endblock %}{% endblock %}";
+    assert_eq!(refused_page(nested), (DuplicateBlock { name: named("a") }, 36));
+    assert_eq!(
+        refused("{% block a %}{% block a %}{% endblock %}{% endblock %}"),
+        (DuplicateBlock { name: named("a") }, 1, 14)
+    );
+
+    let circle = [("a", "{% extends \"b\" %}"), ("b", "{% extends \"c\" %}"), ("c", "{% extends \"b\" %}")];
+    assert_eq!(refused_set(&circle).0, CircularLayout);
+    assert_eq!(refused("{% extends \"page\" %}"), (CircularLayout, 1, 12));
+
+    let (kind, template, line, column) = refused_set(&[("a", ""), ("a", "")]);
+    assert_eq!((kind, line, column), (DuplicateTemplate, 1, 1));
+    assert_eq!(template, "a");
+}
+
+fn includes() {
+    let unknown = |name: &str| RenderErrorKind::UnknownName { name: String::from(name) };
+    let part = ("part", "<i>{{ item }}{{ x }}</i>");
+    let page = ("page", "{% for item in list %}{% include \"part\" %}{% endfor %}");
+    let values = Record::new().with("x", "&").with("list", vec![Value::from("a"), Value::from("b")]);
+    assert_eq!(rendered(&[page, part], &values), "<i>a&amp;</i><i>b&amp;</i>");
+    let page = ("page", "\n{% include \"part\" %}");
+    assert_eq!(failure(&[page, part], &values), (unknown("item"), String::from("part"), 1, 7));
+    assert_eq!(
+        refused("{% include \"part\" %}"),
+        (ParseErrorKind::UnknownTemplate { name: String::from("part") }, 1, 12)
+    );
+
+    let framed = ("framed", "{% extends \"frame\" %}{% block a %}{{ x }}{% endblock %}");
+    let frame = ("frame", "[{% block a %}{% endblock %}]");
+    let page = ("page", "{% block a %}own{% endblock %}{% include \"framed\" %}");
+    assert_eq!(rendered(&[page, framed, frame], &values), "own[&amp;]");
+
+    let tree = ("tree", "({{ node.name }}{% for node in node.kids %}{% include \"tree\" %}{% endfor %})");
+    let leaf = |name: &str| Value::from(Record::new().with("name", name).with("kids", Vec::new()));
+    let root = Record::new().with("name", "a").with("kids", vec![leaf("b"), leaf("c")]);
+    assert_eq!(rendered(&[tree], &Record::new().with("node", root)), "(a(b)(c))");
+}
+
+fn components() {
+    let card_text = "<h2>{{ title }}</h2>{% slot %}empty{% endslot %}<p>{% slot foot %}no {{ title }}{% endslot %}</p>";
+    let card = ("card", card_text);
+    let show = |page: &'static str| {
+        let values = Record::new().with("title", "outer").with("x", "<");
+        rendered(&[("page", page), card], &values)
+    };
+    assert_eq!(show("{% component \"card\" title=\"a\" %}{% endcomponent %}"), "<h2>a</h2>empty<p>no a</p>");
+    assert_eq!(
+        show("{% component \"card\" title=x, %} \n {# c #} {% endcomponent %}"),
+        "<h2>&lt;</h2>empty<p>no &lt;</p>"
+    );
+    assert_eq!(
+        show("{% component \"card\" title=\"a\" %}<b>{{ title }}</b>{% endcomponent %}"),
+        "<h2>a</h2><b>outer</b><p>no a</p>"
+    );
+    assert_eq!(
+        show("{% component \"card\" title=\"a\" %}b{% fill foot %}{{ x }}{% endfill %}c{% endcomponent %}"),
+        "<h2>a</h2>bc<p>&lt;</p>"
+    );
+    assert_eq!(
+        show("{% component \"card\" title=\"a\" %} {% fill default %}b{% endfill %} {% endcomponent %}"),
+        "<h2>a</h2>b<p>no a</p>"
+    );
+    assert_eq!(
+        show("{% component \"card\" title=\"a\" %}{% fill foot %}{% endfill %}{% endcomponent %}"),
+        "<h2>a</h2>empty<p></p>"
+    );
+    let nested = "{% component \"card\" title=\"a\" %}\
+        {% component \"card\" title=\"b\" %}{{ title }}{% endcomponent %}{% endcomponent %}";
+    assert_eq!(show(nested), "<h2>a</h2><h2>b</h2>outer<p>no b</p><p>no a</p>");
+
+    let panel_text = "<div>{% component \"card\" title=name %}{% slot %}{% endslot %}\
+        {% fill foot %}{% slot foot %}f{% endslot %}{% endfill %}{% endcomponent %}</div>";
+    let page_text = "{% for x in list %}{% component \"panel\" name=\"n\" %}{{ x }}\
+        {% fill foot %}{{ y }}{% endfill %}{% endcomponent %}{% endfor %}";
+    let values = Record::new().with("y", "y").with("list", vec![Value::from(1i64), Value::from(2i64)]);
+    assert_eq!(
+        rendered(&[("page", page_text), ("panel", panel_text), card], &values),
+        "<div><h2>n</h2>1<p>y</p></div><div><h2>n</h2>2<p>y</p></div>"
+    );
+
+    let several = ("several", "{% slot %}a{% endslot %}{% slot %}b{% endslot %}");
+    assert_eq!(rendered(&[several], &values), "ab");
+    let page = ("page", "{% component \"several\" %}c{% endcomponent %}");
+    assert_eq!(rendered(&[page, several], &values), "cc");
+
+    let framed = ("framed", "{% extends \"frame\" %}{% block a %}{% slot inner %}{% endslot %}{% endblock %}");
+    let frame = ("frame", "[{% block a %}{% endblock %}{% slot %}{% endslot %}]");
+    let page = ("page", "{% component \"framed\" %}b{% fill inner %}c{% endfill %}{% endcomponent %}");
+    assert_eq!(rendered(&[page, framed, frame], &values), "[cb]");
+
+    let page = ("page", "{% component \"wrap\" %}a{% endcomponent %}");
+    let wrap = ("wrap", "{% slot %}{% endslot %}{% include \"several\" %}");
+    assert_eq!(rendered(&[page, wrap, several], &values), "aab");
+}
+
+fn component_faults() {
+    use ParseErrorKind::*;
+
+    let card = ("card", "{{ title }}{% slot foot %}{% endslot %}");
+    let refused_page = |text: &'static str| {
+        let (kind, template, line, column) = refused_set(&[("page", text), card]);
+        assert_eq!((template.as_str(), line), ("page", 1));
+        (kind, column)
+    };
+    let named = |name: &str| String::from(name);
+    assert_eq!(
+        refused_page("{% component \"missing\" %}{% endcomponent %}"),
+        (UnknownTemplate { name: named("missing") }, 14)
+    );
+    assert_eq!(
+        refused_page("{% component \"card\" %}a{% endcomponent %}"),
+        (UnknownSlot { name: named("default") }, 1)
+    );
+    assert_eq!(
+        refused_page("{% component \"card\" %}{% fill a %}{% endfill %}{% endcomponent %}"),
+        (UnknownSlot { name: named("a") }, 23)
+    );
+    let twice = "{% component \"card\" %}{% fill foot %}{% endfill %}{% fill foot %}{% endfill %}{% endcomponent %}";
+    assert_eq!(refused_page(twice), (DuplicateFill { name: named("foot") }, 51));
+    let both = "{% component \"card\" %}a{% fill default %}{% endfill %}{% endcomponent %}";
+    assert_eq!(refused_page(both), (DuplicateFill { name: named("default") }, 24));
+    assert_eq!(
+        refused_page("{% component \"card\" a=1, a=2 %}{% endcomponent %}"),
+        (DuplicateArgument { name: named("a") }, 26)
+    );
+    assert_eq!(refused_page("{% fill foot %}{% endfill %}"), (UnexpectedTag { name: named("fill") }, 1));
+    let nested = "{% component \"card\" %}{% if x %}{% fill foot %}{% endfill %}{% endif %}{% endcomponent %}";
+    assert_eq!(refused_page(nested), (UnexpectedTag { name: named("fill") }, 33));
+
+    let unknown = |name: &str| RenderErrorKind::UnknownName { name: String::from(name) };
+    let page = ("page", "{% component \"card\" %}{% endcomponent %}");
+    let values = Record::new().with("title", "outer");
+    assert_eq!(failure(&[page, card], &values), (unknown("title"), named("card"), 1, 4));
+    let page = ("page", "{% component \"card\" title=\"\" %}{% fill foot %}{{ a }}{% endfill %}{% endcomponent %}");
+    assert_eq!(failure(&[page, card], &values), (unknown("a"), named("page"), 1, 50));
+}
+
+/// One parse serves many renders, and a set names only the templates it holds.
+fn several_renders() {
+    let templates = parse(&[("a", "{{ x }}"), ("b", "[{% include \"a\" %}]")]).unwrap();
+    let first = templates.get("a").unwrap();
+    let second = templates.get("b").unwrap();
+    for value in ["1", "2"] {
+        let values = Record::new().with("x", value);
+        assert_eq!(first.render(&values).unwrap(), value);
+        assert_eq!(second.render(&values).unwrap(), format!("[{}]", value));
+    }
+    assert!(templates.get("c").is_none());
+    assert!(parse(&[]).unwrap().get("a").is_none());
+}
