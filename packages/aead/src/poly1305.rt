@@ -1,0 +1,91 @@
+#![dialect(Rust)]
+
+//! Poly1305 of RFC 8439, section 2.5, over whole blocks of 16 bytes: the padding of section 2.8 leaves no other
+//! in a message of ChaCha20-Poly1305.
+//!
+//! A number modulo 2^130 - 5 stands in three limbs of 44, 44, and 42 bits, so that the sum of three products of
+//! limbs fits in a `u128` with room to spare. No sum here overflows; they are the wrapping ones all the same,
+//! since a checked one asks at run time, by a branch on the secret sum.
+
+use crate::construction::Authenticator;
+use crate::wide::wide;
+
+/// The low 44 bits, a limb.
+const LIMB: u64 = 0xfff_ffff_ffff;
+
+/// The low 42 bits, the highest limb.
+const HIGHEST_LIMB: u64 = 0x3ff_ffff_ffff;
+
+/// The bits of `r` that section 2.5 keeps.
+const CLAMP: u128 = 0x0fff_fffc_0fff_fffc_0fff_fffc_0fff_ffff;
+
+/// The 1 that section 2.5 adds past the end of a block, 2^128, as it falls into the highest limb.
+const END_OF_BLOCK: u64 = 1 << 40;
+
+/// A Poly1305 in progress under a key for one message.
+pub(crate) struct Poly1305 {
+    /// The limbs of `r`, by which each step multiplies.
+    r: [u64; 3],
+    /// 20 times the two higher limbs of `r`. A product at 2^132 is one at 2^0 times 4 * 5, since 2^130 is 5.
+    wrapped: [u64; 2],
+    /// The number the end adds.
+    s: u128,
+    /// The limbs of the value after the last block. The lowest is below 2^44, the middle one below 2^45, and the
+    /// highest below 2^42.
+    accumulator: [u64; 3],
+}
+
+impl Poly1305 {
+    /// The authenticator of no block under the one-time key of `r` and `s`, each a number in little-endian order.
+    pub(crate) fn new(r: u128, s: u128) -> Self {
+        let r = limbs(r & CLAMP);
+        Poly1305 { r, wrapped: [r[1].wrapping_mul(20), r[2].wrapping_mul(20)], s, accumulator: [0; 3] }
+    }
+
+    /// The tag of the blocks taken, a number in little-endian order.
+    ///
+    /// One pass of carries leaves the value below 2^130. It is at or above 2^130 - 5 when adding 5 reaches
+    /// 2^130, and then the low 128 bits of the reduced value are those of that sum. The 5 is added by a mask.
+    pub(crate) fn finish(self) -> u128 {
+        let [low, middle, high] = self.accumulator;
+        let high = high.wrapping_add(middle >> 44);
+        let low = low.wrapping_add((high >> 42).wrapping_mul(5));
+        let middle = (middle & LIMB).wrapping_add(low >> 44);
+        let low = low & LIMB;
+        let high = high & HIGHEST_LIMB;
+
+        let carry = low.wrapping_add(5) >> 44;
+        let carry = middle.wrapping_add(carry) >> 44;
+        let reaches = high.wrapping_add(carry) >> 42;
+        let excess = 5 & 0u64.wrapping_sub(reaches);
+        let value = low as u128 | (middle as u128) << 44 | (high as u128) << 88;
+        value.wrapping_add(excess as u128).wrapping_add(self.s)
+    }
+}
+
+impl Authenticator for Poly1305 {
+    /// Adds the block and the 1 past its end, then multiplies by `r`.
+    fn absorb(&mut self, block: &[u8; 16]) {
+        let [low, middle, high] = limbs(u128::from_le_bytes(*block));
+        let a = self.accumulator[0].wrapping_add(low);
+        let b = self.accumulator[1].wrapping_add(middle);
+        let c = self.accumulator[2].wrapping_add(high).wrapping_add(END_OF_BLOCK);
+        let [r0, r1, r2] = self.r;
+        let [w1, w2] = self.wrapped;
+
+        let low = wide(a, r0).wrapping_add(wide(b, w2)).wrapping_add(wide(c, w1));
+        let middle = wide(a, r1).wrapping_add(wide(b, r0)).wrapping_add(wide(c, w2)).wrapping_add(low >> 44);
+        let high = wide(a, r2).wrapping_add(wide(b, r1)).wrapping_add(wide(c, r0)).wrapping_add(middle >> 44);
+        let folded = (low as u64 & LIMB).wrapping_add(((high >> 42) as u64).wrapping_mul(5));
+        self.accumulator = [
+            folded & LIMB,
+            (middle as u64 & LIMB).wrapping_add(folded >> 44),
+            high as u64 & HIGHEST_LIMB,
+        ];
+    }
+}
+
+/// The three limbs of `value`, the highest of 40 bits.
+fn limbs(value: u128) -> [u64; 3] {
+    [value as u64 & LIMB, (value >> 44) as u64 & LIMB, (value >> 88) as u64]
+}

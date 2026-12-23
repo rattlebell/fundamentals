@@ -1,0 +1,126 @@
+#![dialect(Rust)]
+
+//! What the algorithms of the package share: a key stream XORed into the message, a tag over the associated data
+//! and the ciphertext, each padded to whole blocks, and the order in which a message is opened.
+
+use crate::aead::{NONCE_LEN, TAG_LEN};
+use crate::error::{MessageTooLong, OpenError};
+
+/// The bytes of key stream an algorithm makes at once.
+const BATCH_LEN: usize = 64;
+
+/// The bytes of a block of an authenticator.
+const BLOCK_LEN: usize = 16;
+
+/// One algorithm, keyed: the parts in which it differs from the others.
+pub(crate) trait Construction {
+    /// The longest plaintext one nonce can encrypt, in bytes, before the block counter would repeat.
+    const MAX_PLAINTEXT_LEN: u64;
+
+    /// The longest associated data, in bytes, whose length the last block of the authenticator can hold.
+    const MAX_ASSOCIATED_DATA_LEN: u64;
+
+    /// The key stream for the bytes `64 * batch` to `64 * batch + 63` of a message, as four numbers in
+    /// little-endian order.
+    fn key_stream(&self, nonce: &[u8; NONCE_LEN], batch: u32) -> [u128; BATCH_LEN / BLOCK_LEN];
+
+    /// The tag of `associated_data` and `ciphertext`, both within the limits.
+    fn tag(&self, nonce: &[u8; NONCE_LEN], associated_data: &[u8], ciphertext: &[u8]) -> [u8; TAG_LEN];
+}
+
+/// A one-time authenticator over blocks of 16 bytes.
+pub(crate) trait Authenticator {
+    /// Takes the next block.
+    fn absorb(&mut self, block: &[u8; BLOCK_LEN]);
+
+    /// Takes `data` and then zeros up to the end of its last block.
+    fn absorb_padded(&mut self, data: &[u8]) {
+        let mut rest = data;
+        while let Some((block, after)) = rest.split_first_chunk::<BLOCK_LEN>() {
+            self.absorb(block);
+            rest = after;
+        }
+        if !rest.is_empty() {
+            let mut block = [0; BLOCK_LEN];
+            for index in 0..rest.len() {
+                block[index] = rest[index];
+            }
+            self.absorb(&block);
+        }
+    }
+}
+
+/// The ciphertext of `plaintext` and then its tag.
+pub(crate) fn seal<C: Construction>(
+    construction: &C,
+    nonce: &[u8; NONCE_LEN],
+    associated_data: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, MessageTooLong> {
+    check_lengths::<C>(associated_data.len(), plaintext.len())?;
+    let mut sealed = Vec::with_capacity(plaintext.len() + TAG_LEN);
+    sealed.extend_from_slice(plaintext);
+    apply_key_stream(construction, nonce, &mut sealed);
+    let tag = construction.tag(nonce, associated_data, &sealed);
+    sealed.extend_from_slice(&tag);
+    Ok(sealed)
+}
+
+/// The plaintext of `sealed`, once its tag holds. Both tags are read as one number each, and what is left of one
+/// after an XOR with the other is looked at once.
+pub(crate) fn open<C: Construction>(
+    construction: &C,
+    nonce: &[u8; NONCE_LEN],
+    associated_data: &[u8],
+    sealed: &[u8],
+) -> Result<Vec<u8>, OpenError> {
+    let Some((ciphertext, received)) = sealed.split_last_chunk::<TAG_LEN>() else {
+        return Err(OpenError);
+    };
+    if check_lengths::<C>(associated_data.len(), ciphertext.len()).is_err() {
+        return Err(OpenError);
+    }
+    let expected = construction.tag(nonce, associated_data, ciphertext);
+    if u128::from_le_bytes(expected) ^ u128::from_le_bytes(*received) != 0 {
+        return Err(OpenError);
+    }
+    let mut plaintext = ciphertext.to_vec();
+    apply_key_stream(construction, nonce, &mut plaintext);
+    Ok(plaintext)
+}
+
+fn check_lengths<C: Construction>(associated_data: usize, plaintext: usize) -> Result<(), MessageTooLong> {
+    if plaintext as u64 > C::MAX_PLAINTEXT_LEN {
+        return Err(MessageTooLong::Plaintext { length: plaintext, limit: C::MAX_PLAINTEXT_LEN });
+    }
+    if associated_data as u64 > C::MAX_ASSOCIATED_DATA_LEN {
+        return Err(MessageTooLong::AssociatedData {
+            length: associated_data,
+            limit: C::MAX_ASSOCIATED_DATA_LEN,
+        });
+    }
+    Ok(())
+}
+
+/// XORs the key stream from its start into `message`, which is within the limit, so the number of its batches
+/// fits in 32 bits.
+fn apply_key_stream<C: Construction>(construction: &C, nonce: &[u8; NONCE_LEN], message: &mut [u8]) {
+    for (batch, bytes) in message.chunks_mut(BATCH_LEN).enumerate() {
+        let key_stream = construction.key_stream(nonce, batch as u32);
+        for (index, block) in bytes.chunks_mut(BLOCK_LEN).enumerate() {
+            xor_block(block, key_stream[index]);
+        }
+    }
+}
+
+/// XORs `part` into `block`, which only the end of a message leaves shorter than 16 bytes.
+fn xor_block(block: &mut [u8], part: u128) {
+    if let Some(whole) = block.first_chunk_mut::<BLOCK_LEN>() {
+        *whole = (u128::from_le_bytes(*whole) ^ part).to_le_bytes();
+        return;
+    }
+    let bytes = part.to_le_bytes();
+    for index in 0..block.len() {
+        block[index] ^= bytes[index];
+    }
+}
