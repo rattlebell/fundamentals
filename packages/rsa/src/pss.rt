@@ -1,0 +1,78 @@
+#![dialect(Rust)]
+
+//! The check of the encoding EMSA-PSS of RFC 8017, section 9.1.2, with MGF1 of appendix B.2.1.
+
+use rattlebell__sha2::Digest;
+
+/// The last byte of every encoded message.
+const TRAILER: u8 = 0xbc;
+
+/// The byte between the zeros of the data block and the salt.
+const SEPARATOR: u8 = 0x01;
+
+/// Whether `recovered`, which is as long as the modulus, holds an encoding of `message` of
+/// `encoded_bits` bits with a salt of `salt_length` bytes. The checks stand in the order of the RFC.
+pub(crate) fn is_encoding_of<D: Digest>(
+    message: &[u8],
+    recovered: &[u8],
+    encoded_bits: usize,
+    salt_length: usize,
+) -> bool {
+    // One bit less than the modulus: where that ends a byte, the encoding is a byte shorter than the
+    // modulus, and the byte above it has to be zero (8.1.2, step 2c).
+    let (above, encoded) = recovered.split_at(recovered.len() - encoded_bits.div_ceil(8));
+    if above.iter().any(|&byte| byte != 0) {
+        return false;
+    }
+
+    let digest = D::digest(message);
+
+    // The data block is zeros, the separator, and the salt.
+    let Some(block_length) = encoded.len().checked_sub(D::OUTPUT_LEN + 1) else {
+        return false;
+    };
+    let Some(zeros_length) = block_length.checked_sub(1).and_then(|rest| rest.checked_sub(salt_length)) else {
+        return false;
+    };
+    if encoded[encoded.len() - 1] != TRAILER {
+        return false;
+    }
+    let (masked_block, rest) = encoded.split_at(block_length);
+    let seed = &rest[..D::OUTPUT_LEN];
+
+    // The bits of the first byte that the encoding does not have.
+    let unused_bits = 0xffu8 >> (8 * encoded.len() - encoded_bits) ^ 0xff;
+    if masked_block[0] & unused_bits != 0 {
+        return false;
+    }
+    let mut block = masked_block.to_vec();
+    apply_mask::<D>(seed, &mut block);
+    block[0] &= !unused_bits;
+
+    let (zeros, rest) = block.split_at(zeros_length);
+    if zeros.iter().any(|&byte| byte != 0) || rest[0] != SEPARATOR {
+        return false;
+    }
+    let salt = &rest[1..];
+
+    let mut state = D::new();
+    state.update(&[0; 8]);
+    state.update(digest.as_ref());
+    state.update(salt);
+    let expected = state.finalize();
+    let expected: &[u8] = expected.as_ref();
+    expected == seed
+}
+
+/// XORs `block` with the mask MGF1 makes from `seed`: the digests of the seed and a counter of 32 bits.
+fn apply_mask<D: Digest>(seed: &[u8], block: &mut [u8]) {
+    for (counter, part) in block.chunks_mut(D::OUTPUT_LEN).enumerate() {
+        let mut state = D::new();
+        state.update(seed);
+        state.update(&(counter as u32).to_be_bytes());
+        let mask = state.finalize();
+        for (byte, mask_byte) in part.iter_mut().zip(mask.as_ref()) {
+            *byte ^= mask_byte;
+        }
+    }
+}
