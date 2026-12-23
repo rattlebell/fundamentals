@@ -1,0 +1,112 @@
+#![dialect(Rust)]
+
+//! What the hash functions of SHA-2 have in common: the compression of sections 6.2.2 and 6.4.2, which is one over
+//! words of 32 and of 64 bits, and the state of each function.
+
+/// Writes the hash functions of one word width from what sets them apart.
+///
+/// The width gives its word, the round constants K, and the four functions Sigma and sigma of section 4.1: a capital
+/// one as its three rotations, a small one as two rotations and a shift. A block is 16 words. A function gives its
+/// name, its initial hash value, and the length of its digest in bytes, which takes the leading bytes of the last hash
+/// value.
+macro_rules! sha2_family {
+    (
+        word: $word:ty, word_bytes: $word_bytes:literal, rounds: $rounds:literal, round_constants: $round_constants:ident,
+        big_sigma0: ($big0_a:literal, $big0_b:literal, $big0_c:literal),
+        big_sigma1: ($big1_a:literal, $big1_b:literal, $big1_c:literal),
+        small_sigma0: ($small0_a:literal, $small0_b:literal, $small0_shift:literal),
+        small_sigma1: ($small1_a:literal, $small1_b:literal, $small1_shift:literal);
+        $($(#[$attribute:meta])* $name:ident: $initial:ident, $output_bytes:literal;)*
+    ) => {
+        use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+        $(
+            $(#[$attribute])*
+            #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+            pub struct $name {
+                engine: crate::block::Engine<HashValue, { 16 * $word_bytes }>,
+            }
+
+            impl crate::digest::Digest for $name {
+                const BLOCK_LEN: usize = 16 * $word_bytes;
+                const OUTPUT_LEN: usize = $output_bytes;
+                type Output = [u8; $output_bytes];
+
+                fn new() -> $name {
+                    $name { engine: crate::block::Engine::new(HashValue($initial)) }
+                }
+
+                fn update(&mut self, data: &[u8]) {
+                    self.engine.update(data);
+                }
+
+                fn finalize(self) -> [u8; $output_bytes] {
+                    let HashValue(words) = self.engine.finish();
+                    let mut digest = [0; $output_bytes];
+                    for index in 0..$output_bytes {
+                        digest[index] = words[index / $word_bytes].to_be_bytes()[index % $word_bytes];
+                    }
+                    digest
+                }
+            }
+        )*
+
+        /// The hash value: the words H0 to H7. It is a type of its own, because an implementation of the public
+        /// `Compress` for an array would be public too.
+        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        struct HashValue([$word; 8]);
+
+        impl crate::block::Compress for HashValue {
+            /// Compresses one block into this hash value: steps 1 to 4 of sections 6.2.2 and 6.4.2.
+            fn compress(&mut self, block: &[u8]) {
+                let mut schedule = [0; $rounds];
+                for t in 0..16 {
+                    let mut bytes = [0; $word_bytes];
+                    bytes.copy_from_slice(&block[$word_bytes * t..$word_bytes * (t + 1)]);
+                    schedule[t] = <$word>::from_be_bytes(bytes);
+                }
+                for t in 16..$rounds {
+                    let x: $word = schedule[t - 15];
+                    let y: $word = schedule[t - 2];
+                    let sigma0 = x.rotate_right($small0_a) ^ x.rotate_right($small0_b) ^ (x >> $small0_shift);
+                    let sigma1 = y.rotate_right($small1_a) ^ y.rotate_right($small1_b) ^ (y >> $small1_shift);
+                    schedule[t] = sigma1
+                        .wrapping_add(schedule[t - 7])
+                        .wrapping_add(sigma0)
+                        .wrapping_add(schedule[t - 16]);
+                }
+
+                let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.0;
+                for t in 0..$rounds {
+                    let big_sigma1 = e.rotate_right($big1_a) ^ e.rotate_right($big1_b) ^ e.rotate_right($big1_c);
+                    // Ch of section 4.1: each bit of `f` where `e` is set, else of `g`.
+                    let choice = (e & f) ^ (!e & g);
+                    let t1 = h
+                        .wrapping_add(big_sigma1)
+                        .wrapping_add(choice)
+                        .wrapping_add($round_constants[t])
+                        .wrapping_add(schedule[t]);
+                    let big_sigma0 = a.rotate_right($big0_a) ^ a.rotate_right($big0_b) ^ a.rotate_right($big0_c);
+                    // Maj of section 4.1: each bit set in at least two of the three words.
+                    let majority = (a & b) ^ (a & c) ^ (b & c);
+                    let t2 = big_sigma0.wrapping_add(majority);
+                    h = g;
+                    g = f;
+                    f = e;
+                    e = d.wrapping_add(t1);
+                    d = c;
+                    c = b;
+                    b = a;
+                    a = t1.wrapping_add(t2);
+                }
+
+                let working = [a, b, c, d, e, f, g, h];
+                for index in 0..8 {
+                    self.0[index] = self.0[index].wrapping_add(working[index]);
+                }
+            }
+        }
+    };
+}
+
+pub(crate) use sha2_family;
