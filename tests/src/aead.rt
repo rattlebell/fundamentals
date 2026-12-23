@@ -5,9 +5,8 @@
 //! `tests/src/aead/` names its source. Poly1305 has no surface of its own, so its vectors are the tags of
 //! ChaCha20-Poly1305, among them those Wycheproof made for the edges of its arithmetic.
 //!
-//! No check reaches a limit of a length: the shortest, the plaintext of AES-GCM, is 64 GB, more than a test can
-//! allocate, and no slice at all is as long as the limit of associated data. So `MessageTooLong` is checked as a
-//! value alone.
+//! No check reaches the limit of a plaintext: the shortest, that of AES-GCM, is 64 GB, more than a test can
+//! allocate. So `MessageTooLong` is checked as a value alone.
 
 mod gcm_specification;
 mod lengths;
@@ -20,28 +19,25 @@ use rattlebell__aead::{
 };
 
 use crate::lawful;
+use crate::patterns::stepped_bytes;
 use crate::vectors::check_rows;
 
 pub fn run() {
     check_key_stream();
-    let chacha20_poly1305 = keyed::<32, ChaCha20Poly1305>;
-    let aes_128_gcm = keyed::<16, Aes128Gcm>;
-    let aes_256_gcm = keyed::<32, Aes256Gcm>;
+    assert_eq!(check_vectors::<32, ChaCha20Poly1305>(&rfc8439::CHACHA20_POLY1305), 2);
+    assert_eq!(check_vectors::<32, ChaCha20Poly1305>(&wycheproof_chacha20_poly1305::CHACHA20_POLY1305), 316);
+    assert_eq!(check_vectors::<16, Aes128Gcm>(&gcm_specification::AES_128_GCM), 4);
+    assert_eq!(check_vectors::<32, Aes256Gcm>(&gcm_specification::AES_256_GCM), 4);
+    assert_eq!(check_vectors::<16, Aes128Gcm>(&wycheproof_aes_gcm::AES_128_GCM), 67);
+    assert_eq!(check_vectors::<32, Aes256Gcm>(&wycheproof_aes_gcm::AES_256_GCM), 66);
 
-    assert_eq!(check_vectors(&rfc8439::CHACHA20_POLY1305, chacha20_poly1305), 2);
-    assert_eq!(check_vectors(&wycheproof_chacha20_poly1305::CHACHA20_POLY1305, chacha20_poly1305), 316);
-    assert_eq!(check_vectors(&gcm_specification::AES_128_GCM, aes_128_gcm), 4);
-    assert_eq!(check_vectors(&gcm_specification::AES_256_GCM, aes_256_gcm), 4);
-    assert_eq!(check_vectors(&wycheproof_aes_gcm::AES_128_GCM, aes_128_gcm), 67);
-    assert_eq!(check_vectors(&wycheproof_aes_gcm::AES_256_GCM, aes_256_gcm), 66);
-
-    let chacha20_poly1305 = chacha20_poly1305(&pattern(1, 32));
-    let aes_128_gcm = aes_128_gcm(&pattern(1, 16));
-    let aes_256_gcm = aes_256_gcm(&pattern(1, 32));
+    let chacha20_poly1305 = ChaCha20Poly1305::new(&to_array(&stepped_bytes(1, 31, 32)));
+    let aes_128_gcm = Aes128Gcm::new(&to_array(&stepped_bytes(1, 31, 16)));
+    let aes_256_gcm = Aes256Gcm::new(&to_array(&stepped_bytes(1, 31, 32)));
     let count = check_rows::<5>(&lengths::TAGS, |fields, _| {
         let [associated_data, plaintext, chacha20_poly1305_tag, aes_128_gcm_tag, aes_256_gcm_tag] = fields;
-        let associated_data = pattern(3, read_length(associated_data));
-        let plaintext = pattern(4, read_length(plaintext));
+        let associated_data = stepped_bytes(3, 31, read_length(associated_data));
+        let plaintext = stepped_bytes(4, 31, read_length(plaintext));
         has_tag(&chacha20_poly1305, &associated_data, &plaintext, chacha20_poly1305_tag)
             && has_tag(&aes_128_gcm, &associated_data, &plaintext, aes_128_gcm_tag)
             && has_tag(&aes_256_gcm, &associated_data, &plaintext, aes_256_gcm_tag)
@@ -62,20 +58,20 @@ fn check_key_stream() {
         let start = 64 * (counter[0] as usize - 1);
         let mut message = vec![0; start];
         message.extend_from_slice(plaintext);
-        let state = keyed::<32, ChaCha20Poly1305>(key);
-        let sealed = state.seal(&read_nonce(nonce), b"", &message).unwrap();
+        let state = ChaCha20Poly1305::new(&to_array(key));
+        let sealed = state.seal(&to_array(nonce), b"", &message).unwrap();
         sealed[start..message.len()] == ciphertext[..]
     });
     assert_eq!(count, 7);
 }
 
-/// Checks the rows of `parts`, each a key, a nonce, associated data, a plaintext, and a sealed message, and answers
-/// their count. A valid one is sealed and opened; an invalid one has to be refused.
-fn check_vectors<A: Aead>(parts: &[&str], new: fn(&[u8]) -> A) -> usize {
+/// Checks the rows of `parts` for the algorithm `A`, each a key, a nonce, associated data, a plaintext, and a sealed
+/// message, and answers their count. A valid one is sealed and opened; an invalid one has to be refused.
+fn check_vectors<const KEY_LEN: usize, A: Aead<Key = [u8; KEY_LEN]>>(parts: &[&str]) -> usize {
     check_rows::<5>(parts, |fields, is_valid| {
         let [key, nonce, associated_data, plaintext, sealed] = fields;
-        let state = new(key);
-        let nonce = read_nonce(nonce);
+        let state = A::new(&to_array(key));
+        let nonce = to_array(nonce);
         let opened = state.open(&nonce, associated_data, sealed);
         if is_valid {
             opened == Ok(plaintext.clone()) && state.seal(&nonce, associated_data, plaintext) == Ok(sealed.clone())
@@ -87,7 +83,7 @@ fn check_vectors<A: Aead>(parts: &[&str], new: fn(&[u8]) -> A) -> usize {
 
 /// Whether `state` seals `plaintext` to a message that ends in `tag`, and opens it again.
 fn has_tag<A: Aead>(state: &A, associated_data: &[u8], plaintext: &[u8], tag: &[u8]) -> bool {
-    let nonce = read_nonce(&pattern(2, NONCE_LEN));
+    let nonce = to_array(&stepped_bytes(2, 31, NONCE_LEN));
     let sealed = state.seal(&nonce, associated_data, plaintext).unwrap();
     sealed.len() == plaintext.len() + TAG_LEN
         && sealed[plaintext.len()..] == tag[..]
@@ -98,14 +94,14 @@ fn has_tag<A: Aead>(state: &A, associated_data: &[u8], plaintext: &[u8], tag: &[
 /// ciphertext, or the tag, every truncation of it, a longer one, and associated data of another length, and that a
 /// clone of the state opens it. The ciphertext ends inside a block, so its padding is covered too.
 fn check_refusals<A: Aead>(state: &A) {
-    let nonce = read_nonce(&pattern(2, NONCE_LEN));
-    let associated_data = pattern(3, 20);
-    let plaintext = pattern(4, 90);
+    let nonce = to_array(&stepped_bytes(2, 31, NONCE_LEN));
+    let associated_data = stepped_bytes(3, 31, 20);
+    let plaintext = stepped_bytes(4, 31, 90);
     let sealed = state.seal(&nonce, &associated_data, &plaintext).unwrap();
     assert_eq!(state.clone().open(&nonce, &associated_data, &sealed), Ok(plaintext));
 
     for index in 0..NONCE_LEN {
-        let changed = read_nonce(&with_changed_bit(&nonce, index));
+        let changed = to_array(&with_changed_bit(&nonce, index));
         assert_eq!(state.open(&changed, &associated_data, &sealed), Err(OpenError));
     }
     for index in 0..associated_data.len() {
@@ -129,48 +125,23 @@ fn check_refusals<A: Aead>(state: &A) {
 }
 
 fn check_errors() {
-    let plaintext = MessageTooLong::Plaintext { length: 5, limit: 4 };
-    let associated_data = MessageTooLong::AssociatedData { length: 5, limit: 4 };
-    assert_eq!(format!("{}", plaintext), "a plaintext of 5 bytes is longer than the limit of 4");
-    assert_eq!(format!("{}", associated_data), "associated data of 5 bytes is longer than the limit of 4");
-    let again = MessageTooLong::Plaintext { length: 5, limit: 4 };
-    assert!(lawful::holds_laws(&plaintext, &again, &associated_data));
+    let shorter = MessageTooLong { length: 5, limit: 4 };
+    assert_eq!(format!("{}", shorter), "a plaintext of 5 bytes is longer than the limit of 4");
+    let longer = MessageTooLong { length: 6, limit: 4 };
+    assert!(lawful::holds_laws(&shorter, &MessageTooLong { length: 5, limit: 4 }, &longer));
 
     assert_eq!(format!("{}", OpenError), "the message is not authentic");
-    // OpenError has one value, so `lawful::holds_laws`, which needs a greater one, cannot take it.
-    assert!(lawful::holds_equality_laws(&OpenError, &OpenError));
-    assert!(!lawful::is_less(&OpenError, &OpenError));
+    assert!(lawful::holds_laws_of_one_value(&OpenError));
 }
 
-/// A state keyed by the `N` bytes of `key`.
-fn keyed<const N: usize, A: Aead<Key = [u8; N]>>(key: &[u8]) -> A {
-    let Ok(key) = <[u8; N]>::try_from(key) else {
-        panic!("a key of {} bytes and not {N}", key.len());
-    };
-    A::new(&key)
-}
-
-fn read_nonce(bytes: &[u8]) -> [u8; NONCE_LEN] {
-    let Ok(nonce) = <[u8; NONCE_LEN]>::try_from(bytes) else {
-        panic!("a nonce of {} bytes", bytes.len());
-    };
-    nonce
+/// The `N` bytes of `bytes`, such as a key or a nonce.
+fn to_array<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    bytes.try_into().unwrap()
 }
 
 /// The length a row holds in two bytes.
 fn read_length(field: &[u8]) -> usize {
     field[0] as usize * 256 + field[1] as usize
-}
-
-/// `length` bytes that start at `start` and grow by 31 each, modulo 256.
-fn pattern(start: u8, length: usize) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    let mut value = start;
-    while bytes.len() < length {
-        bytes.push(value);
-        value = value.wrapping_add(31);
-    }
-    bytes
 }
 
 /// `bytes` with one bit changed in the byte at `index`, another bit from byte to byte.

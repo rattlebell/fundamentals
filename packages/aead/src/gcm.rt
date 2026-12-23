@@ -2,123 +2,57 @@
 
 //! AES in Galois/Counter Mode, NIST SP 800-38D, over both key sizes, for nonces of 96 bits and tags of 128.
 
-use crate::aead::{Aead, NONCE_LEN, TAG_LEN};
+use crate::aead::{NONCE_LEN, TAG_LEN};
 use crate::aes::Aes;
-use crate::construction::{self, Authenticator, Construction};
-use crate::error::{MessageTooLong, OpenError};
+use crate::construction::{Authenticator, Construction, BATCH_BLOCKS};
 use crate::ghash::Ghash;
+use crate::words::{join_words, read_words};
 
 /// AES-128-GCM of NIST SP 800-38D, with a key of 16 bytes.
 ///
-/// One nonce encrypts at most 68,719,476,704 bytes, with at most 2^61 - 1 bytes of associated data. The state is
-/// derived from the key, so it has no `Debug`, no comparison, and no `Hash`.
-#[derive(Clone)]
-pub struct Aes128Gcm {
-    gcm: Gcm<11>,
-}
+/// One nonce encrypts at most 68,719,476,704 bytes. The state is derived from the key, so it has no `Debug`, no
+/// comparison, and no `Hash`.
+pub type Aes128Gcm = Gcm<16, 11>;
 
 /// AES-256-GCM of NIST SP 800-38D, with a key of 32 bytes.
 ///
-/// One nonce encrypts at most 68,719,476,704 bytes, with at most 2^61 - 1 bytes of associated data. The state is
-/// derived from the key, so it has no `Debug`, no comparison, and no `Hash`.
+/// One nonce encrypts at most 68,719,476,704 bytes. The state is derived from the key, so it has no `Debug`, no
+/// comparison, and no `Hash`.
+pub type Aes256Gcm = Gcm<32, 15>;
+
+/// GCM over AES with a key of `KEY_LEN` bytes, which `Aes` expands to `ROUND_KEYS` round keys. The package exports
+/// its two aliases and not this type, so no caller names another pair.
 #[derive(Clone)]
-pub struct Aes256Gcm {
-    gcm: Gcm<15>,
-}
-
-impl Aead for Aes128Gcm {
-    type Key = [u8; 16];
-
-    fn new(key: &[u8; 16]) -> Self {
-        Aes128Gcm { gcm: Gcm::new(key) }
-    }
-
-    fn seal(
-        &self,
-        nonce: &[u8; NONCE_LEN],
-        associated_data: &[u8],
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>, MessageTooLong> {
-        construction::seal(&self.gcm, nonce, associated_data, plaintext)
-    }
-
-    fn open(
-        &self,
-        nonce: &[u8; NONCE_LEN],
-        associated_data: &[u8],
-        sealed: &[u8],
-    ) -> Result<Vec<u8>, OpenError> {
-        construction::open(&self.gcm, nonce, associated_data, sealed)
-    }
-}
-
-impl Aead for Aes256Gcm {
-    type Key = [u8; 32];
-
-    fn new(key: &[u8; 32]) -> Self {
-        Aes256Gcm { gcm: Gcm::new(key) }
-    }
-
-    fn seal(
-        &self,
-        nonce: &[u8; NONCE_LEN],
-        associated_data: &[u8],
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>, MessageTooLong> {
-        construction::seal(&self.gcm, nonce, associated_data, plaintext)
-    }
-
-    fn open(
-        &self,
-        nonce: &[u8; NONCE_LEN],
-        associated_data: &[u8],
-        sealed: &[u8],
-    ) -> Result<Vec<u8>, OpenError> {
-        construction::open(&self.gcm, nonce, associated_data, sealed)
-    }
-}
-
-/// GCM over AES with `ROUND_KEYS` round keys, which fix the size of the key.
-#[derive(Clone)]
-struct Gcm<const ROUND_KEYS: usize> {
-    cipher: Aes<ROUND_KEYS>,
+pub struct Gcm<const KEY_LEN: usize, const ROUND_KEYS: usize> {
+    cipher: Aes<KEY_LEN, ROUND_KEYS>,
     /// GHASH under the hash subkey of the cipher, before its first block.
     ghash: Ghash,
 }
 
-impl<const ROUND_KEYS: usize> Gcm<ROUND_KEYS> {
-    fn new(key: &[u8]) -> Self {
+impl<const KEY_LEN: usize, const ROUND_KEYS: usize> Gcm<KEY_LEN, ROUND_KEYS> {
+    pub(crate) fn from_key(key: &[u8; KEY_LEN]) -> Self {
         let cipher = Aes::new(key);
-        let subkey = cipher.encrypt(&[0; 4])[0].swap_bytes();
+        let subkey = cipher.encrypt(&[0; BATCH_BLOCKS])[0].swap_bytes();
         Gcm { cipher, ghash: Ghash::new(subkey) }
     }
 
-    /// The encrypted counter blocks `counter` to `counter + 3` of `nonce`: the nonce, and then the counter in
-    /// big-endian order.
-    fn encrypt_counters(&self, nonce: &[u8; NONCE_LEN], counter: u32) -> [u128; 4] {
-        let mut start = [0; 16];
-        for index in 0..NONCE_LEN {
-            start[index] = nonce[index];
-        }
-        let start = u128::from_le_bytes(start);
-        let mut blocks = [start; 4];
-        for index in 0..4 {
-            blocks[index] = start | (counter.wrapping_add(index as u32).swap_bytes() as u128) << 96;
-        }
-        self.cipher.encrypt(&blocks)
+    /// The encrypted counter blocks of `nonce` from `counter` on: the nonce, and then the counter in big-endian
+    /// order.
+    fn encrypt_counters(&self, nonce: &[u8; NONCE_LEN], counter: u32) -> [u128; BATCH_BLOCKS] {
+        let [first, second, third] = read_words(nonce);
+        self.cipher.encrypt(&std::array::from_fn(|index| {
+            join_words([first, second, third, counter.wrapping_add(index as u32).swap_bytes()])
+        }))
     }
 }
 
-impl<const ROUND_KEYS: usize> Construction for Gcm<ROUND_KEYS> {
+impl<const KEY_LEN: usize, const ROUND_KEYS: usize> Construction for Gcm<KEY_LEN, ROUND_KEYS> {
     /// 2^32 - 2 blocks of 16 bytes: the first counter block masks the tag, and the counter of 32 bits must not
     /// come back to it.
     const MAX_PLAINTEXT_LEN: u64 = 68_719_476_704;
 
-    /// 2^64 - 1 bits, in whole bytes.
-    const MAX_ASSOCIATED_DATA_LEN: u64 = 2_305_843_009_213_693_951;
-
-    fn key_stream(&self, nonce: &[u8; NONCE_LEN], batch: u32) -> [u128; 4] {
-        self.encrypt_counters(nonce, batch.wrapping_mul(4).wrapping_add(2))
+    fn key_stream(&self, nonce: &[u8; NONCE_LEN], batch: u32) -> [u128; BATCH_BLOCKS] {
+        self.encrypt_counters(nonce, batch.wrapping_mul(BATCH_BLOCKS as u32).wrapping_add(2))
     }
 
     fn tag(&self, nonce: &[u8; NONCE_LEN], associated_data: &[u8], ciphertext: &[u8]) -> [u8; TAG_LEN] {
