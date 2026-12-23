@@ -38,14 +38,15 @@ assert_eq!(state.finalize(), digest);
   the others. A plain hash state is no secret, so it keeps the lawful traits (rule 2 of CONTRIBUTING); it derives no
   `Debug`, which would print the buffered message bytes into whatever logs it. The comparison of two states is not
   constant-time, so do not compare a state that took a secret.
-- `Engine<H: Compress, const N: usize>`: a hash in progress, to build another hash function of FIPS 180-4 on. It cuts
-  the message into blocks of `N` bytes, 64 or 128, and pads its end as section 5.1 says. It has the traits of the four
-  states, as far as `H` has them.
-  - `new(initial: H) -> Engine<H, N>`: a hash of the empty message, from the initial hash value.
+- `Engine<H: Compress<N>, const N: usize>`: a hash in progress, to build another hash function of FIPS 180-4 on. It cuts
+  the message into blocks of `N` bytes and pads its end as section 5.1 says. It has the traits of the four states, as
+  far as `H` has them.
+  - `new(initial: H) -> Engine<H, N>`: a hash of the empty message, from the initial hash value. It is there for an `N`
+    of 64 and of 128, the block lengths of the standard; an engine of another length does not build.
   - `update(&mut self, data: &[u8])`: takes the next part of the message.
   - `finish(self) -> H`: the hash value after the padded end of the message.
-- `Compress`, the trait of a hash value `H`:
-  - `compress(&mut self, block: &[u8])`: advances the hash value by `block`, which holds exactly one block.
+- `Compress<const N: usize>`, the trait of a hash value `H` over blocks of `N` bytes:
+  - `compress(&mut self, block: &[u8; N])`: advances the hash value by one block.
 
 ## Limits
 
