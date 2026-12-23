@@ -1,4 +1,478 @@
 //! The login, from the greeting to the first OK, over the bytes MySQL and MariaDB send. Those of a
 //! hostile server are written by hand.
 
-pub fn run() {}
+use rattlebell__mysql::{
+    Connection, ConnectionError, Event, Limits, NulByte, Options, ProtocolError, SendError, ServerError,
+    TransactionState,
+};
+
+use super::{connected, drain, holds_failure, ok, outcome, over_tls, packet, taken, GREETING};
+
+/// The greeting of MariaDB 11.4 to an account without a password.
+const MARIADB_GREETING: &[u8] = b"\n11.4.14-MariaDB-ubu2404\0\x16\0\0\0DdJ)*6pS\0\
+    \xfe\xff-\x02\0\xff\x81\x15\0\0\0\0\0\0\x1d\0\0\0\
+    18dn}K=0u!@`\0mysql_native_password\0";
+
+/// The switch MariaDB 11.4 sends after `MARIADB_GREETING`.
+const MARIADB_SWITCH: &[u8] = b"\xfemysql_native_password\0DdJ)*6pS18dn}K=0u!@`\0";
+
+/// The OK of a login on MariaDB 11.4, with the proof of its certificate in place of a text.
+const MARIADB_OK: &[u8] = b"\0\0\0\x02\0\0\0\
+    A\x01C93B47287CB0C9098A133544D1F3644D5443DEF9346CE9AB27A82329E5FB82CF";
+
+/// The nonce of the known answers of the scramble.
+const NONCE: [u8; 20] = [10, 47, 74, 111, 75, 73, 34, 48, 88, 76, 114, 74, 37, 13, 3, 80, 82, 2, 23, 21];
+
+/// Where the parts of `GREETING` stand.
+const ID_AT: usize = 8;
+const NONCE_START_AT: usize = 12;
+const LOW_CAPABILITIES_AT: usize = 21;
+const HIGH_CAPABILITIES_AT: usize = 26;
+const NONCE_LENGTH_AT: usize = 28;
+const NONCE_END_AT: usize = 39;
+
+const FAST: &[u8] = &[1, 3];
+const FULL: &[u8] = &[1, 4];
+
+const UNEXPECTED: ConnectionError = ConnectionError::Protocol(ProtocolError::UnexpectedPacket);
+
+pub fn run() {
+    options_without_nul();
+    logins();
+    refusals();
+    greetings_cut_short();
+    greeting_refusals();
+    bytes_before_tls();
+    tls_not_requested();
+    limits();
+    out_of_order();
+    transaction_states();
+    idle();
+    payloads_in_parts();
+}
+
+fn hex(text: &str) -> Vec<u8> {
+    match rattlebell__hex::decode(text) {
+        Ok(bytes) => bytes,
+        Err(error) => panic!("no hex: {}", error),
+    }
+}
+
+/// `GREETING` with `bytes` in the place of those at `index`.
+fn greeting_with(index: usize, bytes: &[u8]) -> Vec<u8> {
+    let mut greeting = GREETING.to_vec();
+    greeting[index..index + bytes.len()].copy_from_slice(bytes);
+    greeting
+}
+
+/// `GREETING` with another nonce.
+fn greeting_of(nonce: &[u8]) -> Vec<u8> {
+    let mut greeting = greeting_with(NONCE_START_AT, &nonce[..8]);
+    greeting[NONCE_END_AT..NONCE_END_AT + 12].copy_from_slice(&nonce[8..]);
+    greeting
+}
+
+fn user(name: &str, password: &str) -> Options {
+    taken(taken(Options::new(name)).with_password(password))
+}
+
+fn ready(server_version: &str, connection_id: u32) -> Event {
+    Event::Ready { server_version: String::from(server_version), connection_id }
+}
+
+fn protocol(error: ProtocolError) -> ConnectionError {
+    ConnectionError::Protocol(error)
+}
+
+fn closed(code: u16, sql_state: &str, message: &str) -> ConnectionError {
+    let (sql_state, message) = (String::from(sql_state), String::from(message));
+    ConnectionError::ClosedByServer(ServerError { code, sql_state, message })
+}
+
+fn unsupported(method: &str) -> ConnectionError {
+    ConnectionError::UnsupportedAuthentication { method: String::from(method) }
+}
+
+/// The request of the server for `method`.
+fn switch(method: &str, nonce: &[u8]) -> Vec<u8> {
+    [b"\xfe", method.as_bytes(), b"\0", nonce, b"\0"].concat()
+}
+
+/// The payload of a login packet whose first 32 bytes start with `capabilities`.
+fn login_packet(capabilities: &str, user: &str, answer: &[u8], database: &[u8]) -> Vec<u8> {
+    let mut payload = login_start(capabilities);
+    payload.extend_from_slice(user.as_bytes());
+    payload.extend_from_slice(&[0, answer.len() as u8]);
+    payload.extend_from_slice(answer);
+    payload.extend_from_slice(database);
+    payload.extend_from_slice(b"caching_sha2_password\0");
+    payload
+}
+
+/// The capabilities, 64 MiB as the most bytes of a packet, the collation 45, and the filler.
+fn login_start(capabilities: &str) -> Vec<u8> {
+    [hex(capabilities), hex("000000042d"), vec![0; 23]].concat()
+}
+
+/// `payloads` as the packets of the server from the number `first` on. Each of the client between them,
+/// where `answered` tells one, takes a number too.
+fn server_packets(first: u8, payloads: &[(&[u8], Option<&[u8]>)]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut number = first;
+    for (payload, answer) in payloads {
+        bytes.extend_from_slice(&packet(number, payload));
+        number += if answer.is_some() { 2 } else { 1 };
+    }
+    bytes
+}
+
+fn options_without_nul() {
+    assert_eq!(Options::new("a\0b").err(), Some(NulByte));
+    assert_eq!(taken(Options::new("a")).with_password("\0").err(), Some(NulByte));
+    assert_eq!(taken(Options::new("a")).with_database("a\0").err(), Some(NulByte));
+}
+
+struct Case {
+    options: Options,
+    greeting: Vec<u8>,
+    /// The first four bytes of what the client sends, in hex.
+    capabilities: &'static str,
+    user: &'static str,
+    /// The first answer to the nonce of the greeting.
+    answer: Vec<u8>,
+    /// The database as it stands in the login packet.
+    database: &'static [u8],
+    /// Each payload of the server after the login packet, and what the client answers to it.
+    exchange: Vec<(&'static [u8], Option<Vec<u8>>)>,
+    ready: Event,
+}
+
+/// Every way to log in, with the exact bytes sent.
+fn logins() {
+    const TLS: &str = "05aa0e01";
+    const OK: &[u8] = b"\0\0\0\x02\0\0\0";
+    let known = "f490e76f66d9d86665ce54d98c78d0acfe2fb0b08b423da807144873d30b312c";
+    let other_known = "abc3934a012cf342e876071c8ee202de51785b430258a7a0138bc79c4d800bc6";
+    let captured = "a90dc07311ad8893f5869aab2dd961947435a0c4d1011fdae2c971c7fb2e4a54";
+    let with_database = "c932f82e7deffa00a915543ef92001535a8f0797d7ed618e107ae8bc4b99d99e";
+    let mysql = |options: Options, answer: Vec<u8>, exchange: Vec<(&'static [u8], Option<Vec<u8>>)>| Case {
+        options,
+        greeting: GREETING.to_vec(),
+        capabilities: TLS,
+        user: "fresh",
+        answer,
+        database: b"",
+        exchange,
+        ready: ready("8.4.13", 25),
+    };
+    let secret = || user("fresh", "secret");
+    let mut database_greeting = greeting_of(&hex("22092829601367487c167e4277401025503c4750"));
+    database_greeting[ID_AT] = 24;
+    let in_database = taken(user("root", "rootpw").with_database("app"));
+    let switched = |last| vec![(MARIADB_SWITCH, Some(Vec::new())), (last, None)];
+
+    let cases = [
+        mysql(secret(), hex(captured), vec![(FAST, None), (OK, None)]),
+        mysql(secret(), hex(captured), vec![(FULL, Some(b"secret\0".to_vec())), (OK, None)]),
+        mysql(user("fresh", ""), vec![0], vec![(OK, None)]),
+        Case { greeting: greeting_of(&NONCE), ..mysql(secret(), hex(known), vec![(FAST, None), (OK, None)]) },
+        Case {
+            greeting: greeting_of(&NONCE),
+            ..mysql(user("fresh", "secret2"), hex(other_known), vec![(FAST, None), (OK, None)])
+        },
+        Case {
+            capabilities: "05a20e01",
+            ..mysql(secret().without_tls(), hex(captured), vec![(FAST, None), (OK, None)])
+        },
+        Case {
+            greeting: database_greeting,
+            capabilities: "0daa0e01",
+            user: "root",
+            database: b"app\0",
+            ready: ready("8.4.13", 24),
+            ..mysql(in_database, hex(with_database), vec![(FAST, None), (OK, None)])
+        },
+        // The switch to the same method brings a new nonce, and the full path may follow it.
+        mysql(
+            secret(),
+            hex(captured),
+            vec![
+                (b"\xfecaching_sha2_password\0\n/JoKI\"0XLrJ%\r\x03PR\x02\x17\x15\0", Some(hex(known))),
+                (FULL, Some(b"secret\0".to_vec())),
+                (OK, None),
+            ],
+        ),
+        Case {
+            greeting: MARIADB_GREETING.to_vec(),
+            user: "nopw",
+            ready: ready("11.4.14-MariaDB-ubu2404", 22),
+            ..mysql(user("nopw", ""), vec![0], switched(OK))
+        },
+        Case {
+            greeting: MARIADB_GREETING.to_vec(),
+            capabilities: "05a20e01",
+            user: "nopw",
+            ready: ready("11.4.14-MariaDB-ubu2404", 22),
+            ..mysql(user("nopw", "").without_tls(), vec![0], switched(MARIADB_OK))
+        },
+    ];
+    for case in &cases {
+        check_login(case);
+    }
+}
+
+fn check_login(case: &Case) {
+    let has_tls = case.capabilities.contains("aa");
+    let login = login_packet(case.capabilities, case.user, &case.answer, case.database);
+    let mut connection = Connection::new(&case.options);
+    assert_eq!(connection.take_output(), Vec::new());
+    assert_eq!(connection.receive(&packet(0, &case.greeting)), Ok(()));
+    let mut number = 1;
+    if has_tls {
+        assert_eq!(drain(&mut connection), (vec![Event::StartTls], None));
+        assert_eq!(connection.take_output(), packet(1, &login_start(case.capabilities)));
+        assert_eq!(connection.tls_established(), Ok(()));
+        assert_eq!(connection.tls_established(), Err(SendError::TlsNotRequested));
+        number = 2;
+    } else {
+        assert_eq!(drain(&mut connection), (Vec::new(), None));
+    }
+    assert_eq!(connection.take_output(), packet(number, &login));
+    number += 1;
+    let first_of_server = number;
+    let mut events = Vec::new();
+    for (received, sent) in &case.exchange {
+        assert!(!connection.is_idle());
+        assert_eq!(connection.receive(&packet(number, received)), Ok(()));
+        let (found, error) = drain(&mut connection);
+        assert_eq!(error, None);
+        events.extend(found);
+        number += 1;
+        let expected = sent.as_ref().map(|sent| packet(number, sent)).unwrap_or_default();
+        assert_eq!(connection.take_output(), expected);
+        number += if sent.is_some() { 1 } else { 0 };
+    }
+    assert_eq!(events, vec![case.ready.clone()]);
+    assert!(connection.is_idle());
+
+    // The same however the bytes are cut, those of the greeting too where no TLS stands between.
+    let exchange: Vec<(&[u8], Option<&[u8]>)> =
+        case.exchange.iter().map(|(received, sent)| (*received, sent.as_deref())).collect();
+    let answers = server_packets(first_of_server, &exchange);
+    let expected = (vec![case.ready.clone()], None);
+    if has_tls {
+        assert_eq!(outcome(|| over_tls(&case.options, &case.greeting), &answers), expected);
+    } else {
+        let whole = [packet(0, &case.greeting), answers].concat();
+        assert_eq!(outcome(|| Connection::new(&case.options), &whole), expected);
+    }
+}
+
+/// What ends a login after its first answer, over TLS.
+fn refusals() {
+    let denied = b"\xff\x15\x04#28000Access denied for user 'nopw'@'172.17.0.1' (using password: YES)";
+    let wrong_password = closed(1045, "28000", "Access denied for user 'nopw'@'172.17.0.1' (using password: YES)");
+    let same = switch("caching_sha2_password", &NONCE);
+    let native = switch("mysql_native_password", &NONCE);
+    let short = switch("caching_sha2_password", &NONCE[1..]);
+    let long = switch("caching_sha2_password", &[NONCE.as_slice(), b"x"].concat());
+    let ed25519 = switch("client_ed25519", &[7; 32]);
+    let answered = Some(b"".as_slice());
+    let malformed = |part: &'static str| protocol(ProtocolError::Malformed { part });
+    let malformed_switch = malformed("switch of the authentication method");
+
+    let cases: Vec<(Vec<(&[u8], Option<&[u8]>)>, ConnectionError)> = vec![
+        (vec![(denied, None)], wrong_password.clone()),
+        (vec![(FULL, answered), (denied, None)], wrong_password),
+        (vec![(&ed25519, None)], unsupported("client_ed25519")),
+        (vec![(b"\xfe", None)], unsupported("mysql_old_password")),
+        (vec![(&native, None)], unsupported("mysql_native_password")),
+        (vec![(&same, answered), (&same, None)], UNEXPECTED),
+        (vec![(&same, answered), (&native, None)], UNEXPECTED),
+        (vec![(FULL, answered), (FULL, None)], UNEXPECTED),
+        (vec![(FULL, answered), (&same, None)], UNEXPECTED),
+        (vec![(FAST, None), (FULL, None)], UNEXPECTED),
+        (vec![(&[1, 5], None)], UNEXPECTED),
+        (vec![(b"", None)], UNEXPECTED),
+        (vec![(b"\xfecaching_sha2_password", None)], malformed_switch.clone()),
+        (vec![(&short, None)], malformed_switch.clone()),
+        (vec![(&long, None)], malformed_switch),
+        (vec![(b"\0\0\0\x02\0\0", None)], malformed("OK packet")),
+        (vec![(b"\0\0\0\x02\0\0\0\x05a", None)], malformed("OK packet")),
+        (vec![(b"\xff\x15", None)], malformed("ERR packet")),
+    ];
+    let options = user("app", "secret");
+    for (payloads, error) in cases {
+        let bytes = server_packets(3, &payloads);
+        assert_eq!(outcome(|| over_tls(&options, GREETING), &bytes), (Vec::new(), Some(error)));
+    }
+
+    // The full path belongs to `caching_sha2_password`, so no other method may ask for the password.
+    let switched = server_packets(3, &[(native.as_slice(), answered), (FULL, None)]);
+    let empty = taken(Options::new("app"));
+    assert_eq!(outcome(|| over_tls(&empty, GREETING), &switched), (Vec::new(), Some(UNEXPECTED)));
+
+    let plain = [packet(0, GREETING), packet(2, FULL)].concat();
+    let without_tls = options.without_tls();
+    let expected = (Vec::new(), Some(ConnectionError::PasswordNeedsTls));
+    assert_eq!(outcome(|| Connection::new(&without_tls), &plain), expected);
+}
+
+/// Every greeting that ends early, and one that goes on after its end.
+fn greetings_cut_short() {
+    let malformed = Some(protocol(ProtocolError::Malformed { part: "greeting" }));
+    for greeting in [GREETING, MARIADB_GREETING] {
+        for length in 0..greeting.len() {
+            let mut connection = Connection::new(&taken(Options::new("app")));
+            assert_eq!(connection.receive(&packet(0, &greeting[..length])), Ok(()));
+            assert_eq!(drain(&mut connection), (Vec::new(), malformed.clone()));
+        }
+    }
+    let build = || Connection::new(&taken(Options::new("app")));
+    let long = packet(0, &[GREETING, b"x"].concat());
+    assert_eq!(outcome(build, &long), (Vec::new(), malformed));
+}
+
+/// What the client refuses to answer, so nothing is sent.
+fn greeting_refusals() {
+    let missing = protocol(ProtocolError::MissingCapabilities);
+    let malformed = protocol(ProtocolError::Malformed { part: "greeting" });
+    let cases = [
+        (b"\xff\x10\x04Too many connections".to_vec(), closed(1040, "HY000", "Too many connections")),
+        (greeting_with(0, &[9]), protocol(ProtocolError::UnsupportedVersion { version: 9 })),
+        // Without 0x800, 0x200, 0x8000, 0x80000, and 0x1000000.
+        (greeting_with(LOW_CAPABILITIES_AT, &[0xff, 0xf7]), ConnectionError::TlsUnavailable),
+        (greeting_with(LOW_CAPABILITIES_AT, &[0xff, 0xfd]), missing.clone()),
+        (greeting_with(LOW_CAPABILITIES_AT, &[0xff, 0x7f]), missing.clone()),
+        (greeting_with(HIGH_CAPABILITIES_AT, &[0xf7, 0xdf]), missing.clone()),
+        (greeting_with(HIGH_CAPABILITIES_AT, &[0xff, 0xde]), missing),
+        (greeting_with(NONCE_LENGTH_AT, &[20]), malformed.clone()),
+        (greeting_with(NONCE_LENGTH_AT, &[0]), malformed.clone()),
+        (greeting_with(NONCE_END_AT + 12, b"x"), malformed),
+    ];
+    let options = user("app", "secret");
+    for (greeting, error) in cases {
+        assert_eq!(outcome(|| Connection::new(&options), &packet(0, &greeting)), (Vec::new(), Some(error)));
+    }
+}
+
+/// Bytes a third party puts behind the greeting are never read, whichever call meets them.
+fn bytes_before_tls() {
+    let options = user("app", "secret");
+    let error = protocol(ProtocolError::PlainBytesBeforeTls);
+    for plain in [b"\x07".to_vec(), packet(2, &ok(0, 0, 2, 0, "")), packet(0, b"\xff\xbf\x0fgone")] {
+        let bytes = [packet(0, GREETING), plain].concat();
+        let expected = (vec![Event::StartTls], Some(error.clone()));
+        assert_eq!(outcome(|| Connection::new(&options), &bytes), expected);
+
+        let mut connection = Connection::new(&options);
+        assert_eq!(connection.receive(&bytes), Ok(()));
+        assert_eq!(connection.next_event(), Ok(Some(Event::StartTls)));
+        assert_eq!(connection.tls_established(), Err(SendError::Failed(error.clone())));
+        holds_failure(&mut connection, &error);
+    }
+}
+
+fn tls_not_requested() {
+    let mut connection = Connection::new(&taken(Options::new("app")));
+    assert_eq!(connection.tls_established(), Err(SendError::TlsNotRequested));
+    // The greeting is only stored until `next_event` reads it.
+    assert_eq!(connection.receive(&packet(0, GREETING)), Ok(()));
+    assert_eq!(connection.tls_established(), Err(SendError::TlsNotRequested));
+    assert_eq!(drain(&mut connection), (vec![Event::StartTls], None));
+    assert_eq!(connection.tls_established(), Ok(()));
+    assert_eq!(connected().tls_established(), Err(SendError::TlsNotRequested));
+}
+
+/// A packet at the limit is taken, and one beyond it is refused by its header alone.
+fn limits() {
+    let limited = |limit: usize| {
+        taken(Options::new("app")).with_limits(Limits::default().with_max_packet_bytes(limit))
+    };
+    let at_limit = limited(GREETING.len());
+    assert_eq!(outcome(|| Connection::new(&at_limit), &packet(0, GREETING)), (vec![Event::StartTls], None));
+
+    let limit = GREETING.len() - 1;
+    let too_large = || (Vec::new(), Some(protocol(ProtocolError::PacketTooLarge { limit })));
+    let beyond = limited(limit);
+    assert_eq!(outcome(|| Connection::new(&beyond), &packet(0, GREETING)[..4]), too_large());
+    assert_eq!(outcome(|| Connection::new(&beyond), b"\xff\xff\xff\0"), too_large());
+}
+
+fn out_of_order() {
+    let options = taken(Options::new("app"));
+    let fault = |expected, received| {
+        (Vec::new(), Some(protocol(ProtocolError::OutOfOrder { expected, received })))
+    };
+    assert_eq!(outcome(|| Connection::new(&options), &packet(1, GREETING)), fault(0, 1));
+    let build = || over_tls(&options, GREETING);
+    assert_eq!(outcome(build, &packet(4, &ok(0, 0, 2, 0, ""))), fault(3, 4));
+    // An empty packet, before one whose first byte is that of an ERR.
+    assert_eq!(outcome(build, &[packet(2, b""), packet(3, b"\xff\x10\x04a")].concat()), fault(3, 2));
+
+    let gone = (Vec::new(), Some(closed(1053, "08S01", "Server shutdown in progress")));
+    assert_eq!(outcome(build, &packet(0, b"\xff\x1d\x04#08S01Server shutdown in progress")), gone);
+}
+
+/// The status of the OK of the login, which may stand in a transaction where `init_connect` opens one.
+fn transaction_states() {
+    let options = taken(Options::new("app"));
+    let cases = [
+        (0x0002, TransactionState::None),
+        (0x2002, TransactionState::None),
+        (0x0003, TransactionState::ReadWrite),
+        (0x2001, TransactionState::ReadOnly),
+    ];
+    for (status, transaction) in cases {
+        let mut connection = over_tls(&options, GREETING);
+        assert_eq!(connection.transaction(), TransactionState::None);
+        assert_eq!(connection.receive(&packet(3, &ok(0, 0, status, 0, ""))), Ok(()));
+        assert_eq!(drain(&mut connection), (vec![ready("8.4.13", 25)], None));
+        assert_eq!(connection.transaction(), transaction);
+    }
+}
+
+/// What a server says unasked. The next number after the login of `connected` is 4.
+fn idle() {
+    let message = "The client was disconnected by the server because of inactivity. See wait_timeout and \
+        interactive_timeout for configuring this behavior.";
+    let payload = [b"\xff\xbf\x0f#HY000", message.as_bytes()].concat();
+    for number in [0, 4, 9] {
+        let expected = (Vec::new(), Some(closed(4031, "HY000", message)));
+        assert_eq!(outcome(connected, &packet(number, &payload)), expected);
+        for other in [ok(0, 0, 2, 0, ""), Vec::new()] {
+            assert_eq!(outcome(connected, &packet(number, &other)), (Vec::new(), Some(UNEXPECTED)));
+        }
+    }
+}
+
+/// A payload of 16 MiB in each direction, whose parts are joined and cut.
+fn payloads_in_parts() {
+    const FULL_PART: usize = 0xff_ffff;
+    let name = "a".repeat(FULL_PART);
+    let mut connection = Connection::new(&taken(Options::new(&name)).without_tls());
+    assert_eq!(connection.receive(&packet(0, GREETING)), Ok(()));
+    assert_eq!(drain(&mut connection), (Vec::new(), None));
+    let login = login_packet("05a20e01", &name, &[0], b"");
+    let sent = connection.take_output();
+    assert!(sent == [packet(1, &login[..FULL_PART]), packet(2, &login[FULL_PART..])].concat());
+
+    // The last part is empty where the payload fills the one before.
+    let error = [b"\xff\x15\x04#28000", "b".repeat(FULL_PART - 9).as_bytes()].concat();
+    assert_eq!(connection.receive(&packet(3, &error)), Ok(()));
+    assert_eq!(drain(&mut connection), (Vec::new(), None));
+    assert_eq!(connection.receive(&packet(4, b"")), Ok(()));
+    let (events, failure) = drain(&mut connection);
+    assert_eq!(events, Vec::new());
+    assert!(matches!(failure, Some(ConnectionError::ClosedByServer(error)) if error.message.len() == FULL_PART - 9));
+
+    // The parts count together against the limit, at the header of the one that goes beyond it.
+    let limit = FULL_PART + 1;
+    let options = taken(Options::new("app")).with_limits(Limits::default().with_max_packet_bytes(limit));
+    let mut limited = over_tls(&options, GREETING);
+    assert_eq!(limited.receive(&packet(3, &vec![0; FULL_PART])), Ok(()));
+    assert_eq!(drain(&mut limited), (Vec::new(), None));
+    assert_eq!(limited.receive(&packet(4, b"ab")[..4]), Ok(()));
+    let too_large = protocol(ProtocolError::PacketTooLarge { limit });
+    assert_eq!(drain(&mut limited), (Vec::new(), Some(too_large)));
+}

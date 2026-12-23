@@ -1,3 +1,193 @@
 #![dialect(Rust)]
 
 //! The connection: its phases, and the hand-over of each packet to the login or to the command.
+
+use crate::error::{ConnectionError, ProtocolError, SendError};
+use crate::event::{Event, TransactionState};
+use crate::login::{Login, Step};
+use crate::options::Options;
+use crate::packet::PacketStream;
+use crate::reply::{closed_by_server, ERROR_HEADER};
+use crate::statement::NONCE_BYTES;
+
+/// The client side of one connection to a server, without its socket.
+///
+/// The caller moves the bytes: it writes what `take_output` answers to the socket, hands what it reads
+/// from there to `receive`, and calls `next_event` until that answers `None`. The server speaks first, so
+/// the output is empty until its greeting is read.
+///
+/// The first fault ends the connection: every later call answers it again. It holds the password until
+/// the login ends, and in its output the password itself on the way to the TLS of the caller, so it has
+/// no `Debug`, no comparison, and no `Hash`: none could show, compare, or hash it without telling
+/// something of the password.
+pub struct Connection {
+    phase: Phase,
+    packets: PacketStream,
+    /// The nonce of the greeting, which each `Statement` of this connection carries. It is zeros until
+    /// the login ends, before which no statement exists.
+    nonce: [u8; NONCE_BYTES],
+    transaction: TransactionState,
+}
+
+enum Phase {
+    LoggingIn(Login),
+    /// Nothing is asked of the server, so nothing is due from it.
+    Idle,
+    Failed(ConnectionError),
+}
+
+impl Connection {
+    /// A connection at its start, which logs in as `options` say.
+    pub fn new(options: &Options) -> Connection {
+        Connection {
+            phase: Phase::LoggingIn(Login::new(options)),
+            packets: PacketStream::new(options.limits),
+            nonce: [0; NONCE_BYTES],
+            transaction: TransactionState::None,
+        }
+    }
+
+    /// The bytes to write to the socket, each answered once. Call it after `next_event` answered
+    /// `Event::StartTls` or `None`, and after each call that sends something. A connection that failed has
+    /// none.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        self.packets.take_output()
+    }
+
+    /// Takes `bytes` as the next part of what the socket received, or of what TLS made of it. They are
+    /// only stored; `next_event` reads them, so call it until it answers `None` before you take more from
+    /// the socket.
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), ConnectionError> {
+        self.check_open()?;
+        self.packets.receive(bytes);
+        Ok(())
+    }
+
+    /// The next event of the bytes received, or `None` until more of them arrive. Call `take_output`
+    /// after the `None`, since the login may have more to send then.
+    pub fn next_event(&mut self) -> Result<Option<Event>, ConnectionError> {
+        self.check_open()?;
+        let read = self.read_event();
+        if let Err(error) = &read {
+            self.fail(error.clone());
+        }
+        read
+    }
+
+    /// Goes on with the login, once `Event::StartTls` came and the socket speaks TLS. From here on the
+    /// bytes of `take_output` go through TLS, and those of `receive` come from it.
+    ///
+    /// Check the certificate of the server first: the password is sent on the word of this call.
+    pub fn tls_established(&mut self) -> Result<(), SendError> {
+        self.check_open().map_err(SendError::Failed)?;
+        let sent = self.go_on_over_tls();
+        if let Err(SendError::Failed(error)) = &sent {
+            self.fail(error.clone());
+        }
+        sent
+    }
+
+    /// Whether the connection takes a command: the login and every command have ended.
+    pub fn is_idle(&self) -> bool {
+        matches!(self.phase, Phase::Idle)
+    }
+
+    /// The state of the transaction, by the last thing the server said about it. Before the end of the
+    /// login it is `TransactionState::None`.
+    pub fn transaction(&self) -> TransactionState {
+        self.transaction
+    }
+
+    fn check_open(&self) -> Result<(), ConnectionError> {
+        match &self.phase {
+            Phase::LoggingIn(_) | Phase::Idle => Ok(()),
+            Phase::Failed(error) => Err(error.clone()),
+        }
+    }
+
+    /// Ends the connection, which answers `error` to every later call.
+    fn fail(&mut self, error: ConnectionError) {
+        self.phase = Phase::Failed(error);
+        self.packets.clear();
+    }
+
+    /// Reads packets until one of them is an event.
+    fn read_event(&mut self) -> Result<Option<Event>, ConnectionError> {
+        loop {
+            if matches!(&self.phase, Phase::LoggingIn(login) if login.awaits_tls()) {
+                self.check_nothing_before_tls()?;
+                return Ok(None);
+            }
+            let Some(payload) = self.next_payload()? else { return Ok(None) };
+            let event = self.take_payload(&payload)?;
+            if event.is_some() {
+                return Ok(event);
+            }
+        }
+    }
+
+    fn next_payload(&mut self) -> Result<Option<Vec<u8>>, ConnectionError> {
+        match self.packets.next_payload() {
+            // While idle no number is due, so none is out of order.
+            Err(ConnectionError::Protocol(ProtocolError::OutOfOrder { .. })) if self.is_idle() => Err(unexpected()),
+            read => read,
+        }
+    }
+
+    /// Gives `payload` to whatever waits for one.
+    fn take_payload(&mut self, payload: &[u8]) -> Result<Option<Event>, ConnectionError> {
+        match &mut self.phase {
+            Phase::LoggingIn(login) => {
+                let step = login.take(payload)?;
+                Ok(self.follow_login(step))
+            }
+            Phase::Idle if payload.first() == Some(&ERROR_HEADER) => Err(closed_by_server(payload)),
+            Phase::Idle => Err(unexpected()),
+            Phase::Failed(error) => Err(error.clone()),
+        }
+    }
+
+    fn follow_login(&mut self, step: Step) -> Option<Event> {
+        match step {
+            Step::Wait => None,
+            Step::Send(payload) => {
+                self.packets.write(&payload);
+                None
+            }
+            Step::StartTls(payload) => {
+                self.packets.write(&payload);
+                Some(Event::StartTls)
+            }
+            Step::Accepted { greeting, transaction } => {
+                self.nonce = greeting.nonce;
+                self.transaction = transaction;
+                self.phase = Phase::Idle;
+                let (server_version, connection_id) = (greeting.server_version, greeting.connection_id);
+                Some(Event::Ready { server_version, connection_id })
+            }
+        }
+    }
+
+    fn go_on_over_tls(&mut self) -> Result<(), SendError> {
+        let Phase::LoggingIn(login) = &mut self.phase else { return Err(SendError::TlsNotRequested) };
+        let Some(packet) = login.tls_established().map_err(SendError::Failed)? else {
+            return Err(SendError::TlsNotRequested);
+        };
+        self.check_nothing_before_tls().map_err(SendError::Failed)?;
+        self.packets.write(&packet);
+        Ok(())
+    }
+
+    /// Refuses bytes that came after the greeting and before TLS, which must not be read as if they had
+    /// come through it.
+    fn check_nothing_before_tls(&self) -> Result<(), ConnectionError> {
+        if self.packets.has_unread() {
+            return Err(ConnectionError::Protocol(ProtocolError::PlainBytesBeforeTls));
+        }
+        Ok(())
+    }
+}
+
+fn unexpected() -> ConnectionError {
+    ConnectionError::Protocol(ProtocolError::UnexpectedPacket)
+}
