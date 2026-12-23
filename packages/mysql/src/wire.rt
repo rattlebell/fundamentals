@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+
+//! The basic forms every packet is made of: integers of a fixed width, which start with their lowest
+//! byte, integers and bytes with their length before them, and texts a NUL ends.
+
+use crate::error::ProtocolError;
+
+/// The first byte of a `NULL` in a row of the text protocol, where else the length of a value stands.
+const NULL: u8 = 0xfb;
+
+/// The payload of one packet, read from its start to its end.
+///
+/// A read beyond the end is `ProtocolError::Malformed` with the part the reader was made for.
+pub struct Reader<'a> {
+    rest: &'a [u8],
+    part: &'static str,
+}
+
+impl<'a> Reader<'a> {
+    /// A reader at the start of `payload`, which should be a `part`.
+    pub fn new(payload: &'a [u8], part: &'static str) -> Reader<'a> {
+        Reader { rest: payload, part }
+    }
+
+    /// The fault of this packet.
+    pub fn malformed(&self) -> ProtocolError {
+        ProtocolError::Malformed { part: self.part }
+    }
+
+    /// The next `count` bytes.
+    pub fn bytes(&mut self, count: usize) -> Result<&'a [u8], ProtocolError> {
+        if count > self.rest.len() {
+            return Err(self.malformed());
+        }
+        let (bytes, rest) = self.rest.split_at(count);
+        self.rest = rest;
+        Ok(bytes)
+    }
+
+    /// The next `N` bytes, for the `from_le_bytes` of a number.
+    pub fn array<const N: usize>(&mut self) -> Result<[u8; N], ProtocolError> {
+        let mut array = [0; N];
+        array.copy_from_slice(self.bytes(N)?);
+        Ok(array)
+    }
+
+    pub fn u8(&mut self) -> Result<u8, ProtocolError> {
+        Ok(u8::from_le_bytes(self.array()?))
+    }
+
+    pub fn u16(&mut self) -> Result<u16, ProtocolError> {
+        Ok(u16::from_le_bytes(self.array()?))
+    }
+
+    pub fn u32(&mut self) -> Result<u32, ProtocolError> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    /// An integer whose first byte is its value up to 250, or else tells its width.
+    pub fn length_encoded_integer(&mut self) -> Result<u64, ProtocolError> {
+        match self.u8()? {
+            0xfc => Ok(u64::from(self.u16()?)),
+            0xfd => {
+                let [low, middle, high] = self.array()?;
+                Ok(u64::from(u32::from_le_bytes([low, middle, high, 0])))
+            }
+            0xfe => Ok(u64::from_le_bytes(self.array()?)),
+            NULL | 0xff => Err(self.malformed()),
+            value => Ok(u64::from(value)),
+        }
+    }
+
+    /// Bytes with their length before them.
+    pub fn length_encoded_bytes(&mut self) -> Result<&'a [u8], ProtocolError> {
+        let length = self.length_encoded_integer()?;
+        let length = usize::try_from(length).map_err(|_| self.malformed())?;
+        self.bytes(length)
+    }
+
+    /// Bytes with their length before them, or `None` for a `NULL` of the text protocol.
+    pub fn nullable_bytes(&mut self) -> Result<Option<&'a [u8]>, ProtocolError> {
+        if self.rest.first() == Some(&NULL) {
+            self.bytes(1)?;
+            return Ok(None);
+        }
+        self.length_encoded_bytes().map(Some)
+    }
+
+    /// The text of `length_encoded_bytes`, where bytes that are no UTF-8 are replaced by U+FFFD.
+    pub fn length_encoded_text(&mut self) -> Result<String, ProtocolError> {
+        Ok(lossy_text(self.length_encoded_bytes()?))
+    }
+
+    /// The bytes up to the next NUL, which is read past.
+    pub fn nul_terminated(&mut self) -> Result<&'a [u8], ProtocolError> {
+        let end = self.rest.iter().position(|&byte| byte == 0).ok_or(self.malformed())?;
+        let bytes = self.bytes(end)?;
+        self.bytes(1)?;
+        Ok(bytes)
+    }
+
+    /// Whether every byte is read.
+    pub fn is_empty(&self) -> bool {
+        self.rest.is_empty()
+    }
+
+    /// Every byte that is left.
+    pub fn rest(&mut self) -> &'a [u8] {
+        std::mem::take(&mut self.rest)
+    }
+
+    /// Refuses a packet that holds more than what was read of it.
+    pub fn finish(&self) -> Result<(), ProtocolError> {
+        if self.rest.is_empty() {
+            Ok(())
+        } else {
+            Err(self.malformed())
+        }
+    }
+}
+
+/// `bytes` as a text, where those that are no UTF-8 are replaced by U+FFFD.
+pub fn lossy_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Writes `bytes` with their length before them.
+pub fn write_length_encoded(output: &mut Vec<u8>, bytes: &[u8]) {
+    let length = bytes.len() as u64;
+    let [first, second, third, ..] = length.to_le_bytes();
+    match length {
+        0..=0xfa => output.push(first),
+        0xfb..=0xffff => output.extend_from_slice(&[0xfc, first, second]),
+        0x1_0000..=0xff_ffff => output.extend_from_slice(&[0xfd, first, second, third]),
+        _ => {
+            output.push(0xfe);
+            output.extend_from_slice(&length.to_le_bytes());
+        }
+    }
+    output.extend_from_slice(bytes);
+}
+
+/// Writes `text` and the NUL that ends it. `Options` holds none with a NUL inside.
+pub fn write_nul_terminated(output: &mut Vec<u8>, text: &str) {
+    output.extend_from_slice(text.as_bytes());
+    output.push(0);
+}

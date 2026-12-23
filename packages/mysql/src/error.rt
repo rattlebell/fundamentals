@@ -1,0 +1,189 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+/// An error of the server.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ServerError {
+    /// The number of the error, such as 1062 for a duplicate key.
+    pub code: u16,
+    /// The SQLSTATE, five characters whose first two name the class of the error, such as `23000`. It
+    /// is `HY000` where the server sends none, as before the login.
+    pub sql_state: String,
+    /// The text for a person to read. Bytes that are no UTF-8 are replaced by U+FFFD. It may repeat
+    /// parts of the statement and its values, so a log of it can hold a value of the caller.
+    pub message: String,
+}
+
+/// The error as the client of MySQL writes it, such as `1064 (42000): You have an error`.
+impl fmt::Display for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({}): {}", self.code, self.sql_state, self.message)
+    }
+}
+
+/// Why the bytes of a server are not the protocol, or not a part of it this package takes. The bytes
+/// after a fault have no meaning any more, so the connection that met it takes no further use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProtocolError {
+    /// A packet ends early, holds more than it should, or holds a value that is none.
+    Malformed {
+        /// What the packet should be, such as `row`.
+        part: &'static str,
+    },
+    /// The number of a packet is not the next one, so a packet is missing or belongs to another command.
+    OutOfOrder {
+        /// The number that is due.
+        expected: u8,
+        /// The number that came.
+        received: u8,
+    },
+    /// A packet, or the columns of one result together, are longer than `Limits::max_packet_bytes`.
+    PacketTooLarge {
+        /// The limit.
+        limit: usize,
+    },
+    /// A whole packet that fits nothing the connection waits for.
+    UnexpectedPacket,
+    /// The greeting has another version of the protocol than 10, the one MySQL and MariaDB speak.
+    UnsupportedVersion {
+        /// The version of the greeting.
+        version: u8,
+    },
+    /// The server lacks a part of the protocol this package needs, which MySQL has from 5.7 and MariaDB
+    /// from 10.2 on.
+    MissingCapabilities,
+    /// More bytes came before TLS than the greeting. A third party may have put them there, to be read
+    /// as if they had come through TLS.
+    PlainBytesBeforeTls,
+    /// The server asks for a file of the client, as `LOAD DATA LOCAL INFILE` lets it. The connection
+    /// never offered to send one.
+    LocalInfile,
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProtocolError::Malformed { part } => write!(f, "malformed {}", part),
+            ProtocolError::OutOfOrder { expected, received } => {
+                write!(f, "packet {} where packet {} is due", received, expected)
+            }
+            ProtocolError::PacketTooLarge { limit } => write!(f, "packet longer than the limit of {} bytes", limit),
+            ProtocolError::UnexpectedPacket => write!(f, "packet that nothing waits for"),
+            ProtocolError::UnsupportedVersion { version } => write!(f, "unsupported protocol version {}", version),
+            ProtocolError::MissingCapabilities => write!(f, "server lacks a needed part of the protocol"),
+            ProtocolError::PlainBytesBeforeTls => write!(f, "bytes before TLS"),
+            ProtocolError::LocalInfile => write!(f, "server asks for a local file"),
+        }
+    }
+}
+
+/// Why a connection takes no further use. A command without its end may or may not have run.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConnectionError {
+    /// The server sent bytes that are not the protocol, or a part of it this package does not take.
+    Protocol(ProtocolError),
+    /// The server ended the connection with this error: it refused the login, as with 1045 for a wrong
+    /// password, or it gave the connection up, as MySQL does with 4031 after a long idle time.
+    ClosedByServer(ServerError),
+    /// The options demand TLS, and the server has none, or someone on the way hides that it has.
+    TlsUnavailable,
+    /// The server asks for the password itself, and the connection has no TLS to send it through.
+    PasswordNeedsTls,
+    /// The account uses a method of authentication this package does not have.
+    UnsupportedAuthentication {
+        /// The name of the method, as the server sent it.
+        method: String,
+    },
+}
+
+impl fmt::Display for ConnectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConnectionError::Protocol(error) => write!(f, "{}", error),
+            ConnectionError::ClosedByServer(error) => write!(f, "closed by the server: {}", error),
+            ConnectionError::TlsUnavailable => write!(f, "server offers no TLS"),
+            ConnectionError::PasswordNeedsTls => write!(f, "server asks for the password without TLS"),
+            ConnectionError::UnsupportedAuthentication { method } => {
+                write!(f, "unsupported authentication method {}", method)
+            }
+        }
+    }
+}
+
+/// Why a command was not taken. Nothing of it is sent, and the connection stands as it was.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SendError {
+    /// The connection failed before.
+    Failed(ConnectionError),
+    /// The login or the command before has not ended. Read its events first.
+    Busy,
+    /// The statement was prepared by another connection, or by this one before it was opened again.
+    ForeignStatement,
+    /// The statement takes another number of parameters.
+    ParameterCount {
+        /// How many the statement takes.
+        expected: usize,
+        /// How many were given.
+        given: usize,
+    },
+    /// The command is longer than `Limits::max_packet_bytes`.
+    TooLarge {
+        /// The limit.
+        limit: usize,
+    },
+    /// `tls_established` was called, but no `Event::StartTls` waits for it.
+    TlsNotRequested,
+}
+
+impl fmt::Display for SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SendError::Failed(error) => write!(f, "connection failed before: {}", error),
+            SendError::Busy => write!(f, "connection has not ended the command before"),
+            SendError::ForeignStatement => write!(f, "statement of another connection"),
+            SendError::ParameterCount { expected, given } => {
+                write!(f, "statement takes {} parameters, but {} were given", expected, given)
+            }
+            SendError::TooLarge { limit } => write!(f, "command longer than the limit of {} bytes", limit),
+            SendError::TlsNotRequested => write!(f, "TLS was not requested"),
+        }
+    }
+}
+
+/// A user, a password, or a database with a NUL byte, which the login packet cannot hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NulByte;
+
+impl fmt::Display for NulByte {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "NUL byte in an option")
+    }
+}
+
+/// A value MySQL has no place for, by the type that refused it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InvalidValue {
+    /// A part of a `Date` is beyond its range.
+    Date,
+    /// A part of a `Time` is beyond its range, or the whole is beyond 838:59:59.999999.
+    Time,
+    /// A part of the time of day of a `DateTime` is beyond its range.
+    DateTime,
+    /// The text of a `Decimal` is no number of digits with at most one point, or has more than 65
+    /// digits.
+    Decimal,
+}
+
+impl fmt::Display for InvalidValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            InvalidValue::Date => "invalid date",
+            InvalidValue::Time => "invalid time",
+            InvalidValue::DateTime => "invalid time of day",
+            InvalidValue::Decimal => "invalid decimal",
+        };
+        write!(f, "{}", text)
+    }
+}
