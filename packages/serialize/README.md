@@ -127,10 +127,11 @@ It writes by an impl of `Sink`, which takes a value as a series of events. The f
 - **The caller brings the text and bounds its length.** Reading takes time and memory in proportion to it. The nesting
   is bounded by `Limits`, 128 by default. Reading, writing, and dropping a value recurse once per level, so raise the
   depth only as far as the stack of the caller allows.
-- An error names keys, kinds, and the names a type declares, and never a value of the input. A key can come from the
-  input too, as that of a map or of an unknown field.
-- An integer that does not fit its type is `OutOfRange`. A float is no integer, `1.0` neither; an integer reads as the
-  nearest float. An `f32` is written with the shortest digits that read back to it.
+- An error holds no value of the input, but its path can hold keys of it: those of a map, and that of an unknown field.
+  Where such a key can be personal or hostile, log `kind()` alone.
+- An integer that does not fit its type is `OutOfRange`. A float is no integer, `1.0` neither, and `@rattlebell/json`
+  holds an integer beyond `i64` and `u64` as a float, so an integer type refuses that one as `WrongKind`. An integer
+  reads as the nearest float. An `f32` is written with the shortest digits that read back to it.
 - JSON has no form for NaN and the infinities, so writing one is `NotFinite`, not `null`.
 - A `Patch::Missing` outside a field or a member of a map has no key to leave out, so writing it is `Missing`.
 - A `HashMap` is not read: its seed is fixed unless its type names another hasher, so keys chosen to collide would make
@@ -138,6 +139,9 @@ It writes by an impl of `Sink`, which takes a value as a series of events. The f
 - The derives take no struct without a body (write `struct Name {}`), no enum without variants, no tuple struct or
   variant without a field or with more than twelve, no default of a type parameter, and no `#[serialize(..)]` on a
   field without a name.
+- The compiler nests at most 128 macro calls, so a derive takes about 120 tokens between the `<` and `>` of a type, and
+  about 900 tokens of a `where` clause or lines of docs on one part. Long parts of one type add up. Move long bounds
+  into the `where` clause.
 - The compiler shows where a derive refuses a type, and not the message of the derive.
 - Two fields or variants of one name in the format are not found by the derive: the first one takes the value.
 - Not taken yet: a tag inside the map of an enum, a rule that renames every field, 128-bit integers, `char`, arrays,

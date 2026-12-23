@@ -9,7 +9,7 @@ use crate::error::{Error, ErrorKind};
 use crate::items::{ItemReader, ItemWriter};
 use crate::members::{open_members, read_member, repeated_key, write_member};
 use crate::sink::{Serialize, Sink};
-use crate::source::{Deserialize, Kind, Node, Source};
+use crate::source::{content_of, Deserialize, Kind, Node, Source};
 
 impl Serialize for bool {
     fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
@@ -19,10 +19,7 @@ impl Serialize for bool {
 
 impl Deserialize for bool {
     fn deserialize<S: Source>(source: S) -> Result<bool, Error> {
-        match source.into_node(Kind::Bool) {
-            Node::Bool(value) => Ok(value),
-            other => Err(other.wrong_kind(Kind::Bool)),
-        }
+        content_of!(source, Bool)
     }
 }
 
@@ -36,12 +33,9 @@ macro_rules! integers {
 
         impl Deserialize for $integer {
             fn deserialize<S: Source>(source: S) -> Result<$integer, Error> {
-                match source.into_node(Kind::Integer) {
-                    Node::Integer(value) => match $integer::try_from(value) {
-                        Ok(value) => Ok(value),
-                        Err(_) => Err(Error::new(ErrorKind::OutOfRange)),
-                    },
-                    other => Err(other.wrong_kind(Kind::Integer)),
+                match $integer::try_from(content_of!(source, Integer)?) {
+                    Ok(value) => Ok(value),
+                    Err(_) => Err(Error::new(ErrorKind::OutOfRange)),
                 }
             }
         }
@@ -53,17 +47,6 @@ integers! { i8 i16 i32 i64 isize u8 u16 u32 u64 usize }
 impl Serialize for f64 {
     fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
         sink.write_float(*self)
-    }
-}
-
-/// Reads an integer too, as the nearest `f64`: a format may write 2.0 as `2`.
-impl Deserialize for f64 {
-    fn deserialize<S: Source>(source: S) -> Result<f64, Error> {
-        match source.into_node(Kind::Float) {
-            Node::Float(value) => Ok(value),
-            Node::Integer(value) => Ok(value as f64),
-            other => Err(other.wrong_kind(Kind::Float)),
-        }
     }
 }
 
@@ -79,17 +62,30 @@ impl Serialize for f32 {
     }
 }
 
-/// Reads the nearest `f32`; a number beyond its range is an error.
-impl Deserialize for f32 {
-    fn deserialize<S: Source>(source: S) -> Result<f32, Error> {
-        let wide = f64::deserialize(source)?;
-        let value = wide as f32;
-        if value.is_infinite() && wide.is_finite() {
-            return Err(Error::new(ErrorKind::OutOfRange));
+macro_rules! read_floats {
+    ($($float:ident)*) => {$(
+        /// Reads an integer too, since a format may write 2.0 as `2`. Either is read as the nearest
+        /// value of the type, and a float beyond the range of `f32` is `OutOfRange` there.
+        impl Deserialize for $float {
+            fn deserialize<S: Source>(source: S) -> Result<$float, Error> {
+                match source.into_node(Kind::Float) {
+                    // Not by way of an `f64`, which would round an integer twice for an `f32`.
+                    Node::Integer(value) => Ok(value as $float),
+                    Node::Float(wide) => {
+                        let value = wide as $float;
+                        if value.is_infinite() && wide.is_finite() {
+                            return Err(Error::new(ErrorKind::OutOfRange));
+                        }
+                        Ok(value)
+                    }
+                    other => Err(other.wrong_kind(Kind::Float)),
+                }
+            }
         }
-        Ok(value)
-    }
+    )*};
 }
+
+read_floats! { f32 f64 }
 
 impl Serialize for &str {
     fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
@@ -105,31 +101,27 @@ impl Serialize for String {
 
 impl Deserialize for String {
     fn deserialize<S: Source>(source: S) -> Result<String, Error> {
-        match source.into_node(Kind::Text) {
-            Node::Text(text) => Ok(text.into()),
-            other => Err(other.wrong_kind(Kind::Text)),
+        Ok(content_of!(source, Text)?.into())
+    }
+}
+
+macro_rules! written_holders {
+    ($($holder:ty)*) => {$(
+        impl<T: Serialize> Serialize for $holder {
+            fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+                T::serialize(self, sink)
+            }
+
+            fn is_missing(&self) -> bool {
+                T::is_missing(self)
+            }
         }
-    }
+    )*};
 }
 
-impl<T: Serialize> Serialize for &T {
-    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
-        T::serialize(self, sink)
-    }
-
-    fn is_missing(&self) -> bool {
-        T::is_missing(self)
-    }
-}
-
-impl<T: Serialize> Serialize for Box<T> {
-    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
-        T::serialize(self, sink)
-    }
-
-    fn is_missing(&self) -> bool {
-        T::is_missing(self)
-    }
+written_holders! {
+    &T
+    Box<T>
 }
 
 impl<T: Deserialize> Deserialize for Box<T> {
@@ -194,44 +186,35 @@ impl<T: Deserialize> Deserialize for Vec<T> {
 }
 
 /// A tuple is a list of exactly its length. The derives read and write fields without names through
-/// these impls.
+/// these impls. One call writes the impls for the whole list and for each shorter one.
 macro_rules! tuples {
-    ($(($($item:ident)+))*) => {$(
-        impl<$($item: Serialize),+> Serialize for ($($item,)+) {
+    () => {};
+    ($first:ident $($rest:ident)*) => {
+        impl<$first: Serialize, $($rest: Serialize),*> Serialize for ($first, $($rest,)*) {
             fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
-                let ($($item,)+) = self;
+                let ($first, $($rest,)*) = self;
                 let mut items = ItemWriter::open(sink)?;
-                $(items.write($item)?;)+
+                items.write($first)?;
+                $(items.write($rest)?;)*
                 items.close()
             }
         }
 
-        impl<$($item: Deserialize),+> Deserialize for ($($item,)+) {
-            fn deserialize<S: Source>(source: S) -> Result<($($item,)+), Error> {
-                let length = [$(stringify!($item)),+].len();
+        impl<$first: Deserialize, $($rest: Deserialize),*> Deserialize for ($first, $($rest,)*) {
+            fn deserialize<S: Source>(source: S) -> Result<($first, $($rest,)*), Error> {
+                let length = [stringify!($first), $(stringify!($rest)),*].len();
                 let mut items = ItemReader::open(source)?;
-                let values = ($(items.next_of::<$item>(length)?,)+);
+                let values = (items.next_of::<$first>(length)?, $(items.next_of::<$rest>(length)?,)*);
                 items.end_of(length)?;
                 Ok(values)
             }
         }
-    )*};
+
+        tuples! { $($rest)* }
+    };
 }
 
-tuples! {
-    (T1)
-    (T1 T2)
-    (T1 T2 T3)
-    (T1 T2 T3 T4)
-    (T1 T2 T3 T4 T5)
-    (T1 T2 T3 T4 T5 T6)
-    (T1 T2 T3 T4 T5 T6 T7)
-    (T1 T2 T3 T4 T5 T6 T7 T8)
-    (T1 T2 T3 T4 T5 T6 T7 T8 T9)
-    (T1 T2 T3 T4 T5 T6 T7 T8 T9 T10)
-    (T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11)
-    (T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12)
-}
+tuples! { T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 }
 
 macro_rules! written_maps {
     ($($map:ty)*) => {$(

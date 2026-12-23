@@ -5,6 +5,7 @@ use rattlebell__serialize::json::{self, Limits, ParseError, ReadError};
 use rattlebell__serialize::{Deserialize, Error, ErrorKind, Kind, Segment, Serialize, Sink, Source};
 
 use super::{read, refusal};
+use crate::json::nested_arrays;
 
 pub fn run() {
     kinds();
@@ -49,7 +50,7 @@ fn fault<T: Deserialize>(text: &str) -> Error {
     }
 }
 
-fn holds_fault(error: &Error, kind: ErrorKind, text: &str) {
+fn check_fault(error: &Error, kind: ErrorKind, text: &str) {
     assert_eq!(error.kind(), &kind);
     assert_eq!(error.to_string(), text);
 }
@@ -57,7 +58,7 @@ fn holds_fault(error: &Error, kind: ErrorKind, text: &str) {
 fn kinds() {
     let error = fault::<Order>(r#"{"orderId":1,"items":[{"price":1,"kind":"Empty"},{"price":"1"}]}"#);
     let kind = ErrorKind::WrongKind { expected: Kind::Float, found: Kind::Text };
-    holds_fault(&error, kind, "items[1].price: expected a float, found a text");
+    check_fault(&error, kind, "items[1].price: expected a float, found a text");
     assert_eq!(
         error.path().segments(),
         &[Segment::Key(String::from("items")), Segment::Index(1), Segment::Key(String::from("price"))]
@@ -65,12 +66,12 @@ fn kinds() {
     assert_eq!(error.path().to_string(), "items[1].price");
 
     let error = fault::<Order>(r#"{"items":[]}"#);
-    holds_fault(&error, ErrorKind::Missing, "orderId: missing value");
+    check_fault(&error, ErrorKind::Missing, "orderId: missing value");
     let error = fault::<Item>(r#"{"cost":1}"#);
-    holds_fault(&error, ErrorKind::UnknownField, "cost: unknown field");
-    holds_fault(&fault::<u8>("256"), ErrorKind::OutOfRange, "number out of range");
+    check_fault(&error, ErrorKind::UnknownField, "cost: unknown field");
+    check_fault(&fault::<u8>("256"), ErrorKind::OutOfRange, "number out of range");
     let kind = ErrorKind::WrongLength { expected: 2 };
-    holds_fault(&fault::<(u8, u8)>("[1]"), kind, "expected a list of length 2");
+    check_fault(&fault::<(u8, u8)>("[1]"), kind, "expected a list of length 2");
 
     for (text, found) in [
         ("null", "null"),
@@ -88,16 +89,16 @@ fn kinds() {
 fn kinds_of_variants() {
     for text in ["null", "1", "[]", "{}", r#"{"Empty":null,"Line":[1,2]}"#] {
         let message = "expected the name of a variant, or a map of that name to its content";
-        holds_fault(&fault::<Shape>(text), ErrorKind::ExpectedVariant, message);
+        check_fault(&fault::<Shape>(text), ErrorKind::ExpectedVariant, message);
     }
     for text in [r#""empty""#, r#"{"Circle":{"radius":1}}"#, r#""""#] {
         let kind = ErrorKind::UnknownVariant { expected: vec!["Empty", "Line", "circle"] };
         let message = "unknown variant, expected one of Empty, Line, circle";
-        holds_fault(&fault::<Shape>(text), kind, message);
+        check_fault(&fault::<Shape>(text), kind, message);
     }
     for text in [r#"{"Empty":null}"#, r#"{"Empty":{}}"#] {
         let message = "Empty: content of a variant that holds nothing";
-        holds_fault(&fault::<Shape>(text), ErrorKind::UnexpectedContent, message);
+        check_fault(&fault::<Shape>(text), ErrorKind::UnexpectedContent, message);
     }
     assert_eq!(refusal::<Shape>(r#""Line""#), "Line: missing value");
     assert_eq!(refusal::<Shape>(r#""circle""#), "circle: missing value");
@@ -162,26 +163,22 @@ fn cut_and_changed_texts() {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Nest(Vec<Nest>);
 
-fn nested(depth: usize) -> String {
-    format!("{}{}", "[".repeat(depth), "]".repeat(depth))
-}
-
 fn depth() {
     // The bracket past the limit is the fault, so its offset is the limit.
-    let holds_limit = |max_depth: usize, read: &dyn Fn(&str) -> Result<Nest, ReadError>| {
-        let text = nested(max_depth);
+    let check_limit = |max_depth: usize, read: &dyn Fn(&str) -> Result<Nest, ReadError>| {
+        let text = nested_arrays(max_depth);
         assert_eq!(json::to_string(&read(&text).unwrap()).unwrap(), text);
-        match read(&nested(max_depth + 1)) {
+        match read(&nested_arrays(max_depth + 1)) {
             Err(ReadError::Syntax(ParseError { kind: SyntaxKind::DepthLimit, offset, .. })) => {
                 assert_eq!(offset, max_depth);
             }
             other => panic!("{:?}", other),
         }
     };
-    holds_limit(128, &|text| json::from_str(text));
+    check_limit(128, &|text| json::from_str(text));
     for max_depth in [1, 3, 128, 2000] {
         let limits = Limits::default().with_max_depth(max_depth);
-        holds_limit(max_depth, &|text| json::from_str_with(text, limits));
+        check_limit(max_depth, &|text| json::from_str_with(text, limits));
     }
     // The path of a deep fault names every level.
     let text = format!("{}0{}", "[".repeat(100), "]".repeat(100));
@@ -202,14 +199,14 @@ fn unwritable_numbers() {
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         map.insert(String::from("k"), vec![0.0, value]);
         let error = json::to_string(&map).unwrap_err();
-        holds_fault(&error, ErrorKind::NotFinite, "k[1]: number that is not finite");
+        check_fault(&error, ErrorKind::NotFinite, "k[1]: number that is not finite");
         assert_eq!(json::to_string(&(value as f32)).unwrap_err().kind(), &ErrorKind::NotFinite);
     }
     assert_eq!(json::to_string(&Wide(u64::MAX as i128)).unwrap(), "18446744073709551615");
     assert_eq!(json::to_string(&Wide(i64::MIN as i128)).unwrap(), "-9223372036854775808");
     for value in [u64::MAX as i128 + 1, i64::MIN as i128 - 1, i128::MAX, i128::MIN] {
         let error = json::to_string(&vec![Wide(value)]).unwrap_err();
-        holds_fault(&error, ErrorKind::OutOfRange, "[0]: number out of range");
+        check_fault(&error, ErrorKind::OutOfRange, "[0]: number out of range");
     }
 }
 
@@ -230,9 +227,9 @@ impl Deserialize for Even {
 fn handwritten_impls() {
     assert_eq!(read::<Vec<Even>>("[2,4]"), vec![Even(2), Even(4)]);
     let kind = ErrorKind::Custom(String::from("expected an even number"));
-    holds_fault(&fault::<Vec<Even>>("[2,3]"), kind, "[1]: expected an even number");
+    check_fault(&fault::<Vec<Even>>("[2,3]"), kind, "[1]: expected an even number");
     let error = Error::new(ErrorKind::Duplicate).in_index(2).in_key("a").in_key("b");
-    holds_fault(&error, ErrorKind::Duplicate, "b.a[2]: repeated key");
+    check_fault(&error, ErrorKind::Duplicate, "b.a[2]: repeated key");
 }
 
 #[derive(Clone, Copy)]
@@ -245,11 +242,11 @@ enum Event {
     EndMap,
 }
 
-/// A `Serialize` that writes the events it holds, in step or not. Where it `goes_on`, it passes over
-/// each error, as an impl written by hand could.
+/// A `Serialize` that writes the events it holds, in step or not.
 struct Script {
     events: Vec<Event>,
-    goes_on: bool,
+    /// Whether it goes on after an error, as an impl written by hand could.
+    should_ignore_errors: bool,
 }
 
 impl Serialize for Script {
@@ -263,7 +260,7 @@ impl Serialize for Script {
                 Event::Key => sink.write_key("k"),
                 Event::EndMap => sink.end_map(),
             };
-            if !self.goes_on {
+            if !self.should_ignore_errors {
                 result?;
             }
         }
@@ -274,8 +271,8 @@ impl Serialize for Script {
 fn events_out_of_step() {
     use Event::{BeginList, BeginMap, EndList, EndMap, Key, Null};
 
-    let write = |events: &[Event], goes_on: bool| {
-        json::to_string(&Script { events: events.to_vec(), goes_on })
+    let write = |events: &[Event], should_ignore_errors: bool| {
+        json::to_string(&Script { events: events.to_vec(), should_ignore_errors })
     };
     for (events, text) in [
         (vec![Null], "null"),
@@ -306,13 +303,19 @@ fn events_out_of_step() {
         assert_eq!(write(&events, false).unwrap_err().kind(), &ErrorKind::OutOfStep);
     }
 
-    // Every script of up to six events that passes over its errors: a text it gets is JSON.
+    // Every script of up to six events that passes over its errors: a text it gets is JSON. The digits
+    // of a number to the base six are the events of one script.
     let all = [Null, BeginList, EndList, BeginMap, Key, EndMap];
-    let mut scripts: Vec<Vec<Event>> = vec![vec![]];
-    for _ in 0..6 {
-        let mut longer = Vec::new();
-        for script in &scripts {
-            if let Ok(text) = write(script, true) {
+    let mut checked = 0;
+    for length in 0..=6 {
+        for number in 0..all.len().pow(length) {
+            let mut events = Vec::new();
+            let mut digits = number;
+            for _ in 0..length {
+                events.push(all[digits % all.len()]);
+                digits /= all.len();
+            }
+            if let Ok(text) = write(&events, true) {
                 let is_json = match rattlebell__json::parse(&text) {
                     Ok(_) => true,
                     // The key of the scripts is always the same, which only the reader refuses.
@@ -320,12 +323,8 @@ fn events_out_of_step() {
                 };
                 assert!(is_json, "{}", text);
             }
-            for event in all {
-                let mut next = script.clone();
-                next.push(event);
-                longer.push(next);
-            }
+            checked += 1;
         }
-        scripts = longer;
     }
+    assert_eq!(checked, 55987);
 }
