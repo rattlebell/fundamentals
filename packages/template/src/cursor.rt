@@ -1,0 +1,259 @@
+#![dialect(Rust)]
+
+//! The reading position in the text of a template: the pieces it is cut into, and inside a `{{ }}` or
+//! a `{% %}` the words, the symbols, and the literals.
+
+use crate::error::{Expected, ParseError, ParseErrorKind, Position};
+
+/// The text of a template and the offset of the next byte to read.
+pub struct Cursor<'a> {
+    template: &'a str,
+    text: &'a str,
+    position: usize,
+}
+
+/// What a text is cut into. A comment is no piece: it is skipped.
+pub enum Piece {
+    /// Text up to the next piece, or the next comment.
+    Static,
+    /// A `{{`.
+    Value,
+    /// A `{%`.
+    Tag,
+    /// The end of the text.
+    End,
+}
+
+impl<'a> Cursor<'a> {
+    /// A cursor at the first byte of the `text` of `template`.
+    pub fn new(template: &'a str, text: &'a str) -> Cursor<'a> {
+        Cursor { template, text, position: 0 }
+    }
+
+    /// The offset of the next byte to read, counted from 0.
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    /// The text from the offset `start` to `end`, each the start or the end of a piece.
+    pub fn text_between(&self, start: usize, end: usize) -> &'a str {
+        &self.text[start..end]
+    }
+
+    /// The text from the offset `start`, the start of a piece or a literal, to the cursor at its end.
+    pub fn text_since(&self, start: usize) -> &'a str {
+        self.text_between(start, self.position)
+    }
+
+    /// The error of `kind` at `offset`.
+    pub fn fault(&self, kind: ParseErrorKind, offset: usize) -> ParseError {
+        ParseError { position: Position::of(self.template, self.text, offset), kind }
+    }
+
+    /// The error where `expected` is due at the cursor and is not there.
+    pub fn expected(&self, expected: Expected) -> ParseError {
+        match self.peek() {
+            None => self.unexpected_end(),
+            Some(_) => self.fault(ParseErrorKind::Expected(expected), self.position),
+        }
+    }
+
+    /// Steps over the next piece, of a value and a tag over the opening alone, and answers it with its
+    /// offset.
+    pub fn read_piece(&mut self) -> Result<(usize, Piece), ParseError> {
+        loop {
+            let start = self.position;
+            let opened = match self.opening() {
+                Some(piece) => piece,
+                None if self.peek().is_none() => return Ok((start, Piece::End)),
+                None => {
+                    while self.peek().is_some() && self.opening().is_none() {
+                        self.position += 1;
+                    }
+                    return Ok((start, Piece::Static));
+                }
+            };
+            self.position += 2;
+            match opened {
+                Opening::Value => return Ok((start, Piece::Value)),
+                Opening::Tag => return Ok((start, Piece::Tag)),
+                Opening::Comment => self.skip_comment()?,
+            }
+        }
+    }
+
+    /// Skips spaces, tabs, line feeds, and carriage returns.
+    pub fn skip_whitespace(&mut self) {
+        while self.peek().is_some_and(is_whitespace) {
+            self.position += 1;
+        }
+    }
+
+    /// The next byte to read, or `None` at the end of the text.
+    pub fn peek(&self) -> Option<u8> {
+        self.byte_at(self.position)
+    }
+
+    /// Whether `token` follows, after whitespace.
+    pub fn is_at(&mut self, token: &str) -> bool {
+        self.skip_whitespace();
+        self.text.as_bytes()[self.position..].starts_with(token.as_bytes())
+    }
+
+    /// Steps over the symbol `symbol` if it follows, after whitespace, and answers whether it did.
+    pub fn take_symbol(&mut self, symbol: &str) -> bool {
+        let follows = self.is_at(symbol);
+        if follows {
+            self.position += symbol.len();
+        }
+        follows
+    }
+
+    /// Steps over the whole word `word` if it follows, after whitespace, and answers whether it did.
+    pub fn take_word(&mut self, word: &str) -> bool {
+        self.skip_whitespace();
+        let follows = self.word() == word;
+        if follows {
+            self.position += word.len();
+        }
+        follows
+    }
+
+    /// Steps over `symbol`, which is due as `expected`, after whitespace.
+    pub fn read_symbol(&mut self, symbol: &str, expected: Expected) -> Result<(), ParseError> {
+        if self.take_symbol(symbol) {
+            Ok(())
+        } else {
+            Err(self.expected(expected))
+        }
+    }
+
+    /// Reads a word, also one that is no name, such as the field `not` after a point.
+    pub fn read_word(&mut self) -> Result<&'a str, ParseError> {
+        self.skip_whitespace();
+        let word = self.word();
+        if word.is_empty() {
+            return Err(self.expected(Expected::Name));
+        }
+        self.position += word.len();
+        Ok(word)
+    }
+
+    /// Reads a name, if one follows after whitespace.
+    pub fn take_name(&mut self) -> Option<&'a str> {
+        self.skip_whitespace();
+        let word = self.word();
+        if word.is_empty() || is_reserved(word) {
+            return None;
+        }
+        self.position += word.len();
+        Some(word)
+    }
+
+    /// Reads a name, which is due after whitespace.
+    pub fn read_name(&mut self) -> Result<&'a str, ParseError> {
+        match self.take_name() {
+            Some(name) => Ok(name),
+            None => Err(self.expected(Expected::Name)),
+        }
+    }
+
+    /// Reads the text or the number that starts at the cursor with a quote, a minus sign, or a digit,
+    /// by the grammar of JSON.
+    pub fn read_literal(&mut self) -> Result<rattlebell__json::Value, ParseError> {
+        let start = self.position;
+        if self.peek() == Some(b'"') {
+            self.skip_quoted()?;
+        } else {
+            while let Some(b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E') = self.peek() {
+                self.position += 1;
+            }
+        }
+        match rattlebell__json::parse(self.text_since(start)) {
+            Ok(value) => Ok(value),
+            Err(_) => Err(self.fault(ParseErrorKind::InvalidLiteral, start)),
+        }
+    }
+
+    /// Steps over a text from its opening quote at the cursor to its closing one.
+    fn skip_quoted(&mut self) -> Result<(), ParseError> {
+        self.position += 1;
+        loop {
+            match self.peek() {
+                None => return Err(self.unexpected_end()),
+                Some(b'"') => {
+                    self.position += 1;
+                    return Ok(());
+                }
+                // The byte after the backslash can be the first of a longer character, whose other
+                // bytes are neither a quote nor a backslash.
+                Some(b'\\') if self.byte_at(self.position + 1).is_some() => self.position += 2,
+                Some(_) => self.position += 1,
+            }
+        }
+    }
+
+    /// Steps over the rest of a comment, up to the first `#}`.
+    fn skip_comment(&mut self) -> Result<(), ParseError> {
+        while self.peek().is_some() {
+            if self.peek() == Some(b'#') && self.byte_at(self.position + 1) == Some(b'}') {
+                self.position += 2;
+                return Ok(());
+            }
+            self.position += 1;
+        }
+        Err(self.unexpected_end())
+    }
+
+    /// The opening at the cursor, if one stands there.
+    fn opening(&self) -> Option<Opening> {
+        if self.peek() != Some(b'{') {
+            return None;
+        }
+        match self.byte_at(self.position + 1) {
+            Some(b'{') => Some(Opening::Value),
+            Some(b'%') => Some(Opening::Tag),
+            Some(b'#') => Some(Opening::Comment),
+            _ => None,
+        }
+    }
+
+    /// The word at the cursor, empty where none starts.
+    fn word(&self) -> &'a str {
+        let mut end = self.position;
+        while let Some(byte) = self.byte_at(end) {
+            let is_first = end == self.position;
+            if byte != b'_' && !byte.is_ascii_alphabetic() && (is_first || !byte.is_ascii_digit()) {
+                break;
+            }
+            end += 1;
+        }
+        &self.text[self.position..end]
+    }
+
+    fn unexpected_end(&self) -> ParseError {
+        self.fault(ParseErrorKind::UnexpectedEnd, self.text.len())
+    }
+
+    fn byte_at(&self, index: usize) -> Option<u8> {
+        self.text.as_bytes().get(index).copied()
+    }
+}
+
+/// What a `{` and the byte after it open.
+enum Opening {
+    Value,
+    Tag,
+    Comment,
+}
+
+/// Whether `byte` is whitespace between the words of a tag and between the blocks of a template with a
+/// layout.
+pub fn is_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// Whether `word` has a meaning of its own in an expression or a loop, so nothing can be named by it.
+fn is_reserved(word: &str) -> bool {
+    matches!(word, "true" | "false" | "null" | "and" | "or" | "not" | "in")
+}

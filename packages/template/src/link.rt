@@ -1,0 +1,189 @@
+#![dialect(Rust)]
+
+//! What only the parsed texts of a set decide together: no circle of layouts, and for each fill a hole
+//! of its name that can hold it.
+
+use std::collections::BTreeMap;
+
+use crate::error::{ParseError, ParseErrorKind, Position};
+use crate::limits::Limits;
+use crate::markup::TextPlace;
+use crate::tree::{Body, Call, Content, Extension, Fill, Hole, NodeKind, Parsed};
+
+/// A set of templates that a render can take: each layout, include, and component leads to a template of
+/// the set, each fill to a hole, and no layout back to itself.
+pub struct Linked {
+    templates: Vec<Parsed>,
+}
+
+impl Linked {
+    /// The templates, each at its index.
+    pub fn templates(&self) -> &[Parsed] {
+        self.templates.as_slice()
+    }
+}
+
+/// Checks the templates of a set against each other. Each index they hold is one of `templates`.
+pub fn link(templates: Vec<Parsed>, limits: Limits) -> Result<Linked, ParseError> {
+    check_layouts(&templates, limits)?;
+    let outlines: Vec<Outline<'_>> = templates.iter().map(Outline::of).collect();
+    for (template, outline) in templates.iter().zip(outlines.iter()) {
+        if let Some((offset, kind)) = first_unfit_fill(template, outline, &templates, &outlines) {
+            return Err(fault(template, offset, kind));
+        }
+    }
+    Ok(Linked { templates })
+}
+
+/// Follows the layouts of each template to their end.
+fn check_layouts(templates: &[Parsed], limits: Limits) -> Result<(), ParseError> {
+    // For each template, the last one whose layouts led to it.
+    let mut reached_from: Vec<Option<usize>> = vec![None; templates.len()];
+    for start in 0..templates.len() {
+        let mut current = start;
+        let mut count = 0;
+        reached_from[start] = Some(start);
+        while let Some(extension) = extension_of(&templates[current]) {
+            if reached_from[extension.layout] == Some(start) {
+                return Err(fault(&templates[current], extension.offset, ParseErrorKind::CircularLayout));
+            }
+            if count >= limits.max_depth() {
+                return Err(fault(&templates[current], extension.offset, ParseErrorKind::DepthLimit));
+            }
+            count += 1;
+            current = extension.layout;
+            reached_from[current] = Some(start);
+        }
+    }
+    Ok(())
+}
+
+/// The first fill in the text of `template` that has no hole or does not suit it: its offset and why.
+fn first_unfit_fill(
+    template: &Parsed,
+    outline: &Outline<'_>,
+    templates: &[Parsed],
+    outlines: &[Outline<'_>],
+) -> Option<(usize, ParseErrorKind)> {
+    let mut unfit = Vec::new();
+    let mut check = |fill: &Fill, place: Option<TextPlace>, unknown: ParseErrorKind| match place {
+        None => unfit.push((fill.offset, unknown)),
+        Some(TextPlace::Plain) if !fill.body.is_plain => unfit.push((fill.offset, ParseErrorKind::MarkupInText)),
+        Some(_) => {}
+    };
+    if let Some(extension) = extension_of(template) {
+        for fill in &extension.fills {
+            let name = fill.name.as_str();
+            let place = place_in_layouts(extension.layout, templates, |index| outlines[index].blocks.get(name));
+            check(fill, place, ParseErrorKind::UnknownBlock { name: fill.name.clone() });
+        }
+    }
+    for call in &outline.calls {
+        for fill in &call.fills {
+            let name = fill.name.as_str();
+            let place = place_in_layouts(call.template, templates, |index| outlines[index].slots.get(name));
+            check(fill, place, ParseErrorKind::UnknownSlot { name: fill.name.clone() });
+        }
+    }
+    unfit.into_iter().min_by_key(|fault| fault.0)
+}
+
+/// What the holes that `find` answers for the template `start` and for each of its layouts can hold
+/// together, or `None` when it answers none.
+fn place_in_layouts<'a>(
+    start: usize,
+    templates: &[Parsed],
+    find: impl Fn(usize) -> Option<&'a TextPlace>,
+) -> Option<TextPlace> {
+    let mut place = None;
+    let mut current = start;
+    loop {
+        if let Some(found) = find(current) {
+            place = Some(narrower(place, *found));
+        }
+        match extension_of(&templates[current]) {
+            Some(extension) => current = extension.layout,
+            None => return place,
+        }
+    }
+}
+
+/// What two holes of one name can both hold.
+fn narrower(place: Option<TextPlace>, other: TextPlace) -> TextPlace {
+    match place {
+        Some(TextPlace::Plain) => TextPlace::Plain,
+        _ => other,
+    }
+}
+
+/// The holes and the components of one template, wherever they stand in it.
+struct Outline<'a> {
+    /// What the block of each name can hold.
+    blocks: BTreeMap<&'a str, TextPlace>,
+    /// What all slots of each name can hold.
+    slots: BTreeMap<&'a str, TextPlace>,
+    calls: Vec<&'a Call>,
+}
+
+impl<'a> Outline<'a> {
+    fn of(template: &'a Parsed) -> Outline<'a> {
+        let mut outline = Outline { blocks: BTreeMap::new(), slots: BTreeMap::new(), calls: Vec::new() };
+        match &template.content {
+            Content::Page(body) => outline.add(body),
+            Content::Extension(extension) => outline.add_fills(&extension.fills),
+        }
+        outline
+    }
+
+    fn add(&mut self, body: &'a Body) {
+        for node in &body.nodes {
+            match &node.kind {
+                NodeKind::Static { .. } | NodeKind::Value { .. } | NodeKind::Include { .. } => {}
+                NodeKind::If { branches, otherwise } => {
+                    for branch in branches {
+                        self.add(&branch.body);
+                    }
+                    self.add(otherwise);
+                }
+                NodeKind::For(pass) => {
+                    self.add(&pass.body);
+                    self.add(&pass.otherwise);
+                }
+                NodeKind::Block(hole) => {
+                    add_hole(&mut self.blocks, hole);
+                    self.add(&hole.fallback);
+                }
+                NodeKind::Slot(hole) => {
+                    add_hole(&mut self.slots, hole);
+                    self.add(&hole.fallback);
+                }
+                NodeKind::Component(call) => {
+                    self.calls.push(call);
+                    self.add_fills(&call.fills);
+                }
+            }
+        }
+    }
+
+    fn add_fills(&mut self, fills: &'a [Fill]) {
+        for fill in fills {
+            self.add(&fill.body);
+        }
+    }
+}
+
+fn add_hole<'a>(places: &mut BTreeMap<&'a str, TextPlace>, hole: &'a Hole) {
+    let place = narrower(places.get(hole.name.as_str()).copied(), hole.place);
+    places.insert(hole.name.as_str(), place);
+}
+
+fn extension_of(template: &Parsed) -> Option<&Extension> {
+    match &template.content {
+        Content::Page(_) => None,
+        Content::Extension(extension) => Some(extension),
+    }
+}
+
+fn fault(template: &Parsed, offset: usize, kind: ParseErrorKind) -> ParseError {
+    ParseError { position: Position::of(&template.name, &template.text, offset), kind }
+}

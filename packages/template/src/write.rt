@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+
+//! The text of a value at its place of the HTML: character references, URLs, and JSON.
+
+use rattlebell__url::{percent_encode, EncodeSet};
+
+use crate::error::RenderErrorKind;
+use crate::markup::{Place, TextPlace};
+use crate::meter::Meter;
+use crate::scheme;
+use crate::value::Value;
+
+/// What stands in place of a URL whose scheme is not safe: a link that leads nowhere.
+const UNSAFE_URL: &str = "about:invalid#unsafe-url";
+
+/// Writes `value` as `place` asks for.
+pub fn write(value: &Value, place: Place, meter: &mut Meter) -> Result<(), RenderErrorKind> {
+    if let Place::Json = place {
+        return write_json(value, meter);
+    }
+    let digits;
+    let text = match value {
+        Value::Null => "",
+        Value::Bool(true) => "true",
+        Value::Bool(false) => "false",
+        Value::Number(number) => {
+            digits = number.to_string();
+            digits.as_str()
+        }
+        Value::Text(text) => text.as_str(),
+        Value::Html(html) if matches!(place, Place::Text(TextPlace::Elements)) => return meter.write(html.as_str()),
+        Value::Html(_) | Value::List(_) | Value::Record(_) => {
+            return Err(RenderErrorKind::NotWritable { found: value.kind() });
+        }
+    };
+    match place {
+        Place::Url if !scheme::is_safe(text) => meter.write(UNSAFE_URL),
+        Place::UrlPart => meter.write(&percent_encode(text.as_bytes(), EncodeSet::Unreserved)),
+        _ => write_escaped(text, meter),
+    }
+}
+
+/// Writes `text` with a character reference for each character that HTML could read as markup or as
+/// the end of a quoted attribute.
+fn write_escaped(text: &str, meter: &mut Meter) -> Result<(), RenderErrorKind> {
+    let mut run = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        let reference = match byte {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        meter.write(&text[run..index])?;
+        meter.write(reference)?;
+        run = index + 1;
+    }
+    meter.write(&text[run..])
+}
+
+/// Writes `value` as JSON that ends no `script` element around it.
+fn write_json(value: &Value, meter: &mut Meter) -> Result<(), RenderErrorKind> {
+    meter.step()?;
+    match value {
+        Value::Null => meter.write("null"),
+        Value::Bool(true) => meter.write("true"),
+        Value::Bool(false) => meter.write("false"),
+        Value::Number(number) => meter.write(&number.to_string()),
+        Value::Text(text) => write_json_text(text, meter),
+        Value::Html(_) => Err(RenderErrorKind::NotWritable { found: value.kind() }),
+        Value::List(items) => {
+            meter.enter()?;
+            meter.write("[")?;
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    meter.write(",")?;
+                }
+                write_json(item, meter)?;
+            }
+            meter.leave();
+            meter.write("]")
+        }
+        Value::Record(record) => {
+            meter.enter()?;
+            meter.write("{")?;
+            for (index, (name, field)) in record.fields().iter().enumerate() {
+                if index > 0 {
+                    meter.write(",")?;
+                }
+                write_json_text(name, meter)?;
+                meter.write(":")?;
+                write_json(field, meter)?;
+            }
+            meter.leave();
+            meter.write("}")
+        }
+    }
+}
+
+/// Writes `text` as a string of JSON, with an escape for each character that could end the element
+/// or, in an old browser, the line.
+fn write_json_text(text: &str, meter: &mut Meter) -> Result<(), RenderErrorKind> {
+    let quoted = rattlebell__json::Value::from(text).to_string();
+    let mut run = 0;
+    for (index, character) in quoted.char_indices() {
+        let code = character as u32;
+        // U+2028 and U+2029 end a line in the JavaScript of an old browser.
+        if !matches!(character, '<' | '>' | '&') && !matches!(code, 0x2028 | 0x2029) {
+            continue;
+        }
+        meter.write(&quoted[run..index])?;
+        meter.write(&format!("\\u{:04x}", code))?;
+        run = index + character.len_utf8();
+    }
+    meter.write(&quoted[run..])
+}

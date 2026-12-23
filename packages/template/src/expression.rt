@@ -1,0 +1,173 @@
+#![dialect(Rust)]
+
+//! The grammar of an expression. From loose to tight: `or`, `and`, `not`, one comparison, `??`, and the
+//! fields and indexes of a value.
+
+use crate::cursor::Cursor;
+use crate::error::{Expected, ParseError, ParseErrorKind};
+use crate::limits::Limits;
+use crate::tree::{Comparison, Expression, ExpressionKind, Step, StepKind};
+use crate::value::Value;
+
+/// The operators of a comparison. One that starts with another stands before it.
+const COMPARISONS: [(&str, Comparison); 6] = [
+    ("==", Comparison::Equal),
+    ("!=", Comparison::NotEqual),
+    ("<=", Comparison::LessOrEqual),
+    (">=", Comparison::GreaterOrEqual),
+    ("<", Comparison::Less),
+    (">", Comparison::Greater),
+];
+
+/// How many tags, parentheses, indexes, and `not` are open around a place of a template.
+#[derive(Clone, Copy)]
+pub struct Nesting {
+    open: usize,
+    max_depth: usize,
+}
+
+impl Nesting {
+    /// The nesting at the top of a template: nothing is open.
+    pub fn new(limits: Limits) -> Nesting {
+        Nesting { open: 0, max_depth: limits.max_depth() }
+    }
+
+    /// The nesting inside what opens at `offset`, or a `DepthLimit` there.
+    pub fn deeper(self, cursor: &Cursor<'_>, offset: usize) -> Result<Nesting, ParseError> {
+        if self.open >= self.max_depth {
+            return Err(cursor.fault(ParseErrorKind::DepthLimit, offset));
+        }
+        Ok(Nesting { open: self.open + 1, max_depth: self.max_depth })
+    }
+}
+
+/// Reads an expression, which is due after whitespace.
+pub fn read_expression(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError> {
+    cursor.skip_whitespace();
+    let offset = cursor.position();
+    let first = read_and(cursor, nesting)?;
+    if !cursor.take_word("or") {
+        return Ok(first);
+    }
+    let mut operands = vec![first, read_and(cursor, nesting)?];
+    while cursor.take_word("or") {
+        operands.push(read_and(cursor, nesting)?);
+    }
+    Ok(Expression { offset, kind: ExpressionKind::Or(operands) })
+}
+
+fn read_and(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError> {
+    cursor.skip_whitespace();
+    let offset = cursor.position();
+    let first = read_not(cursor, nesting)?;
+    if !cursor.take_word("and") {
+        return Ok(first);
+    }
+    let mut operands = vec![first, read_not(cursor, nesting)?];
+    while cursor.take_word("and") {
+        operands.push(read_not(cursor, nesting)?);
+    }
+    Ok(Expression { offset, kind: ExpressionKind::And(operands) })
+}
+
+fn read_not(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError> {
+    cursor.skip_whitespace();
+    let offset = cursor.position();
+    if !cursor.take_word("not") {
+        return read_comparison(cursor, nesting);
+    }
+    let operand = read_not(cursor, nesting.deeper(cursor, offset)?)?;
+    Ok(Expression { offset, kind: ExpressionKind::Not(Box::new(operand)) })
+}
+
+fn read_comparison(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError> {
+    let left = read_fallback(cursor, nesting)?;
+    cursor.skip_whitespace();
+    let offset = cursor.position();
+    for (operator, comparison) in COMPARISONS {
+        if cursor.take_symbol(operator) {
+            let right = Box::new(read_fallback(cursor, nesting)?);
+            return Ok(Expression { offset, kind: ExpressionKind::Compare { left: Box::new(left), comparison, right } });
+        }
+    }
+    Ok(left)
+}
+
+fn read_fallback(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError> {
+    cursor.skip_whitespace();
+    let offset = cursor.position();
+    let first = read_path(cursor, nesting)?;
+    if !cursor.take_symbol("??") {
+        return Ok(first);
+    }
+    let mut operands = vec![first, read_path(cursor, nesting)?];
+    while cursor.take_symbol("??") {
+        operands.push(read_path(cursor, nesting)?);
+    }
+    Ok(Expression { offset, kind: ExpressionKind::Fallback(operands) })
+}
+
+fn read_path(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError> {
+    cursor.skip_whitespace();
+    let offset = cursor.position();
+    let start = read_operand(cursor, nesting)?;
+    let mut steps = Vec::new();
+    while let Some(step) = read_step(cursor, nesting)? {
+        steps.push(step);
+    }
+    if steps.is_empty() {
+        return Ok(start);
+    }
+    Ok(Expression { offset, kind: ExpressionKind::Path { start: Box::new(start), steps } })
+}
+
+/// Reads the next field or index of a path, or `None` where the path ends.
+fn read_step(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Option<Step>, ParseError> {
+    cursor.skip_whitespace();
+    let offset = cursor.position();
+    if cursor.take_symbol(".") {
+        let name = String::from(cursor.read_word()?);
+        return Ok(Some(Step { offset, kind: StepKind::Field(name) }));
+    }
+    if cursor.take_symbol("[") {
+        let index = read_expression(cursor, nesting.deeper(cursor, offset)?)?;
+        cursor.read_symbol("]", Expected::ClosingBracket)?;
+        return Ok(Some(Step { offset, kind: StepKind::Index(index) }));
+    }
+    Ok(None)
+}
+
+/// Reads a literal, a name, or an expression in parentheses.
+fn read_operand(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError> {
+    cursor.skip_whitespace();
+    let offset = cursor.position();
+    if cursor.take_symbol("(") {
+        let inner = read_expression(cursor, nesting.deeper(cursor, offset)?)?;
+        cursor.read_symbol(")", Expected::ClosingParenthesis)?;
+        return Ok(inner);
+    }
+    let kind = if let Some(b'"' | b'-' | b'0'..=b'9') = cursor.peek() {
+        ExpressionKind::Literal(read_literal(cursor)?)
+    } else if let Some(name) = cursor.take_name() {
+        ExpressionKind::Name(String::from(name))
+    } else if cursor.take_word("true") {
+        ExpressionKind::Literal(Value::Bool(true))
+    } else if cursor.take_word("false") {
+        ExpressionKind::Literal(Value::Bool(false))
+    } else if cursor.take_word("null") {
+        ExpressionKind::Literal(Value::Null)
+    } else {
+        return Err(cursor.expected(Expected::Expression));
+    };
+    Ok(Expression { offset, kind })
+}
+
+fn read_literal(cursor: &mut Cursor<'_>) -> Result<Value, ParseError> {
+    let offset = cursor.position();
+    match cursor.read_literal()? {
+        rattlebell__json::Value::String(text) => Ok(Value::Text(text)),
+        rattlebell__json::Value::Number(number) => Ok(Value::Number(number)),
+        // Not reachable: a literal starts as a text or a number.
+        _ => Err(cursor.fault(ParseErrorKind::InvalidLiteral, offset)),
+    }
+}
