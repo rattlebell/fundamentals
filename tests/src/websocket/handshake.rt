@@ -1,3 +1,500 @@
 //! The checks of the handshake of both sides.
 
-pub fn run() {}
+use rattlebell__websocket::{
+    Acceptance, ClientHandshake, HeaderError, RequestError, ResponseError, ServerHandshake, SubprotocolError,
+};
+
+use crate::lawful;
+
+/// The nonce of the example of RFC 6455, section 1.3.
+const NONCE: [u8; 16] = *b"the sample nonce";
+
+/// The bytes 1 to 16, the nonce of RFC 6455, section 4.1.
+const COUNTED_NONCE: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+
+const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+const ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+
+/// The request of RFC 6455, section 1.2.
+const REQUEST: [(&str, &str); 7] = [
+    ("Host", "server.example.com"),
+    ("Upgrade", "websocket"),
+    ("Connection", "Upgrade"),
+    ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+    ("Origin", "http://example.com"),
+    ("Sec-WebSocket-Protocol", "chat, superchat"),
+    ("Sec-WebSocket-Version", "13"),
+];
+
+/// The response of RFC 6455, section 1.2.
+const RESPONSE: [(&str, &str); 4] = [
+    ("Upgrade", "websocket"),
+    ("Connection", "Upgrade"),
+    ("Sec-WebSocket-Accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+    ("Sec-WebSocket-Protocol", "chat"),
+];
+
+pub fn run() {
+    example_of_the_server();
+    example_of_the_client();
+    accept_values();
+    forms_of_a_request();
+    refused_requests();
+    order_of_the_checks();
+    keys();
+    offers();
+    long_offer();
+    chosen_subprotocols();
+    origins();
+    offers_of_a_client();
+    forms_of_a_response();
+    refused_responses();
+    both_sides();
+    owned_headers();
+    messages();
+    lawful_traits();
+}
+
+type Fields = Vec<(&'static str, &'static str)>;
+
+/// `fields` without the field `name`.
+fn without(fields: &[(&'static str, &'static str)], name: &str) -> Fields {
+    fields.iter().copied().filter(|field| field.0 != name).collect()
+}
+
+/// `fields` with one more field at the end.
+fn with(fields: &[(&'static str, &'static str)], name: &'static str, value: &'static str) -> Fields {
+    let mut fields = fields.to_vec();
+    fields.push((name, value));
+    fields
+}
+
+/// `fields` with `value` as the only value of `name`.
+fn replaced(fields: &[(&'static str, &'static str)], name: &'static str, value: &'static str) -> Fields {
+    with(&without(fields, name), name, value)
+}
+
+fn read(fields: &[(&str, &str)]) -> ServerHandshake {
+    match ServerHandshake::read(fields) {
+        Ok(handshake) => handshake,
+        Err(error) => panic!("refused request: {}", error),
+    }
+}
+
+fn client(nonce: [u8; 16], subprotocols: &[&str]) -> ClientHandshake {
+    match ClientHandshake::new(nonce, subprotocols) {
+        Ok(handshake) => handshake,
+        Err(error) => panic!("refused offer: {}", error),
+    }
+}
+
+/// The example of the RFC as a client.
+fn example() -> ClientHandshake {
+    client(NONCE, &["chat", "superchat"])
+}
+
+fn owned(fields: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
+    fields.iter().map(|(name, value)| (*name, String::from(*value))).collect()
+}
+
+fn missing(name: &'static str) -> HeaderError {
+    HeaderError::Missing { name }
+}
+
+fn repeated(name: &'static str) -> HeaderError {
+    HeaderError::Repeated { name }
+}
+
+fn missing_token(name: &'static str, token: &'static str) -> HeaderError {
+    HeaderError::MissingToken { name, token }
+}
+
+fn example_of_the_server() {
+    let handshake = read(&REQUEST);
+    assert_eq!(handshake.subprotocols(), ["chat", "superchat"]);
+    assert_eq!(handshake.origin(), Some("http://example.com"));
+    assert_eq!(handshake.check_origin(&["http://example.com"]), Ok(()));
+    let acceptance = handshake.accept(&["chat"]);
+    assert_eq!(acceptance.headers, owned(&RESPONSE));
+    assert_eq!(acceptance.subprotocol.as_deref(), Some("chat"));
+}
+
+fn example_of_the_client() {
+    let handshake = example();
+    let expected = [
+        ("Upgrade", "websocket"),
+        ("Connection", "Upgrade"),
+        ("Sec-WebSocket-Key", KEY),
+        ("Sec-WebSocket-Version", "13"),
+        ("Sec-WebSocket-Protocol", "chat, superchat"),
+    ];
+    assert_eq!(handshake.headers(), owned(&expected));
+    assert_eq!(handshake.finish(101, &RESPONSE), Ok(Some(String::from("chat"))));
+    // Without a subprotocol the request has no field for one.
+    assert_eq!(client(NONCE, &[]).headers(), owned(&expected[..4]));
+}
+
+fn accept_values() {
+    let cases = [(NONCE, KEY, ACCEPT), (COUNTED_NONCE, "AQIDBAUGBwgJCgsMDQ4PEA==", "C/0nmHhBztSRGR1CwL6Tf4ZjwpY=")];
+    for (nonce, key, accept) in cases {
+        let request = client(nonce, &[]).headers();
+        assert!(request.contains(&("Sec-WebSocket-Key", String::from(key))));
+        let handshake = read(&[
+            ("Upgrade", "websocket"),
+            ("Connection", "Upgrade"),
+            ("Sec-WebSocket-Key", key),
+            ("Sec-WebSocket-Version", "13"),
+        ]);
+        assert!(handshake.accept(&[]).headers.contains(&("Sec-WebSocket-Accept", String::from(accept))));
+    }
+}
+
+fn forms_of_a_request() {
+    // Names and tokens in another case, tokens beside others, and spaces and tabs around values.
+    let handshake = read(&[
+        ("upgrade", "h2c, WebSocket"),
+        ("CONNECTION", "keep-alive, Upgrade"),
+        ("sec-websocket-key", " \t dGhlIHNhbXBsZSBub25jZQ== \t"),
+        ("sec-websocket-version", "\t13 "),
+        ("SEC-WEBSOCKET-PROTOCOL", "chat \t,\t superchat"),
+        ("origin", " https://example.com\t"),
+    ]);
+    assert_eq!(handshake.subprotocols(), ["chat", "superchat"]);
+    assert_eq!(handshake.origin(), Some("https://example.com"));
+    assert!(handshake.accept(&[]).headers.contains(&("Sec-WebSocket-Accept", String::from(ACCEPT))));
+
+    // A list over two fields, with empty elements.
+    let fields = with(&without(&REQUEST, "Connection"), "Connection", "keep-alive");
+    let fields = with(&fields, "connection", ",, upgrade ,");
+    let fields = with(&fields, "sec-websocket-protocol", " ,mqtt,, wamp");
+    assert_eq!(read(&fields).subprotocols(), ["chat", "superchat", "mqtt", "wamp"]);
+
+    // The fields that may be absent.
+    let handshake = read(&without(&without(&REQUEST, "Origin"), "Sec-WebSocket-Protocol"));
+    assert!(handshake.subprotocols().is_empty());
+    assert_eq!(handshake.origin(), None);
+
+    // Extensions stay unread and unanswered.
+    let handshake = read(&with(&REQUEST, "Sec-WebSocket-Extensions", "permessage-deflate; client_max_window_bits"));
+    assert_eq!(handshake.accept(&["chat"]).headers, owned(&RESPONSE));
+}
+
+/// Checks that a server refuses `fields` with `error`, by a response of `status` without header fields.
+fn refuses_request(fields: &[(&str, &str)], error: RequestError, status: u16) {
+    assert_eq!(ServerHandshake::read(fields), Err(error));
+    assert_eq!(error.status(), status);
+    assert!(error.headers().is_empty());
+}
+
+fn refused_requests() {
+    for name in ["Upgrade", "Connection", "Sec-WebSocket-Version", "Sec-WebSocket-Key"] {
+        refuses_request(&without(&REQUEST, name), RequestError::Header(missing(name)), 400);
+    }
+    for (name, token, value) in [
+        ("Upgrade", "websocket", "h2c"),
+        ("Upgrade", "websocket", "websockets"),
+        ("Upgrade", "websocket", ""),
+        ("Connection", "Upgrade", "keep-alive"),
+        ("Connection", "Upgrade", "keep-alive Upgrade"),
+    ] {
+        let error = RequestError::Header(missing_token(name, token));
+        refuses_request(&replaced(&REQUEST, name, value), error, 400);
+    }
+    // The same value again is a repetition too, also under a name in another case.
+    for (name, again, value) in [
+        ("Sec-WebSocket-Version", "sec-websocket-version", "13"),
+        ("Sec-WebSocket-Key", "SEC-WEBSOCKET-KEY", KEY),
+        ("Origin", "origin", "http://example.com"),
+    ] {
+        refuses_request(&with(&REQUEST, again, value), RequestError::Header(repeated(name)), 400);
+    }
+
+    let version = owned(&[("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Version", "13")]);
+    for value in ["8", "12", "14", "013", "13, 8", "1 3", ""] {
+        let error = RequestError::UnsupportedVersion;
+        assert_eq!(ServerHandshake::read(&replaced(&REQUEST, "Sec-WebSocket-Version", value)), Err(error));
+        assert_eq!(error.status(), 426);
+        assert_eq!(error.headers(), version);
+    }
+}
+
+/// A request with every fault loses them one by one, and each time the next check refuses it.
+fn order_of_the_checks() {
+    let mut fields: Fields = vec![
+        ("Sec-WebSocket-Version", "8"),
+        ("Sec-WebSocket-Key", "short"),
+        ("Sec-WebSocket-Protocol", "chat, chat"),
+        ("Origin", "http://example.com"),
+        ("Origin", "http://example.com"),
+    ];
+    refuses_request(&fields, RequestError::Header(missing("Upgrade")), 400);
+    fields = with(&fields, "Upgrade", "websocket");
+    refuses_request(&fields, RequestError::Header(missing("Connection")), 400);
+    fields = with(&fields, "Connection", "Upgrade");
+    assert_eq!(ServerHandshake::read(&fields), Err(RequestError::UnsupportedVersion));
+    fields = replaced(&fields, "Sec-WebSocket-Version", "13");
+    refuses_request(&fields, RequestError::InvalidKey, 400);
+    fields = replaced(&fields, "Sec-WebSocket-Key", KEY);
+    refuses_request(&fields, RequestError::Subprotocol(SubprotocolError::Repeated { index: 1 }), 400);
+    fields = replaced(&fields, "Sec-WebSocket-Protocol", "chat");
+    refuses_request(&fields, RequestError::Header(repeated("Origin")), 400);
+    fields = replaced(&fields, "Origin", "http://example.com");
+    assert_eq!(read(&fields).subprotocols(), ["chat"]);
+}
+
+fn keys() {
+    for key in [
+        "",
+        // 15 and 17 bytes.
+        "AQIDBAUGBwgJCgsMDQ4P",
+        "AQIDBAUGBwgJCgsMDQ4PEBE=",
+        // The key RFC 6455, section 4.1, prints, whose pad bits are not zero: erratum 3150.
+        "AQIDBAUGBwgJCgsMDQ4PEC==",
+        // Without padding, in the alphabet of base64url, and with a space inside.
+        "AQIDBAUGBwgJCgsMDQ4PEA",
+        "__________________8A__==",
+        "AQIDBAUGBwgJ CgsMDQ4PEA==",
+    ] {
+        refuses_request(&replaced(&REQUEST, "Sec-WebSocket-Key", key), RequestError::InvalidKey, 400);
+    }
+}
+
+fn offers() {
+    let every_mark = "!#$%&'*+-.^_`|~09azAZ";
+    assert_eq!(read(&replaced(&REQUEST, "Sec-WebSocket-Protocol", every_mark)).subprotocols(), [every_mark]);
+    // Two that differ in case are two.
+    assert_eq!(read(&replaced(&REQUEST, "Sec-WebSocket-Protocol", "chat,Chat")).subprotocols(), ["chat", "Chat"]);
+    assert!(read(&replaced(&REQUEST, "Sec-WebSocket-Protocol", " , ")).subprotocols().is_empty());
+
+    for (value, error) in [
+        ("chat, super chat", SubprotocolError::NotAToken { index: 1 }),
+        ("chat/2", SubprotocolError::NotAToken { index: 0 }),
+        ("\"chat\"", SubprotocolError::NotAToken { index: 0 }),
+        ("chat, , b\u{e9}", SubprotocolError::NotAToken { index: 1 }),
+        ("chat\u{7f}", SubprotocolError::NotAToken { index: 0 }),
+        ("chat, superchat, chat", SubprotocolError::Repeated { index: 2 }),
+    ] {
+        let fields = replaced(&REQUEST, "Sec-WebSocket-Protocol", value);
+        refuses_request(&fields, RequestError::Subprotocol(error), 400);
+    }
+    let fields = with(&REQUEST, "Sec-WebSocket-Protocol", "superchat");
+    refuses_request(&fields, RequestError::Subprotocol(SubprotocolError::Repeated { index: 2 }), 400);
+}
+
+/// An offer of 200000 subprotocols: to compare each with each would take 20 billion comparisons, which
+/// nobody waits for here.
+fn long_offer() {
+    let count = 200_000;
+    let names: Vec<String> = (0..count).map(|number| format!("protocol-{}", number)).collect();
+    let mut fields: Vec<(String, String)> = Vec::new();
+    for (name, value) in without(&REQUEST, "Sec-WebSocket-Protocol") {
+        fields.push((String::from(name), String::from(value)));
+    }
+    fields.push((String::from("Sec-WebSocket-Protocol"), names.join(",")));
+    match ServerHandshake::read(&fields) {
+        Ok(handshake) => assert_eq!(handshake.subprotocols().len(), count),
+        Err(error) => panic!("refused request: {}", error),
+    }
+    fields.push((String::from("Sec-WebSocket-Protocol"), names[0].clone()));
+    let error = RequestError::Subprotocol(SubprotocolError::Repeated { index: count });
+    assert_eq!(ServerHandshake::read(&fields), Err(error));
+}
+
+fn chosen_subprotocols() {
+    let handshake = read(&REQUEST);
+    // The order of the client decides, not that of the server.
+    assert_eq!(handshake.accept(&["superchat", "chat"]).subprotocol.as_deref(), Some("chat"));
+    assert_eq!(handshake.accept(&["mqtt", "superchat"]).subprotocol.as_deref(), Some("superchat"));
+    let supported: [&[&str]; 3] = [&[], &["mqtt"], &["Chat"]];
+    for supported in supported {
+        let acceptance = handshake.accept(supported);
+        assert_eq!(acceptance.subprotocol, None);
+        assert_eq!(acceptance.headers, owned(&RESPONSE[..3]));
+    }
+}
+
+fn origins() {
+    let allowed = ["https://example.com", "https://example.com:8443", "null"];
+    let without_origin = read(&without(&REQUEST, "Origin"));
+    assert_eq!(without_origin.check_origin(&allowed), Ok(()));
+    assert_eq!(without_origin.check_origin(&[]), Ok(()));
+
+    for origin in ["https://example.com", "HTTPS://Example.COM", "https://example.com:8443"] {
+        assert_eq!(read(&replaced(&REQUEST, "Origin", origin)).check_origin(&allowed), Ok(()));
+    }
+    for origin in [
+        "https://example.co",
+        "https://example.com.evil.test",
+        "https://evil.test/https://example.com",
+        "https://www.example.com",
+        "http://example.com",
+        "https://example.com:444",
+        "https://example.com/",
+        "https://example.com https://evil.test",
+        "null",
+        "NULL",
+        "",
+    ] {
+        let handshake = read(&replaced(&REQUEST, "Origin", origin));
+        assert_eq!(handshake.check_origin(&allowed), Err(RequestError::ForbiddenOrigin));
+        assert_eq!(handshake.check_origin(&[]), Err(RequestError::ForbiddenOrigin));
+    }
+    assert_eq!(RequestError::ForbiddenOrigin.status(), 403);
+    assert!(RequestError::ForbiddenOrigin.headers().is_empty());
+}
+
+fn offers_of_a_client() {
+    let cases: [(&[&str], SubprotocolError); 5] = [
+        (&[""], SubprotocolError::NotAToken { index: 0 }),
+        (&["chat", "super chat"], SubprotocolError::NotAToken { index: 1 }),
+        (&["chat,superchat"], SubprotocolError::NotAToken { index: 0 }),
+        (&["chat\r\nHost: evil.test"], SubprotocolError::NotAToken { index: 0 }),
+        (&["chat", "superchat", "chat"], SubprotocolError::Repeated { index: 2 }),
+    ];
+    for (subprotocols, error) in cases {
+        assert_eq!(ClientHandshake::new(NONCE, subprotocols), Err(error));
+    }
+}
+
+fn forms_of_a_response() {
+    let handshake = example();
+    let fields = [
+        ("UPGRADE", "\tWebSocket "),
+        ("connection", "keep-alive"),
+        ("connection", "x, upgrade"),
+        ("sec-websocket-accept", " s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\t"),
+        ("sec-websocket-protocol", " superchat "),
+        ("Sec-WebSocket-Extensions", ""),
+        ("Sec-WebSocket-Extensions", " , "),
+        ("Set-Cookie", "a=b"),
+    ];
+    assert_eq!(handshake.finish(101, &fields), Ok(Some(String::from("superchat"))));
+    assert_eq!(handshake.finish(101, &RESPONSE[..3]), Ok(None));
+}
+
+fn refuses_response(fields: &[(&str, &str)], error: ResponseError) {
+    assert_eq!(example().finish(101, fields), Err(error));
+}
+
+fn refused_responses() {
+    // The status comes first, and no field is read under another than 101.
+    for status in [100, 200, 302, 401, 426, 0] {
+        assert_eq!(example().finish(status, &RESPONSE), Err(ResponseError::Status { status }));
+    }
+    for name in ["Upgrade", "Connection", "Sec-WebSocket-Accept"] {
+        refuses_response(&without(&RESPONSE, name), ResponseError::Header(missing(name)));
+    }
+    for (name, value) in [
+        ("Upgrade", "websocket"),
+        ("Sec-WebSocket-Accept", ACCEPT),
+        ("Sec-WebSocket-Protocol", "chat"),
+    ] {
+        refuses_response(&with(&RESPONSE, name, value), ResponseError::Header(repeated(name)));
+    }
+    // The response names the one protocol, where a request may list several.
+    for value in ["h2c", "h2c, websocket", ""] {
+        let error = ResponseError::Header(missing_token("Upgrade", "websocket"));
+        refuses_response(&replaced(&RESPONSE, "Upgrade", value), error);
+    }
+    let error = ResponseError::Header(missing_token("Connection", "Upgrade"));
+    refuses_response(&replaced(&RESPONSE, "Connection", "close"), error);
+    // The answer to another key, the right one in another case, and none.
+    for value in ["C/0nmHhBztSRGR1CwL6Tf4ZjwpY=", "S3PPLMBITXAQ9KYGZZHZRBK+XOO=", ""] {
+        refuses_response(&replaced(&RESPONSE, "Sec-WebSocket-Accept", value), ResponseError::WrongAccept);
+    }
+    let extended = with(&RESPONSE, "sec-websocket-extensions", "permessage-deflate");
+    refuses_response(&extended, ResponseError::UnexpectedExtension);
+    refuses_response(&with(&extended, "Sec-WebSocket-Extensions", "x"), ResponseError::UnexpectedExtension);
+    for value in ["mqtt", "Chat", "chat, superchat", ""] {
+        let fields = replaced(&RESPONSE, "Sec-WebSocket-Protocol", value);
+        refuses_response(&fields, ResponseError::UnofferedSubprotocol);
+    }
+    // A client that offered none takes none.
+    assert_eq!(client(NONCE, &[]).finish(101, &RESPONSE), Err(ResponseError::UnofferedSubprotocol));
+}
+
+fn both_sides() {
+    let cases: [(&[&str], &[&str], Option<&str>); 4] = [
+        (&["chat", "superchat"], &["superchat"], Some("superchat")),
+        (&["chat"], &["mqtt"], None),
+        (&["chat"], &[], None),
+        (&[], &["chat"], None),
+    ];
+    for (offered, supported, expected) in cases {
+        let client = client(COUNTED_NONCE, offered);
+        let server = match ServerHandshake::read(&client.headers()) {
+            Ok(server) => server,
+            Err(error) => panic!("refused request: {}", error),
+        };
+        assert_eq!(server.subprotocols(), offered);
+        let acceptance = server.accept(supported);
+        assert_eq!(acceptance.subprotocol.as_deref(), expected);
+        assert_eq!(client.finish(101, &acceptance.headers), Ok(acceptance.subprotocol));
+        // The answer to this key is none to another.
+        assert_eq!(example().finish(101, &acceptance.headers), Err(ResponseError::WrongAccept));
+    }
+}
+
+fn owned_headers() {
+    let request: Vec<(String, String)> =
+        REQUEST.iter().map(|(name, value)| (String::from(*name), String::from(*value))).collect();
+    assert_eq!(ServerHandshake::read(&request), Ok(read(&REQUEST)));
+    let response: Vec<(String, String)> =
+        RESPONSE.iter().map(|(name, value)| (String::from(*name), String::from(*value))).collect();
+    assert_eq!(example().finish(101, &response), Ok(Some(String::from("chat"))));
+}
+
+fn messages() {
+    let headers = [
+        (missing("Upgrade"), "header field Upgrade is missing"),
+        (repeated("Origin"), "header field Origin stands more than once"),
+        (missing_token("Connection", "Upgrade"), "header field Connection lacks the token Upgrade"),
+    ];
+    for (error, text) in headers {
+        assert_eq!(error.to_string(), text);
+        assert_eq!(RequestError::Header(error).to_string(), text);
+        assert_eq!(ResponseError::Header(error).to_string(), text);
+    }
+    let subprotocols = [
+        (SubprotocolError::NotAToken { index: 3 }, "subprotocol at index 3 is not a token"),
+        (SubprotocolError::Repeated { index: 4 }, "subprotocol at index 4 is repeated"),
+    ];
+    for (error, text) in subprotocols {
+        assert_eq!(error.to_string(), text);
+        assert_eq!(RequestError::Subprotocol(error).to_string(), text);
+    }
+    for (error, text) in [
+        (RequestError::InvalidKey, "key of the handshake is not the base64 of 16 bytes"),
+        (RequestError::UnsupportedVersion, "version of the protocol is not 13"),
+        (RequestError::ForbiddenOrigin, "origin is not allowed"),
+    ] {
+        assert_eq!(error.to_string(), text);
+    }
+    for (error, text) in [
+        (ResponseError::Status { status: 404 }, "status 404 in place of 101"),
+        (ResponseError::WrongAccept, "accept value does not answer the key"),
+        (ResponseError::UnexpectedExtension, "server names an extension that was not offered"),
+        (ResponseError::UnofferedSubprotocol, "server chose a subprotocol that was not offered"),
+    ] {
+        assert_eq!(error.to_string(), text);
+    }
+}
+
+fn lawful_traits() {
+    assert!(lawful::holds_laws(&missing("Origin"), &missing("Origin"), &repeated("Origin")));
+    let not_a_token = SubprotocolError::NotAToken { index: 1 };
+    assert!(lawful::holds_laws(&not_a_token, &not_a_token.clone(), &SubprotocolError::NotAToken { index: 2 }));
+    let request = RequestError::InvalidKey;
+    assert!(lawful::holds_laws(&request, &request.clone(), &RequestError::ForbiddenOrigin));
+    let response = ResponseError::Status { status: 200 };
+    assert!(lawful::holds_laws(&response, &response.clone(), &ResponseError::WrongAccept));
+
+    let without_origin = without(&REQUEST, "Origin");
+    assert!(lawful::holds_laws(&read(&without_origin), &read(&without_origin), &read(&REQUEST)));
+    assert!(lawful::holds_laws(&client(NONCE, &["a"]), &client(NONCE, &["a"]), &client(NONCE, &["b"])));
+    let acceptance = |subprotocol: Option<&str>| Acceptance {
+        headers: Vec::new(),
+        subprotocol: subprotocol.map(String::from),
+    };
+    assert!(lawful::holds_laws(&acceptance(None), &acceptance(None), &acceptance(Some("chat"))));
+}

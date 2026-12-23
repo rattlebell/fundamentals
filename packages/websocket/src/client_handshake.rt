@@ -1,7 +1,109 @@
 #![dialect(Rust)]
 
-/// The handshake of a client, from its request to the check of the response.
-pub struct ClientHandshake;
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-/// Why a client does not take the response of a server.
-pub enum ResponseError {}
+use crate::accept_key::accept_key;
+use crate::headers::{self, HeaderError};
+use crate::subprotocol::{self, SubprotocolError};
+
+/// The handshake of a client, from its request to the check of the response.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClientHandshake {
+    /// The nonce in base64, the value of `Sec-WebSocket-Key`.
+    key: String,
+    subprotocols: Vec<String>,
+}
+
+/// Why a client does not take the response of a server. It closes the TCP connection then, but for `Status`,
+/// which is an answer of HTTP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ResponseError {
+    /// The status code is not 101, so the server answered by HTTP, such as with a redirect or a 401.
+    Status {
+        /// The status code of the response.
+        status: u16,
+    },
+    /// A header field is missing, repeated, or without a token it needs.
+    Header(HeaderError),
+    /// `Sec-WebSocket-Accept` is not the answer to the key of this handshake.
+    WrongAccept,
+    /// The server names an extension, and the client offered none.
+    UnexpectedExtension,
+    /// The server chose a subprotocol the client did not offer.
+    UnofferedSubprotocol,
+}
+
+impl fmt::Display for ResponseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ResponseError::Status { status } => write!(f, "status {} in place of 101", status),
+            ResponseError::Header(error) => write!(f, "{}", error),
+            ResponseError::WrongAccept => write!(f, "accept value does not answer the key"),
+            ResponseError::UnexpectedExtension => write!(f, "server names an extension that was not offered"),
+            ResponseError::UnofferedSubprotocol => write!(f, "server chose a subprotocol that was not offered"),
+        }
+    }
+}
+
+impl From<HeaderError> for ResponseError {
+    fn from(error: HeaderError) -> ResponseError {
+        ResponseError::Header(error)
+    }
+}
+
+impl ClientHandshake {
+    /// A handshake that offers `subprotocols`, the favourite first, or none.
+    ///
+    /// `nonce` is 16 fresh bytes from a secure random source for each connection. The answer to them proves
+    /// that the server read this handshake.
+    pub fn new(nonce: [u8; 16], subprotocols: &[&str]) -> Result<ClientHandshake, SubprotocolError> {
+        let subprotocols = subprotocol::read_offer(subprotocols)?;
+        Ok(ClientHandshake { key: rattlebell__base64::encode(&nonce), subprotocols })
+    }
+
+    /// The header fields of the request, as names and values. The caller writes the request line, a `GET` of
+    /// HTTP/1.1, and `Host` before them, and adds `Origin` when it wants one.
+    pub fn headers(&self) -> Vec<(&'static str, String)> {
+        let mut fields = headers::upgrade_fields();
+        fields.push((headers::SEC_WEBSOCKET_KEY, self.key.clone()));
+        fields.push((headers::SEC_WEBSOCKET_VERSION, String::from(headers::VERSION)));
+        if !self.subprotocols.is_empty() {
+            fields.push((headers::SEC_WEBSOCKET_PROTOCOL, self.subprotocols.join(", ")));
+        }
+        fields
+    }
+
+    /// Checks the response of the server, its `status` and its header fields as names and values, where a
+    /// field that stands twice is two pairs. The answer is the subprotocol in use, or `None` when the server
+    /// chose none.
+    ///
+    /// The caller has limited the size of the headers.
+    pub fn finish<N: AsRef<str>, V: AsRef<str>>(
+        &self,
+        status: u16,
+        headers: &[(N, V)],
+    ) -> Result<Option<String>, ResponseError> {
+        if status != 101 {
+            return Err(ResponseError::Status { status });
+        }
+        // Unlike the request, the response has to hold this one value alone: RFC 6455, section 4.1.
+        if !headers::required(headers, headers::UPGRADE)?.eq_ignore_ascii_case(headers::WEBSOCKET) {
+            let error = HeaderError::MissingToken { name: headers::UPGRADE, token: headers::WEBSOCKET };
+            return Err(ResponseError::Header(error));
+        }
+        headers::require_token(headers, headers::CONNECTION, headers::UPGRADE_TOKEN)?;
+        if headers::required(headers, headers::SEC_WEBSOCKET_ACCEPT)? != accept_key(&self.key) {
+            return Err(ResponseError::WrongAccept);
+        }
+        // The field may stand more than once, by erratum 3433 of the RFC.
+        if !headers::elements(headers, headers::SEC_WEBSOCKET_EXTENSIONS).is_empty() {
+            return Err(ResponseError::UnexpectedExtension);
+        }
+        match headers::optional(headers, headers::SEC_WEBSOCKET_PROTOCOL)? {
+            None => Ok(None),
+            Some(chosen) if self.subprotocols.iter().any(|offered| offered == chosen) => Ok(Some(String::from(chosen))),
+            Some(_) => Err(ResponseError::UnofferedSubprotocol),
+        }
+    }
+}
