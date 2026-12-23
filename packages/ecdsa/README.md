@@ -60,6 +60,7 @@ assert_eq!(PublicKey::from_sec1(Curve::P256, &[0x04; 65]), Err(KeyError::NotOnCu
 - Compressed points are not read, nor the hybrid form of X9.62.
 - A signature as the raw bytes of r and s, as JOSE and WebCrypto have it, is not read.
 - P-521, secp256k1, and every other curve are not there.
+- `verify` takes any `Digest`, so do not pass it a broken one, such as `Sha1` of `rattlebell__sha1`.
 - `verify` takes any pair of a curve and a hash function. A protocol that fixes the pair, as TLS 1.3
   does, has to choose `D` by the curve of the key itself.
 - The whole message is needed at once, and the work grows with its length, so bound a length that comes
