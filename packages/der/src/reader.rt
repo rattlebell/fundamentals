@@ -5,20 +5,35 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use crate::bit_string::BitString;
 use crate::error::{DerError, DerErrorKind};
 use crate::header::{parse_length, parse_tag};
-use crate::object_identifier::{is_encoding, ObjectIdentifier};
+use crate::object_identifier::ObjectIdentifier;
 use crate::tag::Tag;
 
 /// The bounds of a reader, which the caller sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Limits {
-    /// How many levels below the outermost reader `read_sequence`, `read_set`, and `read_explicit`
-    /// may open. With 0 they open none.
-    pub max_depth: usize,
+    max_depth: usize,
 }
 
+impl Limits {
+    /// These limits with `depth` as the most levels that may be open below the outermost reader.
+    ///
+    /// Each read that answers a `Reader` opens one level. With 0 none opens. An element that would open
+    /// a deeper one is `DerErrorKind::TooDeep`.
+    pub fn with_max_depth(self, depth: usize) -> Limits {
+        let mut limits = self;
+        limits.max_depth = depth;
+        limits
+    }
+
+    /// The most levels that may be open below the outermost reader.
+    pub fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+}
+
+/// 32 levels, more than a certificate of RFC 5280 has.
 impl Default for Limits {
-    /// 32 levels, more than a certificate of RFC 5280 has.
-    fn default() -> Self {
+    fn default() -> Limits {
         Limits { max_depth: 32 }
     }
 }
@@ -38,8 +53,10 @@ pub struct Element<'a> {
 ///
 /// Every read checks the element it reads: the tag, the length, the form, and the contents of a
 /// BOOLEAN, INTEGER, ENUMERATED, BIT STRING, NULL, and OBJECT IDENTIFIER, whichever method reads it.
-/// It checks nothing inside a constructed element until the caller reads the elements in there. The
-/// position moves only when a read succeeds, so after an `Err` the reader stands where it stood.
+/// It checks nothing inside a constructed element until the caller reads the elements in there.
+///
+/// A read that asks for one type answers `DerErrorKind::UnexpectedTag` for another tag, even when the
+/// contents of that element are bad. The position stays where it was on every error.
 ///
 /// A nested reader is a value of its own: the outer reader has already passed the element, so call
 /// `finish` on each reader, the nested ones too. A copy keeps its own position.
@@ -78,20 +95,19 @@ impl<'a> Reader<'a> {
     /// The tag of the next element, or `Ok(None)` when the reader is empty. A malformed tag is an
     /// `Err`; the length and the contents are not looked at.
     pub fn peek_tag(&self) -> Result<Option<Tag>, DerError> {
-        if self.is_empty() {
-            return Ok(None);
-        }
-        match parse_tag(&self.bytes[self.position..]) {
-            Ok((tag, _)) => Ok(Some(tag)),
-            Err(kind) => Err(self.error_at(kind, self.position)),
-        }
+        Ok(self.next_tag()?.map(|(tag, _)| tag))
     }
 
     /// The next element, whatever its tag is.
     pub fn read_element(&mut self) -> Result<Element<'a>, DerError> {
         let element = self.next_element()?;
-        self.position += element.encoding.len();
-        Ok(element)
+        match contents_fault(element.tag, element.contents) {
+            Some(kind) => Err(self.contents_error(kind, &element)),
+            None => {
+                self.advance_past(&element);
+                Ok(element)
+            }
+        }
     }
 
     /// The next element when its tag is `tag`, or `Ok(None)` when it has another tag or the reader is
@@ -104,6 +120,32 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// A reader over the contents of the next element, which has to have the constructed tag `tag`, one
+    /// level deeper. It checks no order of the elements in there.
+    ///
+    /// A `tag` that is not constructed is `DerErrorKind::UnexpectedTag` whatever tag the element
+    /// has, since no element of it holds others.
+    ///
+    /// `read_constructed(Tag::SET)` opens a SET of fields with different types. DER orders them by their
+    /// tags (X.690, 10.3), so read them field by field in that order.
+    pub fn read_constructed(&mut self, tag: Tag) -> Result<Reader<'a>, DerError> {
+        let element = self.next_expected(tag)?;
+        if !tag.is_constructed {
+            return Err(self.unexpected_tag(tag, &element));
+        }
+        if self.levels_left == 0 {
+            return Err(self.error_at(DerErrorKind::TooDeep, self.position));
+        }
+        let nested = Reader {
+            bytes: element.contents,
+            position: 0,
+            base: self.base + self.contents_position(&element),
+            levels_left: self.levels_left - 1,
+        };
+        self.advance_past(&element);
+        Ok(nested)
+    }
+
     /// A reader over the elements of a SEQUENCE or a SEQUENCE OF, one level deeper.
     pub fn read_sequence(&mut self) -> Result<Reader<'a>, DerError> {
         self.read_constructed(Tag::SEQUENCE)
@@ -112,8 +154,8 @@ impl<'a> Reader<'a> {
     /// A reader over the elements of a SET OF, one level deeper, once their encodings stand in
     /// ascending order (X.690, 11.6). Equal elements may follow each other.
     ///
-    /// It reads a SET OF, not a SET of fields with different types: DER orders those by their tags
-    /// (10.3). Read such a SET with `read_element`.
+    /// It reads a SET OF, not a SET of fields with different types, which DER orders by their tags: read
+    /// that one with `read_constructed(Tag::SET)`.
     ///
     /// The check reads each element of the set once, without what is nested in it.
     pub fn read_set(&mut self) -> Result<Reader<'a>, DerError> {
@@ -124,130 +166,93 @@ impl<'a> Reader<'a> {
         Ok(elements)
     }
 
-    /// A reader over the contents of the field `[number]` in constructed form, one level deeper: the
-    /// one element of an EXPLICIT field, or the elements of an IMPLICIT field of a constructed type.
-    pub fn read_explicit(&mut self, number: u32) -> Result<Reader<'a>, DerError> {
+    /// A reader over the contents of the field `[number]` in constructed form, one level deeper.
+    ///
+    /// An EXPLICIT field holds one element: read it and call `finish`, which refuses a second one. An
+    /// IMPLICIT field of a constructed type holds the elements of that type. The order of an IMPLICIT
+    /// SET OF is not checked.
+    pub fn read_context_constructed(&mut self, number: u32) -> Result<Reader<'a>, DerError> {
         self.read_constructed(Tag::context_constructed(number))
     }
 
     /// The value of a BOOLEAN.
     pub fn read_boolean(&mut self) -> Result<bool, DerError> {
-        let element = self.read_expected(Tag::BOOLEAN)?;
-        Ok(element.contents[0] != 0)
+        self.read_value(Tag::BOOLEAN, boolean_value)
     }
 
     /// Reads a NULL.
     pub fn read_null(&mut self) -> Result<(), DerError> {
-        self.read_expected(Tag::NULL)?;
-        Ok(())
+        self.read_value(Tag::NULL, null_value)
     }
 
     /// The magnitude of an INTEGER that is not negative, most significant byte first, without the
     /// zero byte that only holds the sign. It is never empty: zero is one byte 0x00. A negative number
     /// is `DerErrorKind::NegativeInteger`.
     pub fn read_unsigned_integer(&mut self) -> Result<&'a [u8], DerError> {
-        let element = self.next_expected(Tag::INTEGER)?;
-        let contents = element.contents;
-        if contents[0] & 0x80 != 0 {
-            return Err(self.contents_error(DerErrorKind::NegativeInteger, &element));
-        }
-        self.position += element.encoding.len();
-        if contents.len() > 1 && contents[0] == 0 {
-            Ok(&contents[1..])
-        } else {
-            Ok(contents)
-        }
+        self.read_value(Tag::INTEGER, integer_magnitude)
     }
 
     /// The value of an INTEGER from 0 to `u64::MAX`. A negative number is
     /// `DerErrorKind::NegativeInteger` and a larger one `DerErrorKind::IntegerTooLarge`.
     pub fn read_small_integer(&mut self) -> Result<u64, DerError> {
-        let mut after = *self;
-        let magnitude = after.read_unsigned_integer()?;
-        if magnitude.len() > 8 {
-            let element = self.next_element()?;
-            return Err(self.contents_error(DerErrorKind::IntegerTooLarge, &element));
-        }
-        let mut value: u64 = 0;
-        for &byte in magnitude {
-            value = value << 8 | byte as u64;
-        }
-        *self = after;
-        Ok(value)
+        self.read_value(Tag::INTEGER, small_integer_value)
     }
 
     /// The value of an OBJECT IDENTIFIER.
     pub fn read_object_identifier(&mut self) -> Result<ObjectIdentifier<'a>, DerError> {
-        let element = self.next_expected(Tag::OBJECT_IDENTIFIER)?;
-        match ObjectIdentifier::from_bytes(element.contents) {
-            Ok(identifier) => {
-                self.position += element.encoding.len();
-                Ok(identifier)
-            }
-            Err(error) => Err(self.contents_error(error.kind, &element)),
-        }
+        self.read_value(Tag::OBJECT_IDENTIFIER, ObjectIdentifier::from_contents)
     }
 
     /// The value of a BIT STRING.
     pub fn read_bit_string(&mut self) -> Result<BitString<'a>, DerError> {
-        let element = self.next_expected(Tag::BIT_STRING)?;
-        match BitString::from_contents(element.contents) {
-            Some(bits) => {
-                self.position += element.encoding.len();
-                Ok(bits)
-            }
-            None => Err(self.contents_error(DerErrorKind::InvalidBitString, &element)),
-        }
+        self.read_value(Tag::BIT_STRING, BitString::from_contents)
     }
 
     /// The bytes of an OCTET STRING.
     pub fn read_octet_string(&mut self) -> Result<&'a [u8], DerError> {
-        Ok(self.read_expected(Tag::OCTET_STRING)?.contents)
+        self.read_value(Tag::OCTET_STRING, |contents| Ok(contents))
     }
 
-    /// The next element, which has to have the tag `tag`.
-    fn read_expected(&mut self, tag: Tag) -> Result<Element<'a>, DerError> {
+    /// What `value_of` makes of the contents of the next element, which has to have the tag `tag`. A
+    /// fault it answers is one of the contents.
+    fn read_value<T>(
+        &mut self,
+        tag: Tag,
+        value_of: impl Fn(&'a [u8]) -> Result<T, DerErrorKind>,
+    ) -> Result<T, DerError> {
         let element = self.next_expected(tag)?;
-        self.position += element.encoding.len();
-        Ok(element)
-    }
-
-    /// A reader over the contents of the next element, which has to have the constructed tag `tag`.
-    fn read_constructed(&mut self, tag: Tag) -> Result<Reader<'a>, DerError> {
-        let element = self.next_expected(tag)?;
-        if self.levels_left == 0 {
-            return Err(self.error_at(DerErrorKind::TooDeep, self.position));
+        match value_of(element.contents) {
+            Ok(value) => {
+                self.advance_past(&element);
+                Ok(value)
+            }
+            Err(kind) => Err(self.contents_error(kind, &element)),
         }
-        let nested = Reader {
-            bytes: element.contents,
-            position: 0,
-            base: self.base + self.contents_position(&element),
-            levels_left: self.levels_left - 1,
-        };
-        self.position += element.encoding.len();
-        Ok(nested)
     }
 
     /// `next_element`, or `DerErrorKind::UnexpectedTag` when its tag is not `tag`.
     fn next_expected(&self, tag: Tag) -> Result<Element<'a>, DerError> {
         let element = self.next_element()?;
-        if element.tag != tag {
-            let kind = DerErrorKind::UnexpectedTag { expected: tag, found: element.tag };
-            return Err(self.error_at(kind, self.position));
-        }
-        Ok(element)
+        if element.tag == tag { Ok(element) } else { Err(self.unexpected_tag(tag, &element)) }
     }
 
-    /// The element at the position, checked, without a move.
-    fn next_element(&self) -> Result<Element<'a>, DerError> {
+    /// The tag at the position and the count of octets it takes, or `None` when the reader is empty.
+    fn next_tag(&self) -> Result<Option<(Tag, usize)>, DerError> {
         if self.is_empty() {
-            return Err(self.error_at(DerErrorKind::MissingElement, self.position));
+            return Ok(None);
         }
-        let rest = &self.bytes[self.position..];
-        let (tag, tag_size) = match parse_tag(rest) {
-            Ok(parsed) => parsed,
-            Err(kind) => return Err(self.error_at(kind, self.position)),
+        match parse_tag(&self.bytes[self.position..]) {
+            Ok(parsed) => Ok(Some(parsed)),
+            Err(kind) => Err(self.error_at(kind, self.position)),
+        }
+    }
+
+    /// The element at the position, without a move. Its contents are not judged.
+    fn next_element(&self) -> Result<Element<'a>, DerError> {
+        let Some((tag, tag_size)) = self.next_tag()? else {
+            return Err(self.error_at(DerErrorKind::MissingElement, self.position));
         };
+        let rest = &self.bytes[self.position..];
         let (length, length_size) = match parse_length(&rest[tag_size..]) {
             Ok(parsed) => parsed,
             Err(DerErrorKind::Truncated) => return Err(self.error_at(DerErrorKind::Truncated, self.position)),
@@ -258,11 +263,7 @@ impl<'a> Reader<'a> {
             return Err(self.error_at(DerErrorKind::Truncated, self.position));
         }
         let end = start + length as usize;
-        let element = Element { tag, contents: &rest[start..end], encoding: &rest[..end] };
-        match contents_fault(tag, element.contents) {
-            Some(kind) => Err(self.contents_error(kind, &element)),
-            None => Ok(element),
-        }
+        Ok(Element { tag, contents: &rest[start..end], encoding: &rest[..end] })
     }
 
     /// Checks that the encodings of the elements left ascend. X.690 compares two encodings as if the
@@ -271,14 +272,19 @@ impl<'a> Reader<'a> {
     fn check_ascending(mut self) -> Result<(), DerError> {
         let mut previous: &[u8] = &[];
         while !self.is_empty() {
-            let element = self.next_element()?;
+            let start = self.position;
+            let element = self.read_element()?;
             if element.encoding < previous {
-                return Err(self.error_at(DerErrorKind::UnsortedSet, self.position));
+                return Err(self.error_at(DerErrorKind::UnsortedSet, start));
             }
             previous = element.encoding;
-            self.position += element.encoding.len();
         }
         Ok(())
+    }
+
+    /// Moves the position over `element`, the element at the position.
+    fn advance_past(&mut self, element: &Element<'a>) {
+        self.position += element.encoding.len();
     }
 
     /// The index in `bytes` of the contents of `element`, the element at the position.
@@ -291,6 +297,11 @@ impl<'a> Reader<'a> {
         self.error_at(kind, self.contents_position(element))
     }
 
+    /// The error of a read that asks for the tag `expected` at `element`, the element at the position.
+    fn unexpected_tag(&self, expected: Tag, element: &Element<'a>) -> DerError {
+        self.error_at(DerErrorKind::UnexpectedTag { expected, found: element.tag }, self.position)
+    }
+
     /// An error at the index `position` of `bytes`, counted from the start of the outermost input.
     fn error_at(&self, kind: DerErrorKind, position: usize) -> DerError {
         DerError { kind, offset: self.base + position }
@@ -301,35 +312,64 @@ impl<'a> Reader<'a> {
 /// contents have rules of their own.
 fn contents_fault(tag: Tag, contents: &[u8]) -> Option<DerErrorKind> {
     if tag == Tag::BOOLEAN {
-        let is_valid = contents.len() == 1 && (contents[0] == 0x00 || contents[0] == 0xff);
-        fault_unless(is_valid, DerErrorKind::InvalidBoolean)
+        boolean_value(contents).err()
     } else if tag == Tag::INTEGER || tag == Tag::ENUMERATED {
-        fault_unless(is_minimal_integer(contents), DerErrorKind::InvalidInteger)
+        minimal_integer(contents).err()
     } else if tag == Tag::BIT_STRING {
-        fault_unless(BitString::from_contents(contents).is_some(), DerErrorKind::InvalidBitString)
+        BitString::from_contents(contents).err()
     } else if tag == Tag::NULL {
-        fault_unless(contents.is_empty(), DerErrorKind::InvalidNull)
+        null_value(contents).err()
     } else if tag == Tag::OBJECT_IDENTIFIER {
-        fault_unless(is_encoding(contents), DerErrorKind::InvalidObjectIdentifier)
+        ObjectIdentifier::from_contents(contents).err()
     } else {
         None
     }
 }
 
-fn fault_unless(is_valid: bool, kind: DerErrorKind) -> Option<DerErrorKind> {
-    if is_valid { None } else { Some(kind) }
+/// The value of the contents of a BOOLEAN (X.690, 11.1).
+fn boolean_value(contents: &[u8]) -> Result<bool, DerErrorKind> {
+    match contents {
+        [0x00] => Ok(false),
+        [0xff] => Ok(true),
+        _ => Err(DerErrorKind::InvalidBoolean),
+    }
 }
 
-/// Whether `contents` are a two's complement number in its shortest form: not empty, and the first
-/// nine bits not all alike (X.690, 8.3.2).
-fn is_minimal_integer(contents: &[u8]) -> bool {
-    match contents.len() {
-        0 => false,
-        1 => true,
-        _ => {
-            let is_padded = (contents[0] == 0x00 && contents[1] & 0x80 == 0)
-                || (contents[0] == 0xff && contents[1] & 0x80 != 0);
-            !is_padded
-        }
+/// The value of the contents of a NULL, which are empty.
+fn null_value(contents: &[u8]) -> Result<(), DerErrorKind> {
+    contents.is_empty().then_some(()).ok_or(DerErrorKind::InvalidNull)
+}
+
+/// The contents of an INTEGER or an ENUMERATED, a two's complement number, once they are in their
+/// shortest form: not empty, and the first nine bits not all alike (X.690, 8.3.2).
+fn minimal_integer(contents: &[u8]) -> Result<&[u8], DerErrorKind> {
+    let is_minimal = match contents {
+        [] => false,
+        [0x00, second, ..] => second & 0x80 != 0,
+        [0xff, second, ..] => second & 0x80 == 0,
+        _ => true,
+    };
+    is_minimal.then_some(contents).ok_or(DerErrorKind::InvalidInteger)
+}
+
+/// The magnitude of the contents of an INTEGER that is not negative, without the byte of the sign.
+fn integer_magnitude(contents: &[u8]) -> Result<&[u8], DerErrorKind> {
+    match minimal_integer(contents)? {
+        [0x80..=0xff, ..] => Err(DerErrorKind::NegativeInteger),
+        [0x00, magnitude @ ..] if !magnitude.is_empty() => Ok(magnitude),
+        magnitude => Ok(magnitude),
     }
+}
+
+/// The value of the contents of an INTEGER from 0 to `u64::MAX`.
+fn small_integer_value(contents: &[u8]) -> Result<u64, DerErrorKind> {
+    let magnitude = integer_magnitude(contents)?;
+    if magnitude.len() > 8 {
+        return Err(DerErrorKind::IntegerTooLarge);
+    }
+    let mut value: u64 = 0;
+    for &byte in magnitude {
+        value = value << 8 | byte as u64;
+    }
+    Ok(value)
 }

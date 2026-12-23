@@ -10,20 +10,21 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 ## Example
 
 ```rust
-use rattlebell__der::{DerError, Limits, Reader, Tag};
+use rattlebell__der::{DerError, Limits, Reader};
 
 /// 1.2.840.10045.4.3.2, ecdsa-with-SHA256, as its encoding.
 const ECDSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 
-/// Whether the AlgorithmIdentifier `bytes` names ECDSA with SHA-256.
+/// Whether the AlgorithmIdentifier `bytes` names ECDSA with SHA-256, which takes no parameters.
 fn is_ecdsa_with_sha256(bytes: &[u8]) -> Result<bool, DerError> {
     let mut input = Reader::new(bytes, Limits::default());
     let mut fields = input.read_sequence()?;
     input.finish()?;
-    let algorithm = fields.read_object_identifier()?;
-    fields.read_optional(Tag::NULL)?;
+    if fields.read_object_identifier()?.as_bytes() != ECDSA_WITH_SHA256 {
+        return Ok(false);
+    }
     fields.finish()?;
-    Ok(algorithm.as_bytes() == ECDSA_WITH_SHA256)
+    Ok(true)
 }
 ```
 
@@ -38,13 +39,20 @@ fn is_ecdsa_with_sha256(bytes: &[u8]) -> Result<bool, DerError> {
   - `read_element() -> Result<Element<'a>, DerError>`: the next element, whatever its tag is.
   - `read_optional(tag) -> Result<Option<Element<'a>>, DerError>`: `Ok(None)` when the next element
     has another tag or the reader is empty.
-  - `read_sequence()`, `read_set()`, `read_explicit(number)`: a `Reader` over the contents, one
-    level deeper. `read_set` reads a SET OF and checks the order of its elements.
+  - `read_constructed(tag) -> Result<Reader<'a>, DerError>`: a `Reader` over the contents of the next
+    element, one level deeper. It checks no order of the elements, and a primitive `tag` answers
+    `UnexpectedTag` whatever tag the element has. `read_constructed(Tag::SET)` opens a SET of fields
+    with different types, which you read field by field in the order of their tags.
+  - `read_sequence()`, and `read_context_constructed(number)` for `[number]`: the same for their tag.
+    An EXPLICIT field holds one element, so read it and call `finish`.
+  - `read_set()`: the same for a SET OF, whose elements it checks to be in ascending order.
   - `read_boolean() -> bool`, `read_null()`, `read_octet_string() -> &'a [u8]`,
     `read_bit_string() -> BitString<'a>`, `read_object_identifier() -> ObjectIdentifier<'a>`, each in
     a `Result`.
   - `read_unsigned_integer() -> &'a [u8]`: the magnitude, without the zero byte of the sign; zero is
     one byte 0x00. `read_small_integer() -> u64`. Both refuse a negative number.
+  - A read that asks for one type answers `UnexpectedTag` for another tag, even when the contents of
+    that element are bad.
 - `Element<'a> { tag, contents, encoding }`: `encoding` is the whole element with tag and length. To
   get the encoding of a SEQUENCE and its fields, copy the reader and call `read_element` on the copy.
 - `Tag { class, is_constructed, number }`: constants such as `Tag::UTC_TIME`, and
@@ -53,7 +61,8 @@ fn is_ecdsa_with_sha256(bytes: &[u8]) -> Result<bool, DerError> {
   Keep the encodings you look for in a `const` and compare them with `as_bytes()`.
 - `BitString<'a>`: `as_bytes()`, `unused_bits()`, and `is_set(index)`, where bit 0 is the most
   significant bit of the first byte.
-- `Limits { max_depth }`: how many levels a reader may open below the outermost one, 32 by default.
+- `Limits`: `Limits::default()` (32 levels below the outermost reader), `with_max_depth(depth)`, and
+  `max_depth()`.
 - `DerError { kind, offset }`: `offset` counts from the start of the outermost input, also when a
   nested reader answers it. `DerErrorKind` names each fault.
 
@@ -68,12 +77,13 @@ Every type has the lawful `Eq`, `Ord`, and `Hash`, and the errors and `Tag` have
   time, or a REAL, are handed out as they stand. So are the contents of an IMPLICIT field, whose tag
   does not say the type.
 - Rules that need the ASN.1 type stay with you: a field equal to its DEFAULT has to be absent, a named
-  BIT STRING ends in a set bit, and the fields of a SET that is no SET OF stand in the order of their
-  tags.
+  BIT STRING ends in a set bit, the fields of a SET that is no SET OF stand in the order of their tags,
+  and the elements of an IMPLICIT SET OF ascend.
 - A new `Reader` over the contents of an OCTET STRING counts its offsets and its depth from there.
 - A tag number is at most `u32::MAX`, and a length below 2^64.
-- An arc of an OBJECT IDENTIFIER over 128 bits is printed as the hexadecimal octets of its
-  subidentifier in brackets, such as `1.2.[ff...7f]`.
+- A subidentifier of an OBJECT IDENTIFIER over 128 bits is printed as its hexadecimal octets in
+  brackets, such as `1.2.[ff...7f]`. A subidentifier is one arc, but the first one is the second arc
+  plus 80 when the first arc is 2.
 
 ## License
 
