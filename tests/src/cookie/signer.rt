@@ -1,0 +1,124 @@
+//! The signed texts are printed by Python as `text + b"." + b64(hmac.new(key, message, hashlib.sha256).digest())`,
+//! where `b64` is `base64.urlsafe_b64encode` without its `=`, `text` is `b64(value)`, and `message` is
+//! `b"rattlebell__cookie signature v1\0" + len(name).to_bytes(8, "big") + name + text`.
+
+use rattlebell__cookie::{InvalidSignature, KeyTooShort, Signer};
+
+/// Under the key of the bytes 0 to 31: a name, a value, and its signed text.
+const SIGNED: [(&str, &[u8], &str); 3] = [
+    ("session", b"", ".qjbfmz_SjNB2XBphYiZocYe_zd02z25WZWEAnUptpVg"),
+    ("session", b"user-42", "dXNlci00Mg.f_e7qbRIfm8_8mP0rYePe1m6c7GXfWBlNON1TeeIalE"),
+    ("__Host-id", b"\x00\xff\xfe;\n", "AP_-Owo.etVYDkArPploRDe3xlpbKpfghIvZ9CbxKtLk68kEBLE"),
+];
+
+/// `user-42` signed for `session` under a key of 65 bytes 0xaa, one longer than a block of SHA-256.
+const SIGNED_BY_LONG_KEY: &str = "dXNlci00Mg.-BZ3yrTOPbkdsSDIIZBClb6k7UHvMrSLUi8PJuS9g_s";
+
+pub fn run() {
+    let signer = counting_signer();
+    for (name, value, signed) in SIGNED {
+        assert_eq!(signer.sign(name, value), signed);
+        let verified = signer.verify(name, signed).unwrap();
+        assert_eq!(verified.value(), value);
+        assert!(verified.is_by_current_key());
+        assert_eq!(verified.into_value(), value.to_vec());
+    }
+    let long = Signer::new(&[0xaa; 65]).unwrap();
+    assert_eq!(long.sign("session", b"user-42"), SIGNED_BY_LONG_KEY);
+
+    check_key_length();
+    check_refused(&signer);
+    check_every_byte_changed(&signer);
+    check_rotation();
+    check_texts(&signer);
+}
+
+/// The signer with the key of the bytes 0 to 31.
+fn counting_signer() -> Signer {
+    let mut key = Vec::new();
+    for byte in 0..32u8 {
+        key.push(byte);
+    }
+    Signer::new(&key).unwrap()
+}
+
+fn check_key_length() {
+    assert_eq!(Signer::new(b"").err(), Some(KeyTooShort));
+    assert_eq!(Signer::new(&[1; 31]).err(), Some(KeyTooShort));
+    assert!(Signer::new(&[1; 32]).is_ok());
+    assert_eq!(counting_signer().with_retired_key(b"").err(), Some(KeyTooShort));
+    assert_eq!(counting_signer().with_retired_key(&[1; 31]).err(), Some(KeyTooShort));
+    assert!(counting_signer().with_retired_key(&[1; 32]).is_ok());
+}
+
+fn check_refused(signer: &Signer) {
+    let signed = signer.sign("a", b"user-42");
+    assert!(signer.verify("a", &signed).is_ok());
+    assert_eq!(signer.verify("b", &signed), Err(InvalidSignature));
+    assert_eq!(signer.verify("A", &signed), Err(InvalidSignature));
+    assert_eq!(signer.verify("", &signed), Err(InvalidSignature));
+
+    let (value, tag) = signed.split_once('.').unwrap();
+    // A name that takes the first bytes of the value over is another name.
+    assert_eq!(signer.verify(&format!("a{}", &value[..1]), &format!("{}.{}", &value[1..], tag)), Err(InvalidSignature));
+
+    let altered = [
+        String::new(),
+        String::from("."),
+        String::from(value),
+        format!("{}{}", value, tag),
+        format!("{}.", value),
+        format!(".{}", tag),
+        format!("{}.{}=", value, tag),
+        format!("{}.{}", value, &tag[..tag.len() - 1]),
+        format!("{}.{}A", value, tag),
+        format!("{}.{}", signed, tag),
+        format!(" {}", signed),
+        format!("{}é", signed),
+    ];
+    for text in &altered {
+        assert_eq!(signer.verify("a", text), Err(InvalidSignature), "{}", text);
+    }
+
+    let mut long = "A".repeat(1_000_000);
+    long.push_str(".A");
+    assert_eq!(signer.verify("a", &long), Err(InvalidSignature));
+    assert_eq!(signer.verify("a", &".".repeat(1_000_000)), Err(InvalidSignature));
+}
+
+/// Checks that a change of any one byte of a signed text, in the value, the dot, or the tag, is refused.
+fn check_every_byte_changed(signer: &Signer) {
+    let signed = signer.sign("a", b"user-42");
+    for index in 0..signed.len() {
+        let other = if signed.as_bytes()[index] == b'A' { "B" } else { "A" };
+        let changed = format!("{}{}{}", &signed[..index], other, &signed[index + 1..]);
+        assert_eq!(signer.verify("a", &changed), Err(InvalidSignature), "{}", changed);
+    }
+}
+
+fn check_rotation() {
+    let oldest = Signer::new(&[1; 32]).unwrap();
+    let older = Signer::new(&[2; 32]).unwrap();
+    let current = Signer::new(&[3; 32]).unwrap();
+    let rotated = current.clone().with_retired_key(&[2; 32]).unwrap().with_retired_key(&[1; 32]).unwrap();
+
+    for retired in [&oldest, &older] {
+        let signed = retired.sign("a", b"1");
+        assert_eq!(current.verify("a", &signed), Err(InvalidSignature));
+        let verified = rotated.verify("a", &signed).unwrap();
+        assert_eq!(verified.value(), b"1");
+        assert!(!verified.is_by_current_key());
+        assert_eq!(rotated.verify("b", &signed), Err(InvalidSignature));
+    }
+    let signed = rotated.sign("a", b"1");
+    assert_eq!(signed, current.sign("a", b"1"));
+    assert!(rotated.verify("a", &signed).unwrap().is_by_current_key());
+    assert_eq!(older.verify("a", &signed), Err(InvalidSignature));
+}
+
+fn check_texts(signer: &Signer) {
+    let verified = signer.verify("a", &signer.sign("a", b"secret")).unwrap();
+    assert_eq!(format!("{:?}", verified), "Verified { value: ***, by_current_key: true }");
+    assert_eq!(format!("{}", KeyTooShort), "the key has fewer than 32 bytes");
+    assert_eq!(format!("{}", InvalidSignature), "the signature does not match the cookie");
+}

@@ -1,0 +1,164 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::masked::Masked;
+
+/// The cookies of a request: the value of its `Cookie` header, read in place.
+///
+/// The header holds the cookies of every script and every sibling domain, not only those of this
+/// server, so each pair is taken or refused on its own. Pairs split at `;`, a name ends at the first
+/// `=`, and spaces and tabs around each are dropped, as browsers read them (section 5.6). Any other text
+/// is taken as it is: spaces, commas, and UTF-8 inside a value, and the quotes around one, which are part
+/// of it. A piece with nothing but spaces and tabs is skipped.
+///
+/// `Debug` shows none of the header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Cookies<'a> {
+    header: Masked<&'a [u8]>,
+}
+
+impl<'a> Cookies<'a> {
+    /// The cookies of `header`, the value of a `Cookie` header. Nothing is read yet.
+    ///
+    /// HTTP/2 and HTTP/3 may split the header of one request into several: join their values with `; `
+    /// first (section 4.2.1; RFC 9113, section 8.2.3).
+    pub fn new(header: &'a [u8]) -> Cookies<'a> {
+        Cookies { header: Masked(header) }
+    }
+
+    /// The value of the first pair taken whose name is exactly `name`, or `None`. A refused pair is
+    /// passed over.
+    ///
+    /// A sibling domain or a longer path can send a second pair of the same name, and no server may rely
+    /// on their order (section 4.2.2). A name that starts with `__Host-` has no second pair in a browser
+    /// that follows the draft; for any other, `pairs` shows them all.
+    pub fn get(&self, name: &str) -> Option<&'a str> {
+        for pair in self.pairs() {
+            if let Ok(pair) = pair {
+                if pair.name() == name {
+                    return Some(pair.value());
+                }
+            }
+        }
+        None
+    }
+
+    /// Every pair in the order of the header, each taken or refused on its own.
+    pub fn pairs(&self) -> Pairs<'a> {
+        Pairs { header: self.header.0, next: 0 }
+    }
+}
+
+/// The iterator over the pairs of a `Cookies`, in the order of the header. It goes over the header once.
+pub struct Pairs<'a> {
+    header: &'a [u8],
+    /// Where the next piece starts, past the end of the header once the last one is read.
+    next: usize,
+}
+
+impl<'a> Iterator for Pairs<'a> {
+    type Item = Result<Pair<'a>, PairError>;
+
+    fn next(&mut self) -> Option<Result<Pair<'a>, PairError>> {
+        while self.next < self.header.len() {
+            let start = self.next;
+            let rest = &self.header[start..];
+            let length = rest.iter().position(|byte| *byte == b';').unwrap_or(rest.len());
+            self.next = start + length + 1;
+            let piece = &rest[..length];
+            let blanks = piece.iter().position(|byte| !is_blank(*byte)).unwrap_or(length);
+            if blanks < length {
+                return Some(read_pair(&piece[blanks..], start + blanks));
+            }
+        }
+        None
+    }
+}
+
+/// One cookie of a request, its name and its value as sent. `Debug` shows the value as `***`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Pair<'a> {
+    name: &'a str,
+    value: Masked<&'a str>,
+}
+
+impl<'a> Pair<'a> {
+    /// The name, which is never empty.
+    pub fn name(&self) -> &'a str {
+        self.name
+    }
+
+    /// The value, which may be empty. Quotes around it are part of it, and no escape is decoded.
+    pub fn value(&self) -> &'a str {
+        self.value.0
+    }
+}
+
+/// Why and where a pair of a `Cookie` header was refused. It holds no byte of the header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PairError {
+    /// The kind of the fault. A pair with several has the first in the order of `PairErrorKind`.
+    pub kind: PairErrorKind,
+    /// The position of the fault in the header, counted in bytes from 0.
+    pub offset: usize,
+}
+
+/// The kind of fault for which a pair is refused. Each kind says where its offset points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PairErrorKind {
+    /// The pair has no `=`, or nothing before it. The offset is the start of the pair after its spaces
+    /// and tabs.
+    MissingName,
+    /// The pair holds a byte below 0x20 that is no tab, or 0x7f. The offset is the first such byte.
+    ControlCharacter,
+    /// The pair is not UTF-8. The offset is the first byte that belongs to no whole character.
+    InvalidUtf8,
+}
+
+impl fmt::Display for PairErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            PairErrorKind::MissingName => "cookie without a name",
+            PairErrorKind::ControlCharacter => "control character in a cookie",
+            PairErrorKind::InvalidUtf8 => "cookie that is not UTF-8",
+        })
+    }
+}
+
+impl fmt::Display for PairError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} at offset {}", self.kind, self.offset)
+    }
+}
+
+/// The pair in `bytes`, which start at `offset` of the header with a byte that is no blank.
+fn read_pair(bytes: &[u8], offset: usize) -> Result<Pair<'_>, PairError> {
+    let equals = match bytes.iter().position(|byte| *byte == b'=') {
+        None | Some(0) => return Err(PairError { kind: PairErrorKind::MissingName, offset }),
+        Some(equals) => equals,
+    };
+    if let Some(index) = bytes.iter().position(|byte| is_refused_control(*byte)) {
+        return Err(PairError { kind: PairErrorKind::ControlCharacter, offset: offset + index });
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| PairError { kind: PairErrorKind::InvalidUtf8, offset: offset + error.valid_up_to() })?;
+    // The `=` is one whole character, so both cuts fall between characters.
+    Ok(Pair { name: trim_blanks(&text[..equals]), value: Masked(trim_blanks(&text[equals + 1..])) })
+}
+
+/// Whether `byte` is a space or a tab.
+fn is_blank(byte: u8) -> bool {
+    byte == b' ' || byte == b'\t'
+}
+
+/// Whether `byte` is a control character other than the tab.
+fn is_refused_control(byte: u8) -> bool {
+    byte.is_ascii_control() && byte != b'\t'
+}
+
+/// `text` without the spaces and tabs around it.
+fn trim_blanks(text: &str) -> &str {
+    text.trim_matches(|character: char| character == ' ' || character == '\t')
+}

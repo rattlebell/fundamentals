@@ -1,0 +1,110 @@
+use rattlebell__cookie::{Cookies, PairError, PairErrorKind};
+
+/// Headers whose every pair is taken, each with its names and values.
+const TAKEN: [(&str, &[(&str, &str)]); 17] = [
+    // Section 3.1.
+    ("SID=31d4d96e407aad42", &[("SID", "31d4d96e407aad42")]),
+    ("SID=31d4d96e407aad42; lang=en-US", &[("SID", "31d4d96e407aad42"), ("lang", "en-US")]),
+    ("SID=31d4d96e407aad42; sid=31d4d96e407aad42", &[("SID", "31d4d96e407aad42"), ("sid", "31d4d96e407aad42")]),
+    // Section 5.4.
+    ("__Secure-SID=12345; __SeCuRe-SID=evil", &[("__Secure-SID", "12345"), ("__SeCuRe-SID", "evil")]),
+    // Nothing but empty pieces.
+    ("", &[]),
+    (";", &[]),
+    (" ;\t; ;;", &[]),
+    (";;a=1;; ;b=2;", &[("a", "1"), ("b", "2")]),
+    // Spaces and tabs around a name and a value, and inside them.
+    (" \ta \t=\t b \t;c=d e\tf", &[("a", "b"), ("c", "d e\tf")]),
+    ("a b=c", &[("a b", "c")]),
+    // The first `=` ends the name.
+    ("a=b=c==", &[("a", "b=c==")]),
+    ("a=", &[("a", "")]),
+    ("a= ;b=2", &[("a", ""), ("b", "2")]),
+    // Text no server may set and a script can.
+    ("a=\"b\"", &[("a", "\"b\"")]),
+    ("a=\"b;c=d\"", &[("a", "\"b"), ("c", "d\"")]),
+    ("a=1,2\\3{}", &[("a", "1,2\\3{}")]),
+    ("größe=ü€😀", &[("größe", "ü€😀")]),
+];
+
+/// Pairs that are refused, each with its error.
+const REFUSED: [(&[u8], PairErrorKind, usize); 18] = [
+    (b"a", PairErrorKind::MissingName, 0),
+    (b"=", PairErrorKind::MissingName, 0),
+    (b"=a", PairErrorKind::MissingName, 0),
+    (b" \t=a", PairErrorKind::MissingName, 2),
+    (b";  a", PairErrorKind::MissingName, 3),
+    (b"a=\x00", PairErrorKind::ControlCharacter, 2),
+    (b"a=b\x1f\x01", PairErrorKind::ControlCharacter, 3),
+    (b"a=b\x7f", PairErrorKind::ControlCharacter, 3),
+    (b" a\n=b", PairErrorKind::ControlCharacter, 2),
+    (b"\ra=b", PairErrorKind::ControlCharacter, 0),
+    (b"a=\xff", PairErrorKind::InvalidUtf8, 2),
+    (b"\xffa=b", PairErrorKind::InvalidUtf8, 0),
+    (b"; a=b\xc3\xa9\xc3", PairErrorKind::InvalidUtf8, 7),
+    // A character cut by the end of the pair.
+    (b"a=\xe2\x82;", PairErrorKind::InvalidUtf8, 2),
+    // An overlong form and a surrogate.
+    (b"a=\xc0\xaf", PairErrorKind::InvalidUtf8, 2),
+    (b"a=\xed\xa0\x80", PairErrorKind::InvalidUtf8, 2),
+    // Of several faults, the first in the order of the kinds.
+    (b"\xff\x00", PairErrorKind::MissingName, 0),
+    (b"a=\xff\x00", PairErrorKind::ControlCharacter, 3),
+];
+
+pub fn run() {
+    for (header, expected) in TAKEN {
+        let mut pairs = Vec::new();
+        for pair in Cookies::new(header.as_bytes()).pairs() {
+            let pair = pair.unwrap();
+            pairs.push((pair.name(), pair.value()));
+        }
+        assert_eq!(pairs.as_slice(), expected, "{:?}", header);
+    }
+    for (header, kind, offset) in REFUSED {
+        let mut pairs = Cookies::new(header).pairs();
+        assert_eq!(pairs.next(), Some(Err(PairError { kind, offset })), "{:?}", header);
+        assert_eq!(pairs.next(), None, "{:?}", header);
+    }
+    check_get();
+    check_long_header();
+    check_texts();
+}
+
+fn check_get() {
+    let cookies = Cookies::new(b"odd; a=\xff; =x; a=1; a=2; A=3; b=\x01; c=");
+    assert_eq!(cookies.get("a"), Some("1"));
+    assert_eq!(cookies.get("A"), Some("3"));
+    assert_eq!(cookies.get("c"), Some(""));
+    assert_eq!(cookies.get("b"), None);
+    assert_eq!(cookies.get("odd"), None);
+    assert_eq!(cookies.get(""), None);
+    assert_eq!(cookies.get("a "), None);
+    assert_eq!(cookies.pairs().count(), 8);
+    assert_eq!(cookies.pairs().filter(|pair| pair.is_ok()).count(), 4);
+
+    // What `get` answers borrows from the header alone.
+    let header = String::from("a=1");
+    let value = Cookies::new(header.as_bytes()).get("a");
+    assert_eq!(value, Some("1"));
+}
+
+/// A long run of empty pieces ends in no deep call.
+fn check_long_header() {
+    let mut header = vec![b';'; 1_000_000];
+    header.extend_from_slice(b"a=1");
+    assert_eq!(Cookies::new(&header).get("a"), Some("1"));
+    assert_eq!(Cookies::new(&header).pairs().count(), 1);
+}
+
+fn check_texts() {
+    let cookies = Cookies::new(b"SID=secret");
+    assert_eq!(format!("{:?}", cookies), "Cookies { header: *** }");
+    let pair = cookies.pairs().next().unwrap().unwrap();
+    assert_eq!(format!("{:?}", pair), "Pair { name: \"SID\", value: *** }");
+
+    let text = |kind: PairErrorKind| format!("{}", PairError { kind, offset: 7 });
+    assert_eq!(text(PairErrorKind::MissingName), "cookie without a name at offset 7");
+    assert_eq!(text(PairErrorKind::ControlCharacter), "control character in a cookie at offset 7");
+    assert_eq!(text(PairErrorKind::InvalidUtf8), "cookie that is not UTF-8 at offset 7");
+}

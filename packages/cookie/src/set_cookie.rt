@@ -1,0 +1,316 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__datetime::DateTime;
+
+use crate::attributes::{Attributes, SameSite};
+use crate::chars::{is_av_octet, is_cookie_octet, is_token_byte};
+use crate::date::write_imf_fixdate;
+use crate::masked::Masked;
+
+/// The most bytes of name and value together that a browser keeps (section 5.6).
+const MAX_PAIR_LENGTH: usize = 4096;
+
+/// The most bytes of the value of an attribute that a browser reads (section 5.6).
+const MAX_PATH_LENGTH: usize = 1024;
+
+/// The most bytes of a label and of a whole domain name (RFC 1034, section 3.1), the name as text.
+const MAX_LABEL_LENGTH: usize = 63;
+const MAX_DOMAIN_LENGTH: usize = 253;
+
+/// The first year a browser reads in `Expires` (section 5.1.1).
+const FIRST_YEAR: u16 = 1601;
+
+const SECURE_PREFIX: &str = "__Secure-";
+const HOST_PREFIX: &str = "__Host-";
+
+/// A change of one cookie, which `Display` writes as the value of a `Set-Cookie` header.
+///
+/// Every value follows the grammar of section 4.1.1 and has nothing for which a browser of the draft would
+/// ignore it on a secure connection. Two things only the browser can judge: whether `Domain` covers the
+/// host that answers, and whether it is a public suffix such as `co.uk`.
+///
+/// `Display` writes the value in full, so do not log it; `Debug` shows it as `***`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SetCookie {
+    name: String,
+    value: Masked<String>,
+    attributes: Attributes,
+}
+
+/// Why a cookie cannot be set: the grammar of section 4.1.1 refuses it, or a browser would silently
+/// ignore it or a part of it. Of several faults the first in the order below is reported. An index counts
+/// bytes from 0 in the text it is about. No error holds a byte of a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SetCookieError {
+    /// The name is empty.
+    EmptyName,
+    /// The name is no token: letters, digits, and ``!#$%&'*+-.^_`|~``.
+    InvalidName {
+        /// The first byte of the name that no token takes.
+        index: usize,
+    },
+    /// The value holds a byte that is no visible ASCII, or a `"`, `,`, `;`, or `\`. One pair of quotes
+    /// around the whole value is allowed. Encode other bytes first, as `Signer::sign` does.
+    InvalidValue {
+        /// The first byte of the value that is not allowed.
+        index: usize,
+    },
+    /// The name and the value have more than 4096 bytes together.
+    TooLong {
+        /// The bytes of both.
+        length: usize,
+    },
+    /// The domain is no host name: labels of letters, digits, and inner hyphens with a dot between two,
+    /// each of 1 to 63 bytes, at most 253 bytes in all. A leading dot is refused.
+    InvalidDomain {
+        /// The first byte that breaks a rule, or the length of the domain where a last label is missing.
+        index: usize,
+    },
+    /// The path does not start with `/`, holds a control character, a `;`, or a byte that is not ASCII, or
+    /// ends in a space.
+    InvalidPath {
+        /// The first byte that breaks a rule, 0 for an empty path.
+        index: usize,
+    },
+    /// The path has more than 1024 bytes.
+    PathTooLong {
+        /// The bytes of the path.
+        length: usize,
+    },
+    /// `max_age` is 0, which the grammar does not have. `SetCookie::removal` deletes a cookie.
+    ZeroMaxAge,
+    /// `expires` is before the year 1601, the first a browser reads.
+    ExpiresTooEarly,
+    /// The cookie needs `secure`: its name starts with `__Secure-` or `__Host-` in any case, it has
+    /// `SameSite::None`, or it is partitioned.
+    SecureRequired,
+    /// The name starts with `__Host-` in any case, and the path is not `/`.
+    HostPrefixPath,
+    /// The name starts with `__Host-` in any case, and there is a domain.
+    HostPrefixDomain,
+}
+
+impl SetCookie {
+    /// The change that sets the cookie `name` to `value`.
+    ///
+    /// Anything a browser would refuse or ignore is a `SetCookieError`.
+    pub fn new(name: &str, value: &str, attributes: &Attributes) -> Result<SetCookie, SetCookieError> {
+        check_name(name)?;
+        check_value(value)?;
+        let length = name.len() + value.len();
+        if length > MAX_PAIR_LENGTH {
+            return Err(SetCookieError::TooLong { length });
+        }
+        check_attributes(attributes)?;
+        check_secure(name, attributes)?;
+        check_host_prefix(name, attributes)?;
+        Ok(SetCookie {
+            name: String::from(name),
+            value: Masked(String::from(value)),
+            attributes: attributes.clone(),
+        })
+    }
+
+    /// The change that deletes the cookie `name`: an empty value that expired at the Unix epoch.
+    ///
+    /// A browser deletes the cookie of the same name, path, and domain, so give the attributes it was set
+    /// with. `max_age` and `expires` in them are left out.
+    pub fn removal(name: &str, attributes: &Attributes) -> Result<SetCookie, SetCookieError> {
+        let expired = Attributes { max_age: None, expires: Some(DateTime::UNIX_EPOCH), ..attributes.clone() };
+        SetCookie::new(name, "", &expired)
+    }
+
+    /// The name.
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    /// The value, empty for a removal.
+    pub fn value(&self) -> &str {
+        self.value.0.as_str()
+    }
+}
+
+/// The value of a `Set-Cookie` header, the attributes in the order of the grammar of section 4.1.1.
+impl fmt::Display for SetCookie {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let attributes = &self.attributes;
+        write!(f, "{}={}", self.name, self.value.0)?;
+        if let Some(expires) = &attributes.expires {
+            f.write_str("; Expires=")?;
+            write_imf_fixdate(f, expires)?;
+        }
+        if let Some(max_age) = attributes.max_age {
+            write!(f, "; Max-Age={}", max_age)?;
+        }
+        if let Some(domain) = &attributes.domain {
+            write!(f, "; Domain={}", domain)?;
+        }
+        if let Some(path) = &attributes.path {
+            write!(f, "; Path={}", path)?;
+        }
+        if attributes.secure {
+            f.write_str("; Secure")?;
+        }
+        if attributes.http_only {
+            f.write_str("; HttpOnly")?;
+        }
+        if let Some(same_site) = attributes.same_site {
+            write!(f, "; SameSite={}", same_site.as_str())?;
+        }
+        if attributes.partitioned {
+            f.write_str("; Partitioned")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for SetCookieError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SetCookieError::EmptyName => f.write_str("the cookie has no name"),
+            SetCookieError::InvalidName { index } => {
+                write!(f, "byte at index {} is not allowed in the name of a cookie", index)
+            }
+            SetCookieError::InvalidValue { index } => {
+                write!(f, "byte at index {} is not allowed in the value of a cookie", index)
+            }
+            SetCookieError::TooLong { length } => {
+                write!(f, "name and value of the cookie have {} bytes, more than 4096", length)
+            }
+            SetCookieError::InvalidDomain { index } => {
+                write!(f, "the domain of the cookie is no host name at index {}", index)
+            }
+            SetCookieError::InvalidPath { index } => {
+                write!(f, "the path of the cookie is not valid at index {}", index)
+            }
+            SetCookieError::PathTooLong { length } => {
+                write!(f, "the path of the cookie has {} bytes, more than 1024", length)
+            }
+            SetCookieError::ZeroMaxAge => f.write_str("a Max-Age of 0 is not allowed"),
+            SetCookieError::ExpiresTooEarly => f.write_str("Expires is before the year 1601"),
+            SetCookieError::SecureRequired => {
+                f.write_str("the cookie needs Secure for its name prefix, SameSite=None, or Partitioned")
+            }
+            SetCookieError::HostPrefixPath => f.write_str("a cookie with the prefix __Host- needs Path=/"),
+            SetCookieError::HostPrefixDomain => f.write_str("a cookie with the prefix __Host- takes no Domain"),
+        }
+    }
+}
+
+fn check_name(name: &str) -> Result<(), SetCookieError> {
+    if name.is_empty() {
+        return Err(SetCookieError::EmptyName);
+    }
+    match name.bytes().position(|byte| !is_token_byte(byte)) {
+        Some(index) => Err(SetCookieError::InvalidName { index }),
+        None => Ok(()),
+    }
+}
+
+fn check_value(value: &str) -> Result<(), SetCookieError> {
+    let bytes = value.as_bytes();
+    let is_quoted = bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"';
+    for (index, &byte) in bytes.iter().enumerate() {
+        let is_outer_quote = is_quoted && (index == 0 || index == bytes.len() - 1);
+        if !is_outer_quote && !is_cookie_octet(byte) {
+            return Err(SetCookieError::InvalidValue { index });
+        }
+    }
+    Ok(())
+}
+
+/// Checks each attribute alone, in the order of `SetCookieError`.
+fn check_attributes(attributes: &Attributes) -> Result<(), SetCookieError> {
+    if let Some(domain) = &attributes.domain {
+        check_domain(domain)?;
+    }
+    if let Some(path) = &attributes.path {
+        check_path(path)?;
+    }
+    if attributes.max_age == Some(0) {
+        return Err(SetCookieError::ZeroMaxAge);
+    }
+    match &attributes.expires {
+        Some(expires) if expires.year() < FIRST_YEAR => Err(SetCookieError::ExpiresTooEarly),
+        _ => Ok(()),
+    }
+}
+
+fn check_domain(domain: &str) -> Result<(), SetCookieError> {
+    let bytes = domain.as_bytes();
+    let mut label_start = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let is_label_start = index == label_start;
+        let is_label_end = index + 1 == bytes.len() || bytes[index + 1] == b'.';
+        let is_valid = match byte {
+            b'.' => !is_label_start,
+            b'-' => !is_label_start && !is_label_end,
+            _ => byte.is_ascii_alphanumeric(),
+        };
+        if byte == b'.' {
+            label_start = index + 1;
+        } else if index - label_start >= MAX_LABEL_LENGTH {
+            return Err(SetCookieError::InvalidDomain { index });
+        }
+        if !is_valid || index >= MAX_DOMAIN_LENGTH {
+            return Err(SetCookieError::InvalidDomain { index });
+        }
+    }
+    if label_start == bytes.len() {
+        return Err(SetCookieError::InvalidDomain { index: label_start });
+    }
+    Ok(())
+}
+
+fn check_path(path: &str) -> Result<(), SetCookieError> {
+    let bytes = path.as_bytes();
+    if !path.starts_with('/') {
+        return Err(SetCookieError::InvalidPath { index: 0 });
+    }
+    for (index, &byte) in bytes.iter().enumerate() {
+        // A browser drops a space at the end, and would keep the cookie for another path.
+        let is_last_space = byte == b' ' && index + 1 == bytes.len();
+        if is_last_space || !is_av_octet(byte) {
+            return Err(SetCookieError::InvalidPath { index });
+        }
+    }
+    if bytes.len() > MAX_PATH_LENGTH {
+        return Err(SetCookieError::PathTooLong { length: bytes.len() });
+    }
+    Ok(())
+}
+
+/// Sections 5.4 and 5.7: what a browser takes only with `Secure`.
+fn check_secure(name: &str, attributes: &Attributes) -> Result<(), SetCookieError> {
+    let needs_secure = has_prefix(name, SECURE_PREFIX)
+        || has_prefix(name, HOST_PREFIX)
+        || attributes.same_site == Some(SameSite::None)
+        || attributes.partitioned;
+    if needs_secure && !attributes.secure {
+        return Err(SetCookieError::SecureRequired);
+    }
+    Ok(())
+}
+
+/// Section 4.1.3.2: a cookie with `__Host-` belongs to one host and its whole site.
+fn check_host_prefix(name: &str, attributes: &Attributes) -> Result<(), SetCookieError> {
+    if !has_prefix(name, HOST_PREFIX) {
+        return Ok(());
+    }
+    if attributes.path.as_deref() != Some("/") {
+        return Err(SetCookieError::HostPrefixPath);
+    }
+    if attributes.domain.is_some() {
+        return Err(SetCookieError::HostPrefixDomain);
+    }
+    Ok(())
+}
+
+/// Whether `name` starts with `prefix` in any case, as browsers match it (section 5.4).
+fn has_prefix(name: &str, prefix: &str) -> bool {
+    name.len() >= prefix.len() && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}

@@ -1,0 +1,137 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__base64::URL_SAFE_NO_PAD;
+use rattlebell__hmac::Hmac;
+use rattlebell__sha2::Sha256;
+
+use crate::masked::Masked;
+
+/// The fewest bytes of a key: the length of a tag, below which RFC 2104, section 3 discourages a key.
+const MIN_KEY_LENGTH: usize = 32;
+
+/// What every signed message starts with, so a key also used elsewhere signs nothing there that reads as
+/// a cookie. The zero byte ends it.
+const LABEL: &[u8] = b"rattlebell__cookie signature v1\0";
+
+/// Signs values, so that a client cannot change one unseen or give it to a cookie of another name.
+///
+/// A signed value is `<value>.<tag>`, both in base64url without padding, so any bytes make the value of a
+/// cookie. The tag is the HMAC-SHA-256 of a fixed label, the name, and the value; the README of the package
+/// states its bytes.
+///
+/// A signature hides nothing, since the client can decode the value, and it never ends: a caller who needs
+/// an end puts the time into the value.
+///
+/// It holds states derived from its keys, so it has no `Debug`, no comparison, and no `Hash`: none could
+/// show, compare, or hash it without telling something of a key.
+#[derive(Clone)]
+pub struct Signer {
+    current: Hmac<Sha256>,
+    retired: Vec<Hmac<Sha256>>,
+}
+
+impl Signer {
+    /// A signer with `key`, 32 random bytes or more. A shorter one, such as an empty setting, is
+    /// `KeyTooShort`.
+    pub fn new(key: &[u8]) -> Result<Signer, KeyTooShort> {
+        Ok(Signer { current: keyed(key)?, retired: Vec::new() })
+    }
+
+    /// The same signer that also takes what the earlier key `key` signed. It never signs with it. Call it
+    /// once for each earlier key; the bound of `new` holds for it too.
+    pub fn with_retired_key(mut self, key: &[u8]) -> Result<Signer, KeyTooShort> {
+        self.retired.push(keyed(key)?);
+        Ok(self)
+    }
+
+    /// The signed text of `value` for the cookie `name`, under the current key. `verify` takes it back for
+    /// the same name alone.
+    pub fn sign(&self, name: &str, value: &[u8]) -> String {
+        let encoded = URL_SAFE_NO_PAD.encode(value);
+        let tag = tag_state(&self.current, name, &encoded).finalize();
+        format!("{}.{}", encoded, URL_SAFE_NO_PAD.encode(tag.as_ref()))
+    }
+
+    /// The value of `signed`, which `sign` wrote for the cookie `name` under the current key or a retired
+    /// one. Anything else is `InvalidSignature`, which does not say why.
+    pub fn verify(&self, name: &str, signed: &str) -> Result<Verified, InvalidSignature> {
+        let (encoded, tag_text) = signed.rsplit_once('.').ok_or(InvalidSignature)?;
+        let tag = URL_SAFE_NO_PAD.decode(tag_text).map_err(|_| InvalidSignature)?;
+        let by_current_key = has_tag(&self.current, name, encoded, &tag);
+        if !by_current_key && !self.retired.iter().any(|key| has_tag(key, name, encoded, &tag)) {
+            return Err(InvalidSignature);
+        }
+        let value = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| InvalidSignature)?;
+        Ok(Verified { value: Masked(value), by_current_key })
+    }
+}
+
+/// A value whose signature was checked. `Debug` shows the value as `***`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Verified {
+    value: Masked<Vec<u8>>,
+    by_current_key: bool,
+}
+
+impl Verified {
+    /// The bytes that were signed.
+    pub fn value(&self) -> &[u8] {
+        &self.value.0
+    }
+
+    /// The bytes that were signed, taken out.
+    pub fn into_value(self) -> Vec<u8> {
+        self.value.0
+    }
+
+    /// Whether the current key signed the value. When `false`, a retired key did: sign the value again
+    /// and set the cookie anew, so that the retired key can go one day.
+    pub fn is_by_current_key(&self) -> bool {
+        self.by_current_key
+    }
+}
+
+/// Why a `Signer` refused a key: it has fewer than 32 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeyTooShort;
+
+impl fmt::Display for KeyTooShort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the key has fewer than 32 bytes")
+    }
+}
+
+/// Why `Signer::verify` refused a text: no key of the signer signed it for that name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InvalidSignature;
+
+impl fmt::Display for InvalidSignature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the signature does not match the cookie")
+    }
+}
+
+fn keyed(key: &[u8]) -> Result<Hmac<Sha256>, KeyTooShort> {
+    if key.len() < MIN_KEY_LENGTH {
+        return Err(KeyTooShort);
+    }
+    Ok(Hmac::new(key))
+}
+
+/// A copy of `key` that has taken the whole message under the tag. The length of the name keeps the
+/// name and the value apart.
+fn tag_state(key: &Hmac<Sha256>, name: &str, encoded: &str) -> Hmac<Sha256> {
+    let mut state = key.clone();
+    state.update(LABEL);
+    state.update(&(name.len() as u64).to_be_bytes());
+    state.update(name.as_bytes());
+    state.update(encoded.as_bytes());
+    state
+}
+
+fn has_tag(key: &Hmac<Sha256>, name: &str, encoded: &str, tag: &[u8]) -> bool {
+    tag_state(key, name, encoded).verify(tag).is_ok()
+}

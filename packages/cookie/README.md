@@ -1,0 +1,102 @@
+# @rattlebell/cookie
+
+HTTP cookies on the side of a server: RFC 6265 and its successor, draft-ietf-httpbis-rfc6265bis-22. `Cookies` reads the
+`Cookie` header, `SetCookie` writes `Set-Cookie` and refuses what a browser would silently ignore, `Jar` collects the
+changes of one response, and `Signer` makes values a client cannot change unseen. Bad input is an `Err`, never a panic.
+No function does IO: the caller brings the received header, the time, and the random bytes of a key.
+
+Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+
+## Example
+
+```rust
+use rattlebell__cookie::{Attributes, Cookies, Jar, SameSite, SetCookie, SetCookieError, Signer};
+
+let signer = Signer::new(b"0123456789abcdef0123456789abcdef").unwrap();
+let signed = signer.sign("__Host-user", b"42");
+
+let attributes = Attributes {
+    path: Some(String::from("/")),
+    max_age: Some(3600),
+    secure: true,
+    http_only: true,
+    same_site: Some(SameSite::Lax),
+    ..Attributes::default()
+};
+let mut jar = Jar::new();
+jar.set(SetCookie::new("__Host-user", &signed, &attributes).unwrap());
+jar.set(SetCookie::removal("lang", &Attributes::default()).unwrap());
+assert_eq!(jar.changes()[1].to_string(), "lang=; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+
+let header = format!("lang=en-US; __Host-user={}", signed);
+let cookies = Cookies::new(header.as_bytes());
+assert_eq!(cookies.get("lang"), Some("en-US"));
+let user = signer.verify("__Host-user", cookies.get("__Host-user").unwrap()).unwrap();
+assert_eq!(user.value(), b"42");
+
+let insecure = SetCookie::new("__Host-user", "42", &Attributes::default());
+assert_eq!(insecure, Err(SetCookieError::SecureRequired));
+```
+
+## API
+
+- `Cookies::new(header: &[u8]) -> Cookies`: the value of the `Cookie` header, borrowed. Join the headers of one HTTP/2
+  request with `; ` first.
+  - `get(&self, name: &str) -> Option<&str>`: the value of the first pair taken with exactly this name.
+  - `pairs(&self) -> Pairs`: the iterator over every pair, each a `Result<Pair, PairError>`, so one bad pair takes no
+    other away. `Pair` has `name()` and `value()`.
+- `PairError { kind, offset }`, the offset in bytes of the header. `PairErrorKind`: `MissingName`, `ControlCharacter`,
+  `InvalidUtf8`.
+- `SetCookie`, with `Display` as the value of a `Set-Cookie` header:
+  - `SetCookie::new(name: &str, value: &str, attributes: &Attributes) -> Result<SetCookie, SetCookieError>`.
+  - `SetCookie::removal(name: &str, attributes: &Attributes) -> Result<SetCookie, SetCookieError>` deletes the cookie of
+    that name, path, and domain, so give the attributes it was set with.
+  - `name()` and `value()`.
+- `Attributes`, public fields and a `Default` that writes none: `path`, `domain`, `max_age` in seconds, `expires` (a
+  `DateTime` of `rattlebell__datetime`), `secure`, `http_only`, `same_site` (`SameSite::Strict`, `Lax`, or `None`), and
+  `partitioned`.
+- `SetCookieError`, the first fault in this order: `EmptyName`, `InvalidName { index }`, `InvalidValue { index }`,
+  `TooLong { length }` (name and value above 4096 bytes), `InvalidDomain { index }`, `InvalidPath { index }`,
+  `PathTooLong { length }` (above 1024 bytes), `ZeroMaxAge`, `ExpiresTooEarly` (before 1601), `SecureRequired` (for
+  `__Secure-`, `__Host-`, `SameSite::None`, and `partitioned`), `HostPrefixPath`, `HostPrefixDomain`.
+- `Jar`: `new()`, `set(&mut self, cookie: SetCookie)`, and `changes(&self) -> &[SetCookie]`, each a header of its own. A
+  second change of one name takes the place of the first.
+- `Signer::new(key: &[u8]) -> Result<Signer, KeyTooShort>`: a key of 32 random bytes or more.
+  - `with_retired_key(self, key: &[u8]) -> Result<Signer, KeyTooShort>`: also takes what an earlier key signed.
+  - `sign(&self, name: &str, value: &[u8]) -> String`: any bytes as a cookie value.
+  - `verify(&self, name: &str, signed: &str) -> Result<Verified, InvalidSignature>`. `Verified` has `value()`,
+    `into_value()`, and `is_by_current_key()`: on `false` sign the value again, which ends the rotation of a key.
+
+Every error has `Display`. The public types have the lawful `Eq`, `Ord`, and `Hash` but two: `Signer` holds a secret and
+has only `Clone`, and `Pairs` is an iterator.
+
+## The signature
+
+A signed value is `<value>.<tag>`, each part in base64url without padding (RFC 4648, section 5). The tag is the
+HMAC-SHA-256 under the key of these bytes, one after the other:
+
+1. the label `rattlebell__cookie signature v1` in ASCII, and a zero byte,
+2. the length of the name of the cookie in bytes, as eight bytes in big-endian order,
+3. the name,
+4. the value in base64url, as it stands before the dot.
+
+So a value signed for one cookie fails under the name of another.
+
+## Limits
+
+- `Cookies` has no limit to set: nothing nests, nothing is copied or kept, and a read is one pass over bytes the caller
+  holds. Bound the length of the header where you receive it.
+- A sibling domain or a longer path can send a second cookie of one name, and no server may rely on their order. A name
+  with `__Host-` has no second one in a browser that follows the draft.
+- `Debug` shows every value as `***`. `Display` of a `SetCookie` writes it in full, so do not log it.
+- `==` on a value takes no constant time. Check a secret with `Signer` or by a look-up, not with `==`.
+- A signature hides nothing: the client can decode the value. It has no end either: put the time into the value when you
+  need one.
+- Whether a browser takes a `Domain` also depends on the host that answers and on the public suffix list, which this
+  package does not know.
+- Left out: reading `Set-Cookie` and writing `Cookie`, the side of a client; decoding a value, such as percent escapes
+  or quotes; the prefixes `__Http-` and `__Host-Http-` of a later draft; encryption.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).
