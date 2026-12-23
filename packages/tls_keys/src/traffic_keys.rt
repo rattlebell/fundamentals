@@ -1,0 +1,86 @@
+#![dialect(Rust)]
+
+use rattlebell__aead::Aead;
+use rattlebell__sha2::Digest;
+
+use crate::epoch::{Epoch, KeyedEpoch};
+use crate::error::{FinishedMismatch, OpenError, SealError};
+use crate::transcript::TranscriptHash;
+
+/// The keys of one direction of a connection: they protect its records in order and make and check its Finished.
+///
+/// One value seals or opens, at the end that sends or at the end that receives. The sequence number starts at zero
+/// and advances with each record that succeeds, so no nonce comes twice under one key.
+///
+/// It holds secrets, so it has no `Clone`, no `Debug`, no comparison, and no `Hash`, and no function hands out a
+/// secret, a key, or an IV.
+pub struct TrafficKeys {
+    epoch: Box<dyn Epoch + Send + Sync>,
+    sequence_number: u64,
+}
+
+impl TrafficKeys {
+    /// The keys of a traffic secret, before their first record.
+    pub(crate) fn new<const N: usize, H, A>(traffic_secret: &H::Output) -> TrafficKeys
+    where
+        H: Digest + Send + Sync + 'static,
+        A: Aead<Key = [u8; N]> + Send + Sync + 'static,
+    {
+        TrafficKeys { epoch: Box::new(KeyedEpoch::<N, H, A>::new(traffic_secret)), sequence_number: 0 }
+    }
+
+    /// Protects the next record: the ciphertext of `plaintext`, as long as it, and then a tag of 16 bytes.
+    ///
+    /// By RFC 8446, 5.2, `plaintext` is the content, its type, and the padding, and `associated_data` the header of
+    /// the protected record, whose length counts the tag. After an `Err` the sequence number stands where it was.
+    pub fn seal(&mut self, associated_data: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+        let Some(next_number) = self.sequence_number.checked_add(1) else {
+            return Err(SealError::SequenceNumberEnded);
+        };
+        let sealed = self.epoch.seal(self.sequence_number, associated_data, plaintext);
+        let sealed = sealed.map_err(SealError::MessageTooLong)?;
+        self.sequence_number = next_number;
+        Ok(sealed)
+    }
+
+    /// The plaintext of the next record, what `seal` of the other end answered with the same associated data.
+    ///
+    /// After an `Err` the sequence number stands where it was. RFC 8446, 5.2 ends the connection at a record that is
+    /// not authentic.
+    pub fn open(&mut self, associated_data: &[u8], sealed: &[u8]) -> Result<Vec<u8>, OpenError> {
+        let Some(next_number) = self.sequence_number.checked_add(1) else {
+            return Err(OpenError::SequenceNumberEnded);
+        };
+        let opened = self.epoch.open(self.sequence_number, associated_data, sealed);
+        let opened = opened.map_err(|_| OpenError::NotAuthentic)?;
+        self.sequence_number = next_number;
+        Ok(opened)
+    }
+
+    /// How many records these keys protected since they were made or last updated. Update them before it reaches
+    /// `CipherSuite::max_records`.
+    pub fn sequence_number(&self) -> u64 {
+        self.sequence_number
+    }
+
+    /// The content of the Finished this direction sends after the messages of `hash`, 32 or 48 bytes. It takes the
+    /// keys of the handshake.
+    pub fn finished(&self, hash: &TranscriptHash) -> Vec<u8> {
+        self.epoch.finished(hash)
+    }
+
+    /// `Ok(())` when `received` is the content of the Finished of this direction after the messages of `hash`.
+    ///
+    /// A `received` of another length than the hash is refused. For one of the right length it reads every byte and
+    /// decides once at the end.
+    pub fn verify_finished(&self, hash: &TranscriptHash, received: &[u8]) -> Result<(), FinishedMismatch> {
+        self.epoch.verify_finished(hash, received).map_err(|_| FinishedMismatch)
+    }
+
+    /// Replaces the keys by those of the next epoch, RFC 8446, 7.2, and starts the sequence number at zero again.
+    ///
+    /// The sender calls it after the record of its KeyUpdate, and the receiver once it opened that record.
+    pub fn update(&mut self) {
+        *self = TrafficKeys { epoch: self.epoch.next(), sequence_number: 0 };
+    }
+}
