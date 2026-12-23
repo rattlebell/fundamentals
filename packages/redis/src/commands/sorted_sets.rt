@@ -1,0 +1,197 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use super::{read_parts, Condition, Wait};
+use crate::command::Command;
+use crate::number::Double;
+use crate::reply::{Reply, ReplyError};
+
+/// `ZADD`: gives each of `members` its score in the sorted set `key`, and answers how many of them are
+/// new. A member that only got another score is not counted.
+pub fn zadd(key: &[u8], members: &[(&[u8], f64)]) -> Command {
+    zadd_with(key, members, &ZaddOptions::default())
+}
+
+/// `ZADD` with options. It answers how many members are new, or with `ZaddOptions::count_changed` how
+/// many are new or got another score.
+pub fn zadd_with(key: &[u8], members: &[(&[u8], f64)], options: &ZaddOptions) -> Command {
+    let mut command = Command::new("ZADD").arg(key);
+    if let Some(condition) = options.condition {
+        command = condition.add_to(command);
+    }
+    if options.count_changed {
+        command = command.arg(b"CH");
+    }
+    for (member, score) in members {
+        command = command.number(*score).arg(member);
+    }
+    command
+}
+
+/// `ZINCRBY`: adds `amount` to the score of `member` and answers the sum, a double under RESP3 and a
+/// string under RESP2, which `Reply::as_f64` both reads. A missing member counts as 0.
+pub fn zincrby(key: &[u8], amount: f64, member: &[u8]) -> Command {
+    Command::new("ZINCRBY").arg(key).number(amount).arg(member)
+}
+
+/// `ZREM`: removes `members` from the sorted set `key` and answers how many of them were in it.
+pub fn zrem(key: &[u8], members: &[&[u8]]) -> Command {
+    Command::new("ZREM").arg(key).args(members)
+}
+
+/// `ZCARD`: answers how many members the sorted set `key` has, 0 for a missing key.
+pub fn zcard(key: &[u8]) -> Command {
+    Command::new("ZCARD").arg(key)
+}
+
+/// `ZSCORE`: answers the score of `member`, for `Reply::as_f64`, or null if there is no such member.
+pub fn zscore(key: &[u8], member: &[u8]) -> Command {
+    Command::new("ZSCORE").arg(key).arg(member)
+}
+
+/// `ZRANK`: answers how many members stand before `member`, 0 for the one with the lowest score, or
+/// null if there is no such member.
+pub fn zrank(key: &[u8], member: &[u8]) -> Command {
+    Command::new("ZRANK").arg(key).arg(member)
+}
+
+/// `ZCOUNT`: answers how many members have a score from `min` to `max`.
+pub fn zcount(key: &[u8], min: ScoreBound, max: ScoreBound) -> Command {
+    max.add_to(min.add_to(Command::new("ZCOUNT").arg(key)))
+}
+
+/// `ZRANGE`: answers an array of the members from rank `start` to rank `stop`, both included, from the
+/// lowest score on. A negative rank counts from the end, where -1 is the member with the highest score.
+pub fn zrange(key: &[u8], start: i64, stop: i64) -> Command {
+    Command::new("ZRANGE").arg(key).number(start).number(stop)
+}
+
+/// `ZRANGE` with `WITHSCORES`: as `zrange`, each member with its score. `read_scored_members` reads its
+/// answer.
+pub fn zrange_withscores(key: &[u8], start: i64, stop: i64) -> Command {
+    zrange(key, start, stop).arg(b"WITHSCORES")
+}
+
+/// `ZRANGEBYSCORE`: answers an array of the members with a score from `min` to `max`, from the lowest
+/// on. With `WITHSCORES` as a further argument, `read_scored_members` reads its answer.
+pub fn zrangebyscore(key: &[u8], min: ScoreBound, max: ScoreBound) -> Command {
+    max.add_to(min.add_to(Command::new("ZRANGEBYSCORE").arg(key)))
+}
+
+/// `ZREMRANGEBYSCORE`: removes the members with a score from `min` to `max`, as a rate limit does with
+/// what is out of its window, and answers how many.
+pub fn zremrangebyscore(key: &[u8], min: ScoreBound, max: ScoreBound) -> Command {
+    max.add_to(min.add_to(Command::new("ZREMRANGEBYSCORE").arg(key)))
+}
+
+/// `ZREMRANGEBYRANK`: removes the members from rank `start` to rank `stop`, both included and counted
+/// as in `zrange`, and answers how many.
+pub fn zremrangebyrank(key: &[u8], start: i64, stop: i64) -> Command {
+    Command::new("ZREMRANGEBYRANK").arg(key).number(start).number(stop)
+}
+
+/// `ZPOPMIN`: removes the member with the lowest score and answers it with its score, for
+/// `read_scored_members`. With a count as a further argument it takes up to that many.
+pub fn zpopmin(key: &[u8]) -> Command {
+    Command::new("ZPOPMIN").arg(key)
+}
+
+/// `ZPOPMAX`: as `zpopmin`, but takes the member with the highest score.
+pub fn zpopmax(key: &[u8]) -> Command {
+    Command::new("ZPOPMAX").arg(key)
+}
+
+/// `BZPOPMIN`: as `zpopmin` on the first of `keys` that has a member, for which it waits.
+/// `read_popped_member` reads its answer. A wait that is no whole second needs Redis 6.
+pub fn bzpopmin(keys: &[&[u8]], wait: Wait) -> Command {
+    wait.add_seconds_to(Command::new("BZPOPMIN").args(keys))
+}
+
+/// `BZPOPMAX`: as `bzpopmin`, but takes the member with the highest score.
+pub fn bzpopmax(keys: &[&[u8]], wait: Wait) -> Command {
+    wait.add_seconds_to(Command::new("BZPOPMAX").args(keys))
+}
+
+/// The options of `zadd_with`. `ZaddOptions::default()` has none, and each method adds one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ZaddOptions {
+    condition: Option<Condition>,
+    count_changed: bool,
+}
+
+impl ZaddOptions {
+    /// These options with `condition` for each member. `IfGreater` and `IfLess` compare the scores,
+    /// still add a member that is missing, and need Redis 6.2.
+    pub fn with_condition(mut self, condition: Condition) -> ZaddOptions {
+        self.condition = Some(condition);
+        self
+    }
+
+    /// These options, to count the members that got another score too: `CH`.
+    pub fn count_changed(mut self) -> ZaddOptions {
+        self.count_changed = true;
+        self
+    }
+}
+
+/// An end of a range of scores. The infinities, as `Inclusive(f64::NEG_INFINITY)`, leave it open.
+///
+/// It holds an `f64`, which has no lawful equality, so it has no comparison and no `Hash`.
+#[derive(Debug, Clone, Copy)]
+pub enum ScoreBound {
+    /// This score is part of the range.
+    Inclusive(f64),
+    /// This score is not part of the range, which starts or ends next to it.
+    Exclusive(f64),
+}
+
+impl ScoreBound {
+    fn add_to(self, command: Command) -> Command {
+        match self {
+            ScoreBound::Inclusive(score) => command.number(score),
+            ScoreBound::Exclusive(score) => command.arg(format!("({}", score).as_bytes()),
+        }
+    }
+}
+
+/// A member of a sorted set with its score. It has no order, since a `Double` has none.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ScoredMember {
+    /// The member.
+    pub member: Vec<u8>,
+    /// Its score.
+    pub score: Double,
+}
+
+/// A member that `bzpopmin` or `bzpopmax` took from a sorted set.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PoppedMember {
+    /// The key of the sorted set.
+    pub key: Vec<u8>,
+    /// The member with its score.
+    pub member: ScoredMember,
+}
+
+/// Reads the answer of `zrange_withscores`, `zpopmin`, `zpopmax`, and `zrangebyscore` with scores, in
+/// the order sent.
+pub fn read_scored_members(reply: Reply) -> Result<Vec<ScoredMember>, ReplyError> {
+    reply.into_pairs()?.into_iter().map(|(member, score)| read_scored_member(member, score)).collect()
+}
+
+/// Reads the answer of `bzpopmin` and `bzpopmax`, `None` after a timeout.
+pub fn read_popped_member(reply: Reply) -> Result<Option<PoppedMember>, ReplyError> {
+    if reply.is_null() {
+        return Ok(None);
+    }
+    let [key, member, score] = read_parts(reply, "a key, a member, and a score")?;
+    Ok(Some(PoppedMember { key: key.into_bytes()?, member: read_scored_member(member, score)? }))
+}
+
+fn read_scored_member(member: Reply, score: Reply) -> Result<ScoredMember, ReplyError> {
+    let member = member.into_bytes()?;
+    match score.as_f64() {
+        Some(value) => Ok(ScoredMember { member, score: Double::new(value) }),
+        None => Err(score.unexpected("a score")),
+    }
+}

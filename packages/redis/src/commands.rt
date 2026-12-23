@@ -11,10 +11,41 @@
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use crate::command::Command;
+use crate::number::parse_unsigned;
+use crate::reply::{Reply, ReplyError};
 
+mod hashes;
+mod keys;
+mod lists;
+mod scan;
 mod scripts;
+mod server;
+mod sets;
+mod sorted_sets;
+mod streams;
+mod strings;
 
+pub use hashes::{hdel, hexists, hget, hgetall, hincrby, hincrbyfloat, hkeys, hlen, hmget, hset, hsetnx, hvals};
+pub use keys::{del, exists, expire, expire_with, persist, pttl, ttl, unlink};
+pub use lists::{
+    blmove, blpop, brpop, llen, lmove, lpop, lpush, lrange, lrem, ltrim, read_popped, rpop, rpush, ListEnd, Popped,
+};
+pub use scan::{hscan, read_scan_page, scan, sscan, zscan, ScanOptions, ScanPage};
 pub use scripts::{eval, evalsha, script_load};
+pub use server::{ping, publish, unwatch, watch};
+pub use sets::{sadd, scard, sismember, smembers, smismember, spop, srem};
+pub use sorted_sets::{
+    bzpopmax, bzpopmin, read_popped_member, read_scored_members, zadd, zadd_with, zcard, zcount, zincrby, zpopmax,
+    zpopmin, zrange, zrange_withscores, zrangebyscore, zrank, zrem, zremrangebyrank, zremrangebyscore, zscore,
+    PoppedMember, ScoreBound, ScoredMember, ZaddOptions,
+};
+pub use streams::{
+    read_claimed, read_entries, read_pending_entries, read_streams, xack, xadd, xadd_with, xautoclaim, xdel,
+    xgroup_create, xgroup_create_mkstream, xgroup_destroy, xlen, xpending, xpending_range, xrange, xread, xreadgroup,
+    xtrim, Claimed, GroupStart, PendingEntry, ReadOptions, StreamBatch, StreamEntry, StreamId, StreamStart, Trim,
+    XaddOptions,
+};
+pub use strings::{get, getdel, getex, incr, incrby, incrbyfloat, mget, mset, set, set_with, SetOptions};
 
 /// When a write takes place, for the commands that take a condition. What each variant compares is up
 /// to the command: whether a key, a member, or the expiry of a key exists, and its score or its expiry.
@@ -54,6 +85,28 @@ pub enum Expiry {
     AtMilliseconds(u64),
 }
 
+impl Expiry {
+    /// The option of `SET` and `GETEX`, and its number.
+    pub(crate) fn add_to(self, command: Command) -> Command {
+        match self {
+            Expiry::Seconds(value) => command.arg(b"EX").number(value),
+            Expiry::Milliseconds(value) => command.arg(b"PX").number(value),
+            Expiry::AtSeconds(value) => command.arg(b"EXAT").number(value),
+            Expiry::AtMilliseconds(value) => command.arg(b"PXAT").number(value),
+        }
+    }
+
+    /// The command that gives `key` this expiry.
+    pub(crate) fn command(self, key: &[u8]) -> Command {
+        match self {
+            Expiry::Seconds(value) => Command::new("EXPIRE").arg(key).number(value),
+            Expiry::Milliseconds(value) => Command::new("PEXPIRE").arg(key).number(value),
+            Expiry::AtSeconds(value) => Command::new("EXPIREAT").arg(key).number(value),
+            Expiry::AtMilliseconds(value) => Command::new("PEXPIREAT").arg(key).number(value),
+        }
+    }
+}
+
 /// How long a blocking command waits at most. It holds back every command sent after it on the same
 /// connection, so give it a connection of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -62,4 +115,54 @@ pub enum Wait {
     Forever,
     /// At most this many milliseconds. 0 waits for 1, since a server reads 0 as forever.
     Milliseconds(u64),
+}
+
+impl Wait {
+    /// The wait in seconds, as the blocking commands of lists and sorted sets take it. Whole seconds
+    /// have no fraction, since a server before Redis 6 refuses one.
+    pub(crate) fn add_seconds_to(self, command: Command) -> Command {
+        let milliseconds = self.milliseconds();
+        let seconds = milliseconds / 1000;
+        match milliseconds % 1000 {
+            0 => command.number(seconds),
+            rest => command.arg(format!("{}.{:03}", seconds, rest).trim_end_matches('0').as_bytes()),
+        }
+    }
+
+    /// The wait in milliseconds, as `XREAD` takes it after `BLOCK`.
+    pub(crate) fn add_milliseconds_to(self, command: Command) -> Command {
+        command.number(self.milliseconds())
+    }
+
+    fn milliseconds(self) -> u64 {
+        match self {
+            Wait::Forever => 0,
+            Wait::Milliseconds(milliseconds) => milliseconds.max(1),
+        }
+    }
+}
+
+/// `command` with the two parts of each of `pairs` as its next arguments.
+fn add_pairs(mut command: Command, pairs: &[(&[u8], &[u8])]) -> Command {
+    for (first, second) in pairs {
+        command = command.arg(first).arg(second);
+    }
+    command
+}
+
+/// The items of an array of exactly `N`, or the `ReplyError` that names `expected`.
+fn read_parts<const N: usize>(reply: Reply, expected: &'static str) -> Result<[Reply; N], ReplyError> {
+    match reply {
+        Reply::Array(items) => items.try_into().map_err(|_| ReplyError::Unexpected { expected }),
+        reply => Err(reply.unexpected(expected)),
+    }
+}
+
+/// A number that is never negative, from an integer or from a string of digits.
+fn read_unsigned(reply: Reply) -> Result<u64, ReplyError> {
+    let number = match &reply {
+        Reply::Integer(value) => u64::try_from(*value).ok(),
+        reply => reply.as_bytes().and_then(parse_unsigned),
+    };
+    number.ok_or_else(|| reply.unexpected("an unsigned number"))
 }
