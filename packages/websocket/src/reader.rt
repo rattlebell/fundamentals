@@ -4,12 +4,10 @@
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use crate::close;
-use crate::frame::{append_masked, read_header, Expected, Header, Opcode, MAX_HEADER_BYTES};
+use crate::frame::{append_masked, read_close_payload, read_header, Expected, Header, MessageKind, MAX_HEADER_BYTES};
 use crate::limits::Limits;
 use crate::message::Message;
 use crate::receive_error::ReceiveError;
-use crate::text::PartialText;
 
 /// The reading half of a connection. It holds at most one header, one control frame, and one message
 /// within the limits. After an error it is of no further use.
@@ -34,14 +32,15 @@ struct PartialFrame {
     message: PartialMessage,
 }
 
-/// A message by its first opcode, with the bytes of its payload that have arrived, unmasked.
+/// A message of which a part has arrived.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum PartialMessage {
-    Text(PartialText),
-    Binary(Vec<u8>),
-    Close(Vec<u8>),
-    Ping(Vec<u8>),
-    Pong(Vec<u8>),
+struct PartialMessage {
+    kind: MessageKind,
+    /// The bytes that have arrived, unmasked.
+    payload: Vec<u8>,
+    /// How many bytes of a text are whole characters. At most 3 follow them, so no byte is checked often.
+    /// It stays 0 for every other kind.
+    checked: usize,
 }
 
 impl Reader {
@@ -56,12 +55,12 @@ impl Reader {
     }
 
     /// Takes bytes off the front of `input` until one message is whole. `None` says that `input` is used
-    /// up before that. `masked` is whether the peer has to mask its frames.
-    pub fn read(&mut self, input: &mut &[u8], masked: bool) -> Result<Option<Message>, ReceiveError> {
+    /// up before that. `is_masked` is whether the peer has to mask its frames.
+    pub fn read(&mut self, input: &mut &[u8], is_masked: bool) -> Result<Option<Message>, ReceiveError> {
         loop {
             let mut frame = match self.frame.take() {
                 Some(frame) => frame,
-                None => match self.read_header(input, masked)? {
+                None => match self.read_header(input, is_masked)? {
                     Some(header) => self.begin_frame(header)?,
                     None => return Ok(None),
                 },
@@ -71,7 +70,7 @@ impl Reader {
                 self.frame = Some(frame);
                 return Ok(None);
             }
-            if frame.header.fin {
+            if frame.header.is_final {
                 return Ok(Some(frame.message.finish()?));
             }
             self.fragmented = Some(frame.message);
@@ -79,13 +78,13 @@ impl Reader {
     }
 
     /// Takes the next header off the front of `input`, or all of `input` if the header is still not whole.
-    fn read_header(&mut self, input: &mut &[u8], masked: bool) -> Result<Option<Header>, ReceiveError> {
+    fn read_header(&mut self, input: &mut &[u8], is_masked: bool) -> Result<Option<Header>, ReceiveError> {
         // `header` was too short for a whole header, so it holds fewer than `MAX_HEADER_BYTES`, and a
         // header that is whole now ends within `input`.
         let held = self.header.len();
         let available = input.len().min(MAX_HEADER_BYTES - held);
         self.header.extend_from_slice(&input[..available]);
-        let expected = Expected { masked, continuation: self.fragmented.is_some() };
+        let expected = Expected { is_masked, is_continuation_due: self.fragmented.is_some() };
         match read_header(&self.header, expected)? {
             Some((header, length)) => {
                 self.header.clear();
@@ -101,22 +100,18 @@ impl Reader {
 
     /// The frame of `header`, with nothing of its payload yet, if the limits allow it.
     fn begin_frame(&mut self, header: Header) -> Result<PartialFrame, ReceiveError> {
-        let message = match header.opcode {
-            Opcode::Continuation => self.fragmented.take().ok_or(ReceiveError::UnexpectedContinuation)?,
-            Opcode::Text => PartialMessage::Text(PartialText::default()),
-            Opcode::Binary => PartialMessage::Binary(Vec::new()),
-            Opcode::Close => PartialMessage::Close(Vec::new()),
-            Opcode::Ping => PartialMessage::Ping(Vec::new()),
-            Opcode::Pong => PartialMessage::Pong(Vec::new()),
+        let message = match header.kind {
+            None => self.fragmented.take().ok_or(ReceiveError::UnexpectedContinuation)?,
+            Some(kind) => PartialMessage { kind, payload: Vec::new(), checked: 0 },
         };
-        if !header.opcode.is_control() {
+        if !message.kind.is_control() {
             // Compared in `u64`, so a length no `usize` holds is refused too.
             let max_frame_bytes = self.limits.max_frame_bytes();
             if header.payload_length > max_frame_bytes as u64 {
                 return Err(ReceiveError::FrameTooLong { limit: max_frame_bytes });
             }
             let max_message_bytes = self.limits.max_message_bytes();
-            if (message.len() as u64).saturating_add(header.payload_length) > max_message_bytes as u64 {
+            if (message.payload.len() as u64).saturating_add(header.payload_length) > max_message_bytes as u64 {
                 return Err(ReceiveError::MessageTooLong { limit: max_message_bytes });
             }
         }
@@ -138,39 +133,29 @@ impl PartialFrame {
 }
 
 impl PartialMessage {
-    /// Takes `part` of the payload of a frame, which starts at `position` of it.
+    /// Takes `part` of the payload of a frame, which starts at `position` of it. A text is refused as soon as
+    /// no later byte can make it UTF-8.
     fn append(&mut self, part: &[u8], masking_key: Option<[u8; 4]>, position: u64) -> Result<(), ReceiveError> {
-        match self {
-            PartialMessage::Text(text) => text.append(part, masking_key, position),
-            PartialMessage::Binary(bytes)
-            | PartialMessage::Close(bytes)
-            | PartialMessage::Ping(bytes)
-            | PartialMessage::Pong(bytes) => {
-                append_masked(bytes, part, masking_key, position);
-                Ok(())
+        append_masked(&mut self.payload, part, masking_key, position);
+        if matches!(self.kind, MessageKind::Text) {
+            match std::str::from_utf8(&self.payload[self.checked..]) {
+                Ok(_) => self.checked = self.payload.len(),
+                Err(error) if error.error_len().is_none() => self.checked += error.valid_up_to(),
+                Err(_) => return Err(ReceiveError::InvalidUtf8),
             }
         }
+        Ok(())
     }
 
-    /// How many bytes have arrived.
-    fn len(&self) -> usize {
-        match self {
-            PartialMessage::Text(text) => text.len(),
-            PartialMessage::Binary(bytes)
-            | PartialMessage::Close(bytes)
-            | PartialMessage::Ping(bytes)
-            | PartialMessage::Pong(bytes) => bytes.len(),
-        }
-    }
-
-    /// The message, once its last frame is whole.
+    /// The message, once its last frame is whole. A text whose last character is cut is refused.
     fn finish(self) -> Result<Message, ReceiveError> {
-        Ok(match self {
-            PartialMessage::Text(text) => Message::Text(text.finish()?),
-            PartialMessage::Binary(bytes) => Message::Binary(bytes),
-            PartialMessage::Close(bytes) => Message::Close(close::read_payload(&bytes)?),
-            PartialMessage::Ping(bytes) => Message::Ping(bytes),
-            PartialMessage::Pong(bytes) => Message::Pong(bytes),
+        let payload = self.payload;
+        Ok(match self.kind {
+            MessageKind::Text => Message::Text(String::from_utf8(payload).map_err(|_| ReceiveError::InvalidUtf8)?),
+            MessageKind::Binary => Message::Binary(payload),
+            MessageKind::Close => Message::Close(read_close_payload(&payload)?),
+            MessageKind::Ping => Message::Ping(payload),
+            MessageKind::Pong => Message::Pong(payload),
         })
     }
 }

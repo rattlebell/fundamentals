@@ -4,9 +4,9 @@ use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::marker::PhantomData;
 
-use crate::close::{self, CloseCode, CloseReason};
-use crate::frame::{write_frame, Opcode, MAX_CONTROL_BYTES};
-use crate::limits::Limits;
+use crate::close::{CloseCode, CloseReason};
+use crate::frame::{write_close_payload, write_frame, MessageKind};
+use crate::limits::{Limits, MAX_CONTROL_BYTES};
 use crate::message::Message;
 use crate::reader::Reader;
 use crate::receive_error::ReceiveError;
@@ -109,7 +109,7 @@ impl<R: Role> Connection<R> {
         let read = self.reader.read(input, R::RECEIVES_MASKED);
         match &read {
             Ok(Some(Message::Ping(payload))) => self.reply = Some(Message::Pong(payload.clone())),
-            Ok(Some(Message::Close(reason))) => self.end_reading(reason.as_ref().map(|reason| reason.code)),
+            Ok(Some(Message::Close(reason))) => self.end_reading(reason.as_ref().map(|close_reason| close_reason.code)),
             Ok(Some(Message::Text(_) | Message::Binary(_) | Message::Pong(_)) | None) => {}
             Err(error) => self.end_reading(Some(error.close_code())),
         }
@@ -134,7 +134,8 @@ impl<R: Role> Connection<R> {
         self.reader.clear();
         if matches!(self.state, State::Open) {
             self.state = State::CloseDue;
-            self.reply = Some(Message::Close(code.map(|code| CloseReason { code, text: String::new() })));
+            let reason = code.map(|close_code| CloseReason { code: close_code, text: String::new() });
+            self.reply = Some(Message::Close(reason));
         } else {
             self.state = State::Closed;
             self.reply = None;
@@ -143,32 +144,32 @@ impl<R: Role> Connection<R> {
 
     /// The bytes of `message` in one frame, masked if there is a `masking_key`, and the state after it.
     fn write(&mut self, message: &Message, masking_key: Option<[u8; 4]>) -> Result<Vec<u8>, SendError> {
-        if !self.sends(message) {
+        if !self.can_send(message) {
             return Err(SendError::NotOpen { state: self.state });
         }
         let close_payload;
-        let (opcode, payload): (Opcode, &[u8]) = match message {
-            Message::Text(text) => (Opcode::Text, text.as_bytes()),
-            Message::Binary(bytes) => (Opcode::Binary, bytes),
-            Message::Ping(bytes) => (Opcode::Ping, bytes),
-            Message::Pong(bytes) => (Opcode::Pong, bytes),
+        let (kind, payload): (MessageKind, &[u8]) = match message {
+            Message::Text(text) => (MessageKind::Text, text.as_bytes()),
+            Message::Binary(bytes) => (MessageKind::Binary, bytes),
+            Message::Ping(bytes) => (MessageKind::Ping, bytes),
+            Message::Pong(bytes) => (MessageKind::Pong, bytes),
             Message::Close(reason) => {
-                close_payload = close::write_payload(reason.as_ref());
-                (Opcode::Close, &close_payload)
+                close_payload = write_close_payload(reason.as_ref());
+                (MessageKind::Close, &close_payload)
             }
         };
-        if opcode.is_control() && payload.len() > MAX_CONTROL_BYTES {
+        if kind.is_control() && payload.len() > MAX_CONTROL_BYTES {
             return Err(SendError::ControlTooLong { length: payload.len() });
         }
-        let frame = write_frame(opcode, payload, masking_key);
+        let frame = write_frame(kind, payload, masking_key);
         if matches!(message, Message::Close(_)) {
-            self.close_sent();
+            self.record_sent_close();
         }
         Ok(frame)
     }
 
     /// Whether the state lets this side send `message`.
-    fn sends(&self, message: &Message) -> bool {
+    fn can_send(&self, message: &Message) -> bool {
         match self.state {
             State::Open => true,
             State::Closing => matches!(message, Message::Ping(_) | Message::Pong(_)),
@@ -178,7 +179,7 @@ impl<R: Role> Connection<R> {
     }
 
     /// Notes that this side sent its Close. A Pong that is due stays so while the peer may still read it.
-    fn close_sent(&mut self) {
+    fn record_sent_close(&mut self) {
         if matches!(self.state, State::Open) {
             self.state = State::Closing;
         } else {
