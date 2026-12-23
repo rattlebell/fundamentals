@@ -1,0 +1,114 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::error::{DerError, DerErrorKind};
+
+/// An OBJECT IDENTIFIER as its encoding, the contents of the element without tag and length,
+/// borrowed from the input.
+///
+/// Each identifier has one encoding, so equal bytes are equal identifiers. A caller keeps the bytes
+/// it looks for in a `const` and compares them with `as_bytes`. The order is that of the bytes, not
+/// of the numbers. `Display` writes the dotted form, such as `2.999.3`; an arc over 128 bits stands
+/// in it as the hexadecimal octets of its subidentifier in brackets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObjectIdentifier<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> ObjectIdentifier<'a> {
+    /// The identifier whose encoding is `bytes`, without tag and length: `[0x88, 0x37, 0x03]` is
+    /// `2.999.3`. Bytes that are no encoding are `DerErrorKind::InvalidObjectIdentifier` at offset 0.
+    pub fn from_bytes(bytes: &'a [u8]) -> Result<ObjectIdentifier<'a>, DerError> {
+        if is_encoding(bytes) {
+            Ok(ObjectIdentifier { bytes })
+        } else {
+            Err(DerError { kind: DerErrorKind::InvalidObjectIdentifier, offset: 0 })
+        }
+    }
+
+    /// The encoding, without tag and length.
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+}
+
+/// Whether `bytes` are one or more subidentifiers, each complete and in its shortest form, which has
+/// no leading 0x80 (X.690, 8.19.2).
+pub(crate) fn is_encoding(bytes: &[u8]) -> bool {
+    let mut is_start = true;
+    for &octet in bytes {
+        if is_start && octet == 0x80 {
+            return false;
+        }
+        is_start = octet & 0x80 == 0;
+    }
+    is_start && !bytes.is_empty()
+}
+
+impl fmt::Display for ObjectIdentifier<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut start = 0;
+        while start < self.bytes.len() {
+            let end = subidentifier_end(self.bytes, start);
+            let octets = &self.bytes[start..end];
+            let value = subidentifier_value(octets);
+            if start == 0 {
+                // The first subidentifier holds two arcs, 40 * first + second, and the first arc is
+                // at most 2 (8.19.4).
+                match value {
+                    Some(value) if value < 40 => write!(f, "0.{}", value)?,
+                    Some(value) if value < 80 => write!(f, "1.{}", value - 40)?,
+                    Some(value) => write!(f, "2.{}", value - 80)?,
+                    None => {
+                        write!(f, "2.")?;
+                        write_octets(f, octets)?;
+                    }
+                }
+            } else {
+                write!(f, ".")?;
+                match value {
+                    Some(value) => write!(f, "{}", value)?,
+                    None => write_octets(f, octets)?,
+                }
+            }
+            start = end;
+        }
+        Ok(())
+    }
+}
+
+/// The index after the subidentifier that starts at `start`: its last octet has no high bit.
+fn subidentifier_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() {
+        end += 1;
+        if bytes[end - 1] & 0x80 == 0 {
+            break;
+        }
+    }
+    end
+}
+
+/// The number the octets of one subidentifier hold, or `None` when it takes more than 128 bits.
+fn subidentifier_value(octets: &[u8]) -> Option<u128> {
+    let mut value: u128 = 0;
+    for &octet in octets {
+        if value > u128::MAX >> 7 {
+            return None;
+        }
+        value = value << 7 | (octet & 0x7f) as u128;
+    }
+    Some(value)
+}
+
+/// Writes the octets of a subidentifier too large for a number, such as `[ffff7f]`, which takes one
+/// pass where decimal digits would take time quadratic in the length.
+fn write_octets(f: &mut fmt::Formatter<'_>, octets: &[u8]) -> fmt::Result {
+    write!(f, "[")?;
+    for &octet in octets {
+        write!(f, "{:02x}", octet)?;
+    }
+    write!(f, "]")
+}

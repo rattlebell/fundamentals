@@ -1,0 +1,512 @@
+//! The checks of `rattlebell__der`.
+//!
+//! The known answers are the examples of X.690, section 8: a BOOLEAN (8.2), a BIT STRING (8.6.4.2), a
+//! NULL (8.8.2), a SEQUENCE (8.9.3), the five prefixed types (8.14), and the OBJECT IDENTIFIER
+//! {2 999 3} (8.19.5). The certificate is one that OpenSSL 3.0 made, self-signed with Ed25519.
+
+use rattlebell__der::{BitString, DerError, DerErrorKind, Element, Limits, ObjectIdentifier, Reader, Tag, TagClass};
+use rattlebell__hex::{decode, encode};
+
+use crate::lawful;
+
+/// A certificate for example.com with five extensions, 412 bytes, by `openssl req -x509`.
+const CERTIFICATE: &str = "\
+308201983082014aa003020102021411610ca3fbbbf53f5a0219dcf330623f55060ec1300506032b65703035310b30090603\
+550406130244453110300e060355040a0c074578616d706c653114301206035504030c0b6578616d706c652e636f6d301e17\
+0d3236313232333035323530325a170d3336313232303035323530325a3035310b30090603550406130244453110300e0603\
+55040a0c074578616d706c653114301206035504030c0b6578616d706c652e636f6d302a300506032b6570032100594801d5\
+414493d0d42853b0f1b9235bb7b046b71b41c54a58617d7f00d7f9bda36c306a300c0603551d130101ff04023000300e0603\
+551d0f0101ff04040302078030130603551d25040c300a06082b0601050507030130160603551d11040f300d820b6578616d\
+706c652e636f6d301d0603551d0e0416041410ba2c19dc00ec7c15962b6fd494f587373f0979300506032b6570034100f00b\
+c89212e684bb8b7dc81f58d66087d3a68d811f1da841a39b2b33bd885ee50ec8b01f9b846a74e1fdd18781d1658013327302\
+bfa81501f47ad0c6efcd3906";
+
+/// The encoding of id-Ed25519, 1.3.101.112 (RFC 8410), as a caller of the package keeps one.
+const ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+
+pub fn run() {
+    check_known_answers();
+    check_accepted_forms();
+    check_refused_headers();
+    check_refused_contents();
+    check_typed_reads();
+    check_failed_reads_stay();
+    check_optional();
+    check_lengths();
+    check_depth();
+    check_object_identifiers();
+    check_certificate();
+    check_every_prefix();
+    check_every_changed_byte();
+    check_messages();
+    check_laws();
+}
+
+fn bytes_of(text: &str) -> Vec<u8> {
+    decode(text).unwrap()
+}
+
+fn reader_of(bytes: &[u8]) -> Reader<'_> {
+    Reader::new(bytes, Limits::default())
+}
+
+fn fault(kind: DerErrorKind, offset: usize) -> DerError {
+    DerError { kind, offset }
+}
+
+/// Reads every element of `reader` and of the readers nested in it, each by the read of its type.
+fn walk(mut reader: Reader<'_>) -> Result<(), DerError> {
+    while let Some(tag) = reader.peek_tag()? {
+        if tag == Tag::SEQUENCE {
+            walk(reader.read_sequence()?)?;
+        } else if tag == Tag::SET {
+            walk(reader.read_set()?)?;
+        } else if tag == Tag::context_constructed(tag.number) {
+            walk(reader.read_explicit(tag.number)?)?;
+        } else if tag == Tag::BOOLEAN {
+            reader.read_boolean()?;
+        } else if tag == Tag::NULL {
+            reader.read_null()?;
+        } else if tag == Tag::OBJECT_IDENTIFIER {
+            assert!(format!("{}", reader.read_object_identifier()?).len() >= 3);
+        } else if tag == Tag::BIT_STRING {
+            assert!(!reader.read_bit_string()?.is_set(usize::MAX));
+        } else if tag == Tag::OCTET_STRING {
+            reader.read_octet_string()?;
+        } else {
+            reader.read_element()?;
+        }
+    }
+    reader.finish()
+}
+
+/// What `walk` answers for the bytes of the hexadecimal `text`.
+fn walk_text(text: &str) -> Result<(), DerError> {
+    walk(reader_of(&bytes_of(text)))
+}
+
+fn check_known_answers() {
+    let bytes = bytes_of("0101ff");
+    assert_eq!(reader_of(&bytes).read_boolean(), Ok(true));
+
+    let bytes = bytes_of("0307040a3b5f291cd0");
+    let bits = reader_of(&bytes).read_bit_string().unwrap();
+    assert_eq!(encode(bits.as_bytes()), "0a3b5f291cd0");
+    assert_eq!(bits.unused_bits(), 4);
+
+    let bytes = bytes_of("0500");
+    assert_eq!(reader_of(&bytes).read_null(), Ok(()));
+
+    // {name IA5String, ok BOOLEAN} with the value {name "Smith", ok TRUE}.
+    let bytes = bytes_of("300a1605536d6974680101ff");
+    let mut outer = reader_of(&bytes);
+    let mut fields = outer.read_sequence().unwrap();
+    assert_eq!(outer.finish(), Ok(()));
+    let name = fields.read_optional(Tag::IA5_STRING).unwrap().unwrap();
+    assert_eq!(name.contents, b"Smith");
+    assert_eq!(encode(name.encoding), "1605536d697468");
+    assert_eq!(fields.read_boolean(), Ok(true));
+    assert_eq!(fields.finish(), Ok(()));
+
+    // The five types over the VisibleString "Jones": plain, [APPLICATION 3] IMPLICIT, [2] over that,
+    // [APPLICATION 7] IMPLICIT over that, and [2] IMPLICIT over the second.
+    let bytes = bytes_of("1a054a6f6e6573");
+    assert_eq!(reader_of(&bytes).read_element().unwrap().contents, b"Jones");
+    let bytes = bytes_of("43054a6f6e6573");
+    let application_3 = Tag { class: TagClass::Application, is_constructed: false, number: 3 };
+    assert_eq!(reader_of(&bytes).read_element().unwrap().tag, application_3);
+    let bytes = bytes_of("a20743054a6f6e6573");
+    let mut nested = reader_of(&bytes).read_explicit(2).unwrap();
+    assert_eq!(nested.read_element().unwrap().tag, application_3);
+    assert_eq!(nested.finish(), Ok(()));
+    let bytes = bytes_of("670743054a6f6e6573");
+    let application_7 = Tag { class: TagClass::Application, is_constructed: true, number: 7 };
+    assert_eq!(reader_of(&bytes).read_element().unwrap().tag, application_7);
+    let bytes = bytes_of("82054a6f6e6573");
+    assert_eq!(reader_of(&bytes).read_element().unwrap().tag, Tag::context_primitive(2));
+
+    let bytes = bytes_of("0603883703");
+    let identifier = reader_of(&bytes).read_object_identifier().unwrap();
+    assert_eq!(format!("{}", identifier), "2.999.3");
+}
+
+/// The accepted form next to each refused one of the two checks below.
+fn check_accepted_forms() {
+    let accepted = [
+        "", // no element
+        "9e00", "9f1f00", "9f8f7f00", "df8fffffff7f00", // tag numbers 30, 31, 2047, 2^32 - 1
+        "010100", "0101ff", // BOOLEAN
+        "020100", "02017f", "02020080", "0201ff", "020180", "0202ff7f", // INTEGER
+        "0a0100", "0a0105", // ENUMERATED
+        "030100", "030200ff", "03020780", "03020640", // BIT STRING
+        "0500", // NULL
+        "060100", "06028101", "06037f8100", // OBJECT IDENTIFIER
+        "0400", "0c0161", "1300", "1400", "1600", "1700", "1800", "1c00", "1e00", // strings and times
+        "3000", "3100", "2800", // SEQUENCE, SET, EXTERNAL
+        "3106020101020102", "3106020101020101", "31050201050400", // SET OF
+    ];
+    for text in accepted {
+        assert_eq!(walk_text(text), Ok(()), "{}", text);
+    }
+}
+
+/// One refused input for each rule of the tag, the form, and the length.
+fn check_refused_headers() {
+    let refused = [
+        ("0000", DerErrorKind::ReservedTag, 0),
+        ("1f00", DerErrorKind::NonMinimalTag, 0),
+        ("9f1e00", DerErrorKind::NonMinimalTag, 0),
+        ("9f801f00", DerErrorKind::NonMinimalTag, 0),
+        ("9f908080800000", DerErrorKind::TagNumberTooLarge, 0),
+        ("9fffffffffffffffffffff7f00", DerErrorKind::TagNumberTooLarge, 0),
+        ("9f", DerErrorKind::Truncated, 0),
+        ("9f81", DerErrorKind::Truncated, 0),
+        ("1000", DerErrorKind::InvalidForm, 0),
+        ("1100", DerErrorKind::InvalidForm, 0),
+        ("0800", DerErrorKind::InvalidForm, 0),
+        ("2101ff", DerErrorKind::InvalidForm, 0),
+        ("230903020001030204f0", DerErrorKind::InvalidForm, 0),
+        ("2403040161", DerErrorKind::InvalidForm, 0),
+        ("2c030c0161", DerErrorKind::InvalidForm, 0),
+        ("3303130161", DerErrorKind::InvalidForm, 0),
+        ("3700", DerErrorKind::InvalidForm, 0),
+        ("30800000", DerErrorKind::IndefiniteLength, 1),
+        ("a0800000", DerErrorKind::IndefiniteLength, 1),
+        ("04810161", DerErrorKind::NonMinimalLength, 1),
+        ("0481", DerErrorKind::Truncated, 0),
+        ("04", DerErrorKind::Truncated, 0),
+        ("0482ff", DerErrorKind::Truncated, 0),
+        ("048200ff", DerErrorKind::NonMinimalLength, 1),
+        ("0489000000000000000001", DerErrorKind::NonMinimalLength, 1),
+        ("9f1f8100", DerErrorKind::NonMinimalLength, 2),
+        ("040261", DerErrorKind::Truncated, 0),
+        ("0488ffffffffffffffff", DerErrorKind::Truncated, 0),
+        ("0489010000000000000000", DerErrorKind::LengthTooLarge, 1),
+        ("04ff01", DerErrorKind::LengthTooLarge, 1),
+        // The same inside a nested reader, where the offset still counts from the outermost byte.
+        ("300430030500", DerErrorKind::Truncated, 2),
+        ("300430020501", DerErrorKind::Truncated, 4),
+        ("05003004a0020481", DerErrorKind::Truncated, 6),
+        ("05003005a003048101", DerErrorKind::NonMinimalLength, 7),
+    ];
+    for (text, kind, offset) in refused {
+        assert_eq!(walk_text(text), Err(fault(kind, offset)), "{}", text);
+    }
+}
+
+/// One refused input for each rule of the contents.
+fn check_refused_contents() {
+    let refused = [
+        ("0100", DerErrorKind::InvalidBoolean, 2),
+        ("010101", DerErrorKind::InvalidBoolean, 2),
+        ("0102ffff", DerErrorKind::InvalidBoolean, 2),
+        ("0200", DerErrorKind::InvalidInteger, 2),
+        ("0202007f", DerErrorKind::InvalidInteger, 2),
+        ("0202ff80", DerErrorKind::InvalidInteger, 2),
+        ("0a00", DerErrorKind::InvalidInteger, 2),
+        ("0a020001", DerErrorKind::InvalidInteger, 2),
+        ("0300", DerErrorKind::InvalidBitString, 2),
+        ("030101", DerErrorKind::InvalidBitString, 2),
+        ("03020800", DerErrorKind::InvalidBitString, 2),
+        ("0302ff00", DerErrorKind::InvalidBitString, 2),
+        ("03020401", DerErrorKind::InvalidBitString, 2),
+        ("03020408", DerErrorKind::InvalidBitString, 2),
+        ("050100", DerErrorKind::InvalidNull, 2),
+        ("0600", DerErrorKind::InvalidObjectIdentifier, 2),
+        ("060180", DerErrorKind::InvalidObjectIdentifier, 2),
+        ("060188", DerErrorKind::InvalidObjectIdentifier, 2),
+        ("06022a86", DerErrorKind::InvalidObjectIdentifier, 2),
+        ("06028001", DerErrorKind::InvalidObjectIdentifier, 2),
+        ("06032a8001", DerErrorKind::InvalidObjectIdentifier, 2),
+        ("3106020102020101", DerErrorKind::UnsortedSet, 5),
+        ("31050400020105", DerErrorKind::UnsortedSet, 4),
+        ("310702020080020101", DerErrorKind::UnsortedSet, 6),
+        ("31050500010101", DerErrorKind::InvalidBoolean, 6),
+        ("3003010101", DerErrorKind::InvalidBoolean, 4),
+        ("300a3008a106020100310102", DerErrorKind::Truncated, 11),
+    ];
+    for (text, kind, offset) in refused {
+        assert_eq!(walk_text(text), Err(fault(kind, offset)), "{}", text);
+    }
+    // `read_element` checks the contents as the typed reads do.
+    let bytes = bytes_of("010101");
+    assert_eq!(reader_of(&bytes).read_element(), Err(fault(DerErrorKind::InvalidBoolean, 2)));
+}
+
+fn check_typed_reads() {
+    let magnitudes = [("020100", "00"), ("02017f", "7f"), ("02020080", "80"), ("0203010000", "010000")];
+    for (text, magnitude) in magnitudes {
+        let bytes = bytes_of(text);
+        assert_eq!(encode(reader_of(&bytes).read_unsigned_integer().unwrap()), magnitude);
+    }
+    let bytes = bytes_of("0201ff");
+    assert_eq!(reader_of(&bytes).read_unsigned_integer(), Err(fault(DerErrorKind::NegativeInteger, 2)));
+
+    let numbers = [("020100", 0), ("02020100", 256), ("020900ffffffffffffffff", u64::MAX)];
+    for (text, number) in numbers {
+        let bytes = bytes_of(text);
+        assert_eq!(reader_of(&bytes).read_small_integer(), Ok(number));
+    }
+    let bytes = bytes_of("0209010000000000000000");
+    assert_eq!(reader_of(&bytes).read_small_integer(), Err(fault(DerErrorKind::IntegerTooLarge, 2)));
+    assert_eq!(reader_of(&bytes).read_unsigned_integer().unwrap().len(), 9);
+    let bytes = bytes_of("020180");
+    assert_eq!(reader_of(&bytes).read_small_integer(), Err(fault(DerErrorKind::NegativeInteger, 2)));
+
+    // Bits 0 and 8 are set, and 9 to 15 are unused.
+    let bytes = bytes_of("0303078080");
+    let bits = reader_of(&bytes).read_bit_string().unwrap();
+    for index in 0..20 {
+        assert_eq!(bits.is_set(index), index == 0 || index == 8);
+    }
+    assert!(!bits.is_set(usize::MAX));
+    let bytes = bytes_of("030100");
+    assert!(!reader_of(&bytes).read_bit_string().unwrap().is_set(0));
+
+    let bytes = bytes_of("0403010203");
+    assert_eq!(reader_of(&bytes).read_octet_string(), Ok(&bytes[2..]));
+    let bytes = bytes_of("010100");
+    assert_eq!(reader_of(&bytes).read_boolean(), Ok(false));
+}
+
+/// Checks that a read that fails leaves the reader where it was, for each read.
+fn check_failed_reads_stay() {
+    let bytes = bytes_of("0500");
+    let mut reader = reader_of(&bytes);
+    let before = reader;
+    assert!(reader.read_sequence().is_err());
+    assert!(reader.read_set().is_err());
+    assert!(reader.read_explicit(0).is_err());
+    assert!(reader.read_boolean().is_err());
+    assert!(reader.read_unsigned_integer().is_err());
+    assert!(reader.read_small_integer().is_err());
+    assert!(reader.read_object_identifier().is_err());
+    assert!(reader.read_bit_string().is_err());
+    assert!(reader.read_octet_string().is_err());
+    let kind = DerErrorKind::UnexpectedTag { expected: Tag::BOOLEAN, found: Tag::NULL };
+    assert_eq!(reader.read_boolean(), Err(fault(kind, 0)));
+    assert_eq!(reader.finish(), Err(fault(DerErrorKind::TrailingBytes, 0)));
+    assert_eq!(reader, before);
+    assert_eq!(reader.read_null(), Ok(()));
+    assert!(reader.is_empty());
+    assert_eq!(reader.read_null(), Err(fault(DerErrorKind::MissingElement, 2)));
+    assert_eq!(reader.read_element(), Err(fault(DerErrorKind::MissingElement, 2)));
+
+    // An unsorted set, a negative number, a number too large, and an element with bad contents.
+    for text in ["3106020102020101", "0201ff", "0209010000000000000000", "010101"] {
+        let bytes = bytes_of(text);
+        let mut reader = reader_of(&bytes);
+        let before = reader;
+        assert!(reader.read_set().is_err());
+        assert!(reader.read_small_integer().is_err());
+        assert!(reader.read_boolean().is_err());
+        assert!(reader.read_optional(Tag::BOOLEAN).is_err() || text != "010101");
+        assert_eq!(reader, before);
+    }
+}
+
+fn check_optional() {
+    let bytes = bytes_of("020105");
+    let mut reader = reader_of(&bytes);
+    assert_eq!(reader.peek_tag(), Ok(Some(Tag::INTEGER)));
+    assert_eq!(reader.read_optional(Tag::BOOLEAN), Ok(None));
+    let element = Element { tag: Tag::INTEGER, contents: &bytes[2..], encoding: &bytes };
+    assert_eq!(reader.read_optional(Tag::INTEGER), Ok(Some(element)));
+    assert_eq!(reader.read_optional(Tag::INTEGER), Ok(None));
+    assert_eq!(reader.peek_tag(), Ok(None));
+    assert_eq!(reader.finish(), Ok(()));
+
+    // There and malformed: the contents, the length, and the tag.
+    let bytes = bytes_of("02020005");
+    assert_eq!(reader_of(&bytes).read_optional(Tag::INTEGER), Err(fault(DerErrorKind::InvalidInteger, 2)));
+    let bytes = bytes_of("028105");
+    assert_eq!(reader_of(&bytes).read_optional(Tag::INTEGER), Err(fault(DerErrorKind::NonMinimalLength, 1)));
+    let bytes = bytes_of("1f0100");
+    assert_eq!(reader_of(&bytes).read_optional(Tag::INTEGER), Err(fault(DerErrorKind::NonMinimalTag, 0)));
+    assert_eq!(reader_of(&bytes).peek_tag(), Err(fault(DerErrorKind::NonMinimalTag, 0)));
+}
+
+/// Checks OCTET STRINGs at the edges of the length forms, whole and with the last byte missing.
+fn check_lengths() {
+    let headers = [
+        (127, "047f"),
+        (128, "048180"),
+        (255, "0481ff"),
+        (256, "04820100"),
+        (65535, "0482ffff"),
+        (65536, "0483010000"),
+    ];
+    for (length, header) in headers {
+        let mut bytes = bytes_of(header);
+        bytes.resize(bytes.len() + length, 0x61);
+        let mut reader = reader_of(&bytes);
+        assert_eq!(reader.read_octet_string().unwrap().len(), length);
+        assert_eq!(reader.finish(), Ok(()));
+        let short = &bytes[..bytes.len() - 1];
+        assert_eq!(reader_of(short).read_octet_string(), Err(fault(DerErrorKind::Truncated, 0)));
+    }
+}
+
+/// Checks the depth limit at its edge, over a SEQUENCE in a SET in a [0] in a SEQUENCE.
+fn check_depth() {
+    let bytes = bytes_of("3006a00431023000");
+    assert_eq!(walk(Reader::new(&bytes, Limits { max_depth: 4 })), Ok(()));
+    for max_depth in 0..4 {
+        let answer = walk(Reader::new(&bytes, Limits { max_depth }));
+        assert_eq!(answer, Err(fault(DerErrorKind::TooDeep, 2 * max_depth)));
+    }
+
+    // 50 SEQUENCEs in each other, against the default limit.
+    let mut nested = Vec::new();
+    while nested.len() < 100 {
+        nested.insert(0, nested.len() as u8);
+        nested.insert(0, 0x30);
+    }
+    assert_eq!(walk(reader_of(&nested)), Err(fault(DerErrorKind::TooDeep, 2 * Limits::default().max_depth)));
+}
+
+fn check_object_identifiers() {
+    let dotted = [
+        ("00", "0.0"),
+        ("27", "0.39"),
+        ("28", "1.0"),
+        ("4f", "1.39"),
+        ("50", "2.0"),
+        ("883703", "2.999.3"),
+        ("2a864886f70d01010b", "1.2.840.113549.1.1.11"),
+        // 2^128 - 1 is the largest arc in decimal digits, and 2^128 the first in brackets.
+        ("2a83ffffffffffffffffffffffffffffffffff7f", "1.2.340282366920938463463374607431768211455"),
+        ("2a8480808080808080808080808080808080800005", "1.2.[84808080808080808080808080808080808000].5"),
+        ("8480808080808080808080808080808080800005", "2.[84808080808080808080808080808080808000].5"),
+    ];
+    for (text, name) in dotted {
+        let bytes = bytes_of(text);
+        let identifier = ObjectIdentifier::from_bytes(&bytes).unwrap();
+        assert_eq!(format!("{}", identifier), name);
+        assert_eq!(identifier.as_bytes(), &bytes[..]);
+    }
+    let refused = Err(fault(DerErrorKind::InvalidObjectIdentifier, 0));
+    assert_eq!(ObjectIdentifier::from_bytes(b""), refused);
+    assert_eq!(ObjectIdentifier::from_bytes(&[0x2a, 0x80, 0x01]), refused);
+    assert_eq!(ObjectIdentifier::from_bytes(&[0x2a, 0x81]), refused);
+
+    // One arc of 100,000 octets: refused by no rule, and printed in one pass.
+    let mut huge = vec![0xff; 100_000];
+    huge.push(0x7f);
+    let name = format!("{}", ObjectIdentifier::from_bytes(&huge).unwrap());
+    assert_eq!(name.len(), "2.[]".len() + 2 * huge.len());
+}
+
+/// Reads the certificate as a parser of RFC 5280 would, down to its first extension, and checks the
+/// offset of an error five levels deep.
+fn check_certificate() {
+    let bytes = bytes_of(CERTIFICATE);
+    let mut input = reader_of(&bytes);
+    let mut certificate = input.read_sequence().unwrap();
+    assert_eq!(input.finish(), Ok(()));
+    let mut peeked = certificate;
+    assert_eq!(peeked.read_element().unwrap().encoding, &bytes[4..338]);
+
+    let mut fields = certificate.read_sequence().unwrap();
+    let mut version = fields.read_explicit(0).unwrap();
+    assert_eq!(version.read_small_integer(), Ok(2));
+    assert_eq!(version.finish(), Ok(()));
+    assert_eq!(fields.read_unsigned_integer().unwrap().len(), 20);
+    let mut algorithm = fields.read_sequence().unwrap();
+    assert_eq!(algorithm.read_object_identifier().unwrap().as_bytes(), ED25519);
+    assert_eq!(algorithm.finish(), Ok(()));
+    let mut issuer = fields.read_sequence().unwrap();
+    let mut country = issuer.read_set().unwrap().read_sequence().unwrap();
+    assert_eq!(format!("{}", country.read_object_identifier().unwrap()), "2.5.4.6");
+    assert_eq!(country.read_element().unwrap().contents, b"DE");
+    let mut validity = fields.read_sequence().unwrap();
+    assert_eq!(validity.read_element().unwrap().tag, Tag::UTC_TIME);
+    assert_eq!(fields.read_optional(Tag::context_primitive(1)), Ok(None));
+    fields.read_sequence().unwrap();
+    let mut key = fields.read_sequence().unwrap();
+    key.read_sequence().unwrap();
+    assert_eq!(key.read_bit_string().unwrap().as_bytes().len(), 32);
+    assert_eq!(fields.peek_tag(), Ok(Some(Tag::context_constructed(3))));
+    let mut extensions = fields.read_explicit(3).unwrap().read_sequence().unwrap();
+    assert_eq!(fields.finish(), Ok(()));
+    let mut constraints = extensions.read_sequence().unwrap();
+    assert_eq!(format!("{}", constraints.read_object_identifier().unwrap()), "2.5.29.19");
+    assert_eq!(constraints.read_boolean(), Ok(true));
+    assert_eq!(encode(constraints.read_octet_string().unwrap()), "3000");
+    assert_eq!(constraints.finish(), Ok(()));
+
+    // The value of `critical` of the first extension, at offset 241.
+    let mut changed = bytes.clone();
+    assert_eq!(changed[241], 0xff);
+    changed[241] = 0x01;
+    assert_eq!(walk(reader_of(&changed)), Err(fault(DerErrorKind::InvalidBoolean, 241)));
+}
+
+/// Checks that every proper prefix of a valid structure is an `Err`: the outer element is cut.
+fn check_every_prefix() {
+    for text in ["300a1605536d6974680101ff", "3106020101020102", "a20743054a6f6e6573", "9f8f7f020102", CERTIFICATE] {
+        let bytes = bytes_of(text);
+        assert_eq!(walk(reader_of(&bytes)), Ok(()));
+        for length in 0..bytes.len() {
+            let mut reader = reader_of(&bytes[..length]);
+            let kind = if length == 0 { DerErrorKind::MissingElement } else { DerErrorKind::Truncated };
+            assert_eq!(reader.read_element(), Err(fault(kind, 0)));
+            assert!(length == 0 || walk(reader).is_err());
+        }
+    }
+}
+
+/// Changes every byte of the certificate to each of the 256 values: the walk has to return, with an
+/// offset inside the input.
+fn check_every_changed_byte() {
+    let mut bytes = bytes_of(CERTIFICATE);
+    let mut accepted = 0;
+    for index in 0..bytes.len() {
+        let original = bytes[index];
+        for value in 0..=255u8 {
+            bytes[index] = value;
+            match walk(reader_of(&bytes)) {
+                Ok(()) => accepted += 1,
+                Err(error) => assert!(error.offset <= bytes.len()),
+            }
+        }
+        bytes[index] = original;
+    }
+    // Each byte keeps its own value once, and a byte of a string or a key may take others.
+    assert!(accepted > bytes.len() && accepted < 256 * bytes.len());
+}
+
+fn check_messages() {
+    let kind = DerErrorKind::UnexpectedTag { expected: Tag::SEQUENCE, found: Tag::context_primitive(1) };
+    assert_eq!(
+        format!("{}", fault(kind, 7)),
+        "expected the tag [UNIVERSAL 16] constructed, found [1] primitive at offset 7"
+    );
+    assert_eq!(format!("{}", fault(DerErrorKind::Truncated, 0)), "the element is truncated at offset 0");
+}
+
+fn check_laws() {
+    let (one, two) = (fault(DerErrorKind::Truncated, 1), fault(DerErrorKind::Truncated, 2));
+    assert!(lawful::holds_laws(&one, &fault(DerErrorKind::Truncated, 1), &two));
+    assert!(lawful::holds_laws(&one.kind, &DerErrorKind::Truncated, &DerErrorKind::TrailingBytes));
+    assert!(lawful::holds_laws(&Tag::BOOLEAN, &Tag::BOOLEAN, &Tag::INTEGER));
+    assert!(lawful::holds_laws(&TagClass::Universal, &TagClass::Universal, &TagClass::Private));
+    let (shallow, deep) = (Limits { max_depth: 1 }, Limits { max_depth: 2 });
+    assert!(lawful::holds_laws(&shallow, &Limits { max_depth: 1 }, &deep));
+
+    let bytes = bytes_of("030200010302000206012a06012b");
+    let start = reader_of(&bytes);
+    let mut reader = start;
+    let first_element = reader.read_element().unwrap();
+    let after = reader;
+    let second_element = reader.read_element().unwrap();
+    assert!(lawful::holds_laws(&start, &reader_of(&bytes), &after));
+    assert!(lawful::holds_laws(&first_element, &first_element.clone(), &second_element));
+    let mut again = start;
+    let first_bits: BitString<'_> = again.read_bit_string().unwrap();
+    let second_bits = again.read_bit_string().unwrap();
+    assert!(lawful::holds_laws(&first_bits, &first_bits.clone(), &second_bits));
+    let first_identifier = again.read_object_identifier().unwrap();
+    let second_identifier = again.read_object_identifier().unwrap();
+    assert!(lawful::holds_laws(&first_identifier, &first_identifier.clone(), &second_identifier));
+}
