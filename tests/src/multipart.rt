@@ -1,0 +1,195 @@
+//! The checks of `rattlebell__multipart`: the examples of RFC 2046 and RFC 7578, the bodies browsers and
+//! curl send, every refused form with its place, each limit at its value and one past it, and what the
+//! writer writes read back. Every answer is worked out by hand from the RFCs; every body is read whole,
+//! cut at every byte, and byte by byte, with one answer.
+
+use rattlebell__multipart::{
+    Boundary, BoundaryError, Event, Limits, Part, ReadError, ReadErrorKind, Reader, WriteError, Writer,
+};
+
+use crate::lawful;
+
+mod boundary;
+mod limits;
+mod reading;
+mod writing;
+
+pub fn run() {
+    boundary::run();
+    reading::run();
+    limits::run();
+    writing::run();
+    check_readme_example();
+    check_lawful();
+}
+
+/// What a reader gave for a body.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    parts: Vec<ReadPart>,
+    error: Option<ReadError>,
+}
+
+/// One part as read: what it is, its data joined, and whether its end came.
+#[derive(Debug, PartialEq)]
+struct ReadPart {
+    part: Part,
+    data: Vec<u8>,
+    is_complete: bool,
+}
+
+/// The boundary `text`, which the test expects to be valid.
+fn boundary_of(text: &str) -> Boundary {
+    match Boundary::new(text) {
+        Ok(boundary) => boundary,
+        Err(error) => panic!("{:?} is no boundary: {}", text, error),
+    }
+}
+
+/// A part with a name alone.
+fn field(name: &str) -> Part {
+    Part { name: String::from(name), file_name: None, content_type: None }
+}
+
+/// A part with a file name and a content type.
+fn file(name: &str, file_name: &str, content_type: &str) -> Part {
+    Part {
+        name: String::from(name),
+        file_name: Some(String::from(file_name)),
+        content_type: Some(String::from(content_type)),
+    }
+}
+
+/// A part read to its end.
+fn complete(part: Part, data: &[u8]) -> ReadPart {
+    ReadPart { part, data: data.to_vec(), is_complete: true }
+}
+
+/// What a reader gives for `body` under `limits`, the same whole, cut at every byte into two pieces, and
+/// byte by byte.
+fn read_every_way(boundary: &str, limits: Limits, body: &[u8]) -> Outcome {
+    let boundary = boundary_of(boundary);
+    let whole = read_pieces(&boundary, limits, &[body]);
+    for cut in 0..body.len() {
+        let (first, second) = body.split_at(cut);
+        assert_eq!(read_pieces(&boundary, limits, &[first, second]), whole, "cut at {}", cut);
+    }
+    assert_eq!(read_byte_by_byte(&boundary, limits, body), whole, "byte by byte");
+    whole
+}
+
+fn read_byte_by_byte(boundary: &Boundary, limits: Limits, body: &[u8]) -> Outcome {
+    let pieces: Vec<&[u8]> = body.chunks(1).collect();
+    read_pieces(boundary, limits, &pieces)
+}
+
+fn read_pieces(boundary: &Boundary, limits: Limits, pieces: &[&[u8]]) -> Outcome {
+    let mut reader = Reader::with_limits(boundary, limits);
+    let mut parts = Vec::new();
+    for piece in pieces {
+        reader.push(piece);
+        if let Err(error) = take_events(&mut reader, &mut parts) {
+            // A reader that failed stays so, whatever comes.
+            reader.push(b"more");
+            assert_eq!(reader.next_event(), Err(error));
+            assert_eq!(reader.finish(), Err(error));
+            return Outcome { parts, error: Some(error) };
+        }
+    }
+    let end = reader.finish();
+    assert_eq!(reader.finish(), end);
+    Outcome { parts, error: end.err() }
+}
+
+fn take_events(reader: &mut Reader, parts: &mut Vec<ReadPart>) -> Result<(), ReadError> {
+    while let Some(event) = reader.next_event()? {
+        match event {
+            Event::Part(part) => parts.push(ReadPart { part, data: Vec::new(), is_complete: false }),
+            Event::Data(bytes) => {
+                assert!(!bytes.is_empty());
+                open_part(parts).data.extend_from_slice(bytes);
+            }
+            Event::PartEnd => open_part(parts).is_complete = true,
+        }
+    }
+    Ok(())
+}
+
+/// The last part, which has to be there and not at its end.
+fn open_part(parts: &mut Vec<ReadPart>) -> &mut ReadPart {
+    let part = parts.last_mut().unwrap();
+    assert!(!part.is_complete);
+    part
+}
+
+/// The example of the README, word for word.
+fn check_readme_example() {
+    fn read_form(content_type: &str, chunks: &[&[u8]]) -> Result<Vec<(String, Vec<u8>)>, ReadError> {
+        let boundary = Boundary::from_content_type(content_type).unwrap();
+        let mut reader = Reader::with_limits(&boundary, Limits { max_parts: 10, ..Limits::default() });
+        let mut fields = Vec::new();
+        let mut data = Vec::new();
+        for chunk in chunks {
+            reader.push(chunk);
+            while let Some(event) = reader.next_event()? {
+                match event {
+                    Event::Part(part) => fields.push((part.name, Vec::new())),
+                    Event::Data(bytes) => data.extend_from_slice(bytes),
+                    Event::PartEnd => {
+                        if let Some(field) = fields.last_mut() {
+                            field.1 = std::mem::take(&mut data);
+                        }
+                    }
+                }
+            }
+        }
+        reader.finish()?;
+        Ok(fields)
+    }
+
+    // Take the 16 bytes from a secure random source.
+    let boundary = Boundary::from_random([7; 16]);
+    let part = Part { name: String::from("animal"), file_name: None, content_type: None };
+    let mut body = Vec::new();
+    let mut writer = Writer::new(&boundary);
+    writer.start_part(&part, &mut body).unwrap();
+    writer.write(b"fer", &mut body).unwrap();
+    writer.write(b"ret", &mut body).unwrap();
+    writer.finish(&mut body);
+
+    let (first, second) = body.split_at(50);
+    let fields = read_form(&boundary.content_type(), &[first, second]).unwrap();
+    assert_eq!(fields, vec![(String::from("animal"), b"ferret".to_vec())]);
+}
+
+fn check_lawful() {
+    let lesser = boundary_of("a");
+    let greater = boundary_of("b");
+    assert!(lawful::holds_laws(&lesser, &boundary_of("a"), &greater));
+    assert!(lawful::holds_laws(
+        &BoundaryError::NotFormData,
+        &BoundaryError::NotFormData,
+        &BoundaryError::InvalidByte { index: 0, byte: b'"' }
+    ));
+    assert!(lawful::holds_laws(&field("a"), &field("a"), &field("b")));
+    let few_parts = Limits { max_parts: 1, ..Limits::default() };
+    assert!(lawful::holds_laws(&few_parts, &few_parts.clone(), &Limits::default()));
+    assert!(lawful::holds_laws(
+        &ReadErrorKind::UnexpectedEnd,
+        &ReadErrorKind::UnexpectedEnd,
+        &ReadErrorKind::BodyTooLarge
+    ));
+    assert!(lawful::holds_laws(
+        &ReadError { kind: ReadErrorKind::UnexpectedEnd, offset: 0 },
+        &ReadError { kind: ReadErrorKind::UnexpectedEnd, offset: 0 },
+        &ReadError { kind: ReadErrorKind::UnexpectedEnd, offset: 1 }
+    ));
+    assert!(lawful::holds_laws(&Event::Data(b"a"), &Event::Data(b"a"), &Event::PartEnd));
+    assert!(lawful::holds_laws(&Reader::new(&lesser), &Reader::new(&lesser), &Reader::new(&greater)));
+    assert!(lawful::holds_laws(&Writer::new(&lesser), &Writer::new(&lesser), &Writer::new(&greater)));
+    assert!(lawful::holds_laws(
+        &WriteError::InvalidName { index: 0 },
+        &WriteError::InvalidName { index: 0 },
+        &WriteError::BoundaryInBody
+    ));
+}

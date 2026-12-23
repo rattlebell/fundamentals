@@ -1,0 +1,126 @@
+use rattlebell__multipart::{Boundary, Limits, ReadError, ReadErrorKind, Reader};
+
+use super::{complete, field, read_every_way, Outcome, ReadPart};
+
+/// A delimiter line and the headers of a part named `a`.
+const HEAD: &str = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n";
+
+/// The bytes of the delimiter line in `HEAD`; the rest of it is the headers.
+const DELIMITER_LINE: usize = 5;
+
+/// The end of a form after the data of its last part.
+const TAIL: &str = "\r\n--b--\r\n";
+
+pub fn run() {
+    let defaults = Limits::default();
+    assert_eq!(defaults.max_parts, 1000);
+    assert_eq!(defaults.max_header_bytes, 8192);
+    assert_eq!(defaults.max_part_bytes, 8_388_608);
+    assert_eq!(defaults.max_body_bytes, 33_554_432);
+
+    check_parts();
+    check_header_bytes();
+    check_part_bytes();
+    check_body_bytes();
+    check_pushes_after_the_end();
+}
+
+fn read(limits: Limits, body: &str) -> Outcome {
+    read_every_way("b", limits, body.as_bytes())
+}
+
+fn error(kind: ReadErrorKind, offset: usize) -> Option<ReadError> {
+    Some(ReadError { kind, offset: offset as u64 })
+}
+
+fn check_parts() {
+    let two = format!("{}x\r\n{}y{}", HEAD, HEAD, TAIL);
+    let parts = || vec![complete(field("a"), b"x"), complete(field("a"), b"y")];
+    let limited = |max_parts: usize| Limits { max_parts, ..Limits::default() };
+    assert_eq!(read(limited(2), &two), Outcome { parts: parts(), error: None });
+
+    let three = format!("{}x\r\n{}y\r\n{}z{}", HEAD, HEAD, HEAD, TAIL);
+    let third = 2 * (HEAD.len() + "x\r\n".len());
+    let refused = Outcome { parts: parts(), error: error(ReadErrorKind::TooManyParts, third) };
+    assert_eq!(read(limited(2), &three), refused);
+
+    assert_eq!(read(limited(0), "--b--"), Outcome { parts: Vec::new(), error: None });
+    let first = Outcome { parts: Vec::new(), error: error(ReadErrorKind::TooManyParts, 1 + "\r\n".len()) };
+    assert_eq!(read(limited(0), &format!("x\r\n{}{}", HEAD, TAIL)), first);
+}
+
+/// The limit counts the headers of each part anew, up to the end of the empty line.
+fn check_header_bytes() {
+    let body = format!("{}x\r\n{}y{}", HEAD, HEAD, TAIL);
+    let length = HEAD.len() - DELIMITER_LINE;
+    let limited = |max_header_bytes: usize| Limits { max_header_bytes, ..Limits::default() };
+    let parts = vec![complete(field("a"), b"x"), complete(field("a"), b"y")];
+    assert_eq!(read(limited(length), &body), Outcome { parts, error: None });
+    for shorter in 0..length {
+        let refused =
+            Outcome { parts: Vec::new(), error: error(ReadErrorKind::HeadersTooLarge, DELIMITER_LINE + shorter) };
+        assert_eq!(read(limited(shorter), &body), refused);
+    }
+}
+
+/// The data up to the limit is given, also where its last bytes look like the start of a delimiter.
+fn check_part_bytes() {
+    let limited = |max_part_bytes: u64| Limits { max_part_bytes, ..Limits::default() };
+    for data in ["12345", "123\r\n", "\r\n--c"] {
+        let body = format!("{}{}\r\n{}{}{}", HEAD, data, HEAD, data, TAIL);
+        let parts = vec![complete(field("a"), data.as_bytes()), complete(field("a"), data.as_bytes())];
+        assert_eq!(read(limited(data.len() as u64), &body), Outcome { parts, error: None });
+        for shorter in 0..data.len() {
+            let given = ReadPart { part: field("a"), data: data.as_bytes()[..shorter].to_vec(), is_complete: false };
+            let refused =
+                Outcome { parts: vec![given], error: error(ReadErrorKind::PartTooLarge, HEAD.len() + shorter) };
+            assert_eq!(read(limited(shorter as u64), &body), refused);
+        }
+    }
+}
+
+/// The limit counts every byte, also those after the closing delimiter, and what is before it is read.
+fn check_body_bytes() {
+    let limited = |max_body_bytes: u64| Limits { max_body_bytes, ..Limits::default() };
+    let body = format!("x\r\n{}y{}z", HEAD, TAIL);
+    let parts = || vec![complete(field("a"), b"y")];
+    assert_eq!(read(limited(body.len() as u64), &body), Outcome { parts: parts(), error: None });
+
+    let closed = body.len() - "\r\nz".len();
+    for shorter in 0..body.len() {
+        let outcome = read(limited(shorter as u64), &body);
+        assert_eq!(outcome.error, error(ReadErrorKind::BodyTooLarge, shorter));
+        if shorter >= closed {
+            assert_eq!(outcome.parts, parts());
+        }
+    }
+    // An endless body of no form at all meets the limit too.
+    assert_eq!(read(limited(9), "0123456789").error, error(ReadErrorKind::BodyTooLarge, 9));
+}
+
+/// Pieces after the closing delimiter are counted, however many come, and the largest limit never overflows.
+fn check_pushes_after_the_end() {
+    let boundary = Boundary::new("b").unwrap();
+    let mut reader = Reader::with_limits(&boundary, Limits { max_body_bytes: 25, ..Limits::default() });
+    reader.push(b"--b--");
+    for _ in 0..2 {
+        assert_eq!(reader.next_event(), Ok(None));
+        reader.push(b"0123456789");
+    }
+    assert_eq!(reader.finish(), Ok(()));
+    reader.push(b"");
+    assert_eq!(reader.finish(), Ok(()));
+    reader.push(b"0");
+    let refused = ReadError { kind: ReadErrorKind::BodyTooLarge, offset: 25 };
+    assert_eq!(reader.finish(), Err(refused));
+    assert_eq!(reader.next_event(), Err(refused));
+
+    let unbounded = Limits {
+        max_parts: usize::MAX,
+        max_header_bytes: usize::MAX,
+        max_part_bytes: u64::MAX,
+        max_body_bytes: u64::MAX,
+    };
+    let body = format!("{}x{}", HEAD, TAIL);
+    assert_eq!(read(unbounded, &body), Outcome { parts: vec![complete(field("a"), b"x")], error: None });
+}

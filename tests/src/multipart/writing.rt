@@ -1,0 +1,155 @@
+use rattlebell__multipart::{Limits, Part, WriteError, Writer};
+
+use super::{boundary_of, complete, field, file, read_every_way, Outcome};
+
+/// Names the writer takes, which the reader gives back as they are.
+const NAMES: [&str; 12] =
+    ["", "a", "a b", "\"", "\\", "\\\\", "a\\\"", "a\\b\\", "a;b=\"c\"", "é€😀", "%22", "../C:\\dir\\"];
+
+/// Data that comes near the delimiter `CRLF --boundary` and holds none.
+const DATA: [&str; 9] = [
+    "",
+    "x",
+    "\r",
+    "\r\n",
+    "\r\n--boundar",
+    "--boundar",
+    "\n--boundary",
+    "x--boundary",
+    "x\r\r\n--boundarY\r\n",
+];
+
+pub fn run() {
+    check_exact_text();
+    check_round_trips();
+    check_refused_parts();
+    check_boundary_in_body();
+    check_texts();
+}
+
+fn check_exact_text() {
+    let mut out = Vec::new();
+    Writer::new(&boundary_of("boundary")).finish(&mut out);
+    assert_eq!(out, b"--boundary--\r\n".to_vec());
+
+    let mut out = b"kept ".to_vec();
+    let mut writer = Writer::new(&boundary_of("boundary"));
+    writer.start_part(&field("a\"b"), &mut out).unwrap();
+    writer.write(b"1", &mut out).unwrap();
+    writer.write(b"", &mut out).unwrap();
+    writer.write(b"2", &mut out).unwrap();
+    writer.start_part(&file("f", "g\\h", "text/plain; charset=utf-8"), &mut out).unwrap();
+    writer.finish(&mut out);
+    let expected = "kept --boundary\r\nContent-Disposition: form-data; name=\"a\\\"b\"\r\n\r\n12\r\n--boundary\r\nContent-Disposition: form-data; name=\"f\"; filename=\"g\\\\h\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\r\n--boundary--\r\n";
+    assert_eq!(String::from_utf8(out).unwrap(), expected);
+}
+
+/// One form with every name as a name and as a file name, and one per data, written in two pieces.
+fn check_round_trips() {
+    let mut out = Vec::new();
+    let mut expected = Vec::new();
+    let mut writer = Writer::new(&boundary_of("boundary"));
+    for name in NAMES {
+        for part in [field(name), file(name, name, "a/b")] {
+            writer.start_part(&part, &mut out).unwrap();
+            expected.push(complete(part, b""));
+        }
+    }
+    writer.finish(&mut out);
+    let outcome = read_every_way("boundary", Limits::default(), &out);
+    assert_eq!(outcome, Outcome { parts: expected, error: None });
+
+    for data in DATA {
+        for cut in 0..data.len() + 1 {
+            let (first, second) = data.as_bytes().split_at(cut);
+            let mut out = Vec::new();
+            let mut writer = Writer::new(&boundary_of("boundary"));
+            writer.start_part(&field("a"), &mut out).unwrap();
+            writer.write(first, &mut out).unwrap();
+            writer.write(second, &mut out).unwrap();
+            writer.start_part(&field("b"), &mut out).unwrap();
+            writer.finish(&mut out);
+            let parts = vec![complete(field("a"), data.as_bytes()), complete(field("b"), b"")];
+            let outcome = read_every_way("boundary", Limits::default(), &out);
+            assert_eq!(outcome, Outcome { parts, error: None }, "{:?} cut at {}", data, cut);
+        }
+    }
+}
+
+/// A refused call appends nothing and leaves the writer as it was.
+fn check_refused_parts() {
+    let typed = |content_type: &str| Part {
+        name: String::from("a"),
+        file_name: None,
+        content_type: Some(String::from(content_type)),
+    };
+    let refused = [
+        (field("a\r\nb"), WriteError::InvalidName { index: 1 }),
+        (field("é\n"), WriteError::InvalidName { index: 2 }),
+        (field("\t"), WriteError::InvalidName { index: 0 }),
+        (field("a\u{7f}"), WriteError::InvalidName { index: 1 }),
+        (file("\0", "\0", ""), WriteError::InvalidName { index: 0 }),
+        (file("a", "b\rc", ""), WriteError::InvalidFileName { index: 1 }),
+        (typed(""), WriteError::InvalidContentType { index: 0 }),
+        (typed(" a/b"), WriteError::InvalidContentType { index: 0 }),
+        (typed("a/b "), WriteError::InvalidContentType { index: 3 }),
+        (typed(" "), WriteError::InvalidContentType { index: 0 }),
+        (typed("a/b\r\nX: y"), WriteError::InvalidContentType { index: 3 }),
+        (typed("a/\té"), WriteError::InvalidContentType { index: 2 }),
+        (typed("a/é"), WriteError::InvalidContentType { index: 2 }),
+    ];
+    let mut out = Vec::new();
+    let mut writer = Writer::new(&boundary_of("boundary"));
+    assert_eq!(writer.write(b"", &mut out), Err(WriteError::NoPart));
+    for is_first in [true, false] {
+        for (part, error) in &refused {
+            let before = (writer.clone(), out.clone());
+            assert_eq!(writer.start_part(part, &mut out), Err(*error), "{:?}", part);
+            assert_eq!((writer.clone(), out.clone()), before);
+        }
+        if is_first {
+            assert_eq!(writer.write(b"x", &mut out), Err(WriteError::NoPart));
+            assert!(out.is_empty());
+            writer.start_part(&field("a"), &mut out).unwrap();
+            writer.write(b"\r\n--bound", &mut out).unwrap();
+        }
+    }
+}
+
+/// The delimiter in the data is refused wherever it stands and however two calls cut it.
+fn check_boundary_in_body() {
+    for data in ["\r\n--boundary", "--boundary", "x\r\n--boundary--\r\n", "\r\r\n--boundary\r\nx", "\r\n--boundary2"] {
+        let end = data.find("--boundary").unwrap() + "--boundary".len();
+        for cut in 0..end {
+            let (first, second) = data.as_bytes().split_at(cut);
+            let mut out = Vec::new();
+            let mut writer = Writer::new(&boundary_of("boundary"));
+            writer.start_part(&field("a"), &mut out).unwrap();
+            writer.write(first, &mut out).unwrap();
+            let before = (writer.clone(), out.clone());
+            assert_eq!(writer.write(second, &mut out), Err(WriteError::BoundaryInBody), "{:?} cut at {}", data, cut);
+            assert_eq!((writer.clone(), out.clone()), before);
+
+            // The writer goes on as if the refused call had never come.
+            writer.write(b"!", &mut out).unwrap();
+            writer.finish(&mut out);
+            let mut kept = first.to_vec();
+            kept.push(b'!');
+            let outcome = read_every_way("boundary", Limits::default(), &out);
+            assert_eq!(outcome, Outcome { parts: vec![complete(field("a"), &kept)], error: None });
+        }
+    }
+}
+
+fn check_texts() {
+    let texts = [
+        (WriteError::InvalidName { index: 3 }, "control character at index 3 of the name"),
+        (WriteError::InvalidFileName { index: 3 }, "control character at index 3 of the file name"),
+        (WriteError::InvalidContentType { index: 3 }, "invalid content type at index 3"),
+        (WriteError::NoPart, "data before the first part"),
+        (WriteError::BoundaryInBody, "the data holds the boundary"),
+    ];
+    for (error, text) in texts {
+        assert_eq!(error.to_string(), text);
+    }
+}

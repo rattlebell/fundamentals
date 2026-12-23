@@ -1,0 +1,329 @@
+use rattlebell__multipart::{Limits, Part, ReadError, ReadErrorKind};
+
+use super::{boundary_of, complete, field, file, read_byte_by_byte, read_every_way, Outcome, ReadPart};
+
+/// The first delimiter line of the bodies below.
+const OPEN: &str = "--boundary\r\n";
+
+/// The start of a form with one part named `a`, up to its data.
+const HEAD: &str = "--boundary\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n";
+
+/// The end of a form after the data of its last part.
+const TAIL: &str = "\r\n--boundary--\r\n";
+
+/// Data that comes near the delimiter `CRLF --boundary` and holds none.
+const NEAR_MISSES: [&str; 19] = [
+    "",
+    "x",
+    "\r",
+    "\n",
+    "\r\n",
+    "x\r",
+    "x\r\n",
+    "\r\n\r\n",
+    "\r\n--boundar",
+    "\r\n--boundarY",
+    "\r\n--boundar\r\n--boundar",
+    "\r\n-\r\n--\r\n--b",
+    "x\r\r\n--boundarz\r\r",
+    "\n--boundary",
+    "\r--boundary",
+    "x--boundary",
+    "x--boundary--\r\n",
+    "\r\n --boundary",
+    "-\r\n--boundar\r",
+];
+
+/// Header lines of a part that are taken, with the name and the file name they give.
+const TAKEN_LINES: [(&str, &str, Option<&str>); 17] = [
+    ("content-disposition:form-data;name=a", "a", None),
+    ("CONTENT-DISPOSITION: \t FORM-DATA \t; \tNAME=\"a\"\t ; FileName=b.txt ;;\t", "a", Some("b.txt")),
+    ("Content-Disposition: form-data; filename=\"b\"; name=\"a\"", "a", Some("b")),
+    ("Content-Disposition: form-data; name=\"\"; filename=\"\"", "", Some("")),
+    ("Content-Disposition: form-data; name=\"a;b=\\\"c\\\"\"", "a;b=\"c\"", None),
+    ("Content-Disposition: form-data; name=\"a\\\\\"", "a\\", None),
+    ("Content-Disposition: form-data; name=\"a\\b\\\\c\\\\\\\"d\"", "a\\b\\c\\\"d", None),
+    ("Content-Disposition: form-data; name=a; filename=\"C:\\dir\\f.txt\"", "a", Some("C:\\dir\\f.txt")),
+    ("Content-Disposition: form-data; name=a; filename=\"../%22\t%2e\"", "a", Some("../%22\t%2e")),
+    ("Content-Disposition: form-data; name=\"é\"; filename=\"\\€\\\"\"", "é", Some("\\€\"")),
+    ("Content-Disposition: form-data; name=a; filename*=UTF-8''b; filename*=c", "a", None),
+    ("Content-Disposition: form-data; x=1; name=a; x=\"2;name=b\"", "a", None),
+    ("X-Other: \r\nContent-Disposition: form-data; name=a\r\nX-Other: é\r\nx-other:", "a", None),
+    ("Content-Disposition: form-data; name=a\r\nContent-Transfer-Encoding: 7BIT", "a", None),
+    ("Content-Disposition: form-data; name=a\r\ncontent-transfer-encoding:8bit \t", "a", None),
+    ("Content-Transfer-Encoding: Binary\r\nContent-Disposition: form-data; name=a", "a", None),
+    ("Content-Disposition: form-data; name=!#$%&'*+-.^_`|~09azAZ", "!#$%&'*+-.^_`|~09azAZ", None),
+];
+
+/// Header lines of a part that are refused, with the kind of the fault and its place in them.
+const REFUSED_LINES: [(&str, ReadErrorKind, u64); 36] = [
+    (" X: a", ReadErrorKind::MalformedHeader, 0),
+    ("X: a\r\n b", ReadErrorKind::MalformedHeader, 6),
+    ("X: a\r\n\tb", ReadErrorKind::MalformedHeader, 6),
+    ("NoColon", ReadErrorKind::MalformedHeader, 7),
+    (": a", ReadErrorKind::MalformedHeader, 0),
+    ("X : a", ReadErrorKind::MalformedHeader, 1),
+    ("é: a", ReadErrorKind::MalformedHeader, 0),
+    ("X: a\0", ReadErrorKind::MalformedHeader, 4),
+    ("X: a\u{7f}", ReadErrorKind::MalformedHeader, 4),
+    ("X: a\rb", ReadErrorKind::MalformedHeader, 4),
+    ("X: a\r\r\n", ReadErrorKind::MalformedHeader, 4),
+    ("X: a\nb", ReadErrorKind::MalformedHeader, 4),
+    ("\n", ReadErrorKind::MalformedHeader, 0),
+    ("\r\n", ReadErrorKind::MissingDisposition, 0),
+    ("X: y", ReadErrorKind::MissingDisposition, 6),
+    ("Content-Type: a/b\r\ncontent-type: a/b", ReadErrorKind::RepeatedHeader, 19),
+    (
+        "Content-Disposition: form-data; name=a\r\nContent-Disposition: form-data; name=a",
+        ReadErrorKind::RepeatedHeader,
+        40,
+    ),
+    (
+        "Content-Transfer-Encoding: 8bit\r\nContent-Transfer-Encoding: 8bit",
+        ReadErrorKind::RepeatedHeader,
+        33,
+    ),
+    ("Content-Transfer-Encoding: base64", ReadErrorKind::UnsupportedTransferEncoding, 27),
+    ("Content-Transfer-Encoding: quoted-printable", ReadErrorKind::UnsupportedTransferEncoding, 27),
+    ("Content-Transfer-Encoding:", ReadErrorKind::UnsupportedTransferEncoding, 26),
+    ("Content-Disposition: attachment; name=\"a\"", ReadErrorKind::MalformedDisposition, 21),
+    ("Content-Disposition: form-data name=\"a\"", ReadErrorKind::MalformedDisposition, 21),
+    ("Content-Disposition:", ReadErrorKind::MalformedDisposition, 20),
+    ("Content-Disposition: form-data; name", ReadErrorKind::MalformedDisposition, 36),
+    ("Content-Disposition: form-data; name=", ReadErrorKind::MalformedDisposition, 37),
+    ("Content-Disposition: form-data; name=\"a", ReadErrorKind::MalformedDisposition, 37),
+    ("Content-Disposition: form-data; name=\"a\\\"", ReadErrorKind::MalformedDisposition, 37),
+    ("Content-Disposition: form-data; name=\"a\"b", ReadErrorKind::MalformedDisposition, 40),
+    ("Content-Disposition: form-data; name=\"a\" b", ReadErrorKind::MalformedDisposition, 41),
+    ("Content-Disposition: form-data; name =a", ReadErrorKind::MalformedDisposition, 36),
+    ("Content-Disposition: form-data; name= a", ReadErrorKind::MalformedDisposition, 37),
+    ("Content-Disposition: form-data; name=a; NAME=b", ReadErrorKind::MalformedDisposition, 40),
+    ("Content-Disposition: form-data; filename=a; filename=b", ReadErrorKind::MalformedDisposition, 44),
+    ("Content-Disposition: form-data", ReadErrorKind::MissingName, 0),
+    ("X: y\r\nContent-Disposition: form-data; filename=\"a\"", ReadErrorKind::MissingName, 6),
+];
+
+/// What follows the first `--boundary` and is refused, with the place of the fault in the body.
+const REFUSED_DELIMITERS: [(&str, u64); 9] = [
+    ("x\r\n", 10),
+    ("\n", 10),
+    ("-\r\n", 11),
+    ("- -", 11),
+    (" x", 11),
+    (" --", 11),
+    ("\rx", 11),
+    ("\r\r\n", 11),
+    (" \t\r-", 13),
+];
+
+pub fn run() {
+    check_rfc_2046();
+    check_rfc_7578();
+    check_browser();
+    check_curl();
+    check_framing();
+    check_header_lines();
+    check_unexpected_end();
+    check_linear_work();
+    check_texts();
+}
+
+/// What a reader gives under the default limits for a body with the boundary `boundary`.
+fn read(body: &str) -> Outcome {
+    read_every_way("boundary", Limits::default(), body.as_bytes())
+}
+
+/// The outcome of a form that is read to its end.
+fn form(parts: Vec<ReadPart>) -> Outcome {
+    Outcome { parts, error: None }
+}
+
+/// The outcome of a body that fails before its first part.
+fn refused(kind: ReadErrorKind, offset: u64) -> Outcome {
+    Outcome { parts: Vec::new(), error: Some(ReadError { kind, offset }) }
+}
+
+/// The message of RFC 2046, section 5.1.1. It is a `multipart/mixed`, so each part here has the
+/// `Content-Disposition` a form needs; without it, the message as the RFC prints it is refused at the
+/// empty line that stands for the headers of its first part.
+fn check_rfc_2046() {
+    let preamble = "This is the preamble.  It is to be ignored, though it\r\nis a handy place for composition agents to include an\r\nexplanatory note to non-MIME conformant readers.\r\n\r\n";
+    let first = "This is implicitly typed plain US-ASCII text.\r\nIt does NOT end with a linebreak.";
+    let second = "This is explicitly typed plain US-ASCII text.\r\nIt DOES end with a linebreak.\r\n";
+    let epilogue = "\r\n--simple boundary--\r\n\r\nThis is the epilogue.  It is also to be ignored.\r\n";
+
+    let body = format!(
+        "{}--simple boundary\r\nContent-Disposition: form-data; name=\"1\"\r\n\r\n{}\r\n--simple boundary\r\nContent-Disposition: form-data; name=\"2\"\r\nContent-type: text/plain; charset=us-ascii\r\n\r\n{}{}",
+        preamble, first, second, epilogue
+    );
+    let typed =
+        Part { name: String::from("2"), file_name: None, content_type: Some(String::from("text/plain; charset=us-ascii")) };
+    assert_eq!(
+        read_every_way("simple boundary", Limits::default(), body.as_bytes()),
+        form(vec![complete(field("1"), first.as_bytes()), complete(typed, second.as_bytes())])
+    );
+
+    let as_printed = format!("{}--simple boundary\r\n\r\n{}{}", preamble, first, epilogue);
+    let empty_line = (preamble.len() + "--simple boundary\r\n".len()) as u64;
+    assert_eq!(
+        read_every_way("simple boundary", Limits::default(), as_printed.as_bytes()),
+        refused(ReadErrorKind::MissingDisposition, empty_line)
+    );
+}
+
+/// The parts of RFC 7578: the header of section 4.2, the encoded field of section 4.5, which section 4.7
+/// deprecates and a reader refuses, and the `_charset_` form of section 4.6, whose second delimiter line
+/// the RFC prints as a closing one.
+fn check_rfc_7578() {
+    let user = "--AaB03x\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\nJoe\r\n--AaB03x--\r\n";
+    assert_eq!(
+        read_every_way("AaB03x", Limits::default(), user.as_bytes()),
+        form(vec![complete(field("user"), b"Joe")])
+    );
+
+    let before = "--AaB03x\r\ncontent-disposition: form-data; name=\"field1\"\r\ncontent-type: text/plain;charset=UTF-8\r\n";
+    let encoded = format!(
+        "{}content-transfer-encoding: quoted-printable\r\n\r\nJoe owes =E2=82=AC100.\r\n--AaB03x--\r\n",
+        before
+    );
+    let value = (before.len() + "content-transfer-encoding: ".len()) as u64;
+    assert_eq!(
+        read_every_way("AaB03x", Limits::default(), encoded.as_bytes()),
+        refused(ReadErrorKind::UnsupportedTransferEncoding, value)
+    );
+
+    let charset = "--AaB03x\r\ncontent-disposition: form-data; name=\"_charset_\"\r\n\r\niso-8859-1\r\n--AaB03x--\r\ncontent-disposition: form-data; name=\"field1\"\r\n\r\n...text encoded in iso-8859-1 ...\r\nAaB03x--\r\n";
+    assert_eq!(
+        read_every_way("AaB03x", Limits::default(), charset.as_bytes()),
+        form(vec![complete(field("_charset_"), b"iso-8859-1")])
+    );
+}
+
+/// A body as Chrome sends it, written by hand from the "multipart/form-data encoding algorithm" of the HTML
+/// standard with a boundary in the form Chrome gives it: a field without a content type, a file whose name
+/// had a quote, and an empty file input.
+fn check_browser() {
+    let boundary = "----WebKitFormBoundary7MA4YWxkTrZu0gW";
+    let body = "------WebKitFormBoundary7MA4YWxkTrZu0gW\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\nline 1\r\nline 2 é\r\n------WebKitFormBoundary7MA4YWxkTrZu0gW\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a%22b\\c.png\"\r\nContent-Type: image/png\r\n\r\n\u{0}PNG\r\n\r\n------WebKitFormBoundary7MA4YWxkTrZu0gW\r\nContent-Disposition: form-data; name=\"none\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n------WebKitFormBoundary7MA4YWxkTrZu0gW--\r\n";
+    assert_eq!(
+        read_every_way(boundary, Limits::default(), body.as_bytes()),
+        form(vec![
+            complete(field("text"), "line 1\r\nline 2 é".as_bytes()),
+            complete(file("image", "a%22b\\c.png", "image/png"), b"\0PNG\r\n"),
+            complete(file("none", "", "application/octet-stream"), b""),
+        ])
+    );
+}
+
+/// The body curl 8.5.0 sent to a local socket for `--form-string 'a=b' -F 'file=@a"b.txt'`, a file with the
+/// one line `hi`.
+fn check_curl() {
+    let boundary = "------------------------8nH63wu86jGy04zTeYjC7x";
+    let body = "--------------------------8nH63wu86jGy04zTeYjC7x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nb\r\n--------------------------8nH63wu86jGy04zTeYjC7x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a%22b.txt\"\r\nContent-Type: text/plain\r\n\r\nhi\n\r\n--------------------------8nH63wu86jGy04zTeYjC7x--\r\n";
+    assert_eq!(
+        read_every_way(boundary, Limits::default(), body.as_bytes()),
+        form(vec![complete(field("a"), b"b"), complete(file("file", "a%22b.txt", "text/plain"), b"hi\n")])
+    );
+}
+
+/// The delimiters: near misses in the data, what may stand around them, and what may not.
+fn check_framing() {
+    for data in NEAR_MISSES {
+        let body = format!("{}{}{}", HEAD, data, TAIL);
+        assert_eq!(read(&body), form(vec![complete(field("a"), data.as_bytes())]), "{:?}", data);
+    }
+
+    // The line end of the blank line is that of the delimiter too.
+    assert_eq!(read(&format!("{}--boundary--", HEAD)), form(vec![complete(field("a"), b"")]));
+    let twice = format!("{}{}x{}", HEAD, HEAD, TAIL);
+    assert_eq!(read(&twice), form(vec![complete(field("a"), b""), complete(field("a"), b"x")]));
+
+    for empty in ["--boundary--", "--boundary--\r\n", "\r\n--boundary--", "--boundary--x\r\n--boundary\r\n"] {
+        assert_eq!(read(empty), form(Vec::new()), "{:?}", empty);
+    }
+    for preamble in ["\r\n", "x\r\n", "x--boundary\r\n", "\r\n--boundar\r\n", "\r\r\n"] {
+        let body = format!("{}{}x{}", preamble, HEAD, TAIL);
+        assert_eq!(read(&body), form(vec![complete(field("a"), b"x")]), "{:?}", preamble);
+    }
+    let padded = "--boundary \t\r\nContent-Disposition: form-data; name=a\r\n\r\nx\r\n--boundary-- \t\r\n";
+    assert_eq!(read(padded), form(vec![complete(field("a"), b"x")]));
+
+    for (rest, offset) in REFUSED_DELIMITERS {
+        let body = format!("--boundary{}", rest);
+        assert_eq!(read(&body), refused(ReadErrorKind::MalformedDelimiter, offset), "{:?}", rest);
+    }
+    // In data, a line that starts with the delimiter ends the part and is then refused.
+    let longer = format!("{}x\r\n--boundary2", HEAD);
+    let error = ReadError { kind: ReadErrorKind::MalformedDelimiter, offset: longer.len() as u64 - 1 };
+    assert_eq!(read(&longer), Outcome { parts: vec![complete(field("a"), b"x")], error: Some(error) });
+}
+
+fn check_header_lines() {
+    for (lines, name, file_name) in TAKEN_LINES {
+        let body = format!("{}{}\r\n\r\nx{}", OPEN, lines, TAIL);
+        let part = Part { name: String::from(name), file_name: file_name.map(String::from), content_type: None };
+        assert_eq!(read(&body), form(vec![complete(part, b"x")]), "{:?}", lines);
+    }
+    for (lines, kind, index) in REFUSED_LINES {
+        let body = format!("{}{}\r\n\r\nx{}", OPEN, lines, TAIL);
+        assert_eq!(read(&body), refused(kind, OPEN.len() as u64 + index), "{:?}", lines);
+    }
+
+    let typed = format!("{}Content-Disposition: form-data; name=a\r\ncontent-TYPE:\t a/b; c=\"d\" \r\n\r\n{}", OPEN, TAIL);
+    let part = Part { name: String::from("a"), file_name: None, content_type: Some(String::from("a/b; c=\"d\"")) };
+    assert_eq!(read(&typed), form(vec![complete(part, b"")]));
+
+    let mut not_utf8 = format!("{}X: é", OPEN).into_bytes();
+    not_utf8.extend_from_slice(b"\xc3(\r\n\r\n");
+    assert_eq!(
+        read_every_way("boundary", Limits::default(), &not_utf8),
+        refused(ReadErrorKind::InvalidUtf8, OPEN.len() as u64 + 5)
+    );
+}
+
+/// Every start of a form that lacks a byte of its closing delimiter is refused at its end.
+fn check_unexpected_end() {
+    let body = format!("{}x{}", HEAD, TAIL);
+    let closed = body.len() - "\r\n".len();
+    for length in 0..closed {
+        let error = ReadError { kind: ReadErrorKind::UnexpectedEnd, offset: length as u64 };
+        assert_eq!(read(&body[..length]).error, Some(error));
+    }
+    assert_eq!(read(&body[..closed]).error, None);
+}
+
+/// Two bodies pushed byte by byte, which would slow the test program visibly if a byte were scanned or moved
+/// again with each piece: 100 KiB of data full of near misses, and one header line as long.
+fn check_linear_work() {
+    let data = "\r\n--boundar".repeat(100 * 1024 / 11);
+    let body = format!("{}{}{}", HEAD, data, TAIL);
+    let outcome = read_byte_by_byte(&boundary_of("boundary"), Limits::default(), body.as_bytes());
+    assert_eq!(outcome, form(vec![complete(field("a"), data.as_bytes())]));
+
+    let name = "n".repeat(100 * 1024);
+    let body = format!("{}Content-Disposition: form-data; name={}\r\n\r\n{}", OPEN, name, TAIL);
+    let limits = Limits { max_header_bytes: 200 * 1024, ..Limits::default() };
+    let outcome = read_byte_by_byte(&boundary_of("boundary"), limits, body.as_bytes());
+    assert_eq!(outcome, form(vec![complete(field(&name), b"")]));
+}
+
+fn check_texts() {
+    let texts = [
+        (ReadErrorKind::UnexpectedEnd, "the body ends before its closing delimiter at offset 7"),
+        (ReadErrorKind::MalformedDelimiter, "malformed delimiter line at offset 7"),
+        (ReadErrorKind::MalformedHeader, "malformed header line at offset 7"),
+        (ReadErrorKind::InvalidUtf8, "header line that is not UTF-8 at offset 7"),
+        (ReadErrorKind::RepeatedHeader, "header given twice at offset 7"),
+        (ReadErrorKind::MissingDisposition, "part without a Content-Disposition at offset 7"),
+        (ReadErrorKind::MalformedDisposition, "malformed Content-Disposition at offset 7"),
+        (ReadErrorKind::MissingName, "Content-Disposition without a name at offset 7"),
+        (ReadErrorKind::UnsupportedTransferEncoding, "unsupported Content-Transfer-Encoding at offset 7"),
+        (ReadErrorKind::TooManyParts, "more parts than the limit at offset 7"),
+        (ReadErrorKind::HeadersTooLarge, "headers of a part longer than the limit at offset 7"),
+        (ReadErrorKind::PartTooLarge, "data of a part longer than the limit at offset 7"),
+        (ReadErrorKind::BodyTooLarge, "body longer than the limit at offset 7"),
+    ];
+    for (kind, text) in texts {
+        assert_eq!(ReadError { kind, offset: 7 }.to_string(), text);
+    }
+}

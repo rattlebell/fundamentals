@@ -1,0 +1,173 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::error::ReadErrorKind;
+use crate::parameters::{end_of, is_blank, is_control, is_token_byte, push_quoted, split_value, trim_blank_end};
+use crate::writer::WriteError;
+
+/// What the headers of a part say of it. A `Reader` gives one, and a `Writer` takes one.
+///
+/// A `Reader` gives each text as the client sent it: with percent escapes such as the `%22` a browser
+/// writes for a quote, and with any folder or `..` in it. So never use `file_name` as a path.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Part {
+    /// The name of the field, which several parts may share.
+    pub name: String,
+    /// The name of the file, for a part that holds one.
+    pub file_name: Option<String>,
+    /// The value of the `Content-Type`, such as `image/png`. Nothing checks it against the data.
+    pub content_type: Option<String>,
+}
+
+impl Part {
+    /// The header lines of the part with the empty line that ends them, or the first field that would
+    /// not read back as it is.
+    pub(crate) fn to_headers(&self) -> Result<String, WriteError> {
+        let mut headers = String::from("Content-Disposition: form-data; name=");
+        if let Some(index) = first_control(&self.name) {
+            return Err(WriteError::InvalidName { index });
+        }
+        push_quoted(&mut headers, &self.name);
+        if let Some(file_name) = &self.file_name {
+            if let Some(index) = first_control(file_name) {
+                return Err(WriteError::InvalidFileName { index });
+            }
+            headers.push_str("; filename=");
+            push_quoted(&mut headers, file_name);
+        }
+        if let Some(content_type) = &self.content_type {
+            check_content_type(content_type)?;
+            headers.push_str("\r\nContent-Type: ");
+            headers.push_str(content_type);
+        }
+        headers.push_str("\r\n\r\n");
+        Ok(headers)
+    }
+}
+
+fn first_control(text: &str) -> Option<usize> {
+    text.as_bytes().iter().position(|&byte| is_control(byte))
+}
+
+/// Holds a content type to visible ASCII and inner spaces: a reader drops a space at either end.
+fn check_content_type(text: &str) -> Result<(), WriteError> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return Err(WriteError::InvalidContentType { index: 0 });
+    }
+    for (index, &byte) in bytes.iter().enumerate() {
+        let is_inner = index > 0 && index + 1 < bytes.len();
+        if !byte.is_ascii_graphic() && !(byte == b' ' && is_inner) {
+            return Err(WriteError::InvalidContentType { index });
+        }
+    }
+    Ok(())
+}
+
+/// A fault of a header line and its position in the line.
+pub(crate) struct LineFault {
+    pub(crate) kind: ReadErrorKind,
+    pub(crate) index: usize,
+}
+
+/// The two names a `Content-Disposition` gives.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Disposition {
+    name: String,
+    file_name: Option<String>,
+}
+
+/// The headers of a part read so far, line by line.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Headers {
+    disposition: Option<Disposition>,
+    content_type: Option<String>,
+    has_encoding: bool,
+}
+
+impl Headers {
+    pub(crate) fn new() -> Headers {
+        Headers { disposition: None, content_type: None, has_encoding: false }
+    }
+
+    /// Takes one line without its line end. A header that says nothing of the part is skipped, as RFC
+    /// 7578, section 4.8 asks, once its line is well formed.
+    pub(crate) fn take_line(&mut self, line: &[u8]) -> Result<(), LineFault> {
+        let text = match std::str::from_utf8(line) {
+            Ok(text) => text,
+            Err(error) => return Err(LineFault { kind: ReadErrorKind::InvalidUtf8, index: error.valid_up_to() }),
+        };
+        let colon = end_of(text, 0, is_token_byte);
+        if colon == 0 || colon == line.len() || line[colon] != b':' {
+            return Err(LineFault { kind: ReadErrorKind::MalformedHeader, index: colon });
+        }
+        let name = &text[..colon];
+        let start = end_of(text, colon + 1, is_blank);
+        let value = trim_blank_end(&text[start..]);
+        if name.eq_ignore_ascii_case("content-disposition") {
+            refuse_repeated(self.disposition.is_some())?;
+            self.disposition = Some(read_disposition(value, start)?);
+        } else if name.eq_ignore_ascii_case("content-type") {
+            refuse_repeated(self.content_type.is_some())?;
+            self.content_type = Some(String::from(value));
+        } else if name.eq_ignore_ascii_case("content-transfer-encoding") {
+            refuse_repeated(self.has_encoding)?;
+            if !is_identity_encoding(value) {
+                return Err(LineFault { kind: ReadErrorKind::UnsupportedTransferEncoding, index: start });
+            }
+            self.has_encoding = true;
+        }
+        Ok(())
+    }
+
+    /// The part these headers describe, or `None` without a `Content-Disposition`.
+    pub(crate) fn into_part(self) -> Option<Part> {
+        let content_type = self.content_type;
+        self.disposition.map(|disposition| Part {
+            name: disposition.name,
+            file_name: disposition.file_name,
+            content_type,
+        })
+    }
+}
+
+fn refuse_repeated(is_repeated: bool) -> Result<(), LineFault> {
+    if is_repeated {
+        return Err(LineFault { kind: ReadErrorKind::RepeatedHeader, index: 0 });
+    }
+    Ok(())
+}
+
+/// Whether data under this `Content-Transfer-Encoding` stands as it is, RFC 2045, section 6.2.
+fn is_identity_encoding(value: &str) -> bool {
+    value.eq_ignore_ascii_case("7bit") || value.eq_ignore_ascii_case("8bit") || value.eq_ignore_ascii_case("binary")
+}
+
+/// Reads the `value` of a `Content-Disposition`, which stands at `start` of its line.
+fn read_disposition(value: &str, start: usize) -> Result<Disposition, LineFault> {
+    let malformed = |index: usize| LineFault { kind: ReadErrorKind::MalformedDisposition, index: start + index };
+    let (kind, mut parameters) = split_value(value);
+    if !kind.eq_ignore_ascii_case("form-data") {
+        return Err(malformed(0));
+    }
+    let mut name = None;
+    let mut file_name = None;
+    while let Some(parameter) = parameters.read_next().map_err(|fault| malformed(fault.index))? {
+        let slot = if parameter.name.eq_ignore_ascii_case("name") {
+            &mut name
+        } else if parameter.name.eq_ignore_ascii_case("filename") {
+            &mut file_name
+        } else {
+            continue;
+        };
+        if slot.is_some() {
+            return Err(malformed(parameter.index));
+        }
+        *slot = Some(parameter.value);
+    }
+    match name {
+        Some(name) => Ok(Disposition { name, file_name }),
+        None => Err(LineFault { kind: ReadErrorKind::MissingName, index: 0 }),
+    }
+}

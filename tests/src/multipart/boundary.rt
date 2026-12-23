@@ -1,0 +1,111 @@
+use rattlebell__multipart::{Boundary, BoundaryError};
+
+use super::boundary_of;
+
+/// Every byte RFC 2046, section 5.1.1 allows, 75 of them, in two boundaries.
+const ALLOWED: [&str; 2] = ["0123456789'()+_,-./:=? abcdefghijklm", "nopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"];
+
+/// Values of a `Content-Type`, each with its boundary.
+const TAKEN: [(&str, &str); 8] = [
+    ("multipart/form-data; boundary=AaB03x", "AaB03x"),
+    ("multipart/form-data; boundary=\"AaB03x\"", "AaB03x"),
+    ("multipart/form-data; boundary=\"simple boundary\"", "simple boundary"),
+    ("multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW", "----WebKitFormBoundary7MA4YWxkTrZu0gW"),
+    ("Multipart/Form-Data;BOUNDARY=a", "a"),
+    (" \tmultipart/form-data \t; \tboundary=a\t ", "a"),
+    ("multipart/form-data; charset=utf-8; x=\"boundary=b;\"; boundary=a; charset=ascii", "a"),
+    ("multipart/form-data;; boundary=a;", "a"),
+];
+
+/// Values of a `Content-Type` that give no boundary, each with its error.
+const REFUSED: [(&str, BoundaryError); 20] = [
+    ("", BoundaryError::NotFormData),
+    ("multipart/mixed; boundary=a", BoundaryError::NotFormData),
+    ("multipart/form-data boundary=a", BoundaryError::NotFormData),
+    ("multipart/form-data, text/plain; boundary=a", BoundaryError::NotFormData),
+    ("multipart/form-data", BoundaryError::MissingBoundary),
+    ("multipart/form-data; charset=utf-8", BoundaryError::MissingBoundary),
+    ("multipart/form-data; boundary", BoundaryError::MalformedParameter { index: 29 }),
+    ("multipart/form-data; boundary=", BoundaryError::MalformedParameter { index: 30 }),
+    ("multipart/form-data; boundary =a", BoundaryError::MalformedParameter { index: 29 }),
+    ("multipart/form-data; boundary= a", BoundaryError::MalformedParameter { index: 30 }),
+    ("multipart/form-data; boundary=a:b", BoundaryError::MalformedParameter { index: 31 }),
+    ("multipart/form-data; boundary=\"a", BoundaryError::MalformedParameter { index: 30 }),
+    ("multipart/form-data; boundary=\"a\"b", BoundaryError::MalformedParameter { index: 33 }),
+    ("multipart/form-data; boundary=\"a\nb\"", BoundaryError::MalformedParameter { index: 32 }),
+    ("multipart/form-data; =a", BoundaryError::MalformedParameter { index: 21 }),
+    (" multipart/form-data; boundary=a; Boundary=a", BoundaryError::MalformedParameter { index: 34 }),
+    ("multipart/form-data; boundary=a; x", BoundaryError::MalformedParameter { index: 34 }),
+    ("multipart/form-data; boundary=\"\"", BoundaryError::InvalidLength { length: 0 }),
+    ("multipart/form-data; boundary=\"a\\b\\\"\"; boundar=c", BoundaryError::InvalidByte { index: 1, byte: b'\\' }),
+    ("multipart/form-data; boundary=\"a\"; x=\"é\"; y=é", BoundaryError::MalformedParameter { index: 45 }),
+];
+
+pub fn run() {
+    for text in ALLOWED {
+        assert_eq!(boundary_of(text).as_str(), text);
+    }
+    check_every_byte();
+    check_lengths();
+    for (header, text) in TAKEN {
+        assert_eq!(Boundary::from_content_type(header), Ok(boundary_of(text)), "{}", header);
+    }
+    for (header, error) in REFUSED {
+        assert_eq!(Boundary::from_content_type(header), Err(error), "{}", header);
+    }
+    check_content_type();
+    check_texts();
+}
+
+/// Each ASCII byte between two `a`: exactly the 75 of `ALLOWED` are taken. A space may not end a boundary.
+fn check_every_byte() {
+    let mut taken = 0;
+    for byte in 0u8..128 {
+        let text = format!("a{}a", byte as char);
+        let is_allowed = ALLOWED.iter().any(|allowed| allowed.as_bytes().contains(&byte));
+        if is_allowed {
+            assert_eq!(boundary_of(&text).as_str(), text);
+            taken += 1;
+        } else {
+            assert_eq!(Boundary::new(&text), Err(BoundaryError::InvalidByte { index: 1, byte }));
+        }
+    }
+    assert_eq!(taken, 75);
+    assert_eq!(Boundary::new("é"), Err(BoundaryError::InvalidByte { index: 0, byte: 0xc3 }));
+    assert_eq!(Boundary::new("a "), Err(BoundaryError::InvalidByte { index: 1, byte: b' ' }));
+}
+
+fn check_lengths() {
+    assert_eq!(Boundary::new(""), Err(BoundaryError::InvalidLength { length: 0 }));
+    let longest = "a".repeat(70);
+    assert_eq!(boundary_of(&longest).as_str(), longest);
+    assert_eq!(Boundary::new(&"a".repeat(71)), Err(BoundaryError::InvalidLength { length: 71 }));
+}
+
+/// The header a boundary writes names the same boundary.
+fn check_content_type() {
+    assert_eq!(boundary_of("AaB03x").content_type(), "multipart/form-data; boundary=AaB03x");
+    assert_eq!(boundary_of("simple boundary").content_type(), "multipart/form-data; boundary=\"simple boundary\"");
+    for text in ALLOWED {
+        let boundary = boundary_of(text);
+        assert_eq!(Boundary::from_content_type(&boundary.content_type()), Ok(boundary));
+    }
+
+    let bytes = [0, 1, 2, 3, 4, 5, 6, 7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff];
+    let random = Boundary::from_random(bytes);
+    assert_eq!(random.as_str(), "0001020304050607f8f9fafbfcfdfeff");
+    assert_eq!(Boundary::new(random.as_str()), Ok(random));
+}
+
+fn check_texts() {
+    let texts = [
+        (BoundaryError::NotFormData, "the content type is not multipart/form-data"),
+        (BoundaryError::MalformedParameter { index: 29 }, "malformed parameter of the content type at index 29"),
+        (BoundaryError::MissingBoundary, "the content type has no boundary"),
+        (BoundaryError::InvalidLength { length: 71 }, "boundary of 71 bytes, where 1 to 70 are allowed"),
+        (BoundaryError::InvalidByte { index: 1, byte: b'"' }, "byte 0x22 at index 1 is not allowed in a boundary"),
+    ];
+    for (error, text) in texts {
+        assert_eq!(error.to_string(), text);
+    }
+}

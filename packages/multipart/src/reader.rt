@@ -1,0 +1,371 @@
+#![dialect(Rust)]
+
+//! The reading of a body as a state machine over a buffer.
+//!
+//! Every decision rests on the bytes up to the one it is taken at, each looked at once and in order,
+//! and never on where a piece ended. So no cut of the body changes an answer.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::mem;
+
+use crate::boundary::Boundary;
+use crate::delimiter::{Delimiter, Match};
+use crate::error::{ReadError, ReadErrorKind};
+use crate::limits::Limits;
+use crate::parameters::is_control;
+use crate::part::{Headers, Part};
+
+/// What a `Reader` found next: `Part`, then `Data` any number of times, then `PartEnd`, for each part.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Event<'a> {
+    /// A part starts.
+    Part(Part),
+    /// The next bytes of the data of the part, never empty. How the data is split into events depends on
+    /// how the body was pushed; the bytes joined do not.
+    Data(&'a [u8]),
+    /// The part is complete.
+    PartEnd,
+}
+
+/// Reads a form from the pieces of a body, in the order they arrive.
+///
+/// `push` a piece, take events with `next_event` until it answers `None`, and so on; after the last
+/// piece `finish` says whether the form was complete. A reader holds the bytes pushed and not yet read,
+/// one header line, and the start of a possible delimiter, never the data of a part.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Reader {
+    delimiter: Delimiter,
+    matched: Match,
+    limits: Limits,
+    state: State,
+    /// The parts whose headers were begun.
+    part_count: usize,
+    /// The bytes of the body taken by `push`, at most `max_body_bytes`.
+    received: u64,
+    /// Whether `push` got a byte past `max_body_bytes`, which it left out.
+    has_overflowed: bool,
+    buffer: Vec<u8>,
+    /// The position in the whole body of the first byte of `buffer`.
+    base: u64,
+    /// The first byte of `buffer` still needed, at most `scanned`.
+    start: usize,
+    /// The first byte of `buffer` not yet looked at.
+    scanned: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum State {
+    /// Before the first delimiter.
+    Preamble,
+    /// In the line of a delimiter whose `--` stands at `dashes` of the body.
+    DelimiterLine { dashes: u64, place: LinePlace },
+    /// In the headers of a part, which may take `left` more bytes.
+    Headers { headers: Headers, left: usize },
+    /// In the data of a part, which may take `left` more bytes.
+    Data { left: u64 },
+    /// After the data of a part, before its `PartEnd` is given.
+    DataEnd { dashes: u64 },
+    /// After the closing delimiter.
+    Complete,
+    /// After an error.
+    Failed(ReadError),
+}
+
+/// Where in the rest of a delimiter line the reader stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum LinePlace {
+    /// Right after the boundary.
+    Boundary,
+    /// After the first `-` of a closing delimiter.
+    Dash,
+    /// In the spaces and tabs before the line end.
+    Padding,
+    /// After the CR of the line end.
+    Return,
+}
+
+/// What one transition of the state gives.
+enum Progress {
+    Part(Part),
+    /// The data `buffer[from..to]`, which is not empty.
+    Data { from: usize, to: usize },
+    PartEnd,
+    /// Nothing yet, and the new state goes on with the bytes there are.
+    Moved,
+    /// Nothing, and every byte there is has been looked at.
+    Starved,
+}
+
+impl Reader {
+    /// A reader of one form under `boundary` with the default `Limits`.
+    pub fn new(boundary: &Boundary) -> Reader {
+        Reader::with_limits(boundary, Limits::default())
+    }
+
+    /// A reader of one form under `boundary` with the given `limits`.
+    pub fn with_limits(boundary: &Boundary, limits: Limits) -> Reader {
+        Reader {
+            delimiter: Delimiter::new(boundary),
+            matched: Match::at_line_start(),
+            limits,
+            state: State::Preamble,
+            part_count: 0,
+            received: 0,
+            has_overflowed: false,
+            buffer: Vec::new(),
+            base: 0,
+            start: 0,
+            scanned: 0,
+        }
+    }
+
+    /// Takes the next piece of the body, which may be empty.
+    ///
+    /// It copies the piece, so take every event of one piece before you push the next. A fault in the
+    /// piece is the `Err` of a later `next_event`.
+    pub fn push(&mut self, bytes: &[u8]) {
+        // `received` never passes `max_body_bytes`, and what is free then fits the length of `bytes`.
+        let free = self.limits.max_body_bytes - self.received;
+        let taken = if bytes.len() as u64 > free { free as usize } else { bytes.len() };
+        self.has_overflowed = self.has_overflowed || taken < bytes.len();
+        self.received += taken as u64;
+        self.drop_read_bytes();
+        if !matches!(self.state, State::Complete | State::Failed(_)) {
+            self.buffer.extend_from_slice(&bytes[..taken]);
+        }
+    }
+
+    /// The next event of the bytes pushed so far, or `None` when it takes more bytes or the form is
+    /// complete.
+    ///
+    /// The bytes up to a limit are given before the `Err` that names it. After an `Err` every later call
+    /// answers the same one.
+    pub fn next_event(&mut self) -> Result<Option<Event<'_>>, ReadError> {
+        Ok(match self.advance()? {
+            Progress::Part(part) => Some(Event::Part(part)),
+            Progress::Data { from, to } => Some(Event::Data(&self.buffer[from..to])),
+            Progress::PartEnd => Some(Event::PartEnd),
+            Progress::Moved | Progress::Starved => None,
+        })
+    }
+
+    /// `Ok(())` when the bytes pushed are a complete form, and `ReadErrorKind::UnexpectedEnd` when the
+    /// closing delimiter has not come.
+    ///
+    /// Take the events first: this reads on over those still waiting and drops them.
+    pub fn finish(&mut self) -> Result<(), ReadError> {
+        while !matches!(self.advance()?, Progress::Starved) {}
+        if self.state == State::Complete {
+            return Ok(());
+        }
+        let error = ReadError { kind: ReadErrorKind::UnexpectedEnd, offset: self.received };
+        self.state = State::Failed(error);
+        Err(error)
+    }
+
+    fn drop_read_bytes(&mut self) {
+        self.buffer.drain(..self.start);
+        self.base += self.start as u64;
+        self.scanned -= self.start;
+        self.start = 0;
+    }
+
+    /// Runs the state machine to the next progress a caller can use, or until it starves.
+    fn advance(&mut self) -> Result<Progress, ReadError> {
+        loop {
+            let state = mem::replace(&mut self.state, State::Complete);
+            let (next, progress) = match self.step(state) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    self.state = State::Failed(error);
+                    return Err(error);
+                }
+            };
+            self.state = next;
+            match progress {
+                Progress::Moved => {}
+                Progress::Starved if self.has_overflowed => {
+                    let error = ReadError { kind: ReadErrorKind::BodyTooLarge, offset: self.limits.max_body_bytes };
+                    self.state = State::Failed(error);
+                    return Err(error);
+                }
+                progress => return Ok(progress),
+            }
+        }
+    }
+
+    fn step(&mut self, state: State) -> Result<(State, Progress), ReadError> {
+        match state {
+            State::Preamble => Ok(self.skip_preamble()),
+            State::DelimiterLine { dashes, place } => self.read_delimiter_line(dashes, place),
+            State::Headers { headers, left } => self.read_headers(headers, left),
+            State::Data { left } => self.read_data(left),
+            State::DataEnd { dashes } => {
+                Ok((State::DelimiterLine { dashes, place: LinePlace::Boundary }, Progress::PartEnd))
+            }
+            State::Complete => {
+                self.scanned = self.buffer.len();
+                self.start = self.scanned;
+                Ok((State::Complete, Progress::Starved))
+            }
+            State::Failed(error) => Err(error),
+        }
+    }
+
+    fn error_at(&self, kind: ReadErrorKind, index: usize) -> ReadError {
+        ReadError { kind, offset: self.offset_of(index) }
+    }
+
+    fn offset_of(&self, index: usize) -> u64 {
+        self.base + index as u64
+    }
+
+    /// Where the `--` of the delimiter that ends at `scanned` stands in the body.
+    fn offset_of_dashes(&self) -> u64 {
+        self.offset_of(self.scanned) - self.delimiter.without_line_end().len() as u64
+    }
+
+    fn skip_preamble(&mut self) -> (State, Progress) {
+        let found = self.delimiter.find_end(&mut self.matched, &self.buffer[self.scanned..]);
+        self.scanned = match found {
+            Some(length) => self.scanned + length,
+            None => self.buffer.len(),
+        };
+        self.start = self.scanned;
+        if found.is_none() {
+            return (State::Preamble, Progress::Starved);
+        }
+        (State::DelimiterLine { dashes: self.offset_of_dashes(), place: LinePlace::Boundary }, Progress::Moved)
+    }
+
+    /// Reads what follows a boundary: `--` ends the form, and spaces, tabs, and a line end start a part.
+    fn read_delimiter_line(&mut self, dashes: u64, place: LinePlace) -> Result<(State, Progress), ReadError> {
+        let mut place = place;
+        while self.scanned < self.buffer.len() {
+            let byte = self.buffer[self.scanned];
+            place = match (place, byte) {
+                (LinePlace::Boundary, b'-') => LinePlace::Dash,
+                (LinePlace::Boundary | LinePlace::Padding, b' ' | b'\t') => LinePlace::Padding,
+                (LinePlace::Boundary | LinePlace::Padding, b'\r') => LinePlace::Return,
+                (LinePlace::Dash, b'-') => return Ok((State::Complete, Progress::Moved)),
+                (LinePlace::Return, b'\n') => {
+                    self.scanned += 1;
+                    self.start = self.scanned;
+                    return Ok((self.begin_part(dashes)?, Progress::Moved));
+                }
+                _ => return Err(self.error_at(ReadErrorKind::MalformedDelimiter, self.scanned)),
+            };
+            self.scanned += 1;
+            self.start = self.scanned;
+        }
+        Ok((State::DelimiterLine { dashes, place }, Progress::Starved))
+    }
+
+    fn begin_part(&mut self, dashes: u64) -> Result<State, ReadError> {
+        if self.part_count == self.limits.max_parts {
+            return Err(ReadError { kind: ReadErrorKind::TooManyParts, offset: dashes });
+        }
+        self.part_count += 1;
+        Ok(State::Headers { headers: Headers::new(), left: self.limits.max_header_bytes })
+    }
+
+    /// Reads header lines up to the empty one. The line in progress stands at `start` of the buffer.
+    fn read_headers(&mut self, headers: Headers, left: usize) -> Result<(State, Progress), ReadError> {
+        let mut headers = headers;
+        let mut left = left;
+        while self.scanned < self.buffer.len() {
+            if left == 0 {
+                return Err(self.error_at(ReadErrorKind::HeadersTooLarge, self.scanned));
+            }
+            self.check_header_byte()?;
+            left -= 1;
+            self.scanned += 1;
+            if self.buffer[self.scanned - 1] != b'\n' {
+                continue;
+            }
+            // `check_header_byte` takes a LF only after a CR of the same line, so the line has both.
+            let line = &self.buffer[self.start..self.scanned - 2];
+            if line.is_empty() {
+                return self.end_headers(headers);
+            }
+            if let Err(fault) = headers.take_line(line) {
+                return Err(self.error_at(fault.kind, self.start + fault.index));
+            }
+            self.start = self.scanned;
+        }
+        Ok((State::Headers { headers, left }, Progress::Starved))
+    }
+
+    /// Refuses the byte at `scanned` when it is a control character other than the tab and the CRLF of a
+    /// line end, or when it leaves a CR before it alone.
+    fn check_header_byte(&self) -> Result<(), ReadError> {
+        let byte = self.buffer[self.scanned];
+        let follows_return = self.scanned > self.start && self.buffer[self.scanned - 1] == b'\r';
+        if follows_return && byte != b'\n' {
+            return Err(self.error_at(ReadErrorKind::MalformedHeader, self.scanned - 1));
+        }
+        if !follows_return && is_control(byte) && byte != b'\r' && byte != b'\t' {
+            return Err(self.error_at(ReadErrorKind::MalformedHeader, self.scanned));
+        }
+        Ok(())
+    }
+
+    /// Gives the part once the empty line at `start` is read. `matched` then stands at the start of a
+    /// line, where the delimiter before left it, so data may start with the next one.
+    fn end_headers(&mut self, headers: Headers) -> Result<(State, Progress), ReadError> {
+        match headers.into_part() {
+            Some(part) => {
+                self.start = self.scanned;
+                Ok((State::Data { left: self.limits.max_part_bytes }, Progress::Part(part)))
+            }
+            None => Err(self.error_at(ReadErrorKind::MissingDisposition, self.start)),
+        }
+    }
+
+    /// Reads data up to the next delimiter, and holds back the bytes at the end that may start one.
+    fn read_data(&mut self, left: u64) -> Result<(State, Progress), ReadError> {
+        let found = self.delimiter.find_end(&mut self.matched, &self.buffer[self.scanned..]);
+        let held = match found {
+            Some(length) => {
+                self.scanned += length;
+                self.delimiter.len()
+            }
+            None => {
+                self.scanned = self.buffer.len();
+                self.matched.count()
+            }
+        };
+        // `held` may count the line end before the data, which `start` is already past.
+        let from = self.start;
+        let to = self.scanned.saturating_sub(held).max(from);
+        let length = (to - from) as u64;
+        if length > left {
+            // `left` is below `length`, so it fits `usize`.
+            return self.end_at_part_limit(from, from + left as usize);
+        }
+        let next = if found.is_some() {
+            self.start = self.scanned;
+            State::DataEnd { dashes: self.offset_of_dashes() }
+        } else {
+            self.start = to;
+            State::Data { left: left - length }
+        };
+        let progress = if to > from {
+            Progress::Data { from, to }
+        } else if found.is_some() {
+            Progress::Moved
+        } else {
+            Progress::Starved
+        };
+        Ok((next, progress))
+    }
+
+    /// Gives the data `buffer[from..to]` up to the limit of a part, and fails at `to` after it.
+    fn end_at_part_limit(&self, from: usize, to: usize) -> Result<(State, Progress), ReadError> {
+        let error = self.error_at(ReadErrorKind::PartTooLarge, to);
+        if to == from {
+            return Err(error);
+        }
+        Ok((State::Failed(error), Progress::Data { from, to }))
+    }
+}

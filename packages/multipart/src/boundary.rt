@@ -1,0 +1,149 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__hex::encode;
+
+use crate::parameters::{end_of, is_blank, is_token_byte, push_quoted, split_value, Malformed};
+
+/// The media type of a form, RFC 7578.
+const FORM_DATA: &str = "multipart/form-data";
+
+/// The most bytes of a boundary, RFC 2046, section 5.1.1.
+const MAX_LEN: usize = 70;
+
+/// The text that separates the parts of a form: 1 to 70 bytes of the set of RFC 2046, section 5.1.1,
+/// the last of them no space.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Boundary {
+    text: String,
+}
+
+/// Why a text gives no `Boundary`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BoundaryError {
+    /// The `Content-Type` is not `multipart/form-data`.
+    NotFormData,
+    /// The parameters of the `Content-Type` break the grammar, or `boundary` is given twice.
+    MalformedParameter {
+        /// The position in the header value, counted in bytes from 0, of the first byte that breaks the
+        /// grammar, of the opening quote of a string with no end, or of the second `boundary`.
+        index: usize,
+    },
+    /// The `Content-Type` has no parameter `boundary`.
+    MissingBoundary,
+    /// The boundary is empty or longer than 70 bytes.
+    InvalidLength {
+        /// The length of the boundary in bytes.
+        length: usize,
+    },
+    /// The boundary holds a byte outside the set of RFC 2046, or ends in a space.
+    InvalidByte {
+        /// The position of the byte in the boundary, not in the header, counted in bytes from 0.
+        index: usize,
+        /// The byte itself, which may be one byte of a longer UTF-8 character.
+        byte: u8,
+    },
+}
+
+impl fmt::Display for BoundaryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BoundaryError::NotFormData => write!(f, "the content type is not multipart/form-data"),
+            BoundaryError::MalformedParameter { index } => {
+                write!(f, "malformed parameter of the content type at index {}", index)
+            }
+            BoundaryError::MissingBoundary => write!(f, "the content type has no boundary"),
+            BoundaryError::InvalidLength { length } => {
+                write!(f, "boundary of {} bytes, where 1 to {} are allowed", length, MAX_LEN)
+            }
+            BoundaryError::InvalidByte { index, byte } => {
+                write!(f, "byte 0x{:02x} at index {} is not allowed in a boundary", byte, index)
+            }
+        }
+    }
+}
+
+impl From<Malformed> for BoundaryError {
+    fn from(fault: Malformed) -> BoundaryError {
+        BoundaryError::MalformedParameter { index: fault.index }
+    }
+}
+
+impl Boundary {
+    /// The boundary `text`, without the `--` that stands before it in a body.
+    pub fn new(text: &str) -> Result<Boundary, BoundaryError> {
+        let bytes = text.as_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_LEN {
+            return Err(BoundaryError::InvalidLength { length: bytes.len() });
+        }
+        for (index, &byte) in bytes.iter().enumerate() {
+            let is_trailing_space = byte == b' ' && index + 1 == bytes.len();
+            if !is_boundary_byte(byte) || is_trailing_space {
+                return Err(BoundaryError::InvalidByte { index, byte });
+            }
+        }
+        Ok(Boundary { text: String::from(text) })
+    }
+
+    /// The boundary a `Content-Type` names, from the value of the header.
+    ///
+    /// The media type and the name of the parameter match in any ASCII case, and other parameters are
+    /// read and dropped.
+    pub fn from_content_type(header: &str) -> Result<Boundary, BoundaryError> {
+        let start = end_of(header, 0, is_blank);
+        let (media_type, mut parameters) = split_value(&header[start..]);
+        if !media_type.eq_ignore_ascii_case(FORM_DATA) {
+            return Err(BoundaryError::NotFormData);
+        }
+        let in_header = |fault: Malformed| Malformed { index: start + fault.index };
+        let mut boundary = None;
+        while let Some(parameter) = parameters.read_next().map_err(in_header)? {
+            if !parameter.name.eq_ignore_ascii_case("boundary") {
+                continue;
+            }
+            if boundary.is_some() {
+                return Err(BoundaryError::MalformedParameter { index: start + parameter.index });
+            }
+            boundary = Some(parameter.value);
+        }
+        match boundary {
+            Some(text) => Boundary::new(&text),
+            None => Err(BoundaryError::MissingBoundary),
+        }
+    }
+
+    /// The boundary of 32 hexadecimal digits that `bytes` give.
+    ///
+    /// Bring bytes of a secure random source: no one can then place the boundary in a body in advance.
+    pub fn from_random(bytes: [u8; 16]) -> Boundary {
+        Boundary { text: encode(&bytes) }
+    }
+
+    /// The text of the boundary, without the `--` that stands before it in a body.
+    pub fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+
+    /// The value of the `Content-Type` that names this boundary, `multipart/form-data; boundary=…`, with
+    /// the boundary in quotes where it is no token.
+    pub fn content_type(&self) -> String {
+        let mut value = format!("{}; boundary=", FORM_DATA);
+        if end_of(&self.text, 0, is_token_byte) == self.text.len() {
+            value.push_str(&self.text);
+        } else {
+            push_quoted(&mut value, &self.text);
+        }
+        value
+    }
+}
+
+/// Whether `byte` is one of the `bchars` of RFC 2046, section 5.1.1.
+fn is_boundary_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'\'' | b'(' | b')' | b'+' | b'_' | b',' | b'-' | b'.' | b'/' | b':' | b'=' | b'?' | b' '
+        )
+}
