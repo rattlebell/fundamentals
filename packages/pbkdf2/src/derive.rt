@@ -1,0 +1,91 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__hmac::Hmac;
+use rattlebell__sha2::Digest;
+
+/// Why no key was derived. The key given is left as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DeriveError {
+    /// The count of iterations is 0, and RFC 8018 asks for a positive one.
+    ZeroIterations,
+    /// The key has no byte, and RFC 8018 asks for a positive length.
+    EmptyKey,
+    /// The key is longer than 2^32 - 1 outputs of the hash function, the most RFC 8018 allows.
+    KeyTooLong {
+        /// The length of the key in bytes.
+        length: usize,
+    },
+}
+
+impl fmt::Display for DeriveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DeriveError::ZeroIterations => write!(f, "the count of iterations is 0"),
+            DeriveError::EmptyKey => write!(f, "the key has no byte"),
+            DeriveError::KeyTooLong { length } => {
+                write!(f, "a key of {} bytes is longer than 2^32 - 1 blocks", length)
+            }
+        }
+    }
+}
+
+/// Fills `key` with the key that PBKDF2 derives from `password` and `salt` in `iterations` rounds
+/// of HMAC over the hash function `H`.
+///
+/// The length of `key` is the length derived, called dkLen in RFC 8018. A shorter key is the start
+/// of a longer one. The work is `iterations` times two compressions of `H` for each
+/// `H::OUTPUT_LEN` bytes of the key, begun ones too, so a count from outside needs a bound of the
+/// caller.
+///
+/// No branch and no index depends on a byte of the password or of the key. The time does tell the
+/// length of a password longer than `H::BLOCK_LEN`, which HMAC hashes first.
+pub fn derive<H: Digest>(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    key: &mut [u8],
+) -> Result<(), DeriveError> {
+    if iterations == 0 {
+        return Err(DeriveError::ZeroIterations);
+    }
+    if key.is_empty() {
+        return Err(DeriveError::EmptyKey);
+    }
+    let length = key.len();
+    if (length - 1) / H::OUTPUT_LEN >= u32::MAX as usize {
+        return Err(DeriveError::KeyTooLong { length });
+    }
+
+    // Keyed once and cloned for each tag, so no round hashes the password again.
+    let keyed = Hmac::<H>::new(password);
+    let mut index: u32 = 0;
+    for part in key.chunks_mut(H::OUTPUT_LEN) {
+        // The check of the length holds the count of the parts within `u32`.
+        index += 1;
+        let block = derive_block(&keyed, salt, iterations, index);
+        part.copy_from_slice(&block[..part.len()]);
+    }
+    Ok(())
+}
+
+/// The block T_index of RFC 8018, section 5.2: the XOR of U_1 to U_iterations, where U_1 is the tag
+/// of the salt and the index, and each further one the tag of the one before.
+fn derive_block<H: Digest>(keyed: &Hmac<H>, salt: &[u8], iterations: u32, index: u32) -> Vec<u8> {
+    let mut first = keyed.clone();
+    first.update(salt);
+    first.update(&index.to_be_bytes());
+    let mut tag = first.finalize();
+    let mut block = tag.as_ref().to_vec();
+    for _ in 1..iterations {
+        let mut next = keyed.clone();
+        next.update(tag.as_ref());
+        tag = next.finalize();
+        for (byte, &other) in block.iter_mut().zip(tag.as_ref()) {
+            *byte ^= other;
+        }
+    }
+    block
+}

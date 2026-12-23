@@ -1,0 +1,171 @@
+//! The checks of `rattlebell__pbkdf2`.
+//!
+//! The known answers are the two vectors of RFC 7914, section 11, for PBKDF2 with HMAC-SHA-256, and
+//! the inputs of RFC 6070 over each SHA-2 function. RFC 6070 itself gives the answers for SHA-1
+//! alone, so Python's `hashlib.pbkdf2_hmac(name, password, salt, iterations, length).hex()` printed
+//! these, as it did those at the edges of a block; its answers equal the two of RFC 7914.
+
+use rattlebell__hex::encode;
+use rattlebell__hmac::{Hmac, TagMismatch};
+use rattlebell__pbkdf2::{derive, DeriveError};
+use rattlebell__sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
+
+use crate::lawful;
+
+/// The inputs of RFC 6070 but the one of 16,777,216 iterations: the password, the salt, the count
+/// of iterations, and the length of the key.
+const RFC6070_INPUTS: [(&str, &str, u32, usize); 5] = [
+    ("password", "salt", 1, 20),
+    ("password", "salt", 2, 20),
+    ("password", "salt", 4096, 20),
+    ("passwordPASSWORDpassword", "saltSALTsaltSALTsaltSALTsaltSALTsalt", 4096, 25),
+    ("pass\0word", "sa\0lt", 4096, 16),
+];
+
+const SHA224_ANSWERS: [&str; 5] = [
+    "3c198cbdb9464b7857966bd05b7bc92bc1cc4e6e",
+    "93200ffa96c5776d38fa10abdf8f5bfc0054b971",
+    "218c453bf90635bd0a21a75d172703ff6108ef60",
+    "056c4ba438ded91fc14e0594e6f52b87e1f3690c0dc0fbc057",
+    "9b4011b641f40a2a500a31d4a392d15c",
+];
+
+const SHA256_ANSWERS: [&str; 5] = [
+    "120fb6cffcf8b32c43e7225256c4f837a86548c9",
+    "ae4d0c95af6b46d32d0adff928f06dd02a303f8e",
+    "c5e478d59288c841aa530db6845c4c8d962893a0",
+    "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c",
+    "89b69d0516f829893c696226650a8687",
+];
+
+const SHA384_ANSWERS: [&str; 5] = [
+    "c0e14f06e49e32d73f9f52ddf1d0c5c719160923",
+    "54f775c6d790f21930459162fc535dbf04a93918",
+    "559726be38db125bc85ed7895f6e3cf574c7a01c",
+    "819143ad66df9a552559b9e131c52ae6c5c1b0eed18f4d283b",
+    "a3f00ac8657e095f8e0823d232fc60b3",
+];
+
+const SHA512_ANSWERS: [&str; 5] = [
+    "867f70cf1ade02cff3752599a3a53dc4af34c7a6",
+    "e1d9c16aa681708a45f5c7c4e215ceb66e011a2e",
+    "d197b1b33db0143e018b12f3d1d1479e6cdebdcc",
+    "8c0511f4c6e597c6ac6315d8f0362e225f3c501495ba23b868",
+    "9d9e9c4cd21fe4be24d5b8244c759665",
+];
+
+/// PBKDF2 with HMAC-SHA-256 of "password", "salt", and 2 iterations, over two blocks and a byte.
+/// A shorter key is the start of it.
+const THREE_BLOCKS: &str = "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43830651afcb5c862f0b249bd031f7a67520d136470f5ec271ece91c07773253d93e";
+
+pub fn run() {
+    rfc7914_vectors();
+    rfc6070_inputs::<Sha224>(SHA224_ANSWERS);
+    rfc6070_inputs::<Sha256>(SHA256_ANSWERS);
+    rfc6070_inputs::<Sha384>(SHA384_ANSWERS);
+    rfc6070_inputs::<Sha512>(SHA512_ANSWERS);
+    key_lengths();
+    password_lengths();
+    each_input_counts();
+    password_check();
+    refused_inputs();
+}
+
+/// The key of `length` bytes in hexadecimal.
+fn derived<H: Digest>(password: &[u8], salt: &[u8], iterations: u32, length: usize) -> String {
+    let mut key = vec![0; length];
+    assert_eq!(derive::<H>(password, salt, iterations, &mut key), Ok(()));
+    encode(&key)
+}
+
+fn rfc7914_vectors() {
+    assert_eq!(
+        derived::<Sha256>(b"passwd", b"salt", 1, 64),
+        "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"
+    );
+    assert_eq!(
+        derived::<Sha256>(b"Password", b"NaCl", 80_000, 64),
+        "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d"
+    );
+}
+
+fn rfc6070_inputs<H: Digest>(answers: [&str; 5]) {
+    for ((password, salt, iterations, length), answer) in RFC6070_INPUTS.into_iter().zip(answers) {
+        assert_eq!(derived::<H>(password.as_bytes(), salt.as_bytes(), iterations, length), answer);
+    }
+}
+
+/// Every length up to two blocks and a byte, so each cut of a last block, and what the key held
+/// before counts for nothing.
+fn key_lengths() {
+    let whole = THREE_BLOCKS.len() / 2;
+    assert_eq!(whole, 2 * Sha256::OUTPUT_LEN + 1);
+    for length in 1..=whole {
+        assert_eq!(derived::<Sha256>(b"password", b"salt", 2, length), THREE_BLOCKS[..2 * length]);
+    }
+    let mut used = [0xffu8; 32];
+    assert_eq!(derive::<Sha256>(b"password", b"salt", 2, &mut used), Ok(()));
+    assert_eq!(encode(&used), THREE_BLOCKS[..64]);
+}
+
+/// The empty password and salt, a password of one block of the hash function, and one byte more.
+fn password_lengths() {
+    assert_eq!(
+        derived::<Sha256>(b"", b"", 1, 32),
+        "f7ce0b653d2d72a4108cf5abe912ffdd777616dbbb27a70e8204f3ae2d0f6fad"
+    );
+    assert_eq!(
+        derived::<Sha256>(&[b'k'; 64], b"salt", 2, 32),
+        "a858736c1761ff7ff75351b00e8314761c199f7cc28eea967495340c34228e87"
+    );
+    assert_eq!(
+        derived::<Sha256>(&[b'k'; 65], b"salt", 2, 32),
+        "ddff3f4befbd87f443c0d32abcea246f26aa533be46caa8829e6dba1e8566728"
+    );
+    assert_eq!(
+        derived::<Sha512>(&[b'k'; 129], b"salt", 2, 64),
+        "3ef48475fd70412d133df9f8e719c40060913a3f7635f2030e75d318f40f1f98676b83284f8574fab27089ae160687fc27ba87dee54f23ad60e49e2475c8e000"
+    );
+}
+
+/// A change of the password, of the salt, or of the count gives another key, and so does a byte
+/// moved from the one to the other.
+fn each_input_counts() {
+    let key = derived::<Sha256>(b"password", b"salt", 2, 32);
+    assert_ne!(derived::<Sha256>(b"passwore", b"salt", 2, 32), key);
+    assert_ne!(derived::<Sha256>(b"password", b"salu", 2, 32), key);
+    assert_ne!(derived::<Sha256>(b"password", b"salt", 3, 32), key);
+    assert_ne!(derived::<Sha256>(b"passwords", b"alt", 2, 32), key);
+    // HMAC pads a short key with zero bytes, so these two are the same password to PBKDF2.
+    assert_eq!(derived::<Sha256>(b"password\0", b"salt", 2, 32), key);
+}
+
+/// The check of a password the README shows: a tag under the derived key is stored in its place.
+fn password_check() {
+    let state = |password: &[u8]| {
+        let mut key = [0u8; 32];
+        derive::<Sha256>(password, b"sixteen byte salt", 1000, &mut key).unwrap();
+        let mut state = Hmac::<Sha256>::new(&key);
+        state.update(b"password check");
+        state
+    };
+    let stored = state(b"correct horse").finalize();
+    assert_eq!(state(b"correct horse").verify(&stored), Ok(()));
+    assert_eq!(state(b"correct horsf").verify(&stored), Err(TagMismatch));
+    assert_eq!(state(b"").verify(&stored), Err(TagMismatch));
+}
+
+/// Each `DeriveError`. A key too long would take 120 GB of memory, so that one is built by hand.
+fn refused_inputs() {
+    let mut key = [7u8; 4];
+    assert_eq!(derive::<Sha256>(b"password", b"salt", 0, &mut key), Err(DeriveError::ZeroIterations));
+    assert_eq!(key, [7; 4]);
+    assert_eq!(derive::<Sha256>(b"password", b"salt", 1, &mut []), Err(DeriveError::EmptyKey));
+    assert_eq!(derive::<Sha256>(b"password", b"salt", 0, &mut []), Err(DeriveError::ZeroIterations));
+
+    let too_long = |length| DeriveError::KeyTooLong { length };
+    assert!(lawful::holds_laws(&too_long(1), &too_long(1), &too_long(2)));
+    assert_eq!(format!("{}", DeriveError::ZeroIterations), "the count of iterations is 0");
+    assert_eq!(format!("{}", DeriveError::EmptyKey), "the key has no byte");
+    assert_eq!(format!("{}", too_long(9)), "a key of 9 bytes is longer than 2^32 - 1 blocks");
+}
