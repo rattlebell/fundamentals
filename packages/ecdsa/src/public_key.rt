@@ -1,0 +1,69 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__der::{DerError, Limits, Reader};
+use rattlebell__sha2::Digest;
+
+use crate::curve::Curve;
+use crate::invalid_signature::InvalidSignature;
+use crate::key_error::KeyError;
+
+/// The first byte of an uncompressed point (SEC 1, 2.3.4).
+const UNCOMPRESSED: u8 = 0x04;
+
+/// An ECDSA public key, a point of its curve that `from_sec1` checked.
+///
+/// It orders by the curve, then by the coordinates as numbers, x first.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PublicKey {
+    curve: Curve,
+    /// The big-endian coordinates x and y, each in the length of the field.
+    coordinates: Vec<u8>,
+}
+
+impl PublicKey {
+    /// The key whose uncompressed encoding is `bytes`, by SEC 1, 2.3.4: 0x04, x, and y, both coordinates
+    /// big-endian in the length of the field.
+    ///
+    /// The point is on the curve and is not the point at infinity, which has no encoding of this form.
+    /// Both curves have a prime order, so every such point is a multiple of the base point.
+    pub fn from_sec1(curve: Curve, bytes: &[u8]) -> Result<PublicKey, KeyError> {
+        let Some((&UNCOMPRESSED, coordinates)) = bytes.split_first() else {
+            return Err(KeyError::UnsupportedForm);
+        };
+        curve.group().check_coordinates(coordinates)?;
+        Ok(PublicKey { curve, coordinates: coordinates.to_vec() })
+    }
+
+    /// The curve of the key.
+    pub fn curve(&self) -> Curve {
+        self.curve
+    }
+
+    /// `Ok(())` when `signature` is one of `message` under the key by ECDSA with the hash function `D`
+    /// (FIPS 186-5, 6.4.2).
+    ///
+    /// The signature is the DER encoding of `SEQUENCE { r INTEGER, s INTEGER }` with nothing after it.
+    /// A digest longer than the order of the curve counts with its leftmost bytes.
+    pub fn verify<D: Digest>(&self, message: &[u8], signature: &[u8]) -> Result<(), InvalidSignature> {
+        let (r, s) = read_signature(signature).map_err(|_| InvalidSignature)?;
+        let digest = D::digest(message);
+        if self.curve.group().is_signature(&self.coordinates, digest.as_ref(), r, s) {
+            Ok(())
+        } else {
+            Err(InvalidSignature)
+        }
+    }
+}
+
+/// The big-endian numbers r and s of the encoding `signature`.
+fn read_signature(signature: &[u8]) -> Result<(&[u8], &[u8]), DerError> {
+    let mut input = Reader::new(signature, Limits::default());
+    let mut numbers = input.read_sequence()?;
+    input.finish()?;
+    let r = numbers.read_unsigned_integer()?;
+    let s = numbers.read_unsigned_integer()?;
+    numbers.finish()?;
+    Ok((r, s))
+}
