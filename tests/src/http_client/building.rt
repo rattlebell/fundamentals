@@ -1,3 +1,515 @@
 //! What a request and a tunnel take and refuse, and the bytes of their heads.
 
-pub fn run() {}
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use rattlebell__http_client::{
+    Authorization, AuthorizationError, Body, Endpoint, Exchange, Limits, Method, Request, RequestError, Tunnel,
+};
+use rattlebell__url::Host;
+
+use super::request;
+
+pub fn run() {
+    check_bodies();
+    check_length_without_body();
+    check_targets();
+    check_host_field();
+    check_endpoints();
+    check_endpoint_equality();
+    check_refused_urls();
+    check_methods();
+    check_refused_methods();
+    check_refused_headers();
+    check_reserved_headers();
+    check_taken_header_values();
+    check_trace_takes_no_body();
+    check_headers();
+    check_basic();
+    check_bearer();
+    check_json();
+    check_form();
+    check_debug();
+    check_tunnel();
+    check_tunnel_headers();
+}
+
+/// The bytes `Exchange::start` answers for `request`, as text.
+fn sent(request: &Request) -> String {
+    let (_, bytes) = Exchange::start(request, Limits::default());
+    text_of(bytes)
+}
+
+/// The bytes `Exchange::connect` answers for `tunnel`, as text.
+fn sent_to_proxy(tunnel: &Tunnel) -> String {
+    let (_, bytes) = Exchange::connect(tunnel, Limits::default());
+    text_of(bytes)
+}
+
+fn text_of(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => panic!("the bytes are not UTF-8: {}", error),
+    }
+}
+
+/// The value of `result`, which the test expects to hold.
+fn taken<T>(result: Result<T, RequestError>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("refused: {}", error),
+    }
+}
+
+/// The authorization of `result`, which the test expects to hold.
+fn authorized(result: Result<Authorization, AuthorizationError>) -> Authorization {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("refused: {}", error),
+    }
+}
+
+/// The `authorization` a request sends for `result`.
+fn field_of(result: Result<Authorization, AuthorizationError>) -> String {
+    let request = request(Method::Get, "http://a/").with_authorization(authorized(result));
+    match request.headers().get_str("authorization") {
+        Some(value) => String::from(value),
+        None => panic!("the request has no authorization"),
+    }
+}
+
+/// The fault of a `GET` to `url`, a URL that parses.
+fn url_fault(url: &str) -> Option<RequestError> {
+    match rattlebell__url::parse(url) {
+        Ok(url) => Request::new(Method::Get, &url).err(),
+        Err(error) => panic!("{:?} does not parse: {}", url, error),
+    }
+}
+
+/// The fault of the header `name` with `value` on a request, which `with_credential` must share.
+fn header_fault(name: &str, value: &str) -> Option<RequestError> {
+    let fault = request(Method::Get, "http://a/").with_header(name, value).err();
+    assert_eq!(request(Method::Get, "http://a/").with_credential(name, value).err(), fault);
+    fault
+}
+
+fn check_bodies() {
+    let plain = request(Method::Get, "http://www.example.com/hello.txt");
+    let plain = taken(plain.with_header("Accept-Language", "en, mi"));
+    let plain = taken(plain.with_header("X-Second", "2"));
+    assert_eq!(plain.body(), &Body::Empty);
+    assert_eq!(
+        sent(&plain),
+        "GET /hello.txt HTTP/1.1\r\nhost: www.example.com\r\naccept-language: en, mi\r\nx-second: 2\r\n\r\n"
+    );
+
+    let post = || taken(request(Method::Post, "http://a/p").with_header("x-first", "1"));
+    let whole = taken(post().with_body(Body::Whole(b"hello".to_vec())));
+    assert_eq!(whole.body(), &Body::Whole(b"hello".to_vec()));
+    assert_eq!(sent(&whole), "POST /p HTTP/1.1\r\nhost: a\r\nx-first: 1\r\ncontent-length: 5\r\n\r\nhello");
+
+    // The caller hands over the bytes of these two later, so only the head goes out at the start.
+    let sized = taken(post().with_body(Body::Sized(18446744073709551615)));
+    assert_eq!(
+        sent(&sized),
+        "POST /p HTTP/1.1\r\nhost: a\r\nx-first: 1\r\ncontent-length: 18446744073709551615\r\n\r\n"
+    );
+    let chunked = taken(post().with_body(Body::Chunked));
+    assert_eq!(sent(&chunked), "POST /p HTTP/1.1\r\nhost: a\r\nx-first: 1\r\ntransfer-encoding: chunked\r\n\r\n");
+
+    let replaced = taken(chunked.with_body(Body::Whole(b"x".to_vec())));
+    assert_eq!(sent(&replaced), "POST /p HTTP/1.1\r\nhost: a\r\nx-first: 1\r\ncontent-length: 1\r\n\r\nx");
+}
+
+fn check_length_without_body() {
+    for method in [Method::Post, Method::Put, Method::Patch] {
+        let expected = format!("{} / HTTP/1.1\r\nhost: a\r\ncontent-length: 0\r\n\r\n", method.as_str());
+        assert_eq!(sent(&request(method, "http://a/")), expected);
+    }
+    let others = [
+        Method::Get,
+        Method::Head,
+        Method::Delete,
+        Method::Options,
+        Method::Trace,
+        taken(Method::parse("PROPFIND")),
+    ];
+    for method in others {
+        let expected = format!("{} / HTTP/1.1\r\nhost: a\r\n\r\n", method.as_str());
+        assert_eq!(sent(&request(method, "http://a/")), expected);
+    }
+    // A body the caller declares as empty is declared on the wire, whatever the method.
+    let declared = taken(request(Method::Get, "http://a/").with_body(Body::Sized(0)));
+    assert_eq!(sent(&declared), "GET / HTTP/1.1\r\nhost: a\r\ncontent-length: 0\r\n\r\n");
+}
+
+fn check_targets() {
+    let targets = [
+        (Method::Get, "http://a", "GET / "),
+        (Method::Get, "http://a/", "GET / "),
+        (Method::Get, "http://a/b/c", "GET /b/c "),
+        (Method::Get, "http://a/where?q=now", "GET /where?q=now "),
+        (Method::Get, "http://a?q", "GET /?q "),
+        (Method::Get, "http://a?", "GET /? "),
+        (Method::Get, "http://a/%7Eb/../c", "GET /%7Eb/../c "),
+        (Method::Get, "http://a#f", "GET / "),
+        (Method::Get, "http://a/b?q#f", "GET /b?q "),
+        (Method::Options, "http://a", "OPTIONS * "),
+        (Method::Options, "http://a#f", "OPTIONS * "),
+        (Method::Options, "http://a/", "OPTIONS / "),
+        (Method::Options, "http://a?q", "OPTIONS /?q "),
+        (Method::Options, "http://a/b", "OPTIONS /b "),
+    ];
+    for (method, url, line) in targets {
+        assert_eq!(sent(&request(method, url)), format!("{}HTTP/1.1\r\nhost: a\r\n\r\n", line), "{}", url);
+    }
+    let with_fragment = request(Method::Get, "http://a/b#f");
+    assert_eq!(with_fragment.url().fragment(), Some("f"));
+}
+
+fn check_host_field() {
+    let hosts = [
+        ("http://a/", "a"),
+        ("http://a:80/", "a"),
+        ("http://a:/", "a"),
+        ("https://a/", "a"),
+        ("https://a:443/", "a"),
+        ("http://a:443/", "a:443"),
+        ("https://a:80/", "a:80"),
+        ("http://a:8080/", "a:8080"),
+        ("http://192.0.2.16:81/", "192.0.2.16:81"),
+        ("http://[2001:db8::7]/", "[2001:db8::7]"),
+        ("https://[2001:db8::7]:8443/", "[2001:db8::7]:8443"),
+        ("http://WWW.Example.COM/", "www.example.com"),
+    ];
+    for (url, host) in hosts {
+        assert_eq!(sent(&request(Method::Get, url)), format!("GET / HTTP/1.1\r\nhost: {}\r\n\r\n", host), "{}", url);
+    }
+}
+
+fn check_endpoints() {
+    let name = |text: &str| Host::Name(String::from(text));
+    let endpoints = [
+        ("http://a/", name("a"), 80, false, "a:80"),
+        ("https://a/", name("a"), 443, true, "a:443"),
+        ("HTTP://a/", name("a"), 80, false, "a:80"),
+        ("hTTpS://a/", name("a"), 443, true, "a:443"),
+        ("http://a:/", name("a"), 80, false, "a:80"),
+        ("https://a:/", name("a"), 443, true, "a:443"),
+        ("https://a:80/", name("a"), 80, true, "a:80"),
+        ("http://a:0/", name("a"), 0, false, "a:0"),
+        ("http://a:65535/", name("a"), 65535, false, "a:65535"),
+        ("http://A_b-1.Example/", name("a_b-1.example"), 80, false, "a_b-1.example:80"),
+        ("http://192.0.2.16/", Host::Ipv4(Ipv4Addr::new(192, 0, 2, 16)), 80, false, "192.0.2.16:80"),
+        (
+            "https://[2001:DB8::7]/",
+            Host::Ipv6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7)),
+            443,
+            true,
+            "[2001:db8::7]:443",
+        ),
+    ];
+    for (url, host, port, is_tls, text) in endpoints {
+        let request = request(Method::Get, url);
+        let endpoint = request.endpoint();
+        assert_eq!(endpoint.host(), &host, "{}", url);
+        assert_eq!(endpoint.port(), port, "{}", url);
+        assert_eq!(endpoint.is_tls(), is_tls, "{}", url);
+        assert_eq!(endpoint.to_string(), text);
+    }
+}
+
+fn check_endpoint_equality() {
+    let endpoint = |url: &str| -> Endpoint { request(Method::Get, url).endpoint().clone() };
+    // The equivalent URLs of RFC 9110, section 4.2.3, are one origin.
+    assert_eq!(endpoint("http://example.com:80/~smith/home.html"), endpoint("http://EXAMPLE.com/%7Esmith/home.html"));
+    assert_eq!(endpoint("http://EXAMPLE.com/%7Esmith/home.html"), endpoint("http://EXAMPLE.com:/%7esmith/home.html"));
+    assert_eq!(endpoint("https://a/b?q#f"), endpoint("HTTPS://A:443"));
+    assert_ne!(endpoint("http://a:443/"), endpoint("https://a:443/"));
+    assert_ne!(endpoint("http://a/"), endpoint("http://b/"));
+    assert_ne!(endpoint("http://a/"), endpoint("http://a:81/"));
+}
+
+fn check_refused_urls() {
+    for url in ["", "/b", "//a/b", "b?q", "ftp://a/", "httpx://a/", "mailto:a@b"] {
+        assert_eq!(url_fault(url), Some(RequestError::UnsupportedScheme), "{:?}", url);
+    }
+    let hosts = [
+        "http:x",
+        "http:/x",
+        "http:///x",
+        "https://",
+        "http://:80/",
+        "http://%61/",
+        "http://a%2Fb/",
+        "http://a!b/",
+        "http://a,b/",
+        "http://[v7.fe]/",
+    ];
+    for url in hosts {
+        assert_eq!(url_fault(url), Some(RequestError::InvalidHost), "{}", url);
+    }
+    for url in ["http://user:password@a/", "https://user@a/", "http://@a/"] {
+        assert_eq!(url_fault(url), Some(RequestError::UserInfoInUrl), "{}", url);
+    }
+}
+
+fn check_methods() {
+    let methods = [
+        (Method::Get, "GET", true),
+        (Method::Head, "HEAD", true),
+        (Method::Post, "POST", false),
+        (Method::Put, "PUT", true),
+        (Method::Delete, "DELETE", true),
+        (Method::Options, "OPTIONS", true),
+        (Method::Trace, "TRACE", true),
+        (Method::Patch, "PATCH", false),
+    ];
+    for (method, text, is_idempotent) in methods {
+        assert_eq!(Method::parse(text), Ok(method.clone()));
+        assert_eq!(method.as_str(), text);
+        assert_eq!(method.is_idempotent(), is_idempotent, "{}", text);
+    }
+    // Methods are case-sensitive, so `get` is another method than `GET`.
+    for text in ["PROPFIND", "get", "M-SEARCH", "!#$%&'*+-.^_`|~09"] {
+        let method = taken(Method::parse(text));
+        match &method {
+            Method::Extension(name) => assert_eq!(name.as_str(), text),
+            other => panic!("{} is no extension: {:?}", text, other),
+        }
+        assert_eq!(method.as_str(), text);
+        assert!(!method.is_idempotent(), "{}", text);
+        assert_eq!(request(method.clone(), "http://a/").method(), &method);
+    }
+}
+
+fn check_refused_methods() {
+    let refused = [
+        "", " ", "GET ", " GET", "GET /", "GET\r\n", "GET\n", "GET\r", "GET\t", "G\0T", "G:T", "GÉT", "CONNECT",
+        "connect", "Connect",
+    ];
+    for text in refused {
+        assert_eq!(Method::parse(text), Err(RequestError::InvalidMethod), "{:?}", text);
+    }
+}
+
+fn check_refused_headers() {
+    let names = ["", " ", "x y", " x", "x ", "x:", ":x", "x\r\ny", "x\n", "x\r", "x\t", "x\0", "x\x7f", "é", "x/y"];
+    for name in names {
+        assert_eq!(header_fault(name, "1"), Some(RequestError::InvalidHeaderName), "{:?}", name);
+    }
+    let values = [
+        "a\rb", "a\nb", "a\r\nb: c", "a\0b", "a\x01b", "a\x1fb", "a\x7fb", " a", "\ta", "a ", "a\t", " ", "\t", "a\r\n",
+    ];
+    for value in values {
+        let fault = RequestError::InvalidHeaderValue { name: String::from("x-one") };
+        assert_eq!(header_fault("X-One", value), Some(fault), "{:?}", value);
+    }
+}
+
+fn check_reserved_headers() {
+    let names = [
+        ("Host", "host"),
+        ("host", "host"),
+        ("Content-Length", "content-length"),
+        ("CONTENT-length", "content-length"),
+        ("Transfer-Encoding", "transfer-encoding"),
+        ("transfer-ENCODING", "transfer-encoding"),
+        ("Proxy-Authorization", "proxy-authorization"),
+        ("proxy-authorization", "proxy-authorization"),
+    ];
+    for (name, lower) in names {
+        let fault = RequestError::ReservedHeader { name: String::from(lower) };
+        assert_eq!(header_fault(name, "1"), Some(fault), "{}", name);
+    }
+}
+
+fn check_taken_header_values() {
+    let request = taken(request(Method::Get, "http://a/").with_header("x-tab", "a\tb"));
+    let request = taken(request.with_header("x-empty", ""));
+    let request = taken(request.with_header("x-text", "é"));
+    assert_eq!(request.headers().get("x-text"), Some(&[0xc3, 0xa9][..]));
+    assert_eq!(sent(&request), "GET / HTTP/1.1\r\nhost: a\r\nx-tab: a\tb\r\nx-empty: \r\nx-text: é\r\n\r\n");
+}
+
+fn check_trace_takes_no_body() {
+    let trace = || request(Method::Trace, "http://a/");
+    // A whole body of no bytes is refused too, since it would declare a length.
+    for body in [Body::Whole(b"x".to_vec()), Body::Whole(Vec::new()), Body::Sized(0), Body::Chunked] {
+        assert_eq!(trace().with_body(body).err(), Some(RequestError::BodyNotAllowed));
+    }
+    assert_eq!(trace().with_json(&rattlebell__json::Value::Null).err(), Some(RequestError::BodyNotAllowed));
+    assert_eq!(trace().with_form(&[]).err(), Some(RequestError::BodyNotAllowed));
+    assert_eq!(taken(trace().with_body(Body::Empty)), trace());
+}
+
+fn check_headers() {
+    let bare = request(Method::Get, "http://a/");
+    assert!(bare.headers().is_empty());
+    assert_eq!(bare.headers().len(), 0);
+    assert_eq!(bare.headers().get("host"), None);
+
+    let request = taken(bare.with_header("X-One", "1"));
+    let request = taken(request.with_header("Accept", "text/html"));
+    let headers = request.headers();
+    assert!(!headers.is_empty());
+    assert_eq!(headers.len(), 2);
+    for name in ["accept", "Accept", "ACCEPT"] {
+        assert_eq!(headers.get(name), Some(&b"text/html"[..]));
+        assert_eq!(headers.get_str(name), Some("text/html"));
+        assert_eq!(headers.get_all(name), vec![&b"text/html"[..]]);
+    }
+    assert_eq!(headers.get("accept-"), None);
+    assert!(headers.get_all("accept-").is_empty());
+    let fields: Vec<(&str, &[u8])> = headers.iter().collect();
+    assert_eq!(fields, vec![("x-one", &b"1"[..]), ("accept", &b"text/html"[..])]);
+
+    let request = taken(request.with_header("x-ONE", "2"));
+    assert_eq!(request.headers().len(), 2);
+    assert_eq!(request.headers().get_all("x-one"), vec![&b"2"[..]]);
+    let request = taken(request.with_credential("X-one", "3"));
+    assert_eq!(request.headers().get_all("x-one"), vec![&b"3"[..]]);
+}
+
+fn check_basic() {
+    // The examples of RFC 7617, sections 2 and 2.1.
+    assert_eq!(field_of(Authorization::basic("Aladdin", "open sesame")), "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==");
+    assert_eq!(field_of(Authorization::basic("test", "123£")), "Basic dGVzdDoxMjPCow==");
+
+    assert_eq!(field_of(Authorization::basic("", "")), "Basic Og==");
+    assert_eq!(field_of(Authorization::basic("", "a")), "Basic OmE=");
+    assert_eq!(field_of(Authorization::basic("a", "")), "Basic YTo=");
+    assert_eq!(field_of(Authorization::basic("a", "b:c")), "Basic YTpiOmM=");
+
+    for user in [":", "a:b", "a:", "a:\n"] {
+        assert_eq!(Authorization::basic(user, "\n").err(), Some(AuthorizationError::ColonInUser), "{:?}", user);
+    }
+    for text in ["\0", "a\tb", "a\r\n", "\x1f", "a\x7f"] {
+        assert_eq!(Authorization::basic(text, "a").err(), Some(AuthorizationError::ControlByte), "{:?}", text);
+        assert_eq!(Authorization::basic("a", text).err(), Some(AuthorizationError::ControlByte), "{:?}", text);
+    }
+
+    let request = request(Method::Get, "http://a/").with_authorization(authorized(Authorization::basic("a", "")));
+    let request = request.with_authorization(authorized(Authorization::basic("", "a")));
+    assert_eq!(sent(&request), "GET / HTTP/1.1\r\nhost: a\r\nauthorization: Basic OmE=\r\n\r\n");
+}
+
+fn check_bearer() {
+    // The example of RFC 6750, section 2.1.
+    assert_eq!(field_of(Authorization::bearer("mF_9.B5f-4.1JqM")), "Bearer mF_9.B5f-4.1JqM");
+    assert_eq!(field_of(Authorization::bearer("azAZ09-._~+/")), "Bearer azAZ09-._~+/");
+    assert_eq!(field_of(Authorization::bearer("a=")), "Bearer a=");
+    assert_eq!(field_of(Authorization::bearer("a===")), "Bearer a===");
+
+    for token in ["", "=", "==", "=a", "a=b", "a=b=", "a b", " a", "a ", "a\r\nb", "a\0", "a:b", "a,b", "é"] {
+        assert_eq!(Authorization::bearer(token).err(), Some(AuthorizationError::InvalidToken), "{:?}", token);
+    }
+}
+
+fn check_json() {
+    let value = match rattlebell__json::parse("{ \"a\": [1, true, null], \"b\": \"é\" }") {
+        Ok(value) => value,
+        Err(error) => panic!("the JSON text does not parse: {}", error),
+    };
+    let request = taken(request(Method::Post, "http://a/").with_header("Content-Type", "text/plain"));
+    let request = taken(request.with_json(&value));
+    assert_eq!(request.headers().get_all("content-type"), vec![&b"application/json"[..]]);
+    assert_eq!(request.body(), &Body::Whole("{\"a\":[1,true,null],\"b\":\"é\"}".as_bytes().to_vec()));
+    // The length counts bytes, of which the `é` has two.
+    assert_eq!(
+        sent(&request),
+        "POST / HTTP/1.1\r\nhost: a\r\ncontent-type: application/json\r\ncontent-length: 28\r\n\r\n\
+         {\"a\":[1,true,null],\"b\":\"é\"}"
+    );
+}
+
+fn check_form() {
+    let pairs = [
+        (String::from("a b"), String::from("1&2")),
+        (String::from("c"), String::from("é")),
+        (String::from("d"), String::new()),
+    ];
+    let request = taken(request(Method::Post, "http://a/").with_header("CONTENT-TYPE", "text/plain"));
+    let request = taken(request.with_form(&pairs));
+    assert_eq!(request.headers().get_all("content-type"), vec![&b"application/x-www-form-urlencoded"[..]]);
+    assert_eq!(request.body(), &Body::Whole(b"a+b=1%262&c=%C3%A9&d=".to_vec()));
+    assert_eq!(
+        sent(&request),
+        "POST / HTTP/1.1\r\nhost: a\r\ncontent-type: application/x-www-form-urlencoded\r\ncontent-length: 21\r\n\r\n\
+         a+b=1%262&c=%C3%A9&d="
+    );
+
+    let empty = taken(request.with_form(&[]));
+    assert_eq!(empty.body(), &Body::Whole(Vec::new()));
+}
+
+fn check_debug() {
+    let request = taken(request(Method::Post, "http://a/").with_header("X-Plain", "shown"));
+    let request = taken(request.with_header("Cookie", "secret"));
+    let request = taken(request.with_credential("X-Api-Key", "secret"));
+    let request = request.with_authorization(authorized(Authorization::bearer("secret")));
+    let request = taken(request.with_body(Body::Whole(b"secret".to_vec())));
+    let text = format!("{:?}", request);
+    assert!(!text.contains("secret"), "{}", text);
+    for part in ["x-plain: \"shown\"", "cookie: ***", "x-api-key: ***", "authorization: ***", "Whole(6 bytes)"] {
+        assert!(text.contains(part), "{} is missing in {}", part, text);
+    }
+    // The name alone makes an `authorization` a credential, also when it comes as a plain header.
+    let by_name = taken(request.with_header("Authorization", "secret"));
+    assert!(!format!("{:?}", by_name).contains("secret"));
+
+    let tunnel = Tunnel::new(by_name.endpoint());
+    let tunnel = taken(tunnel.with_header("X-Plain", "shown"));
+    let tunnel = taken(tunnel.with_header("Cookie", "secret"));
+    let tunnel = taken(tunnel.with_header("Authorization", "secret"));
+    let by_name = taken(tunnel.clone().with_header("Proxy-Authorization", "secret"));
+    let by_type = tunnel.with_proxy_authorization(authorized(Authorization::bearer("secret")));
+    for tunnel in [by_name, by_type] {
+        let text = format!("{:?}", tunnel);
+        assert!(!text.contains("secret"), "{}", text);
+        for part in ["x-plain: \"shown\"", "cookie: ***", " authorization: ***", "proxy-authorization: ***"] {
+            assert!(text.contains(part), "{} is missing in {}", part, text);
+        }
+    }
+
+    assert_eq!(format!("{:?}", Body::Whole(b"secret".to_vec())), "Whole(6 bytes)");
+}
+
+fn check_tunnel() {
+    let tunnels = [
+        ("http://a/b?q", "a:80"),
+        ("https://Server.Example.com/", "server.example.com:443"),
+        ("https://a:8443/", "a:8443"),
+        ("https://[2001:db8::7]/", "[2001:db8::7]:443"),
+    ];
+    for (url, authority) in tunnels {
+        let tunnel = Tunnel::new(request(Method::Get, url).endpoint());
+        assert_eq!(
+            sent_to_proxy(&tunnel),
+            format!("CONNECT {} HTTP/1.1\r\nhost: {}\r\n\r\n", authority, authority)
+        );
+    }
+}
+
+fn check_tunnel_headers() {
+    let bare = Tunnel::new(request(Method::Get, "https://a/").endpoint());
+    let tunnel = taken(bare.clone().with_header("User-Agent", "b"));
+    let tunnel = taken(tunnel.with_header("Proxy-Authorization", "c"));
+    let tunnel = tunnel.with_proxy_authorization(authorized(Authorization::basic("Aladdin", "open sesame")));
+    assert_eq!(
+        sent_to_proxy(&tunnel),
+        "CONNECT a:443 HTTP/1.1\r\nhost: a:443\r\nuser-agent: b\r\n\
+         proxy-authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==\r\n\r\n"
+    );
+
+    for (name, lower) in [
+        ("Host", "host"),
+        ("Content-Length", "content-length"),
+        ("Transfer-Encoding", "transfer-encoding"),
+    ] {
+        let fault = RequestError::ReservedHeader { name: String::from(lower) };
+        assert_eq!(bare.clone().with_header(name, "1").err(), Some(fault));
+    }
+    assert_eq!(bare.clone().with_header("x y", "1").err(), Some(RequestError::InvalidHeaderName));
+    let fault = RequestError::InvalidHeaderValue { name: String::from("x-one") };
+    assert_eq!(bare.with_header("X-One", "a\r\nb: c").err(), Some(fault));
+}
