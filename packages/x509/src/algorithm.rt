@@ -1,0 +1,180 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__der::{DerError, Reader, Tag};
+
+/// A hash function of SHA-2 a signature is made with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HashAlgorithm {
+    /// SHA-256.
+    Sha256,
+    /// SHA-384.
+    Sha384,
+    /// SHA-512.
+    Sha512,
+}
+
+impl HashAlgorithm {
+    /// The length of a digest in bytes, which is also the length of the salt a PSS signature of TLS 1.3 has.
+    pub fn output_len(&self) -> usize {
+        match self {
+            HashAlgorithm::Sha256 => 32,
+            HashAlgorithm::Sha384 => 48,
+            HashAlgorithm::Sha512 => 64,
+        }
+    }
+}
+
+/// How a signature is made, as `PublicKey::verify` takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SignatureAlgorithm {
+    /// RSASSA-PKCS1-v1_5 (RFC 8017, 8.2).
+    RsaPkcs1(HashAlgorithm),
+    /// RSASSA-PSS (RFC 8017, 8.1) with MGF1 over the same hash function.
+    RsaPss {
+        /// The hash function of the message and of MGF1.
+        hash: HashAlgorithm,
+        /// The exact length of the salt in bytes.
+        salt_length: usize,
+    },
+    /// ECDSA on the curve of the key.
+    Ecdsa(HashAlgorithm),
+    /// Ed25519.
+    Ed25519,
+}
+
+/// rsaEncryption, 1.2.840.113549.1.1.1.
+pub(crate) const RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+/// id-ecPublicKey, 1.2.840.10045.2.1.
+pub(crate) const EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+/// id-Ed25519, 1.3.101.112, which names the key and the signature.
+pub(crate) const ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+
+/// id-RSASSA-PSS, 1.2.840.113549.1.1.10.
+const RSASSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+/// sha256WithRSAEncryption, 1.2.840.113549.1.1.11.
+const SHA256_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+/// sha384WithRSAEncryption, 1.2.840.113549.1.1.12.
+const SHA384_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+/// sha512WithRSAEncryption, 1.2.840.113549.1.1.13.
+const SHA512_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+/// ecdsa-with-SHA256, 1.2.840.10045.4.3.2.
+const ECDSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+/// ecdsa-with-SHA384, 1.2.840.10045.4.3.3.
+const ECDSA_WITH_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+/// ecdsa-with-SHA512, 1.2.840.10045.4.3.4.
+const ECDSA_WITH_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
+/// id-mgf1, 1.2.840.113549.1.1.8.
+const MGF1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
+/// id-sha256, 2.16.840.1.101.3.4.2.1.
+const SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+/// id-sha384, 2.16.840.1.101.3.4.2.2.
+const SHA384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+/// id-sha512, 2.16.840.1.101.3.4.2.3.
+const SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
+
+/// An AlgorithmIdentifier of any algorithm (RFC 5280, 4.1.1.2).
+#[derive(Clone, Copy)]
+pub(crate) struct AlgorithmIdentifier<'a> {
+    /// The whole element.
+    pub(crate) encoding: &'a [u8],
+    /// The object identifier, without tag and length.
+    pub(crate) algorithm: &'a [u8],
+    /// At the parameters: one element, or none.
+    pub(crate) parameters: Reader<'a>,
+}
+
+impl<'a> AlgorithmIdentifier<'a> {
+    pub(crate) fn read(reader: &mut Reader<'a>) -> Result<AlgorithmIdentifier<'a>, DerError> {
+        let mut fields = reader.clone().read_sequence()?;
+        let encoding = reader.read_element()?.encoding;
+        let algorithm = fields.read_object_identifier()?.as_bytes();
+        let parameters = fields;
+        if !fields.is_empty() {
+            fields.read_element()?;
+        }
+        fields.finish()?;
+        Ok(AlgorithmIdentifier { encoding, algorithm, parameters })
+    }
+
+    /// Whether the parameters are NULL.
+    pub(crate) fn has_null(&self) -> bool {
+        self.parameters.peek_tag() == Ok(Some(Tag::NULL))
+    }
+
+    /// Whether the parameters are NULL or absent, which mean the same for a hash function and for
+    /// PKCS#1 v1.5 (RFC 4055, 2.1 and 5).
+    fn has_null_or_none(&self) -> bool {
+        self.parameters.is_empty() || self.has_null()
+    }
+
+    /// The algorithm of a signature, or `None` for one that is not supported, such as one with SHA-1. Only
+    /// the parameters of PSS can be malformed.
+    pub(crate) fn signature_algorithm(&self) -> Result<Option<SignatureAlgorithm>, DerError> {
+        let has_none = self.parameters.is_empty();
+        let has_null_or_none = self.has_null_or_none();
+        Ok(match self.algorithm {
+            RSASSA_PSS => return read_pss_parameters(self.parameters),
+            SHA256_WITH_RSA if has_null_or_none => Some(SignatureAlgorithm::RsaPkcs1(HashAlgorithm::Sha256)),
+            SHA384_WITH_RSA if has_null_or_none => Some(SignatureAlgorithm::RsaPkcs1(HashAlgorithm::Sha384)),
+            SHA512_WITH_RSA if has_null_or_none => Some(SignatureAlgorithm::RsaPkcs1(HashAlgorithm::Sha512)),
+            ECDSA_WITH_SHA256 if has_none => Some(SignatureAlgorithm::Ecdsa(HashAlgorithm::Sha256)),
+            ECDSA_WITH_SHA384 if has_none => Some(SignatureAlgorithm::Ecdsa(HashAlgorithm::Sha384)),
+            ECDSA_WITH_SHA512 if has_none => Some(SignatureAlgorithm::Ecdsa(HashAlgorithm::Sha512)),
+            ED25519 if has_none => Some(SignatureAlgorithm::Ed25519),
+            _ => None,
+        })
+    }
+
+    /// The hash function, or `None` for one that is not supported.
+    fn hash_algorithm(&self) -> Option<HashAlgorithm> {
+        match self.algorithm {
+            SHA256 if self.has_null_or_none() => Some(HashAlgorithm::Sha256),
+            SHA384 if self.has_null_or_none() => Some(HashAlgorithm::Sha384),
+            SHA512 if self.has_null_or_none() => Some(HashAlgorithm::Sha512),
+            _ => None,
+        }
+    }
+}
+
+/// Reads the RSASSA-PSS-params of RFC 4055, 3.1, and answers `None` where they name another hash function
+/// than those of SHA-2 here, another one for MGF1 than for the message, or another trailer than 0xbc. An
+/// absent hash function is SHA-1.
+fn read_pss_parameters(mut parameters: Reader<'_>) -> Result<Option<SignatureAlgorithm>, DerError> {
+    let mut fields = parameters.read_sequence()?;
+    let mut hash = None;
+    if fields.peek_tag()? == Some(Tag::context_constructed(0)) {
+        let mut field = fields.read_context_constructed(0)?;
+        hash = AlgorithmIdentifier::read(&mut field)?.hash_algorithm();
+        field.finish()?;
+    }
+    let mut mask_hash = None;
+    if fields.peek_tag()? == Some(Tag::context_constructed(1)) {
+        let mut field = fields.read_context_constructed(1)?;
+        let mut mask = AlgorithmIdentifier::read(&mut field)?;
+        field.finish()?;
+        if mask.algorithm == MGF1 {
+            mask_hash = AlgorithmIdentifier::read(&mut mask.parameters)?.hash_algorithm();
+        }
+    }
+    let salt_length = read_number(&mut fields, 2)?.unwrap_or(20);
+    let trailer = read_number(&mut fields, 3)?.unwrap_or(1);
+    fields.finish()?;
+
+    let Some(hash) = hash.filter(|_| hash == mask_hash && trailer == 1) else {
+        return Ok(None);
+    };
+    Ok(usize::try_from(salt_length).ok().map(|salt_length| SignatureAlgorithm::RsaPss { hash, salt_length }))
+}
+
+/// Reads the INTEGER in the optional field `[number]`.
+fn read_number(fields: &mut Reader<'_>, number: u32) -> Result<Option<u64>, DerError> {
+    if fields.peek_tag()? != Some(Tag::context_constructed(number)) {
+        return Ok(None);
+    }
+    let mut field = fields.read_context_constructed(number)?;
+    let value = field.read_small_integer()?;
+    field.finish()?;
+    Ok(Some(value))
+}

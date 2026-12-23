@@ -1,0 +1,230 @@
+//! The checks of `rattlebell__x509`: the cases of x509-limbo, chains made for each rule of a path alone, each fault of
+//! a certificate, the names of a server, each limit at its value, and hostile bytes.
+
+mod chains;
+mod limbo;
+mod limbo_certificates;
+mod made;
+mod parsing;
+
+use rattlebell__base64::decode;
+use rattlebell__datetime::DateTime;
+use rattlebell__rsa::SizeLimits;
+use rattlebell__x509::{
+    verify_server_chain, Certificate, CertificateError, Chain, ChainError, ChainErrorKind, ChainLimits, HashAlgorithm,
+    InvalidSignature, KeyKind, KnownExtension, PublicKey, ServerName, ServerNameError, SignatureAlgorithm, TrustAnchor,
+};
+
+use crate::lawful;
+use crate::vectors::check_rows;
+
+pub fn run() {
+    check_limbo();
+    chains::run();
+    parsing::run();
+    check_server_names();
+    check_signature_algorithms();
+    check_laws();
+    check_texts();
+}
+
+/// The DER of a certificate of `made`.
+fn der_of(label: &str) -> Vec<u8> {
+    let Some((_, text)) = made::CERTIFICATES.iter().find(|(other, _)| *other == label) else {
+        panic!("no certificate {label}");
+    };
+    decode(text).unwrap()
+}
+
+fn certificate(label: &str) -> Certificate {
+    match Certificate::from_der(&der_of(label)) {
+        Ok(certificate) => certificate,
+        Err(error) => panic!("certificate {label}: {error}"),
+    }
+}
+
+fn anchor(label: &str) -> TrustAnchor {
+    TrustAnchor::from_certificate(&certificate(label))
+}
+
+/// Runs the cases of x509-limbo, those the package decides as the suite does and those it decides otherwise.
+fn check_limbo() {
+    let certificates: Vec<Option<Certificate>> = limbo_certificates::text()
+        .lines()
+        .map(|line| Certificate::from_der(&decode(line).unwrap()).ok())
+        .collect();
+    assert_eq!(certificates.len(), 962);
+
+    let count = |parts: &[&str], agrees: bool| {
+        check_rows(parts, |fields, is_valid| (is_limbo_case_valid(&certificates, fields) == is_valid) == agrees)
+    };
+    assert_eq!(count(&limbo::AGREED, true), 167);
+    assert_eq!(count(&limbo::ISSUER_DUTY, false), 12);
+    assert_eq!(count(&limbo::BROWSER_FORUM, false), 19);
+    assert_eq!(count(&limbo::REVOCATION, false), 15);
+    assert_eq!(count(&limbo::PEDANTIC, false), 7);
+    assert_eq!(count(&limbo::SERIAL_NUMBER_ZERO, false), 1);
+    assert_eq!(count(&limbo::ML_DSA, false), 3);
+    assert_eq!(count(&limbo::NO_SERVER_NAME, false), 1);
+    assert_eq!(count(&limbo::ALL_CERTIFICATES_COUNT, false), 1);
+    assert_eq!(count(&limbo::SERVER_KEY_USAGE, false), 2);
+}
+
+/// Whether the chain of a row of `limbo` verifies. A certificate that does not parse is `None` in
+/// `certificates`: it is left out as an anchor and as an intermediate, and it is no server.
+fn is_limbo_case_valid(certificates: &[Option<Certificate>], fields: &[Vec<u8>; 6]) -> bool {
+    let [time, name, depth, anchors, others, end_entity] = fields;
+    let listed = |places: &[u8]| -> Vec<Certificate> {
+        places.chunks(2).filter_map(|place| certificates[place[0] as usize * 256 + place[1] as usize].clone()).collect()
+    };
+    let (seconds, nanosecond) = time.split_at(8);
+    let time = DateTime::from_unix(
+        i64::from_be_bytes(seconds.try_into().unwrap()),
+        u32::from_be_bytes(nanosecond.try_into().unwrap()),
+    );
+    let mut limits = ChainLimits::default();
+    if let [depth] = depth[..] {
+        // The depth of the suite counts neither the server nor the anchor.
+        limits = limits.with_max_certificates(depth as usize + 2);
+    }
+    let (Some(end_entity), Ok(name)) =
+        (listed(end_entity).pop(), ServerName::parse(std::str::from_utf8(name).unwrap()))
+    else {
+        return false;
+    };
+    let anchors: Vec<TrustAnchor> = listed(anchors).iter().map(TrustAnchor::from_certificate).collect();
+    verify_server_chain(&Chain::new(end_entity, listed(others)), &anchors, &name, time.unwrap(), limits).is_ok()
+}
+
+fn check_server_names() {
+    for (text, dns_name) in [
+        ("www.Example.COM", Some("www.example.com")),
+        ("localhost", Some("localhost")),
+        ("_a-1.xn--bcher-kva.example", Some("_a-1.xn--bcher-kva.example")),
+        ("1.2.3.4a", Some("1.2.3.4a")),
+        ("192.0.2.1", None),
+        ("::1", None),
+        ("2001:DB8::ffff:192.0.2.1", None),
+    ] {
+        assert_eq!(ServerName::parse(text).unwrap().as_dns_name(), dns_name, "{text}");
+    }
+    assert_eq!(ServerName::parse("2001:db8:0:0::1"), ServerName::parse("2001:DB8::1"));
+
+    for (text, error) in [
+        ("", ServerNameError::InvalidLabel),
+        (".", ServerNameError::InvalidLabel),
+        ("example.com.", ServerNameError::InvalidLabel),
+        ("a..b", ServerNameError::InvalidLabel),
+        ("*.example.com", ServerNameError::InvalidCharacter),
+        ("b\u{fc}cher.example", ServerNameError::InvalidCharacter),
+        ("a b.example", ServerNameError::InvalidCharacter),
+        ("a.example\0", ServerNameError::InvalidCharacter),
+        ("127.1", ServerNameError::InvalidAddress),
+        ("1.2.3.256", ServerNameError::InvalidAddress),
+        ("192.0.2.01", ServerNameError::InvalidAddress),
+        ("example.123", ServerNameError::InvalidAddress),
+        ("[::1]", ServerNameError::InvalidAddress),
+        ("::1%eth0", ServerNameError::InvalidAddress),
+        ("example.com:443", ServerNameError::InvalidAddress),
+    ] {
+        assert_eq!(ServerName::parse(text), Err(error), "{text}");
+    }
+
+    let label = "a".repeat(63);
+    assert!(ServerName::parse(&label).is_ok());
+    assert_eq!(ServerName::parse(&format!("{label}a")), Err(ServerNameError::InvalidLabel));
+    let longest = format!("{label}.{label}.{label}.{}", "a".repeat(61));
+    assert!(ServerName::parse(&longest).is_ok());
+    assert_eq!(ServerName::parse(&format!("{longest}a")), Err(ServerNameError::TooLong));
+}
+
+/// Each algorithm with each kind of key: a signature on a certificate holds for its own kind alone.
+fn check_signature_algorithms() {
+    let keys = [("rsa", KeyKind::Rsa), ("p256", KeyKind::P256), ("p384", KeyKind::P384), ("ed25519", KeyKind::Ed25519)]
+        .map(|(label, kind)| {
+            let certificate = certificate(&format!("leaf {label}"));
+            let key = certificate.public_key().unwrap().clone();
+            assert_eq!(key.kind(), kind);
+            key
+        });
+    // An RSA signature is as long as the modulus and an Ed25519 one 64 bytes, so each gets past the first check.
+    let algorithms = [HashAlgorithm::Sha256, HashAlgorithm::Sha384, HashAlgorithm::Sha512]
+        .iter()
+        .flat_map(|&hash| {
+            let salt_length = hash.output_len();
+            [
+                SignatureAlgorithm::RsaPkcs1(hash),
+                SignatureAlgorithm::RsaPss { hash, salt_length },
+                SignatureAlgorithm::Ecdsa(hash),
+                SignatureAlgorithm::Ed25519,
+            ]
+        });
+    for algorithm in algorithms {
+        for key in &keys {
+            for length in [0, 64, 256] {
+                assert_eq!(key.verify(algorithm, b"message", &vec![1; length]), Err(InvalidSignature));
+            }
+        }
+    }
+
+    // The signature of the root on itself. It covers what stands between the header of 4 bytes and the algorithm of
+    // 7 bytes, and is the end of a bit string whose header takes 3 bytes.
+    let der = der_of("root ed25519");
+    let (signed, signature) = (&der[4..der.len() - 74], &der[der.len() - 64..]);
+    let verify = |key: &PublicKey, algorithm| key.verify(algorithm, signed, signature);
+    assert_eq!(verify(&keys[3], SignatureAlgorithm::Ed25519), Ok(()));
+    assert_eq!(verify(&keys[1], SignatureAlgorithm::Ed25519), Err(InvalidSignature));
+    assert_eq!(verify(&keys[3], SignatureAlgorithm::Ecdsa(HashAlgorithm::Sha256)), Err(InvalidSignature));
+}
+
+fn check_laws() {
+    let (lesser, greater) = (certificate("leaf ed25519"), certificate("leaf rsa"));
+    let key_of = |certificate: &Certificate| certificate.public_key().unwrap().clone();
+    assert!(lawful::holds_laws(&lesser, &lesser.clone(), &greater));
+    assert!(lawful::holds_laws(&key_of(&greater), &key_of(&greater), &key_of(&lesser)));
+    let anchor = |certificate: &Certificate| TrustAnchor::from_certificate(certificate);
+    assert!(lawful::holds_laws(&anchor(&lesser), &anchor(&lesser), &anchor(&greater)));
+    let chain = |others: Vec<Certificate>| Chain::new(lesser.clone(), others);
+    assert!(lawful::holds_laws(&chain(vec![]), &chain(vec![]), &chain(vec![greater.clone()])));
+
+    let server = |kind: &str| chains::verified_server_of(kind);
+    assert!(lawful::holds_laws(&server("rsa"), &server("rsa"), &server("ed25519")));
+    assert_eq!(server("rsa").public_key(), greater.public_key().unwrap());
+
+    let name = |text: &str| ServerName::parse(text).unwrap();
+    assert!(lawful::holds_laws(&name("a.example"), &name("A.example"), &name("192.0.2.1")));
+    assert!(lawful::holds_laws(&ServerNameError::TooLong, &ServerNameError::TooLong, &ServerNameError::InvalidLabel));
+    assert!(lawful::holds_laws(&KeyKind::Rsa, &KeyKind::Rsa, &KeyKind::P256));
+    assert!(lawful::holds_laws(&HashAlgorithm::Sha256, &HashAlgorithm::Sha256, &HashAlgorithm::Sha512));
+    let (rsa, ed25519) = (SignatureAlgorithm::RsaPkcs1(HashAlgorithm::Sha256), SignatureAlgorithm::Ed25519);
+    assert!(lawful::holds_laws(&rsa, &rsa, &ed25519));
+    let few = ChainLimits::default().with_max_certificates(3);
+    assert!(lawful::holds_laws(&few, &few.clone(), &ChainLimits::default()));
+
+    let error = |depth, kind| ChainError { depth, kind };
+    assert!(lawful::holds_laws(&ChainErrorKind::Expired, &ChainErrorKind::Expired, &ChainErrorKind::KeyUsage));
+    let shallow = error(1, ChainErrorKind::InvalidSignature);
+    assert!(lawful::holds_laws(&shallow, &shallow.clone(), &error(2, ChainErrorKind::UnknownIssuer)));
+    assert!(lawful::holds_laws(&KnownExtension::KeyUsage, &KnownExtension::KeyUsage, &KnownExtension::NameConstraints));
+    let version = CertificateError::UnsupportedVersion;
+    assert!(lawful::holds_laws(&version, &version.clone(), &CertificateError::EmptyIssuer));
+    assert!(lawful::holds_laws_of_one_value(&InvalidSignature));
+}
+
+fn check_texts() {
+    let limits = ChainLimits::default();
+    assert_eq!((limits.max_certificates(), limits.max_signature_checks()), (8, 32));
+    assert_eq!((limits.max_name_comparisons(), limits.rsa_sizes()), (250_000, SizeLimits::default()));
+
+    let expired = ChainError { depth: 1, kind: ChainErrorKind::Expired };
+    assert_eq!(expired.to_string(), "certificate 1 of the path: it has expired");
+    assert_eq!(
+        CertificateError::InvalidExtension(KnownExtension::NameConstraints).to_string(),
+        "the extension nameConstraints holds an invalid value",
+    );
+    assert_eq!(CertificateError::UnsupportedVersion.to_string(), "the version is not 3");
+    let truncated = Certificate::from_der(&[0x30, 0x01]).unwrap_err();
+    assert_eq!(truncated.to_string(), "the element is truncated at offset 0");
+    assert_eq!(ServerNameError::InvalidAddress.to_string(), "the name looks like an address and is none");
+    assert_eq!(InvalidSignature.to_string(), "the signature is not one of the message under the key");
+}

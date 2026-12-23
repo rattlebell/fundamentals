@@ -1,0 +1,183 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__der::{DerError, Limits, Reader};
+use rattlebell__ecdsa::{Curve, KeyError as EcdsaKeyError, PublicKey as EcdsaKey};
+use rattlebell__ed25519::PublicKey as Ed25519Key;
+use rattlebell__rsa::{KeyError as RsaKeyError, PublicKey as RsaKey, SizeLimits};
+use rattlebell__sha2::{Sha256, Sha384, Sha512};
+
+use crate::algorithm::{AlgorithmIdentifier, HashAlgorithm, SignatureAlgorithm, EC_PUBLIC_KEY, ED25519, RSA_ENCRYPTION};
+use crate::certificate_error::CertificateError;
+use crate::invalid_signature::InvalidSignature;
+
+/// secp256r1, 1.2.840.10045.3.1.7.
+const SECP256R1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+/// secp384r1, 1.3.132.0.34.
+const SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+
+/// The kinds of keys the package supports. A protocol that ties a hash function to a curve, as TLS 1.3
+/// does, picks the `SignatureAlgorithm` by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeyKind {
+    /// RSA, `rsaEncryption`. A key that is only for PSS, `id-RSASSA-PSS`, is not supported.
+    Rsa,
+    /// A point of P-256.
+    P256,
+    /// A point of P-384.
+    P384,
+    /// Ed25519.
+    Ed25519,
+}
+
+/// The public key of a certificate, checked once by the package of its kind.
+///
+/// It orders by the kind, then as the keys of that package do.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PublicKey {
+    key: Key,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Key {
+    Rsa(RsaKey),
+    Ecdsa(EcdsaKey),
+    Ed25519(Ed25519Key),
+}
+
+/// `$check` with the type `$digest` standing for the hash function `$hash`.
+macro_rules! with_digest {
+    ($hash:expr, $digest:ident => $check:expr) => {
+        match $hash {
+            HashAlgorithm::Sha256 => {
+                type $digest = Sha256;
+                $check
+            }
+            HashAlgorithm::Sha384 => {
+                type $digest = Sha384;
+                $check
+            }
+            HashAlgorithm::Sha512 => {
+                type $digest = Sha512;
+                $check
+            }
+        }
+    };
+}
+
+impl PublicKey {
+    /// The kind of the key, its curve included.
+    pub fn kind(&self) -> KeyKind {
+        match &self.key {
+            Key::Rsa(_) => KeyKind::Rsa,
+            Key::Ecdsa(key) => match key.curve() {
+                Curve::P256 => KeyKind::P256,
+                Curve::P384 => KeyKind::P384,
+            },
+            Key::Ed25519(_) => KeyKind::Ed25519,
+        }
+    }
+
+    /// `Ok(())` when `signature` is one of `message` under the key by `algorithm`. An algorithm for
+    /// another kind of key is an `Err`. ECDSA takes every hash function on either curve, so a protocol
+    /// that allows one alone chooses the algorithm by `kind`.
+    pub fn verify(
+        &self,
+        algorithm: SignatureAlgorithm,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), InvalidSignature> {
+        let is_valid = match (&self.key, algorithm) {
+            (Key::Rsa(key), SignatureAlgorithm::RsaPkcs1(hash)) => {
+                with_digest!(hash, D => key.verify_pkcs1_v15::<D>(message, signature).is_ok())
+            }
+            (Key::Rsa(key), SignatureAlgorithm::RsaPss { hash, salt_length }) => {
+                with_digest!(hash, D => key.verify_pss::<D>(message, signature, salt_length).is_ok())
+            }
+            (Key::Ecdsa(key), SignatureAlgorithm::Ecdsa(hash)) => {
+                with_digest!(hash, D => key.verify::<D>(message, signature).is_ok())
+            }
+            (Key::Ed25519(key), SignatureAlgorithm::Ed25519) => key.verify(message, signature).is_ok(),
+            _ => false,
+        };
+        is_valid.then_some(()).ok_or(InvalidSignature)
+    }
+
+    /// Whether the key is no RSA key or one whose modulus is within `limits`.
+    pub(crate) fn is_within(&self, limits: SizeLimits) -> bool {
+        match &self.key {
+            Key::Rsa(key) => key.is_within(limits),
+            _ => true,
+        }
+    }
+
+    /// Reads a SubjectPublicKeyInfo (RFC 5280, 4.1.2.7). A key of a kind, a curve, a form, or a size that
+    /// is not supported is `None`; one of a supported kind that is malformed is an `Err`.
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Option<PublicKey>, CertificateError> {
+        let mut fields = reader.read_sequence()?;
+        let identifier = AlgorithmIdentifier::read(&mut fields)?;
+        let bits = fields.read_bit_string()?;
+        fields.finish()?;
+
+        let key = match identifier.algorithm {
+            RSA_ENCRYPTION if identifier.has_null() => rsa_key(bits.as_bytes())?.map(Key::Rsa),
+            EC_PUBLIC_KEY => match named_curve(&identifier) {
+                Some(curve) => ecdsa_key(curve, bits.as_bytes())?.map(Key::Ecdsa),
+                None => None,
+            },
+            ED25519 if identifier.parameters.is_empty() => Some(Key::Ed25519(ed25519_key(bits.as_bytes())?)),
+            _ => None,
+        };
+        if key.is_some() && bits.unused_bits() != 0 {
+            return Err(CertificateError::InvalidPublicKey);
+        }
+        Ok(key.map(|key| PublicKey { key }))
+    }
+}
+
+/// The key of an RSAPublicKey (RFC 3279, 2.3.1), or `None` for one of a size the package `rsa` has not.
+fn rsa_key(bytes: &[u8]) -> Result<Option<RsaKey>, CertificateError> {
+    let (modulus, exponent) = read_rsa_numbers(bytes).map_err(|_| CertificateError::InvalidPublicKey)?;
+    match RsaKey::new(modulus, exponent, SizeLimits::widest()) {
+        Ok(key) => Ok(Some(key)),
+        Err(RsaKeyError::ModulusSize | RsaKeyError::ExponentTooLarge) => Ok(None),
+        Err(_) => Err(CertificateError::InvalidPublicKey),
+    }
+}
+
+fn read_rsa_numbers(bytes: &[u8]) -> Result<(&[u8], &[u8]), DerError> {
+    let mut input = Reader::new(bytes, Limits::default());
+    let mut numbers = input.read_sequence()?;
+    input.finish()?;
+    let modulus = numbers.read_unsigned_integer()?;
+    let exponent = numbers.read_unsigned_integer()?;
+    numbers.finish()?;
+    Ok((modulus, exponent))
+}
+
+/// The curve the parameters name (RFC 5480, 2.1.1), or `None` for another curve and for one that is
+/// spelled out.
+fn named_curve(identifier: &AlgorithmIdentifier<'_>) -> Option<Curve> {
+    let mut parameters = identifier.parameters;
+    match parameters.read_object_identifier().ok()?.as_bytes() {
+        SECP256R1 => Some(Curve::P256),
+        SECP384R1 => Some(Curve::P384),
+        _ => None,
+    }
+}
+
+/// The key of an ECPoint (RFC 5480, 2.2), or `None` for one that is not in the uncompressed form.
+fn ecdsa_key(curve: Curve, bytes: &[u8]) -> Result<Option<EcdsaKey>, CertificateError> {
+    match EcdsaKey::from_sec1(curve, bytes) {
+        Ok(key) => Ok(Some(key)),
+        Err(EcdsaKeyError::UnsupportedForm) => Ok(None),
+        Err(_) => Err(CertificateError::InvalidPublicKey),
+    }
+}
+
+/// The key of RFC 8410, section 4.
+fn ed25519_key(bytes: &[u8]) -> Result<Ed25519Key, CertificateError> {
+    let bytes = <&[u8; 32]>::try_from(bytes).map_err(|_| CertificateError::InvalidPublicKey)?;
+    Ed25519Key::from_bytes(bytes).map_err(|_| CertificateError::InvalidPublicKey)
+}

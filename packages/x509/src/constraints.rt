@@ -1,0 +1,183 @@
+#![dialect(Rust)]
+
+//! The name constraints of RFC 5280, 4.2.1.10, and the names of a certificate they apply to.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__der::{Reader, Tag};
+
+use crate::certificate_error::{CertificateError, KnownExtension};
+use crate::chain_error::ChainErrorKind;
+use crate::distinguished_name::DistinguishedName;
+use crate::dns_name::{DnsName, DnsPattern};
+use crate::general_name::GeneralName;
+
+/// A name a certificate claims for its subject.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum SubjectName {
+    /// A dNSName, or `None` for one that names no host, such as `foo.*.example.com`.
+    Dns(Option<DnsPattern>),
+    /// The 4 bytes of an IPv4 address or the 16 of an IPv6 address.
+    Address(Vec<u8>),
+    Directory(DistinguishedName),
+    /// A name of a form the package does not compare, as the number of the form in GeneralName.
+    Other(u32),
+}
+
+impl SubjectName {
+    /// Reads one name of a subjectAltName.
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<SubjectName, CertificateError> {
+        Ok(match GeneralName::read(reader, KnownExtension::SubjectAltName)? {
+            GeneralName::Dns(text) => SubjectName::Dns(DnsPattern::parse(text)),
+            GeneralName::Address(address) if matches!(address.len(), 4 | 16) => SubjectName::Address(address.to_vec()),
+            GeneralName::Address(_) => return Err(CertificateError::InvalidExtension(KnownExtension::SubjectAltName)),
+            GeneralName::Directory(name) => SubjectName::Directory(name),
+            GeneralName::Other(form) => SubjectName::Other(form),
+        })
+    }
+}
+
+/// How a name stands to a subtree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Relation {
+    /// The name is of another form, so the subtree does not concern it.
+    OtherForm,
+    Outside,
+    Inside,
+    /// The package cannot tell, so the name counts as outside of what is permitted and as inside of what
+    /// is excluded.
+    Undecidable,
+}
+
+/// The base of a GeneralSubtree.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Subtree {
+    /// A host and every name below it, or `None` for every DNS name.
+    Dns(Option<DnsName>),
+    /// The addresses that agree with `network` in the bits `mask` sets. Both have the length of an address.
+    Address { network: Vec<u8>, mask: Vec<u8> },
+    Directory(DistinguishedName),
+    /// A subtree of a form the package does not compare, as the number of the form in GeneralName.
+    Other(u32),
+}
+
+impl Subtree {
+    /// Reads a GeneralSubtree. `minimum` has to be 0, which DER leaves out, and `maximum` absent.
+    fn read(reader: &mut Reader<'_>) -> Result<Subtree, CertificateError> {
+        let invalid = CertificateError::InvalidExtension(KnownExtension::NameConstraints);
+        let mut fields = reader.read_sequence()?;
+        let base = GeneralName::read(&mut fields, KnownExtension::NameConstraints)?;
+        if !fields.is_empty() {
+            return Err(invalid);
+        }
+        Ok(match base {
+            GeneralName::Dns("") => Subtree::Dns(None),
+            GeneralName::Dns(text) => Subtree::Dns(Some(DnsName::parse(text).map_err(|_| invalid)?)),
+            GeneralName::Address(range) => {
+                let (network, mask) = range.split_at(range.len() / 2);
+                if !matches!(range.len(), 8 | 32) || !is_prefix_mask(mask) {
+                    return Err(invalid);
+                }
+                Subtree::Address { network: network.to_vec(), mask: mask.to_vec() }
+            }
+            GeneralName::Directory(name) => Subtree::Directory(name),
+            GeneralName::Other(form) => Subtree::Other(form),
+        })
+    }
+
+    fn relation_of(&self, name: &SubjectName) -> Relation {
+        let is_inside = match (self, name) {
+            (Subtree::Dns(None), SubjectName::Dns(_)) => true,
+            (Subtree::Dns(Some(_)), SubjectName::Dns(None)) => return Relation::Undecidable,
+            (Subtree::Dns(Some(base)), SubjectName::Dns(Some(pattern))) => pattern.is_within(base),
+            (Subtree::Address { network, mask }, SubjectName::Address(address)) => {
+                address.len() == mask.len()
+                    && address.iter().zip(network).zip(mask).all(|((byte, base), mask)| (byte ^ base) & mask == 0)
+            }
+            (Subtree::Directory(base), SubjectName::Directory(name)) => return name.relation_to(base),
+            (Subtree::Other(form), SubjectName::Other(other)) if form == other => return Relation::Undecidable,
+            _ => return Relation::OtherForm,
+        };
+        if is_inside { Relation::Inside } else { Relation::Outside }
+    }
+
+    /// What one `relation_of` counts for in `ChainLimits::max_name_comparisons`.
+    fn comparison_count(&self) -> usize {
+        match self {
+            Subtree::Directory(base) => base.attribute_count().max(1),
+            _ => 1,
+        }
+    }
+}
+
+/// Whether the set bits of `mask`, at most 16 bytes, all stand in front of the others, as in the CIDR of
+/// RFC 4632.
+fn is_prefix_mask(mask: &[u8]) -> bool {
+    let width = 8 * mask.len() as u32;
+    let bits = mask.iter().fold(0u128, |bits, &byte| bits << 8 | byte as u128);
+    bits.count_ones() + bits.trailing_zeros().min(width) == width
+}
+
+/// The comparisons of names a search may still make.
+pub(crate) struct ComparisonBudget {
+    pub(crate) left: usize,
+}
+
+impl ComparisonBudget {
+    fn spend(&mut self, count: usize) -> Result<(), ChainErrorKind> {
+        self.left = self.left.checked_sub(count).ok_or(ChainErrorKind::TooManyNameComparisons)?;
+        Ok(())
+    }
+}
+
+/// The extension nameConstraints. An empty list is one that is absent.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct NameConstraints {
+    permitted: Vec<Subtree>,
+    excluded: Vec<Subtree>,
+}
+
+impl NameConstraints {
+    /// Reads the value of the extension.
+    pub(crate) fn read(value: &mut Reader<'_>) -> Result<NameConstraints, CertificateError> {
+        let mut fields = value.read_sequence()?;
+        let permitted = read_subtrees(&mut fields, 0)?;
+        let excluded = read_subtrees(&mut fields, 1)?;
+        fields.finish()?;
+        Ok(NameConstraints { permitted, excluded })
+    }
+
+    /// `Ok(())` when `name` is in no excluded subtree, and in a permitted one where there are permitted
+    /// ones of its form.
+    pub(crate) fn check(&self, name: &SubjectName, budget: &mut ComparisonBudget) -> Result<(), ChainErrorKind> {
+        for subtree in &self.excluded {
+            budget.spend(subtree.comparison_count())?;
+            if matches!(subtree.relation_of(name), Relation::Inside | Relation::Undecidable) {
+                return Err(ChainErrorKind::NameNotPermitted);
+            }
+        }
+        let mut is_concerned = false;
+        for subtree in &self.permitted {
+            budget.spend(subtree.comparison_count())?;
+            match subtree.relation_of(name) {
+                Relation::Inside => return Ok(()),
+                Relation::OtherForm => {}
+                Relation::Outside | Relation::Undecidable => is_concerned = true,
+            }
+        }
+        if is_concerned { Err(ChainErrorKind::NameNotPermitted) } else { Ok(()) }
+    }
+}
+
+/// Reads the optional field `[number]` of GeneralSubtrees, which holds at least one where it stands.
+fn read_subtrees(fields: &mut Reader<'_>, number: u32) -> Result<Vec<Subtree>, CertificateError> {
+    let mut subtrees = Vec::new();
+    if fields.peek_tag()? == Some(Tag::context_constructed(number)) {
+        let mut list = fields.read_context_constructed(number)?;
+        subtrees.push(Subtree::read(&mut list)?);
+        while !list.is_empty() {
+            subtrees.push(Subtree::read(&mut list)?);
+        }
+    }
+    Ok(subtrees)
+}

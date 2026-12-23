@@ -1,0 +1,123 @@
+//! The faults of a certificate, and bytes that are cut and changed.
+
+use rattlebell__datetime::parse_rfc3339;
+use rattlebell__der::{DerError, DerErrorKind};
+use rattlebell__x509::{
+    verify_server_chain, Certificate, CertificateError as Error, Chain, ChainLimits, KnownExtension, ServerName,
+};
+
+use super::{anchor, certificate, der_of};
+
+pub fn run() {
+    check_faults();
+    check_encoding_faults();
+    for kind in ["rsa", "p256", "p384", "ed25519"] {
+        check_hostile_bytes(kind);
+    }
+}
+
+fn check_faults() {
+    for (label, error) in [
+        ("version absent", Error::UnsupportedVersion),
+        ("version 2", Error::UnsupportedVersion),
+        ("version 4", Error::UnsupportedVersion),
+        ("serial 21 bytes", Error::SerialNumberTooLong),
+        ("algorithm", Error::AlgorithmMismatch),
+        ("no issuer", Error::EmptyIssuer),
+        ("time no seconds", Error::InvalidTime),
+        ("time zone", Error::InvalidTime),
+        ("time month 13", Error::InvalidTime),
+        ("time leap day", Error::InvalidTime),
+        ("time second 60", Error::InvalidTime),
+        ("time fraction", Error::InvalidTime),
+        ("time short year", Error::InvalidTime),
+        ("time long year", Error::InvalidTime),
+        ("time no digit", Error::InvalidTime),
+        ("time text", Error::InvalidTime),
+        ("point", Error::InvalidPublicKey),
+        ("point length", Error::InvalidPublicKey),
+        ("rsa even", Error::InvalidPublicKey),
+        ("rsa numbers", Error::InvalidPublicKey),
+        ("ed25519 length", Error::InvalidPublicKey),
+        ("key bits", Error::InvalidPublicKey),
+        ("signature bits", Error::InvalidSignatureBits),
+        ("repeated", Error::RepeatedExtension),
+        ("repeated unknown", Error::RepeatedExtension),
+        ("critical false", Error::ExplicitDefault),
+        ("authority false", Error::ExplicitDefault),
+        ("address length", Error::InvalidExtension(KnownExtension::SubjectAltName)),
+        ("name not ascii", Error::InvalidExtension(KnownExtension::SubjectAltName)),
+        ("name form", Error::InvalidExtension(KnownExtension::SubjectAltName)),
+        ("usage padding", Error::InvalidExtension(KnownExtension::KeyUsage)),
+        ("usage zero byte", Error::InvalidExtension(KnownExtension::KeyUsage)),
+        ("constraint wildcard", Error::InvalidExtension(KnownExtension::NameConstraints)),
+        ("constraint dot", Error::InvalidExtension(KnownExtension::NameConstraints)),
+        ("constraint address", Error::InvalidExtension(KnownExtension::NameConstraints)),
+        ("constraint mask", Error::InvalidExtension(KnownExtension::NameConstraints)),
+        ("constraint minimum", Error::InvalidExtension(KnownExtension::NameConstraints)),
+        ("constraint maximum", Error::InvalidExtension(KnownExtension::NameConstraints)),
+    ] {
+        assert_eq!(Certificate::from_der(&der_of(&format!("bad {label}"))), Err(error), "{label}");
+    }
+}
+
+/// The faults `der` finds, each at the byte of the certificate where the element `at` starts, or at the byte
+/// after it for a fault of what is missing or left there.
+fn check_encoding_faults() {
+    for (label, kind, at, after) in [
+        ("serial negative", DerErrorKind::NegativeInteger, &[0x02, 0x01, 0xff][..], 2),
+        ("empty level", DerErrorKind::MissingElement, &[0x30, 0x02, 0x31, 0x00], 4),
+        ("no extensions", DerErrorKind::MissingElement, &[0xa3, 0x02, 0x30, 0x00], 4),
+        ("path length negative", DerErrorKind::NegativeInteger, &[0x02, 0x01, 0xff], 2),
+        ("after value", DerErrorKind::TrailingBytes, &[0x30, 0x03, 0x01, 0x01, 0xff, 0x05, 0x00], 5),
+        ("names empty", DerErrorKind::MissingElement, &[0x04, 0x02, 0x30, 0x00], 4),
+        ("purposes empty", DerErrorKind::MissingElement, &[0x04, 0x02, 0x30, 0x00], 4),
+        ("constraint empty list", DerErrorKind::MissingElement, &[0x30, 0x02, 0xa0, 0x00], 4),
+        ("constraint order", DerErrorKind::TrailingBytes, &[0xa0, 0x09, 0x30, 0x07], 0),
+    ] {
+        let der = der_of(&format!("bad {label}"));
+        let Some(start) = der.windows(at.len()).position(|window| window == at) else {
+            panic!("{label}: no element");
+        };
+        let error = Error::Encoding(DerError { kind, offset: start + after });
+        assert_eq!(Certificate::from_der(&der), Err(error), "{label}");
+    }
+    // Faults whose place says less than their kind.
+    for label in ["three times", "after extensions", "after signature", "after certificate"] {
+        let error = Certificate::from_der(&der_of(&format!("bad {label}")));
+        assert!(matches!(error, Err(Error::Encoding(DerError { kind: DerErrorKind::TrailingBytes, .. }))), "{label}");
+    }
+    for label in ["unique identifier", "names text", "pss parameters"] {
+        let error = Certificate::from_der(&der_of(&format!("bad {label}")));
+        assert!(matches!(error, Err(Error::Encoding(_))), "{label}");
+    }
+}
+
+/// A certificate cut at every byte is an `Err`, and one with any byte changed never verifies.
+fn check_hostile_bytes(kind: &str) {
+    let der = der_of(&format!("leaf {kind}"));
+    for length in 0..der.len() {
+        assert!(Certificate::from_der(&der[..length]).is_err());
+    }
+
+    let anchors = [anchor(&format!("root {kind}"))];
+    let others = vec![certificate(&format!("intermediate {kind}"))];
+    let name = ServerName::parse("www.example.com").unwrap();
+    let time = parse_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let is_taken = |der: &[u8]| match Certificate::from_der(der) {
+        Ok(certificate) => {
+            assert_eq!(certificate.as_der(), der);
+            let chain = Chain::new(certificate, others.clone());
+            verify_server_chain(&chain, &anchors, &name, time, ChainLimits::default()).is_ok()
+        }
+        Err(_) => false,
+    };
+    assert!(is_taken(&der));
+    for index in 0..der.len() {
+        for change in [0x01, 0x20, 0x80, 0xff] {
+            let mut changed = der.clone();
+            changed[index] ^= change;
+            assert!(!is_taken(&changed), "{kind}: byte {index} changed by {change}");
+        }
+    }
+}
