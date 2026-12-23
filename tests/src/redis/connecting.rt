@@ -1,3 +1,856 @@
-//! A connection from its handshake to its failure, over the bytes Redis and Valkey send.
+//! A connection from its handshake to its failure, over the bytes Redis and Valkey send. Those of a
+//! server come from Redis 5, Redis 7.0, and Valkey 8.1; those of a hostile one are written by hand.
 
-pub fn run() {}
+use rattlebell__redis::{
+    Command, Connection, ConnectionError, Event, Execution, Limits, Options, Protocol, ProtocolError,
+    ProtocolErrorKind, Reply, ReplyError, RequestId, Script, SendError, ServerError,
+};
+
+use crate::lawful;
+
+/// What Redis 7.0 answers to `HELLO 3`.
+const HELLO: &[u8] = b"%7\r\n\
+    $6\r\nserver\r\n$5\r\nredis\r\n\
+    $7\r\nversion\r\n$6\r\n7.0.15\r\n\
+    $5\r\nproto\r\n:3\r\n\
+    $2\r\nid\r\n:25\r\n\
+    $4\r\nmode\r\n$10\r\nstandalone\r\n\
+    $4\r\nrole\r\n$6\r\nmaster\r\n\
+    $7\r\nmodules\r\n*0\r\n";
+
+/// The SHA-1 of `return(1)`, as a server answers it to `SCRIPT LOAD`.
+const DIGEST: &str = "930269f31393d0be681588b6ab08dccee7d6bb67";
+
+const NOSCRIPT: &[u8] = b"-NOSCRIPT No matching script. Please use EVAL.\r\n";
+
+pub fn run() {
+    handshake_bytes();
+    handshake_answers();
+    handshake_refusals();
+    password_is_not_repeated();
+    held_requests();
+    pipelines();
+    transactions();
+    transaction_bytes();
+    script_values();
+    script_fallback();
+    subscriptions();
+    other_frames();
+    refused_subscriptions();
+    resp2_bounds();
+    scripts_before_subscriptions();
+    reserved_commands();
+    unexpected_replies();
+    protocol_faults();
+    lawful_traits();
+}
+
+fn bulk(text: &str) -> Reply {
+    Reply::Bulk(text.as_bytes().to_vec())
+}
+
+fn simple(text: &str) -> Reply {
+    Reply::Simple(text.as_bytes().to_vec())
+}
+
+fn server_error(code: &str, message: &str) -> ServerError {
+    ServerError { code: String::from(code), message: String::from(message) }
+}
+
+/// The command of the words of `line`.
+fn command(line: &str) -> Command {
+    let mut words = line.split(' ');
+    let name = words.next().unwrap_or("");
+    words.fold(Command::new(name), |command, word| command.arg(word.as_bytes()))
+}
+
+/// The name every connection gives its request `index`, counted from 0.
+fn request(index: usize) -> RequestId {
+    let mut connection = Connection::new(&Options::new(Protocol::Resp2));
+    for _ in 0..index {
+        assert!(connection.send(&command("PING")).is_ok());
+    }
+    match connection.send(&command("PING")) {
+        Ok(request) => request,
+        Err(error) => panic!("no request: {}", error),
+    }
+}
+
+fn replied(index: usize, reply: Reply) -> Event {
+    Event::Reply { request: request(index), reply }
+}
+
+fn executed(execution: Execution) -> Event {
+    Event::Executed { request: request(0), execution }
+}
+
+fn subscribed(index: usize, subscriptions: u64) -> Event {
+    Event::Subscribed { request: request(index), subscriptions }
+}
+
+fn message(pattern: Option<&str>, channel: &str, payload: &str) -> Event {
+    Event::Message {
+        pattern: pattern.map(|pattern| pattern.as_bytes().to_vec()),
+        channel: channel.as_bytes().to_vec(),
+        payload: payload.as_bytes().to_vec(),
+    }
+}
+
+fn unexpected_at(offset: usize) -> ConnectionError {
+    ConnectionError::Protocol(ProtocolError { kind: ProtocolErrorKind::UnexpectedReply, offset: offset as u64 })
+}
+
+/// Every event `connection` has now, up to its failure.
+fn drain(connection: &mut Connection) -> (Vec<Event>, Option<ConnectionError>) {
+    let mut events = Vec::new();
+    loop {
+        match connection.next_event() {
+            Ok(Some(event)) => events.push(event),
+            Ok(None) => return (events, None),
+            Err(error) => {
+                holds_failure(connection, &error);
+                return (events, Some(error));
+            }
+        }
+    }
+}
+
+/// Checks that every call on the failed `connection` answers `error`, and that nothing is left in it.
+fn holds_failure(connection: &mut Connection, error: &ConnectionError) {
+    let failed = Err(SendError::Failed(error.clone()));
+    let channels = [b"news".as_slice()];
+    assert_eq!(connection.receive(b"+OK\r\n"), Err(error.clone()));
+    assert_eq!(connection.next_event(), Err(error.clone()));
+    assert_eq!(connection.send(&command("PING")), failed);
+    assert_eq!(connection.send(&command("MULTI")), failed);
+    assert_eq!(connection.send_transaction(&[]), failed);
+    assert_eq!(connection.send_script(&script(), &[], &[]), failed);
+    assert_eq!(connection.subscribe(&channels), failed);
+    assert_eq!(connection.psubscribe(&channels), failed);
+    assert_eq!(connection.unsubscribe(&channels), failed);
+    assert_eq!(connection.punsubscribe(&[]), failed);
+    assert_eq!(connection.take_output(), Vec::new());
+    assert_eq!(connection.pending(), 0);
+}
+
+fn events_in_parts(mut connection: Connection, parts: &[&[u8]]) -> (Vec<Event>, Option<ConnectionError>) {
+    let mut events = Vec::new();
+    for part in parts {
+        assert_eq!(connection.receive(part), Ok(()));
+        let (found, error) = drain(&mut connection);
+        events.extend(found);
+        if error.is_some() {
+            return (events, error);
+        }
+    }
+    (events, None)
+}
+
+/// What `bytes` come to on the connection `build` gives, which is the same whether they arrive at once,
+/// one by one, or cut in two at any byte.
+fn outcome(build: impl Fn() -> Connection, bytes: &[u8]) -> (Vec<Event>, Option<ConnectionError>) {
+    let whole = events_in_parts(build(), &[bytes]);
+    let single: Vec<&[u8]> = bytes.chunks(1).collect();
+    assert_eq!(events_in_parts(build(), &single), whole);
+    for cut in 1..bytes.len() {
+        assert_eq!(events_in_parts(build(), &[&bytes[..cut], &bytes[cut..]]), whole);
+    }
+    whole
+}
+
+fn events(build: impl Fn() -> Connection, bytes: &[u8]) -> Vec<Event> {
+    match outcome(build, bytes) {
+        (events, None) => events,
+        (_, Some(error)) => panic!("{:?} fails with {}", bytes, error),
+    }
+}
+
+/// A connection after its handshake, with its `Event::Ready` and its output taken.
+fn connected(protocol: Protocol) -> Connection {
+    let mut connection = Connection::new(&Options::new(protocol));
+    let hello = match protocol {
+        Protocol::Resp2 => b"".as_slice(),
+        Protocol::Resp3 => HELLO,
+    };
+    assert_eq!(connection.receive(hello), Ok(()));
+    assert!(matches!(drain(&mut connection), (events, None) if events.len() == 1));
+    connection.take_output();
+    connection
+}
+
+/// A connected connection after `lines` were sent as one command each.
+fn with_commands(protocol: Protocol, lines: &[&str]) -> Connection {
+    let mut connection = connected(protocol);
+    for line in lines {
+        assert!(connection.send(&command(line)).is_ok());
+    }
+    connection
+}
+
+fn with_transaction(protocol: Protocol, lines: &[&str]) -> Connection {
+    let commands: Vec<Command> = lines.iter().map(|line| command(line)).collect();
+    let mut connection = connected(protocol);
+    assert!(connection.send_transaction(&commands).is_ok());
+    connection
+}
+
+fn with_script(protocol: Protocol) -> Connection {
+    let mut connection = connected(protocol);
+    assert!(connection.send_script(&script(), &[], &[]).is_ok());
+    connection
+}
+
+/// A connected connection after the request to subscribe to `channels`.
+fn with_channels(protocol: Protocol, channels: &[&[u8]]) -> Connection {
+    let mut connection = connected(protocol);
+    assert!(connection.subscribe(channels).is_ok());
+    connection
+}
+
+/// A connection of RESP2 that is subscribed to the channel `news`.
+fn listening() -> Connection {
+    let mut connection = with_channels(Protocol::Resp2, &[b"news"]);
+    assert_eq!(connection.receive(b"*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n"), Ok(()));
+    assert_eq!(drain(&mut connection), (vec![subscribed(0, 1)], None));
+    connection.take_output();
+    connection
+}
+
+fn script() -> Script {
+    match Script::loaded(b"return(1)", bulk(DIGEST)) {
+        Ok(script) => script,
+        Err(error) => panic!("no script: {}", error),
+    }
+}
+
+fn handshake_bytes() {
+    let output = |options: Options| Connection::new(&options).take_output();
+    let resp2 = Options::new(Protocol::Resp2);
+    assert_eq!(output(resp2.clone()), b"");
+    assert_eq!(output(resp2.clone().with_password(b"secret")), b"*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n");
+    assert_eq!(
+        output(resp2.clone().with_user(b"alice", b"secret")),
+        b"*3\r\n$4\r\nAUTH\r\n$5\r\nalice\r\n$6\r\nsecret\r\n"
+    );
+    assert_eq!(
+        output(resp2.clone().with_client_name(b"worker")),
+        b"*3\r\n$6\r\nCLIENT\r\n$7\r\nSETNAME\r\n$6\r\nworker\r\n"
+    );
+    assert_eq!(output(resp2.clone().with_database(2)), b"*2\r\n$6\r\nSELECT\r\n$1\r\n2\r\n");
+    assert_eq!(output(resp2.clone().with_database(0)), b"");
+    assert_eq!(
+        output(resp2.with_database(2).with_client_name(b"worker").with_password(b"secret")),
+        b"*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n\
+          *3\r\n$6\r\nCLIENT\r\n$7\r\nSETNAME\r\n$6\r\nworker\r\n\
+          *2\r\n$6\r\nSELECT\r\n$1\r\n2\r\n"
+    );
+
+    let resp3 = Options::new(Protocol::Resp3);
+    assert_eq!(output(resp3.clone()), b"*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n");
+    assert_eq!(
+        output(resp3.clone().with_password(b"secret")),
+        b"*5\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n$7\r\ndefault\r\n$6\r\nsecret\r\n"
+    );
+    assert_eq!(
+        output(resp3.clone().with_client_name(b"worker")),
+        b"*4\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$7\r\nSETNAME\r\n$6\r\nworker\r\n"
+    );
+    assert_eq!(
+        output(resp3.with_database(15).with_client_name(b"worker").with_user(b"alice", b"secret")),
+        b"*7\r\n$5\r\nHELLO\r\n$1\r\n3\r\n\
+          $4\r\nAUTH\r\n$5\r\nalice\r\n$6\r\nsecret\r\n\
+          $7\r\nSETNAME\r\n$6\r\nworker\r\n\
+          *2\r\n$6\r\nSELECT\r\n$2\r\n15\r\n"
+    );
+
+    // The credentials set last hold alone.
+    let user_first = Options::new(Protocol::Resp2).with_user(b"alice", b"other").with_password(b"secret");
+    assert_eq!(output(user_first), b"*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n");
+}
+
+/// The options with a step of each kind.
+fn full(protocol: Protocol) -> Options {
+    Options::new(protocol).with_password(b"secret").with_client_name(b"worker").with_database(1)
+}
+
+fn handshake_answers() {
+    let none = vec![Event::Ready { hello: None }];
+    assert_eq!(drain(&mut Connection::new(&Options::new(Protocol::Resp2))), (none.clone(), None));
+    assert_eq!(events(|| Connection::new(&full(Protocol::Resp2)), b"+OK\r\n+OK\r\n+OK\r\n"), none);
+    assert_eq!(events(|| Connection::new(&full(Protocol::Resp2)), b"+OK\r\n+OK\r\n"), Vec::new());
+
+    let hello = Reply::Map(vec![
+        (bulk("server"), bulk("redis")),
+        (bulk("version"), bulk("7.0.15")),
+        (bulk("proto"), Reply::Integer(3)),
+        (bulk("id"), Reply::Integer(25)),
+        (bulk("mode"), bulk("standalone")),
+        (bulk("role"), bulk("master")),
+        (bulk("modules"), Reply::Array(Vec::new())),
+    ]);
+    let ready = vec![Event::Ready { hello: Some(hello) }];
+    assert_eq!(events(|| Connection::new(&Options::new(Protocol::Resp3)), HELLO), ready);
+    assert_eq!(events(|| Connection::new(&full(Protocol::Resp3)), HELLO), Vec::new());
+    assert_eq!(events(|| Connection::new(&full(Protocol::Resp3)), &[HELLO, b"+OK\r\n"].concat()), ready);
+
+    // `Event::Ready` comes first also where the server sent something before it was read.
+    let mut early = Connection::new(&Options::new(Protocol::Resp2));
+    assert!(early.send(&command("PING")).is_ok());
+    assert_eq!(early.receive(b"+PONG\r\n"), Ok(()));
+    assert_eq!(drain(&mut early), (vec![Event::Ready { hello: None }, replied(0, simple("PONG"))], None));
+}
+
+/// An error in answer to each step, after which the requests held back are gone.
+fn handshake_refusals() {
+    let refused = |protocol: Protocol, accepted: &[u8], error: &[u8], code: &str, text: &str| {
+        let build = || {
+            let mut connection = Connection::new(&full(protocol));
+            assert!(connection.send(&command("PING")).is_ok());
+            connection
+        };
+        let expected = ConnectionError::Refused(server_error(code, text));
+        assert_eq!(outcome(build, &[accepted, error].concat()), (Vec::new(), Some(expected)));
+    };
+    let wrong_password = b"-WRONGPASS invalid username-password pair or user is disabled.\r\n";
+    let wrong_password_text = "invalid username-password pair or user is disabled.";
+    let wrong_name = b"-ERR Client names cannot contain spaces, newlines or special characters.\r\n";
+    let wrong_name_text = "Client names cannot contain spaces, newlines or special characters.";
+    let wrong_database = b"-ERR DB index is out of range\r\n";
+
+    refused(Protocol::Resp2, b"", wrong_password, "WRONGPASS", wrong_password_text);
+    refused(Protocol::Resp2, b"+OK\r\n", wrong_name, "ERR", wrong_name_text);
+    refused(Protocol::Resp2, b"+OK\r\n+OK\r\n", wrong_database, "ERR", "DB index is out of range");
+    refused(Protocol::Resp3, b"", wrong_password, "WRONGPASS", wrong_password_text);
+    refused(Protocol::Resp3, HELLO, wrong_database, "ERR", "DB index is out of range");
+}
+
+/// Redis 5 does not know `HELLO` and repeats its arguments, the password among them.
+fn password_is_not_repeated() {
+    let build = || Connection::new(&Options::new(Protocol::Resp3).with_password(b"secret"));
+    let answer = b"-ERR unknown command `HELLO`, with args beginning with: `3`, `AUTH`, `default`, `secret`, \r\n";
+    let expected = ConnectionError::Refused(server_error("ERR", "unknown command "));
+    assert_eq!(outcome(build, answer), (Vec::new(), Some(expected.clone())));
+    let failed = SendError::Failed(expected.clone());
+    for text in [expected.to_string(), format!("{:?}", expected), failed.to_string(), format!("{:?}", failed)] {
+        assert!(!text.contains("secret"));
+    }
+
+    for quoted in [b"-ERR no 'secret'\r\n".as_slice(), b"-ERR no \"secret\"\r\n", b"-ERR no `secret'\r\n"] {
+        let expected = ConnectionError::Refused(server_error("ERR", "no "));
+        assert_eq!(outcome(build, quoted), (Vec::new(), Some(expected)));
+    }
+}
+
+/// A request sent before the last step is accepted goes to the output only then.
+fn held_requests() {
+    let mut connection = Connection::new(&full(Protocol::Resp2));
+    assert_eq!(connection.send(&command("GET a")), Ok(request(0)));
+    let handshake = connection.take_output();
+    assert!(handshake.starts_with(b"*2\r\n$4\r\nAUTH\r\n"));
+    assert!(handshake.ends_with(b"*2\r\n$6\r\nSELECT\r\n$1\r\n1\r\n"));
+    assert_eq!(connection.pending(), 1);
+
+    assert_eq!(connection.receive(b"+OK\r\n+OK\r\n"), Ok(()));
+    assert_eq!(drain(&mut connection), (Vec::new(), None));
+    assert_eq!(connection.send_transaction(&[]), Ok(request(1)));
+    assert_eq!(connection.subscribe(&[b"news"]), Ok(request(2)));
+    assert_eq!(connection.take_output(), b"");
+
+    assert_eq!(connection.receive(b"+OK\r\n"), Ok(()));
+    assert_eq!(drain(&mut connection), (vec![Event::Ready { hello: None }], None));
+    let held = b"*2\r\n$3\r\nGET\r\n$1\r\na\r\n\
+        *1\r\n$5\r\nMULTI\r\n*1\r\n$4\r\nEXEC\r\n\
+        *2\r\n$9\r\nSUBSCRIBE\r\n$4\r\nnews\r\n";
+    assert_eq!(connection.take_output(), held);
+    assert_eq!(connection.take_output(), b"");
+    assert_eq!(connection.pending(), 3);
+
+    // Without a step nothing is held back, also before `Event::Ready` was read.
+    let mut direct = Connection::new(&Options::new(Protocol::Resp2));
+    assert!(direct.send(&command("PING")).is_ok());
+    assert_eq!(direct.take_output(), b"*1\r\n$4\r\nPING\r\n");
+}
+
+fn pipelines() {
+    for protocol in [Protocol::Resp2, Protocol::Resp3] {
+        let build = || with_commands(protocol, &["SET a 1", "LRANGE l 0 -1", "GET b", "INCR w"]);
+        let bytes = b"+OK\r\n*2\r\n$7\r\nmessage\r\n$1\r\nx\r\n$-1\r\n-ERR value is not an integer or out of range\r\n";
+        let expected = vec![
+            replied(0, simple("OK")),
+            replied(1, Reply::Array(vec![bulk("message"), bulk("x")])),
+            replied(2, Reply::Null),
+            replied(3, Reply::Error(server_error("ERR", "value is not an integer or out of range"))),
+        ];
+        assert_eq!(events(build, bytes), expected);
+
+        let mut connection = build();
+        assert_eq!(connection.pending(), 4);
+        assert_eq!(connection.receive(b"+OK\r\n*2\r\n$7\r\nmess"), Ok(()));
+        assert_eq!(drain(&mut connection), (vec![replied(0, simple("OK"))], None));
+        assert_eq!(connection.pending(), 3);
+    }
+}
+
+/// Every form of what comes of a transaction.
+fn transactions() {
+    let both = ["SET a 1", "GET a"];
+    let wrong_type = "Operation against a key holding the wrong kind of value";
+    let wrong_type_error = || Reply::Error(server_error("WRONGTYPE", wrong_type));
+    let of = |lines: &[&str], bytes: &[u8]| {
+        let found = events(|| with_transaction(Protocol::Resp2, lines), bytes);
+        assert_eq!(events(|| with_transaction(Protocol::Resp3, lines), bytes), found);
+        found
+    };
+
+    let ran = b"+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n+OK\r\n$1\r\n1\r\n";
+    assert_eq!(of(&both, ran), vec![executed(Execution::Done(vec![simple("OK"), bulk("1")]))]);
+    assert_eq!(of(&[], b"+OK\r\n*0\r\n"), vec![executed(Execution::Done(Vec::new()))]);
+    let failed = b"+OK\r\n+QUEUED\r\n*1\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    assert_eq!(of(&["LPUSH a 1"], failed), vec![executed(Execution::Done(vec![wrong_type_error()]))]);
+
+    // The null of RESP2 and that of RESP3.
+    assert_eq!(of(&["GET a"], b"+OK\r\n+QUEUED\r\n*-1\r\n"), vec![executed(Execution::Conflict)]);
+    assert_eq!(of(&["GET a"], b"+OK\r\n+QUEUED\r\n_\r\n"), vec![executed(Execution::Conflict)]);
+
+    let unknown = b"+OK\r\n+QUEUED\r\n\
+        -ERR unknown command 'NOPE', with args beginning with: \r\n-ERR second\r\n\
+        -EXECABORT Transaction discarded because of previous errors.\r\n";
+    let error = server_error("ERR", "unknown command 'NOPE', with args beginning with: ");
+    assert_eq!(
+        of(&["GET a", "NOPE", "NOPE"], unknown),
+        vec![executed(Execution::Refused { command: Some(1), error })]
+    );
+    let of_exec = b"+OK\r\n+QUEUED\r\n\
+        -EXECABORT Transaction discarded because of: NOPERM this user has no permissions to run the 'exec' command\r\n";
+    let text = "Transaction discarded because of: NOPERM this user has no permissions to run the 'exec' command";
+    let error = server_error("EXECABORT", text);
+    assert_eq!(of(&["GET a"], of_exec), vec![executed(Execution::Refused { command: None, error })]);
+
+    let separate = b"-NOPERM this user has no permissions to run the 'multi' command\r\n\
+        +OK\r\n$1\r\n1\r\n\
+        -EXECABORT Transaction discarded because of: NOPERM this user has no permissions to run the 'exec' command\r\n";
+    let error = server_error("NOPERM", "this user has no permissions to run the 'multi' command");
+    let replies = vec![simple("OK"), bulk("1")];
+    assert_eq!(of(&both, separate), vec![executed(Execution::Separate { error, replies })]);
+
+    // Redis 5 and 7 run the rest of a transaction with a command they refuse inside `MULTI`, as they do
+    // for `WATCH`, which `send_transaction` does not take.
+    let error = || Reply::Error(server_error("ERR", "not allowed"));
+    let mixed = b"+OK\r\n\
+        -ERR not allowed\r\n+QUEUED\r\n-ERR not allowed\r\n+QUEUED\r\n-ERR not allowed\r\n\
+        *2\r\n:1\r\n:2\r\n";
+    let done = vec![error(), Reply::Integer(1), error(), Reply::Integer(2), error()];
+    assert_eq!(of(&["A", "B", "C", "D", "E"], mixed), vec![executed(Execution::Done(done))]);
+
+    // The requests around it keep their replies.
+    let around = || {
+        let mut connection = with_commands(Protocol::Resp2, &["PING"]);
+        assert!(connection.send_transaction(&[command("GET a")]).is_ok());
+        assert!(connection.send(&command("GET b")).is_ok());
+        assert_eq!(connection.pending(), 3);
+        connection
+    };
+    let expected = vec![
+        replied(0, simple("PONG")),
+        Event::Executed { request: request(1), execution: Execution::Done(vec![bulk("1")]) },
+        replied(2, bulk("2")),
+    ];
+    assert_eq!(events(around, b"+PONG\r\n+OK\r\n+QUEUED\r\n*1\r\n$1\r\n1\r\n$1\r\n2\r\n"), expected);
+}
+
+fn transaction_bytes() {
+    let mut connection = with_transaction(Protocol::Resp3, &["SET a 1", "GET a"]);
+    let expected = b"*1\r\n$5\r\nMULTI\r\n\
+        *3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n\
+        *2\r\n$3\r\nGET\r\n$1\r\na\r\n\
+        *1\r\n$4\r\nEXEC\r\n";
+    assert_eq!(connection.take_output(), expected);
+    assert_eq!(connection.pending(), 1);
+}
+
+fn script_values() {
+    let digest = [
+        0x93, 0x02, 0x69, 0xf3, 0x13, 0x93, 0xd0, 0xbe, 0x68, 0x15, 0x88, 0xb6, 0xab, 0x08, 0xdc, 0xce, 0xe7, 0xd6,
+        0xbb, 0x67,
+    ];
+    assert_eq!(Script::new(b"return(1)", digest), script());
+    assert_eq!(Script::loaded(b"return(1)", bulk(&DIGEST.to_ascii_uppercase())), Ok(script()));
+    let by_digest = script().by_digest(&[b"k"], &[b"x", b"y"]);
+    assert_eq!(by_digest, command(&format!("EVALSHA {} 1 k x y", DIGEST)));
+    assert_eq!(script().by_source(&[b"k"], &[b"x", b"y"]), command("EVAL return(1) 1 k x y"));
+
+    let unexpected = || Err(ReplyError::Unexpected { expected: "a digest of 40 hexadecimal digits" });
+    let no_digest = format!("{}zz", &DIGEST[..38]);
+    for text in ["", "OK", &DIGEST[..38], &DIGEST[..39], &format!("{}00", DIGEST), &no_digest] {
+        assert_eq!(Script::loaded(b"return(1)", bulk(text)), unexpected());
+    }
+    assert_eq!(Script::loaded(b"return(1)", Reply::Bulk(vec![0xff; 40])), unexpected());
+    assert_eq!(Script::loaded(b"return(1)", Reply::Integer(1)), unexpected());
+    let error = server_error("ERR", "Error compiling script");
+    assert_eq!(Script::loaded(b"return", Reply::Error(error.clone())), Err(ReplyError::Server(error)));
+}
+
+/// A script the server does not hold runs from its source, after a command sent behind it.
+fn script_fallback() {
+    let by_digest = format!("*4\r\n$7\r\nEVALSHA\r\n$40\r\n{}\r\n$1\r\n1\r\n$1\r\nk\r\n", DIGEST);
+    let by_source = b"*4\r\n$4\r\nEVAL\r\n$9\r\nreturn(1)\r\n$1\r\n1\r\n$1\r\nk\r\n";
+    for protocol in [Protocol::Resp2, Protocol::Resp3] {
+        let mut connection = connected(protocol);
+        assert_eq!(connection.send_script(&script(), &[b"k"], &[]), Ok(request(0)));
+        assert_eq!(connection.take_output(), by_digest.as_bytes());
+        assert_eq!(connection.send(&command("PING")), Ok(request(1)));
+        connection.take_output();
+        assert_eq!(connection.receive(NOSCRIPT), Ok(()));
+        assert_eq!(drain(&mut connection), (Vec::new(), None));
+        assert_eq!(connection.take_output(), by_source);
+        assert_eq!(connection.pending(), 2);
+        assert_eq!(connection.receive(b"+PONG\r\n:1\r\n"), Ok(()));
+        let expected = vec![replied(1, simple("PONG")), replied(0, Reply::Integer(1))];
+        assert_eq!(drain(&mut connection), (expected, None));
+        assert_eq!(connection.pending(), 0);
+    }
+
+    assert_eq!(events(|| with_script(Protocol::Resp2), b":1\r\n"), vec![replied(0, Reply::Integer(1))]);
+    let error = Reply::Error(server_error("ERR", "My_oops"));
+    assert_eq!(events(|| with_script(Protocol::Resp2), b"-ERR My_oops\r\n"), vec![replied(0, error)]);
+
+    // The answer to `EVAL` is final, and so is that to an `EVALSHA` the caller sent itself.
+    let no_script = || Reply::Error(server_error("NOSCRIPT", "No matching script. Please use EVAL."));
+    assert_eq!(
+        events(|| with_script(Protocol::Resp3), &[NOSCRIPT, NOSCRIPT].concat()),
+        vec![replied(0, no_script())]
+    );
+    let plain = || with_commands(Protocol::Resp3, &["EVALSHA ffffffffffffffffffffffffffffffffffffffff 0"]);
+    assert_eq!(events(plain, NOSCRIPT), vec![replied(0, no_script())]);
+}
+
+/// The four requests with messages between the replies, under both protocols.
+fn subscriptions() {
+    let build = || {
+        let mut connection = with_channels(Protocol::Resp2, &[b"news", b"jobs"]);
+        assert_eq!(connection.psubscribe(&[b"n*"]), Ok(request(1)));
+        assert_eq!(connection.send(&command("ping")), Ok(request(2)));
+        assert_eq!(connection.send(&command("PING x")), Ok(request(3)));
+        assert_eq!(connection.unsubscribe(&[b"none"]), Ok(request(4)));
+        assert_eq!(connection.unsubscribe(&[b"news", b"jobs"]), Ok(request(5)));
+        assert_eq!(connection.punsubscribe(&[b"n*"]), Ok(request(6)));
+        connection
+    };
+    let expected_output = b"*3\r\n$9\r\nSUBSCRIBE\r\n$4\r\nnews\r\n$4\r\njobs\r\n\
+        *2\r\n$10\r\nPSUBSCRIBE\r\n$2\r\nn*\r\n\
+        *1\r\n$4\r\nping\r\n\
+        *2\r\n$4\r\nPING\r\n$1\r\nx\r\n\
+        *2\r\n$11\r\nUNSUBSCRIBE\r\n$4\r\nnone\r\n\
+        *3\r\n$11\r\nUNSUBSCRIBE\r\n$4\r\nnews\r\n$4\r\njobs\r\n\
+        *2\r\n$12\r\nPUNSUBSCRIBE\r\n$2\r\nn*\r\n";
+    assert_eq!(build().take_output(), expected_output);
+    let bytes = b"*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n\
+        *3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$2\r\nhi\r\n\
+        *3\r\n$9\r\nsubscribe\r\n$4\r\njobs\r\n:2\r\n\
+        *3\r\n$10\r\npsubscribe\r\n$2\r\nn*\r\n:3\r\n\
+        *4\r\n$8\r\npmessage\r\n$2\r\nn*\r\n$4\r\nnews\r\n$2\r\nhi\r\n\
+        *2\r\n$4\r\npong\r\n$0\r\n\r\n\
+        *2\r\n$4\r\npong\r\n$1\r\nx\r\n\
+        *3\r\n$11\r\nunsubscribe\r\n$4\r\nnone\r\n:3\r\n\
+        *3\r\n$11\r\nunsubscribe\r\n$4\r\nnews\r\n:2\r\n\
+        *3\r\n$11\r\nunsubscribe\r\n$4\r\njobs\r\n:1\r\n\
+        *3\r\n$12\r\npunsubscribe\r\n$2\r\nn*\r\n:0\r\n";
+    let expected = vec![
+        message(None, "news", "hi"),
+        subscribed(0, 2),
+        subscribed(1, 3),
+        message(Some("n*"), "news", "hi"),
+        replied(2, Reply::Array(vec![bulk("pong"), bulk("")])),
+        replied(3, Reply::Array(vec![bulk("pong"), bulk("x")])),
+        subscribed(4, 3),
+        subscribed(5, 1),
+        subscribed(6, 0),
+    ];
+    assert_eq!(events(build, bytes), expected);
+
+    // Redis 7 sends the message before the reply to the `PUBLISH` of the same connection.
+    let build = || {
+        let mut connection = with_channels(Protocol::Resp3, &[b"news", b"jobs"]);
+        assert!(connection.send(&command("PUBLISH news hi")).is_ok());
+        assert!(connection.psubscribe(&[b"n*"]).is_ok());
+        assert!(connection.send(&command("LRANGE l 0 -1")).is_ok());
+        assert!(connection.unsubscribe(&[b"news", b"jobs"]).is_ok());
+        assert!(connection.punsubscribe(&[b"n*"]).is_ok());
+        connection
+    };
+    let bytes = b">3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n\
+        >3\r\n$9\r\nsubscribe\r\n$4\r\njobs\r\n:2\r\n\
+        >3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$2\r\nhi\r\n\
+        :1\r\n\
+        >3\r\n$10\r\npsubscribe\r\n$2\r\nn*\r\n:3\r\n\
+        >4\r\n$8\r\npmessage\r\n$2\r\nn*\r\n$4\r\nnews\r\n$2\r\nhi\r\n\
+        *3\r\n$7\r\nmessage\r\n$1\r\na\r\n$1\r\nb\r\n\
+        >3\r\n$11\r\nunsubscribe\r\n$4\r\nnews\r\n:2\r\n\
+        >3\r\n$11\r\nunsubscribe\r\n$4\r\njobs\r\n:1\r\n\
+        >3\r\n$12\r\npunsubscribe\r\n$2\r\nn*\r\n:0\r\n";
+    let expected = vec![
+        subscribed(0, 2),
+        message(None, "news", "hi"),
+        replied(1, Reply::Integer(1)),
+        subscribed(2, 3),
+        message(Some("n*"), "news", "hi"),
+        replied(3, Reply::Array(vec![bulk("message"), bulk("a"), bulk("b")])),
+        subscribed(4, 1),
+        subscribed(5, 0),
+    ];
+    assert_eq!(events(build, bytes), expected);
+}
+
+/// The pushes that are no message, and the arrays of RESP2 that are no push.
+fn other_frames() {
+    let push = |kind: &str, data: Vec<Reply>| Event::Push { kind: kind.as_bytes().to_vec(), data };
+    let resp3 = || connected(Protocol::Resp3);
+    assert_eq!(
+        events(resp3, b">2\r\n$10\r\ninvalidate\r\n*1\r\n$1\r\na\r\n"),
+        vec![push("invalidate", vec![Reply::Array(vec![bulk("a")])])]
+    );
+    assert_eq!(
+        events(resp3, b">3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n:1\r\n"),
+        vec![push("message", vec![bulk("news"), Reply::Integer(1)])]
+    );
+    assert_eq!(events(resp3, b">2\r\n$8\r\npmessage\r\n$1\r\na\r\n"), vec![push("pmessage", vec![bulk("a")])]);
+    assert_eq!(events(listening, b"*1\r\n$7\r\nmessage\r\n"), vec![push("message", Vec::new())]);
+
+    // Once the last subscription ended, an array is a reply again.
+    let build = || {
+        let mut connection = listening();
+        assert!(connection.unsubscribe(&[b"news"]).is_ok());
+        assert_eq!(connection.receive(b"*3\r\n$11\r\nunsubscribe\r\n$4\r\nnews\r\n:0\r\n"), Ok(()));
+        assert_eq!(drain(&mut connection), (vec![subscribed(1, 0)], None));
+        assert_eq!(connection.send(&command("LRANGE l 0 -1")), Ok(request(2)));
+        connection
+    };
+    let reply = Reply::Array(vec![bulk("message"), bulk("a"), bulk("b")]);
+    assert_eq!(events(build, b"*3\r\n$7\r\nmessage\r\n$1\r\na\r\n$1\r\nb\r\n"), vec![replied(2, reply)]);
+}
+
+fn refused_subscriptions() {
+    let text = "this user has no permissions to access one of the channels used as arguments";
+    let refusal = || Reply::Error(server_error("NOPERM", text));
+    let bytes = b"-NOPERM this user has no permissions to access one of the channels used as arguments\r\n+PONG\r\n";
+    for protocol in [Protocol::Resp2, Protocol::Resp3] {
+        let build = || {
+            let mut connection = with_channels(protocol, &[b"news", b"jobs"]);
+            assert!(connection.send(&command("PING")).is_ok());
+            connection
+        };
+        assert_eq!(events(build, bytes), vec![replied(0, refusal()), replied(1, simple("PONG"))]);
+    }
+
+    // It leaves no subscription behind, so RESP2 takes any command again.
+    let mut connection = with_channels(Protocol::Resp2, &[b"news"]);
+    assert_eq!(connection.receive(b"-NOPERM no\r\n"), Ok(()));
+    assert!(matches!(drain(&mut connection), (events, None) if events.len() == 1));
+    assert!(connection.send(&command("GET a")).is_ok());
+}
+
+/// What RESP2 refuses beside a subscription and RESP3 takes, and that nothing is sent of it.
+fn resp2_bounds() {
+    let refuses_all = |mut connection: Connection| {
+        connection.take_output();
+        let pending = connection.pending();
+        assert_eq!(connection.send(&command("GET a")), Err(SendError::Subscribed));
+        assert_eq!(connection.send_transaction(&[]), Err(SendError::Subscribed));
+        assert_eq!(connection.send_script(&script(), &[], &[]), Err(SendError::Subscribed));
+        assert_eq!(connection.take_output(), b"");
+        assert_eq!(connection.pending(), pending);
+        assert!(connection.send(&command("Ping")).is_ok());
+        assert!(connection.subscribe(&[b"jobs"]).is_ok());
+    };
+    refuses_all(listening());
+    refuses_all(with_channels(Protocol::Resp2, &[b"news"]));
+    let mut unsubscribing = connected(Protocol::Resp2);
+    assert!(unsubscribing.punsubscribe(&[b"n*"]).is_ok());
+    refuses_all(unsubscribing);
+
+    // The first of two confirmations leaves the request open.
+    let mut half = with_channels(Protocol::Resp2, &[b"news", b"jobs"]);
+    assert_eq!(half.receive(b"*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n"), Ok(()));
+    assert_eq!(drain(&mut half), (Vec::new(), None));
+    refuses_all(half);
+
+    let mut resp3 = with_channels(Protocol::Resp3, &[b"news"]);
+    assert_eq!(resp3.send(&command("GET a")), Ok(request(1)));
+    assert_eq!(resp3.send_transaction(&[]), Ok(request(2)));
+    assert_eq!(resp3.send_script(&script(), &[], &[]), Ok(request(3)));
+    assert_eq!(resp3.subscribe(&[b"jobs"]), Ok(request(4)));
+
+    for protocol in [Protocol::Resp2, Protocol::Resp3] {
+        let mut connection = connected(protocol);
+        assert_eq!(connection.subscribe(&[]), Err(SendError::NoChannels));
+        assert_eq!(connection.psubscribe(&[]), Err(SendError::NoChannels));
+        assert_eq!(connection.unsubscribe(&[]), Err(SendError::NoChannels));
+        assert_eq!(connection.punsubscribe(&[]), Err(SendError::NoChannels));
+        assert_eq!(connection.take_output(), b"");
+        assert_eq!(connection.pending(), 0);
+        // A refused request takes no name.
+        assert_eq!(connection.send(&command("PING")), Ok(request(0)));
+    }
+}
+
+fn scripts_before_subscriptions() {
+    let refuses = |connection: &mut Connection| {
+        connection.take_output();
+        assert_eq!(connection.subscribe(&[b"news"]), Err(SendError::ScriptUnanswered));
+        assert_eq!(connection.psubscribe(&[b"n*"]), Err(SendError::ScriptUnanswered));
+        assert_eq!(connection.take_output(), b"");
+    };
+    let mut connection = with_script(Protocol::Resp2);
+    refuses(&mut connection);
+    assert_eq!(connection.receive(b":1\r\n"), Ok(()));
+    assert_eq!(drain(&mut connection), (vec![replied(0, Reply::Integer(1))], None));
+    assert_eq!(connection.subscribe(&[b"news"]), Ok(request(1)));
+
+    // Once the source is sent, a subscription goes behind it, and the server runs the script before it.
+    let mut connection = with_script(Protocol::Resp2);
+    refuses(&mut connection);
+    assert_eq!(connection.receive(NOSCRIPT), Ok(()));
+    assert_eq!(drain(&mut connection), (Vec::new(), None));
+    assert_eq!(connection.subscribe(&[b"news"]), Ok(request(1)));
+    assert_eq!(
+        connection.take_output(),
+        b"*3\r\n$4\r\nEVAL\r\n$9\r\nreturn(1)\r\n$1\r\n0\r\n*2\r\n$9\r\nSUBSCRIBE\r\n$4\r\nnews\r\n"
+    );
+    assert_eq!(connection.receive(b":1\r\n*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n"), Ok(()));
+    assert_eq!(drain(&mut connection), (vec![replied(0, Reply::Integer(1)), subscribed(1, 1)], None));
+
+    assert_eq!(with_script(Protocol::Resp2).unsubscribe(&[b"news"]), Ok(request(1)));
+    assert_eq!(with_script(Protocol::Resp3).subscribe(&[b"news"]), Ok(request(1)));
+}
+
+fn reserved_commands() {
+    let names = [
+        "HELLO", "RESET", "MULTI", "EXEC", "DISCARD", "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE",
+        "PUNSUBSCRIBE", "SUNSUBSCRIBE", "MONITOR", "SYNC", "PSYNC", "REPLCONF", "CLIENT REPLY",
+    ];
+    for protocol in [Protocol::Resp2, Protocol::Resp3] {
+        let mut connection = connected(protocol);
+        for name in names {
+            for line in [String::from(name), name.to_ascii_lowercase(), format!("{} OFF", name)] {
+                let refused = Err(SendError::Reserved { name });
+                assert_eq!(connection.send(&command(&line)), refused);
+                assert_eq!(connection.send_transaction(&[command("GET a"), command(&line)]), refused);
+            }
+        }
+        let watch = Err(SendError::Reserved { name: "WATCH" });
+        assert_eq!(connection.send_transaction(&[command("GET a"), command("Watch a")]), watch);
+        assert_eq!(connection.take_output(), b"");
+        assert_eq!(connection.pending(), 0);
+        for taken in ["WATCH a", "CLIENT ID", "CLIENT", "GET REPLY", "SYNCS"] {
+            assert!(connection.send(&command(taken)).is_ok());
+        }
+    }
+}
+
+/// A valid reply that fits nothing sent, by the offset of its first byte.
+fn unexpected_replies() {
+    // `before` gives `count` events, then `reply` is at fault. `start` is the offset of `before`, which
+    // under RESP3 follows the reply to `HELLO` that `connected` received.
+    let fails = |build: &dyn Fn() -> Connection, before: &[u8], count: usize, reply: &[u8], start: usize| {
+        let (events, error) = outcome(build, &[before, reply].concat());
+        assert_eq!(events.len(), count);
+        assert_eq!(error, Some(unexpected_at(start + before.len())));
+    };
+    let resp2 = || connected(Protocol::Resp2);
+    let resp3 = || connected(Protocol::Resp3);
+    fails(&resp2, b"", 0, b"+OK\r\n", 0);
+    fails(&resp3, b"", 0, b"+OK\r\n", HELLO.len());
+    fails(&|| with_commands(Protocol::Resp2, &["PING"]), b"+PONG\r\n", 1, b"+PONG\r\n", 0);
+
+    // The handshake: no map for `HELLO`, no `OK` for another step, a push before its end.
+    let shaking = |protocol: Protocol| move || Connection::new(&full(protocol));
+    fails(&shaking(Protocol::Resp3), b"", 0, b"+OK\r\n", 0);
+    fails(&shaking(Protocol::Resp3), b"", 0, b"*0\r\n", 0);
+    fails(&shaking(Protocol::Resp3), HELLO, 0, b"$2\r\nOK\r\n", 0);
+    fails(&shaking(Protocol::Resp3), HELLO, 0, b">2\r\n$10\r\ninvalidate\r\n_\r\n", 0);
+    fails(&shaking(Protocol::Resp2), b"", 0, b"%0\r\n", 0);
+    fails(&shaking(Protocol::Resp2), b"+OK\r\n", 0, b"+QUEUED\r\n", 0);
+
+    let transaction = || with_transaction(Protocol::Resp2, &["GET a"]);
+    fails(&transaction, b"", 0, b"+QUEUED\r\n", 0);
+    fails(&transaction, b"", 0, b"$2\r\nOK\r\n", 0);
+    fails(&transaction, b"+OK\r\n", 0, b"+OK\r\n", 0);
+    fails(&transaction, b"+OK\r\n+QUEUED\r\n", 0, b"*0\r\n", 0);
+    fails(&transaction, b"+OK\r\n+QUEUED\r\n", 0, b"*2\r\n:1\r\n:2\r\n", 0);
+    fails(&transaction, b"+OK\r\n+QUEUED\r\n", 0, b"+OK\r\n", 0);
+    fails(&transaction, b"+OK\r\n-ERR not allowed\r\n", 0, b"*1\r\n:1\r\n", 0);
+    fails(&transaction, b"-NOPERM no\r\n:1\r\n", 0, b"*0\r\n", 0);
+
+    // The confirmations: of another kind, with no count, one too many, and a reply in place of one.
+    let news: [&[u8]; 1] = [b"news"];
+    let first = || with_channels(Protocol::Resp2, &news);
+    let confirmation = b"*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n";
+    fails(&first, b"", 0, b"*3\r\n$10\r\npsubscribe\r\n$4\r\nnews\r\n:1\r\n", 0);
+    fails(&first, b"", 0, b"*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:-1\r\n", 0);
+    fails(&first, b"", 0, b"*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n$1\r\nx\r\n", 0);
+    fails(&first, b"", 0, b"*2\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n", 0);
+    fails(&first, b"", 0, b"+OK\r\n", 0);
+    fails(&first, b"", 0, b"*0\r\n", 0);
+    fails(&first, confirmation, 1, confirmation, 0);
+    let pushed = b">3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n";
+    fails(&resp3, b"", 0, pushed, HELLO.len());
+    fails(&|| with_commands(Protocol::Resp3, &["PING"]), b"", 0, pushed, HELLO.len());
+    fails(&|| with_channels(Protocol::Resp3, &news), b"", 0, confirmation, HELLO.len());
+}
+
+/// Bytes that are not the protocol, in each phase. `drain` holds that every later call answers the fault.
+fn protocol_faults() {
+    let fault = |kind: ProtocolErrorKind, offset: usize| {
+        Some(ConnectionError::Protocol(ProtocolError { kind, offset: offset as u64 }))
+    };
+    let unknown = ProtocolErrorKind::UnknownType;
+    assert_eq!(outcome(|| Connection::new(&full(Protocol::Resp2)), b"HTTP"), (Vec::new(), fault(unknown, 0)));
+    assert_eq!(outcome(|| Connection::new(&full(Protocol::Resp2)), b"+OK\r\n?"), (Vec::new(), fault(unknown, 5)));
+    assert_eq!(
+        outcome(|| Connection::new(&Options::new(Protocol::Resp2)), b"?"),
+        (vec![Event::Ready { hello: None }], fault(unknown, 0))
+    );
+    let integer = fault(ProtocolErrorKind::InvalidInteger, HELLO.len() + 7);
+    assert_eq!(
+        outcome(|| with_commands(Protocol::Resp3, &["PING", "INCR a"]), b"+PONG\r\n:x\r\n"),
+        (vec![replied(0, simple("PONG"))], integer)
+    );
+    assert_eq!(outcome(listening, b"?"), (Vec::new(), fault(unknown, 33)));
+
+    // The limits of the options hold.
+    let limits = Limits::default().with_max_frame_bytes(16);
+    let limited = || {
+        let mut connection = Connection::new(&Options::new(Protocol::Resp2).with_limits(limits));
+        assert!(connection.send(&command("GET a")).is_ok());
+        connection
+    };
+    let expected = (vec![Event::Ready { hello: None }], fault(ProtocolErrorKind::FrameLimit, 0));
+    assert_eq!(outcome(limited, b"$20\r\n"), expected);
+}
+
+fn lawful_traits() {
+    let refused = || ConnectionError::Refused(server_error("WRONGPASS", "no"));
+    assert!(lawful::holds_laws(&unexpected_at(0), &unexpected_at(0), &refused()));
+    assert_eq!(unexpected_at(3).to_string(), "reply that fits no request at byte 3");
+    assert_eq!(refused().to_string(), "handshake refused: WRONGPASS no");
+
+    let failed = || SendError::Failed(refused());
+    assert!(lawful::holds_laws(&failed(), &failed(), &SendError::NoChannels));
+    assert_eq!(failed().to_string(), "connection failed before: handshake refused: WRONGPASS no");
+    assert_eq!(SendError::Reserved { name: "MULTI" }.to_string(), "MULTI is reserved for the connection");
+    assert_eq!(SendError::Subscribed.to_string(), "connection of RESP2 is subscribed");
+    assert_eq!(SendError::ScriptUnanswered.to_string(), "connection of RESP2 waits for a script");
+    assert_eq!(SendError::NoChannels.to_string(), "no channel or pattern");
+
+    assert!(lawful::holds_laws(&request(0), &request(0), &request(1)));
+    assert!(lawful::holds_laws(&Protocol::Resp2, &Protocol::Resp2, &Protocol::Resp3));
+    assert!(lawful::holds_laws(&script(), &script(), &Script::new(b"return(2)", [0; 20])));
+
+    let done = || Execution::Done(vec![bulk("1")]);
+    assert!(lawful::is_same(&done(), &done()));
+    assert!(!lawful::is_same(&done(), &Execution::Conflict));
+    assert!(lawful::hashes_alike(&done(), &done()));
+    assert!(lawful::is_same(&executed(done()), &executed(done())));
+    assert!(!lawful::is_same(&executed(done()), &subscribed(0, 1)));
+    assert!(lawful::hashes_alike(&executed(done()), &executed(done())));
+}

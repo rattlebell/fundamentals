@@ -2,7 +2,7 @@
 
 use std::lang::rust::native::{Eq, Hash, PartialEq};
 
-use crate::error::ServerError;
+use crate::error::{ProtocolErrorKind, ServerError};
 use crate::reply::Reply;
 
 /// What came of a transaction, the commands sent between one `MULTI` and its `EXEC`.
@@ -29,4 +29,83 @@ pub enum Execution {
         /// The reply of each command, in order.
         replies: Vec<Reply>,
     },
+}
+
+/// The replies to a transaction as they arrive: that to `MULTI`, one to each command, and that to
+/// `EXEC`.
+pub(crate) struct Gathering {
+    /// How many commands stand between `MULTI` and `EXEC`.
+    commands: usize,
+    stage: Stage,
+}
+
+enum Stage {
+    /// `MULTI` has no reply yet.
+    Opening,
+    /// The server took `MULTI`. Each command answered so far has the error that refused it, or `None`
+    /// if the server queued it.
+    Queueing(Vec<Option<ServerError>>),
+    /// The server refused `MULTI` with `error`, and runs each command as it comes.
+    Separate { error: ServerError, replies: Vec<Reply> },
+}
+
+impl Gathering {
+    /// The replies to a transaction of `commands` commands, before the first one arrived.
+    pub(crate) fn new(commands: usize) -> Gathering {
+        Gathering { commands, stage: Stage::Opening }
+    }
+
+    /// Takes the next reply. It answers what came of the transaction once that is the reply to `EXEC`,
+    /// after which there is none left to take, and an error for a reply that cannot stand there.
+    pub(crate) fn take(&mut self, reply: Reply) -> Result<Option<Execution>, ProtocolErrorKind> {
+        match &mut self.stage {
+            Stage::Opening => {
+                self.stage = match reply {
+                    Reply::Error(error) => Stage::Separate { error, replies: Vec::new() },
+                    Reply::Simple(text) if text == b"OK" => Stage::Queueing(Vec::new()),
+                    _ => return Err(ProtocolErrorKind::UnexpectedReply),
+                };
+            }
+            Stage::Queueing(refusals) if refusals.len() < self.commands => refusals.push(match reply {
+                Reply::Error(error) => Some(error),
+                Reply::Simple(text) if text == b"QUEUED" => None,
+                _ => return Err(ProtocolErrorKind::UnexpectedReply),
+            }),
+            Stage::Queueing(refusals) => return execute(std::mem::take(refusals), reply).map(Some),
+            Stage::Separate { replies, .. } if replies.len() < self.commands => replies.push(reply),
+            Stage::Separate { error, replies } => {
+                if !matches!(reply, Reply::Error(_)) {
+                    return Err(ProtocolErrorKind::UnexpectedReply);
+                }
+                return Ok(Some(Execution::Separate { error: error.clone(), replies: std::mem::take(replies) }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// What the reply to `EXEC` says of a transaction whose commands met `refusals`, `None` for each one
+/// the server queued.
+fn execute(refusals: Vec<Option<ServerError>>, reply: Reply) -> Result<Execution, ProtocolErrorKind> {
+    match reply {
+        // Redis 5 and 7 refuse `WATCH` inside `MULTI` and run the rest all the same, so its error goes
+        // to its place among the replies.
+        Reply::Array(items) if items.len() == refusals.iter().filter(|refusal| refusal.is_none()).count() => {
+            let mut items = items.into_iter();
+            let mut replies = Vec::with_capacity(refusals.len());
+            for refusal in refusals {
+                replies.extend(refusal.map(Reply::Error).or_else(|| items.next()));
+            }
+            Ok(Execution::Done(replies))
+        }
+        Reply::Null => Ok(Execution::Conflict),
+        Reply::Error(of_exec) => {
+            let refused = refusals.into_iter().enumerate().find_map(|(index, refusal)| Some((index, refusal?)));
+            Ok(match refused {
+                Some((index, error)) => Execution::Refused { command: Some(index), error },
+                None => Execution::Refused { command: None, error: of_exec },
+            })
+        }
+        _ => Err(ProtocolErrorKind::UnexpectedReply),
+    }
 }

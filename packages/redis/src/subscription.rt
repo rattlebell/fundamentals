@@ -1,3 +1,82 @@
 #![dialect(Rust)]
 
 //! The frames of publish and subscribe, which RESP3 sends as pushes and RESP2 as arrays.
+
+use std::lang::rust::native::{Eq, PartialEq};
+
+use crate::reply::Reply;
+
+/// One of the four commands that change the subscriptions of a connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubscriptionKind {
+    Subscribe,
+    PSubscribe,
+    Unsubscribe,
+    PUnsubscribe,
+}
+
+impl SubscriptionKind {
+    pub(crate) fn command_name(self) -> &'static str {
+        match self {
+            SubscriptionKind::Subscribe => "SUBSCRIBE",
+            SubscriptionKind::PSubscribe => "PSUBSCRIBE",
+            SubscriptionKind::Unsubscribe => "UNSUBSCRIBE",
+            SubscriptionKind::PUnsubscribe => "PUNSUBSCRIBE",
+        }
+    }
+
+    /// The command whose confirmation has `kind` as its first item.
+    fn confirmed_by(kind: &[u8]) -> Option<SubscriptionKind> {
+        Some(match kind {
+            b"subscribe" => SubscriptionKind::Subscribe,
+            b"psubscribe" => SubscriptionKind::PSubscribe,
+            b"unsubscribe" => SubscriptionKind::Unsubscribe,
+            b"punsubscribe" => SubscriptionKind::PUnsubscribe,
+            _ => return None,
+        })
+    }
+}
+
+/// What a frame of publish and subscribe, or any other push, says.
+pub(crate) enum Notice {
+    /// The server confirmed a command of `kind` for one channel or pattern, after which the connection
+    /// has `subscriptions` of them.
+    Confirmation { kind: SubscriptionKind, subscriptions: u64 },
+    /// A message, with the pattern it matched if it came by one.
+    Message { pattern: Option<Vec<u8>>, channel: Vec<u8>, payload: Vec<u8> },
+    /// Anything else, as it was sent.
+    Other { kind: Vec<u8>, data: Vec<Reply> },
+}
+
+/// Whether an array of RESP2 with `items`, sent to a connection with a subscription, is a frame of
+/// publish and subscribe and not the reply to a `PING`.
+pub(crate) fn is_frame(items: &[Reply]) -> bool {
+    match items.first().and_then(|first| first.as_bytes()) {
+        Some(b"message" | b"pmessage") => true,
+        Some(kind) => SubscriptionKind::confirmed_by(kind).is_some(),
+        None => false,
+    }
+}
+
+/// What the frame says that names `kind` and holds `data` after it, or `None` for a confirmation that
+/// is not a channel and a count.
+pub(crate) fn read(kind: Vec<u8>, data: Vec<Reply>) -> Option<Notice> {
+    if let Some(kind) = SubscriptionKind::confirmed_by(&kind) {
+        let [_channel, count] = data.as_slice() else { return None };
+        let subscriptions = u64::try_from(count.as_i64()?).ok()?;
+        return Some(Notice::Confirmation { kind, subscriptions });
+    }
+    let texts: Vec<Option<&[u8]>> = data.iter().map(|part| part.as_bytes()).collect();
+    let message = match (kind.as_slice(), texts.as_slice()) {
+        (b"message", [Some(channel), Some(payload)]) => {
+            Some(Notice::Message { pattern: None, channel: channel.to_vec(), payload: payload.to_vec() })
+        }
+        (b"pmessage", [Some(pattern), Some(channel), Some(payload)]) => Some(Notice::Message {
+            pattern: Some(pattern.to_vec()),
+            channel: channel.to_vec(),
+            payload: payload.to_vec(),
+        }),
+        _ => None,
+    };
+    Some(message.unwrap_or(Notice::Other { kind, data }))
+}

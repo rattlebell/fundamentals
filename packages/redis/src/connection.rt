@@ -1,10 +1,17 @@
 #![dialect(Rust)]
 
+use std::collections::VecDeque;
+use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use crate::error::{ProtocolError, ServerError};
+use crate::command::Command;
+use crate::decode::{split_kind, Decoder, Frame};
+use crate::error::{ProtocolError, ProtocolErrorKind, ServerError};
+use crate::options::{Options, Protocol};
 use crate::reply::Reply;
-use crate::transaction::Execution;
+use crate::script::Script;
+use crate::subscription::{self, Notice, SubscriptionKind};
+use crate::transaction::{Execution, Gathering};
 
 /// The name of one request of a connection, which the event that answers it carries. Each request of a
 /// connection has another, in the order they were sent.
@@ -72,6 +79,15 @@ pub enum ConnectionError {
     Refused(ServerError),
 }
 
+impl fmt::Display for ConnectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConnectionError::Protocol(error) => write!(f, "{}", error),
+            ConnectionError::Refused(error) => write!(f, "handshake refused: {}", error),
+        }
+    }
+}
+
 /// Why a request was not taken. Nothing of it is sent, and the connection stands as it was.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SendError {
@@ -93,5 +109,464 @@ pub enum SendError {
     NoChannels,
 }
 
+impl fmt::Display for SendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SendError::Failed(error) => write!(f, "connection failed before: {}", error),
+            SendError::Reserved { name } => write!(f, "{} is reserved for the connection", name),
+            SendError::Subscribed => write!(f, "connection of RESP2 is subscribed"),
+            SendError::ScriptUnanswered => write!(f, "connection of RESP2 waits for a script"),
+            SendError::NoChannels => write!(f, "no channel or pattern"),
+        }
+    }
+}
+
 /// The client side of one connection to a server, without its socket.
-pub struct Connection {}
+///
+/// The caller moves the bytes: it writes what `take_output` answers to the socket, hands what it reads
+/// from there to `receive`, and calls `next_event` until that answers `None`. The handshake is due from
+/// the start, so the first `take_output` holds it. Requests may be sent at any time and in any number
+/// before their replies arrive, also before `Event::Ready`.
+///
+/// The first fault ends the connection: every later call answers it again. It holds the password until
+/// the handshake is taken, so it has no `Debug`.
+pub struct Connection {
+    protocol: Protocol,
+    phase: Phase,
+    decoder: Decoder,
+    /// The bytes the caller has not taken yet.
+    output: Vec<u8>,
+    /// What waits for a reply.
+    queue: Queue,
+    /// The number of the next request.
+    next_request: u64,
+    /// The count that the last confirmation carried.
+    subscriptions: u64,
+    /// The `Event::Ready` of a handshake without a step, until it is answered.
+    ready: Option<Event>,
+}
+
+enum Phase {
+    /// A step of the handshake is unanswered.
+    Handshaking {
+        /// The bytes of the requests sent so far, which would run as the wrong user or on the wrong
+        /// database if the server took them after a step it refused.
+        held: Vec<u8>,
+        /// What the server answered to `HELLO`.
+        hello: Option<Reply>,
+    },
+    Ready,
+    Failed(ConnectionError),
+}
+
+/// Something sent whose reply, or the last of whose replies, has not arrived.
+enum Pending {
+    /// A step of the handshake.
+    Handshake { is_hello: bool },
+    Command { request: RequestId },
+    /// An `EVALSHA`, with the `EVAL` to send if the server does not hold the script.
+    Script { request: RequestId, by_source: Command },
+    Transaction { request: RequestId, gathering: Gathering },
+    /// A command of `kind`, which `remaining` channels or patterns still wait to be confirmed for.
+    Subscription { request: RequestId, kind: SubscriptionKind, remaining: usize },
+}
+
+/// What waits for a reply, the oldest first, with a count of the kinds that `send` and `subscribe` ask
+/// for, so a long pipeline is not searched on each call.
+struct Queue {
+    entries: VecDeque<Pending>,
+    scripts: usize,
+    subscriptions: usize,
+}
+
+impl Queue {
+    fn new() -> Queue {
+        Queue { entries: VecDeque::new(), scripts: 0, subscriptions: 0 }
+    }
+
+    fn push_back(&mut self, pending: Pending) {
+        if let Some(count) = self.count_of(&pending) {
+            *count += 1;
+        }
+        self.entries.push_back(pending);
+    }
+
+    /// Puts back what `pop_front` took and what waits for more replies.
+    fn push_front(&mut self, pending: Pending) {
+        if let Some(count) = self.count_of(&pending) {
+            *count += 1;
+        }
+        self.entries.push_front(pending);
+    }
+
+    fn pop_front(&mut self) -> Option<Pending> {
+        let pending = self.entries.pop_front()?;
+        if let Some(count) = self.count_of(&pending) {
+            *count -= 1;
+        }
+        Some(pending)
+    }
+
+    fn count_of(&mut self, pending: &Pending) -> Option<&mut usize> {
+        match pending {
+            Pending::Script { .. } => Some(&mut self.scripts),
+            Pending::Subscription { .. } => Some(&mut self.subscriptions),
+            _ => None,
+        }
+    }
+
+    /// How many entries are requests of the caller. The steps of the handshake stand before them.
+    fn requests(&self) -> usize {
+        let steps = self.entries.iter().take_while(|pending| matches!(pending, Pending::Handshake { .. })).count();
+        self.entries.len() - steps
+    }
+}
+
+impl Connection {
+    /// A connection at its start, with the handshake that `options` ask for in its output.
+    pub fn new(options: &Options) -> Connection {
+        let mut connection = Connection {
+            protocol: options.protocol(),
+            phase: Phase::Handshaking { held: Vec::new(), hello: None },
+            decoder: Decoder::new(options.limits()),
+            output: Vec::new(),
+            queue: Queue::new(),
+            next_request: 0,
+            subscriptions: 0,
+            ready: None,
+        };
+        let steps = options.handshake();
+        if steps.is_empty() {
+            connection.phase = Phase::Ready;
+            connection.ready = Some(Event::Ready { hello: None });
+        }
+        for step in steps {
+            step.write_to(&mut connection.output);
+            connection.queue.push_back(Pending::Handshake { is_hello: step.name() == b"HELLO" });
+        }
+        connection
+    }
+
+    /// Sends `command`, which `Event::Reply` answers.
+    ///
+    /// A command that changes how many replies come, or of which form, is `SendError::Reserved`, such as
+    /// `MULTI`, `SUBSCRIBE`, `MONITOR`, or `CLIENT REPLY`. Under RESP2 a connection with a subscription,
+    /// or with a request to subscribe or to unsubscribe that is not confirmed yet, takes `PING` alone.
+    pub fn send(&mut self, command: &Command) -> Result<RequestId, SendError> {
+        self.check_open()?;
+        if let Some(name) = reserved(command) {
+            return Err(SendError::Reserved { name });
+        }
+        if !command.name().eq_ignore_ascii_case(b"PING") {
+            self.check_unsubscribed()?;
+        }
+        command.write_to(self.sink());
+        let request = self.new_request();
+        self.queue.push_back(Pending::Command { request });
+        Ok(request)
+    }
+
+    /// Sends `commands` as one transaction between `MULTI` and `EXEC`, which `Event::Executed` answers.
+    ///
+    /// `WATCH` is refused among them, as is each command `send` refuses. To run only if a key has not
+    /// changed, `send` the `WATCH` and the reads before it.
+    pub fn send_transaction(&mut self, commands: &[Command]) -> Result<RequestId, SendError> {
+        self.check_open()?;
+        for command in commands {
+            let watch = command.name().eq_ignore_ascii_case(b"WATCH").then_some("WATCH");
+            if let Some(name) = reserved(command).or(watch) {
+                return Err(SendError::Reserved { name });
+            }
+        }
+        self.check_unsubscribed()?;
+        let output = self.sink();
+        Command::new("MULTI").write_to(output);
+        for command in commands {
+            command.write_to(output);
+        }
+        Command::new("EXEC").write_to(output);
+        let request = self.new_request();
+        self.queue.push_back(Pending::Transaction { request, gathering: Gathering::new(commands.len()) });
+        Ok(request)
+    }
+
+    /// Runs `script` with `keys` as `KEYS` and `arguments` as `ARGV`, which `Event::Reply` answers.
+    ///
+    /// It sends the digest alone. If the server does not hold the script, the connection sends the source
+    /// by itself once that answer arrives, so a command sent after the script may run before it.
+    pub fn send_script(
+        &mut self,
+        script: &Script,
+        keys: &[&[u8]],
+        arguments: &[&[u8]],
+    ) -> Result<RequestId, SendError> {
+        self.check_open()?;
+        self.check_unsubscribed()?;
+        script.by_digest(keys, arguments).write_to(self.sink());
+        let request = self.new_request();
+        self.queue.push_back(Pending::Script { request, by_source: script.by_source(keys, arguments) });
+        Ok(request)
+    }
+
+    /// Subscribes to `channels`, which one `Event::Subscribed` answers after the last of them, or
+    /// `Event::Reply` with the error if the server refuses. Each message is an `Event::Message`.
+    pub fn subscribe(&mut self, channels: &[&[u8]]) -> Result<RequestId, SendError> {
+        self.change_subscriptions(SubscriptionKind::Subscribe, channels)
+    }
+
+    /// Subscribes to every channel that matches one of `patterns`, such as `news.*`, and is answered as
+    /// `subscribe` is.
+    pub fn psubscribe(&mut self, patterns: &[&[u8]]) -> Result<RequestId, SendError> {
+        self.change_subscriptions(SubscriptionKind::PSubscribe, patterns)
+    }
+
+    /// Ends the subscriptions to `channels`, which `Event::Subscribed` answers, also for a channel the
+    /// connection is not subscribed to.
+    pub fn unsubscribe(&mut self, channels: &[&[u8]]) -> Result<RequestId, SendError> {
+        self.change_subscriptions(SubscriptionKind::Unsubscribe, channels)
+    }
+
+    /// Ends the subscriptions to `patterns`, each written as it was subscribed to, and is answered as
+    /// `unsubscribe` is.
+    pub fn punsubscribe(&mut self, patterns: &[&[u8]]) -> Result<RequestId, SendError> {
+        self.change_subscriptions(SubscriptionKind::PUnsubscribe, patterns)
+    }
+
+    /// The bytes to write to the socket, each answered once. Call it after `new`, after each request, and
+    /// after `next_event` answered `None`, since an event can release requests held back by the handshake,
+    /// and a script the server does not hold is sent again. A connection that failed has none.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.output)
+    }
+
+    /// Takes `bytes` as the next part of what the socket received. They are only stored; `next_event`
+    /// reads them, so call it until it answers `None` before you take more from the socket.
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), ConnectionError> {
+        if let Phase::Failed(error) = &self.phase {
+            return Err(error.clone());
+        }
+        self.decoder.receive(bytes).map_err(ConnectionError::Protocol)
+    }
+
+    /// The next event of the bytes received, or `None` until more of them arrive. Call `take_output`
+    /// after the `None`, since the connection may have more to send then.
+    pub fn next_event(&mut self) -> Result<Option<Event>, ConnectionError> {
+        if let Phase::Failed(error) = &self.phase {
+            return Err(error.clone());
+        }
+        if let Some(event) = self.ready.take() {
+            return Ok(Some(event));
+        }
+        let read = self.read_event();
+        if let Err(error) = &read {
+            self.phase = Phase::Failed(error.clone());
+            self.queue = Queue::new();
+            self.output = Vec::new();
+        }
+        read
+    }
+
+    /// How many requests have no event yet. A connection that failed has none.
+    pub fn pending(&self) -> usize {
+        self.queue.requests()
+    }
+
+    fn check_open(&self) -> Result<(), SendError> {
+        match &self.phase {
+            Phase::Failed(error) => Err(SendError::Failed(error.clone())),
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuses what a server of RESP2 takes only from a connection without a subscription.
+    fn check_unsubscribed(&self) -> Result<(), SendError> {
+        if self.is_resp2() && (self.subscriptions > 0 || self.queue.subscriptions > 0) {
+            return Err(SendError::Subscribed);
+        }
+        Ok(())
+    }
+
+    fn is_resp2(&self) -> bool {
+        matches!(self.protocol, Protocol::Resp2)
+    }
+
+    /// Where the bytes of a request go.
+    fn sink(&mut self) -> &mut Vec<u8> {
+        match &mut self.phase {
+            Phase::Handshaking { held, .. } => held,
+            _ => &mut self.output,
+        }
+    }
+
+    fn new_request(&mut self) -> RequestId {
+        let request = RequestId { number: self.next_request };
+        self.next_request += 1;
+        request
+    }
+
+    fn change_subscriptions(&mut self, kind: SubscriptionKind, channels: &[&[u8]]) -> Result<RequestId, SendError> {
+        self.check_open()?;
+        if channels.is_empty() {
+            return Err(SendError::NoChannels);
+        }
+        let adds = matches!(kind, SubscriptionKind::Subscribe | SubscriptionKind::PSubscribe);
+        if adds && self.is_resp2() && self.queue.scripts > 0 {
+            return Err(SendError::ScriptUnanswered);
+        }
+        Command::new(kind.command_name()).args(channels).write_to(self.sink());
+        let request = self.new_request();
+        self.queue.push_back(Pending::Subscription { request, kind, remaining: channels.len() });
+        Ok(request)
+    }
+
+    /// Reads frames until one of them is an event.
+    fn read_event(&mut self) -> Result<Option<Event>, ConnectionError> {
+        while let Some(frame) = self.decoder.next_frame().map_err(ConnectionError::Protocol)? {
+            let event = match frame {
+                Frame::Push { kind, data } => self.take_push(kind, data)?,
+                Frame::Reply(Reply::Array(items)) if self.expects_messages() && subscription::is_frame(&items) => {
+                    let (kind, data) = split_kind(items).ok_or_else(|| self.unexpected())?;
+                    self.take_push(kind, data)?
+                }
+                Frame::Reply(reply) => self.take_reply(reply)?,
+            };
+            if event.is_some() {
+                return Ok(event);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether an array may be a frame of publish and subscribe, which only RESP2 sends as one.
+    fn expects_messages(&self) -> bool {
+        self.is_resp2()
+            && (self.subscriptions > 0 || matches!(self.queue.entries.front(), Some(Pending::Subscription { .. })))
+    }
+
+    /// The error of the frame read last, which is valid but fits nothing that was sent.
+    fn unexpected(&self) -> ConnectionError {
+        self.fault(ProtocolErrorKind::UnexpectedReply)
+    }
+
+    fn fault(&self, kind: ProtocolErrorKind) -> ConnectionError {
+        ConnectionError::Protocol(ProtocolError { kind, offset: self.decoder.frame_offset() })
+    }
+
+    /// Gives `reply` to the oldest of what waits for one.
+    fn take_reply(&mut self, reply: Reply) -> Result<Option<Event>, ConnectionError> {
+        match self.queue.pop_front() {
+            None => Err(self.unexpected()),
+            Some(Pending::Handshake { is_hello }) => self.take_step(is_hello, reply),
+            Some(Pending::Command { request }) => Ok(Some(Event::Reply { request, reply })),
+            Some(Pending::Script { request, by_source }) => {
+                if !matches!(&reply, Reply::Error(error) if error.code == "NOSCRIPT") {
+                    return Ok(Some(Event::Reply { request, reply }));
+                }
+                by_source.write_to(&mut self.output);
+                self.queue.push_back(Pending::Command { request });
+                Ok(None)
+            }
+            Some(Pending::Transaction { request, mut gathering }) => {
+                match gathering.take(reply).map_err(|kind| self.fault(kind))? {
+                    Some(execution) => Ok(Some(Event::Executed { request, execution })),
+                    None => {
+                        self.queue.push_front(Pending::Transaction { request, gathering });
+                        Ok(None)
+                    }
+                }
+            }
+            Some(Pending::Subscription { request, .. }) => match reply {
+                Reply::Error(_) => Ok(Some(Event::Reply { request, reply })),
+                _ => Err(self.unexpected()),
+            },
+        }
+    }
+
+    /// Takes the reply to a step of the handshake, and ends the handshake with the last of them.
+    fn take_step(&mut self, is_hello: bool, reply: Reply) -> Result<Option<Event>, ConnectionError> {
+        let answer = match reply {
+            Reply::Error(error) => return Err(ConnectionError::Refused(without_quotes(error))),
+            Reply::Map(_) if is_hello => Some(reply),
+            Reply::Simple(text) if !is_hello && text == b"OK" => None,
+            _ => return Err(self.unexpected()),
+        };
+        if let Phase::Handshaking { hello, .. } = &mut self.phase {
+            if is_hello {
+                *hello = answer;
+            }
+        }
+        if matches!(self.queue.entries.front(), Some(Pending::Handshake { .. })) {
+            return Ok(None);
+        }
+        let Phase::Handshaking { held, hello } = std::mem::replace(&mut self.phase, Phase::Ready) else {
+            return Err(self.unexpected());
+        };
+        self.output.extend_from_slice(&held);
+        Ok(Some(Event::Ready { hello }))
+    }
+
+    /// Takes a push of RESP3, or the array that stands for one under RESP2.
+    fn take_push(&mut self, kind: Vec<u8>, data: Vec<Reply>) -> Result<Option<Event>, ConnectionError> {
+        // Nothing asked for a push before the handshake ended, and `Event::Ready` is the first event.
+        if matches!(self.phase, Phase::Handshaking { .. }) {
+            return Err(self.unexpected());
+        }
+        match subscription::read(kind, data) {
+            Some(Notice::Message { pattern, channel, payload }) => {
+                Ok(Some(Event::Message { pattern, channel, payload }))
+            }
+            Some(Notice::Other { kind, data }) => Ok(Some(Event::Push { kind, data })),
+            Some(Notice::Confirmation { kind, subscriptions }) => self.confirm(kind, subscriptions),
+            None => Err(self.unexpected()),
+        }
+    }
+
+    /// Takes the confirmation of one channel or pattern of the oldest request, which must be of `kind`.
+    fn confirm(&mut self, confirmed: SubscriptionKind, subscriptions: u64) -> Result<Option<Event>, ConnectionError> {
+        match self.queue.pop_front() {
+            Some(Pending::Subscription { request, kind, remaining }) if kind == confirmed => {
+                self.subscriptions = subscriptions;
+                if remaining == 1 {
+                    return Ok(Some(Event::Subscribed { request, subscriptions }));
+                }
+                self.queue.push_front(Pending::Subscription { request, kind, remaining: remaining - 1 });
+                Ok(None)
+            }
+            _ => Err(self.unexpected()),
+        }
+    }
+}
+
+/// The name of `command` if it changes how many replies come, or of which form.
+fn reserved(command: &Command) -> Option<&'static str> {
+    const NAMES: [&str; 15] = [
+        "HELLO",
+        "RESET",
+        "MULTI",
+        "EXEC",
+        "DISCARD",
+        "SUBSCRIBE",
+        "PSUBSCRIBE",
+        "SSUBSCRIBE",
+        "UNSUBSCRIBE",
+        "PUNSUBSCRIBE",
+        "SUNSUBSCRIBE",
+        "MONITOR",
+        "SYNC",
+        "PSYNC",
+        "REPLCONF",
+    ];
+    let name = command.name();
+    let first = command.arguments().first();
+    if name.eq_ignore_ascii_case(b"CLIENT") && first.is_some_and(|first| first.eq_ignore_ascii_case(b"REPLY")) {
+        return Some("CLIENT REPLY");
+    }
+    NAMES.into_iter().find(|reserved| name.eq_ignore_ascii_case(reserved.as_bytes()))
+}
+
+/// `error` with its message up to the first quote mark. A server that does not know `HELLO` repeats its
+/// arguments in quotes, the password among them.
+fn without_quotes(error: ServerError) -> ServerError {
+    let end = error.message.find(['\'', '"', '`']).unwrap_or(error.message.len());
+    ServerError { code: error.code, message: String::from(&error.message[..end]) }
+}
