@@ -37,7 +37,8 @@ assert_eq!(field.to_be_bytes(&sum), [0, 0, 0, 0, 0, 0, 0, 29]);
 
 - `Modulus<M, const N: usize>`: an odd modulus of `N` limbs of 64 bits, the lowest limb first. `M` is
   a marker type of the caller, one per modulus, so a residue of one modulus does not compile with
-  another. It has `Clone`, `Copy`, `Debug`, and the lawful `Eq`, `Ord`, and `Hash` where `M` has them.
+  another. It has `Clone` and `Copy`, and `Debug` and the lawful `Eq` and `Hash` where `M` has them. It
+  has no `Ord`, since a derived one would compare the lowest limb first, which is no order of numbers.
   - `from_be_bytes(&[u8]) -> Result<Modulus<M, N>, ModulusError>`: checks a modulus.
   - `zero()` and `one()`: the residues 0 and 1.
   - `residue(&[u8]) -> Result<Residue<M, N>, NotReduced>`: a number below the modulus.
