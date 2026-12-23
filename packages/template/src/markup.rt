@@ -8,43 +8,12 @@
 
 use crate::error::{ParseErrorKind, UnsafePlace};
 
+mod place;
 mod tag;
 mod url;
 
+pub use place::{Place, StaticText, TextPlace};
 use tag::{ends_name, Name, Tag};
-
-/// A place of the HTML where a value can be written, and so how it is escaped.
-#[derive(Clone, Copy)]
-pub enum Place {
-    /// Text, with character references.
-    Text(TextPlace),
-    /// The start of a quoted URL attribute: a whole URL.
-    Url,
-    /// A quoted URL attribute after its start: one component of the URL.
-    UrlPart,
-    /// The JSON of a `script`, outside its strings: a whole value.
-    Json,
-}
-
-impl Place {
-    /// The place of a value whose content was read as standing between elements, once the content fills
-    /// a hole at `around`.
-    pub fn within(self, around: TextPlace) -> Place {
-        match (self, around) {
-            (Place::Text(_), TextPlace::Plain) => Place::Text(TextPlace::Plain),
-            _ => self,
-        }
-    }
-}
-
-/// What a text place can hold.
-#[derive(Clone, Copy, PartialEq)]
-pub enum TextPlace {
-    /// Between elements: text and markup.
-    Elements,
-    /// A quoted attribute, `title`, or `textarea`: text alone.
-    Plain,
-}
 
 /// How far the HTML of a template has been read.
 #[derive(Clone, PartialEq)]
@@ -77,9 +46,11 @@ impl Markup {
 
     /// Reads on over static `text`. A fault comes with its offset in `text`, or 0 when it started
     /// before.
-    pub fn read(&mut self, text: &str) -> Result<(), (usize, ParseErrorKind)> {
+    pub fn read(&mut self, text: &str) -> Result<StaticText, (usize, ParseErrorKind)> {
         let mut last_less_than = 0;
+        let mut read = StaticText { has_markup: false, drops_line_feed: false };
         for (offset, byte) in text.bytes().enumerate() {
+            let can_drop_line_feed = byte == b'>' && self.is_in_tag_before_line_feed();
             match self.read_byte(byte) {
                 Ok(()) => {}
                 Err(ParseErrorKind::BranchesDiffer) => return Err((offset, ParseErrorKind::BranchesDiffer)),
@@ -88,8 +59,10 @@ impl Markup {
             if byte == b'<' {
                 last_less_than = offset;
             }
+            read.has_markup = read.has_markup || !matches!(self, Markup::Text | Markup::TagOpen);
+            read.drops_line_feed = can_drop_line_feed && !matches!(self, Markup::Tag(_));
         }
-        Ok(())
+        Ok(read)
     }
 
     /// The place of a value that stands here, and steps past it; or why no escaping is safe here.
@@ -125,6 +98,15 @@ impl Markup {
             (Markup::Tag(one), Markup::Tag(two)) => one.join(two).map(Markup::Tag),
             (one, two) if one == two => Some(one),
             _ => None,
+        }
+    }
+
+    /// Whether this is in the start tag of an element that takes a line feed right after the tag away, by
+    /// section 13.2.6.4.7 of the standard.
+    fn is_in_tag_before_line_feed(&self) -> bool {
+        match self {
+            Markup::Tag(tag) => !tag.is_end() && matches!(tag.name().whole(), b"pre" | b"listing" | b"textarea"),
+            _ => false,
         }
     }
 
