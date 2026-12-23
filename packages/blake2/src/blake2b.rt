@@ -1,0 +1,109 @@
+#![dialect(Rust)]
+
+use crate::compare::tags_equal;
+use crate::compress::{compress, BLOCK_BYTES, INITIAL};
+use crate::error::{KeyLengthError, TagMismatch};
+use crate::output_length::OutputLength;
+
+/// The longest key in bytes.
+const MAX_KEY_BYTES: usize = 64;
+
+/// BLAKE2b of RFC 7693 in progress, plain or keyed.
+///
+/// `new` or `keyed` starts it, `update` takes the next part of the message, and `finalize` answers the output for
+/// every part taken, in order. How the message is split changes nothing. `Clone` copies a state in progress, so one
+/// prefix can be continued in two ways.
+///
+/// A keyed state is derived from its key, and a plain one may have taken a secret, so `Blake2b` has no `Debug`, no
+/// comparison, and no `Hash`. Check a received tag with `verify`.
+#[derive(Clone)]
+pub struct Blake2b {
+    output_length: OutputLength,
+    /// The chaining value after the last compressed block.
+    chain: [u64; 8],
+    /// The block being filled: `filled` bytes taken, then what an earlier block left. A full block waits here until
+    /// more data comes, since the last block is compressed in another way.
+    block: [u8; BLOCK_BYTES],
+    /// How many bytes of `block` are taken.
+    filled: usize,
+    /// The number of bytes compressed so far, the block of the key among them, modulo 2^128.
+    compressed: u128,
+}
+
+impl Blake2b {
+    /// A plain hash of the empty message with an output of `output_length`.
+    pub fn new(output_length: OutputLength) -> Blake2b {
+        Blake2b::start(output_length, 0)
+    }
+
+    /// A MAC of the empty message under `key` with an output of `output_length`.
+    ///
+    /// The key has 1 to 64 bytes. RFC 7693 defines the hash under an empty key as the plain one, which authenticates
+    /// nothing, so an empty key is an `Err` like a key that is too long.
+    pub fn keyed(key: &[u8], output_length: OutputLength) -> Result<Blake2b, KeyLengthError> {
+        if key.is_empty() || key.len() > MAX_KEY_BYTES {
+            return Err(KeyLengthError { length: key.len() });
+        }
+        let mut state = Blake2b::start(output_length, key.len());
+        state.update(key);
+        // The key and the zeros after it are the first block, section 3.3.
+        state.filled = BLOCK_BYTES;
+        Ok(state)
+    }
+
+    /// The state before the first byte: the initialization vector with the first word of the parameter block of
+    /// section 2.5 in it, which holds the output length, the key length, and a fanout and a depth of 1.
+    fn start(output_length: OutputLength, key_bytes: usize) -> Blake2b {
+        let mut chain = INITIAL;
+        chain[0] ^= 0x0101_0000 | (key_bytes as u64) << 8 | output_length.bytes() as u64;
+        Blake2b { output_length, chain, block: [0; BLOCK_BYTES], filled: 0, compressed: 0 }
+    }
+
+    /// Takes `data` as the next part of the message. Any part may be empty.
+    pub fn update(&mut self, data: &[u8]) {
+        let mut rest = data;
+        while !rest.is_empty() {
+            if self.filled == BLOCK_BYTES {
+                self.compress_block(false);
+                self.filled = 0;
+            }
+            let (part, after) = rest.split_at(rest.len().min(BLOCK_BYTES - self.filled));
+            let end = self.filled + part.len();
+            self.block[self.filled..end].copy_from_slice(part);
+            self.filled = end;
+            rest = after;
+        }
+    }
+
+    /// The output for the whole message taken, as many bytes as the output length says, which ends the state.
+    pub fn finalize(mut self) -> Vec<u8> {
+        for index in self.filled..BLOCK_BYTES {
+            self.block[index] = 0;
+        }
+        self.compress_block(true);
+        let mut output = Vec::with_capacity(8 * self.chain.len());
+        for word in self.chain {
+            output.extend_from_slice(&word.to_le_bytes());
+        }
+        output.truncate(self.output_length.bytes());
+        output
+    }
+
+    /// `Ok(())` when `tag` is the output for the whole message taken, else `Err(TagMismatch)`. It ends the state.
+    ///
+    /// A tag of another length than the output is refused, so a truncated tag is too. For a tag of the right length
+    /// it reads every byte and decides once at the end, whatever the bytes are.
+    pub fn verify(self, tag: &[u8]) -> Result<(), TagMismatch> {
+        if tags_equal(&self.finalize(), tag) {
+            Ok(())
+        } else {
+            Err(TagMismatch)
+        }
+    }
+
+    /// Compresses `block`, of which `filled` bytes are taken.
+    fn compress_block(&mut self, is_last: bool) {
+        self.compressed = self.compressed.wrapping_add(self.filled as u128);
+        compress(&mut self.chain, &self.block, self.compressed, is_last);
+    }
+}
