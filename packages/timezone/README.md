@@ -40,8 +40,10 @@ It reads the clock too, and passes the instant.
   - `to_local(instant: DateTime) -> Result<LocalDateTime, RangeError>`: what a clock in the zone shows.
   - `instants_of(local: LocalDateTime) -> Result<LocalInstants, RangeError>`: when it shows that.
   - `period_at(instant: DateTime) -> Period<'_>`: the stretch of time around the instant with one local time.
+  - `period_before(instant: DateTime) -> Period<'_>`: the one just before the instant, so at a change the one that ends there.
   - `latest_local_before(instant: DateTime) -> LocalDateTime`: the latest reading a clock in the zone had come to before
     the instant, which after a clock was set back is still the later one.
+  - `TimeZone::CYCLE_SECONDS`: the seconds of 400 years, after which every zone repeats.
 - `Period`: `start()` and `end()`, the changes that bound it, or `None`; `local_type()`; and under its own offset, whether
   or not it holds the instant, `to_local(instant)`, `to_local_saturating(instant)`, and `to_instant(local)`.
 - `LocalTimeType`: `utc_offset() -> i32`, the seconds ahead of UTC, `is_dst()`, and `designation() -> &str`, such as
