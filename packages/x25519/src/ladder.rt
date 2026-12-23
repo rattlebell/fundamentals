@@ -1,0 +1,70 @@
+#![dialect(Rust)]
+
+//! The function X25519 of RFC 7748, section 5: the Montgomery ladder over the u-coordinates of
+//! Curve25519, with the same steps for every scalar.
+
+use rattlebell__modular::{swap_if, Modulus};
+
+/// The field of Curve25519, the numbers modulo 2^255 - 19.
+struct Field;
+
+/// 2^255 - 19, big-endian.
+const PRIME: [u8; 32] = [
+    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xed,
+];
+
+/// (A - 2) / 4 = 121665 for the coefficient A = 486662 of the curve, big-endian.
+const A24: [u8; 3] = [0x01, 0xdb, 0x41];
+
+/// The little-endian u-coordinate of the product of the point at `u` and the secret `scalar`, both
+/// little-endian, or `None` when it is 0, which only a point of low order gives. `scalar` is clamped as
+/// section 5 says, and the top bit of `u` is ignored.
+pub(crate) fn x25519(scalar: &[u8; 32], u: &[u8; 32]) -> Option<[u8; 32]> {
+    let mut scalar = *scalar;
+    scalar[0] &= 0xf8;
+    scalar[31] = scalar[31] & 0x7f | 0x40;
+
+    let mut u = *u;
+    u[31] &= 0x7f;
+    u.reverse();
+
+    // PRIME is an odd number of 32 bytes, so it is a modulus of 4 limbs.
+    let field = Modulus::<Field, 4>::from_be_bytes(&PRIME).unwrap();
+    let a24 = field.reduce(&A24);
+    let base = field.reduce(&u);
+
+    // The names are those of the pseudocode of section 5.
+    let (mut x2, mut z2) = (field.one(), field.zero());
+    let (mut x3, mut z3) = (base, field.one());
+    let mut is_swapped = false;
+    for place in (0..255).rev() {
+        let bit = scalar[place / 8] >> (place % 8) & 1 == 1;
+        swap_if(is_swapped ^ bit, &mut x2, &mut x3);
+        swap_if(is_swapped ^ bit, &mut z2, &mut z3);
+        is_swapped = bit;
+
+        let a = field.add(&x2, &z2);
+        let aa = field.square(&a);
+        let b = field.subtract(&x2, &z2);
+        let bb = field.square(&b);
+        let e = field.subtract(&aa, &bb);
+        let da = field.multiply(&field.subtract(&x3, &z3), &a);
+        let cb = field.multiply(&field.add(&x3, &z3), &b);
+        x3 = field.square(&field.add(&da, &cb));
+        z3 = field.multiply(&base, &field.square(&field.subtract(&da, &cb)));
+        x2 = field.multiply(&aa, &bb);
+        z2 = field.multiply(&e, &field.add(&aa, &field.multiply(&a24, &e)));
+    }
+    swap_if(is_swapped, &mut x2, &mut x3);
+    swap_if(is_swapped, &mut z2, &mut z3);
+
+    let product = field.multiply(&x2, &field.inverse_modulo_prime(&z2));
+    if product.is_equal(&field.zero()) {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    bytes.copy_from_slice(&field.to_be_bytes(&product));
+    bytes.reverse();
+    Some(bytes)
+}
