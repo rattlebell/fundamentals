@@ -1,3 +1,125 @@
 #![dialect(Rust)]
 
 //! The packets of the stream: their headers, their numbers, and a payload in several parts.
+
+use crate::error::{ConnectionError, ProtocolError};
+use crate::limits::Limits;
+use crate::reply::{closed_by_server, ERROR_HEADER};
+
+/// The length of a part that another one follows. The last part of a payload is shorter, and may be
+/// empty.
+const FULL_PART_BYTES: usize = 0xff_ffff;
+
+const HEADER_BYTES: usize = 4;
+
+/// Both directions of the stream: the bytes received up to whole payloads, and payloads to the bytes to
+/// send. The packets of both are numbered in one row.
+pub struct PacketStream {
+    max_packet_bytes: usize,
+    /// The bytes received and not dropped yet. Those before `next` are read.
+    received: Vec<u8>,
+    next: usize,
+    /// The parts read of a payload whose last part has not arrived, never beyond `max_packet_bytes`.
+    joined: Vec<u8>,
+    /// The number of the next packet, whichever side sends it.
+    number: u8,
+    /// The bytes the caller has not taken yet.
+    output: Vec<u8>,
+}
+
+impl PacketStream {
+    /// A stream at its start, which holds each payload received to `limits`.
+    pub fn new(limits: Limits) -> PacketStream {
+        PacketStream {
+            max_packet_bytes: limits.max_packet_bytes(),
+            received: Vec::new(),
+            next: 0,
+            joined: Vec::new(),
+            number: 0,
+            output: Vec::new(),
+        }
+    }
+
+    /// Stores `bytes` as the next part of what the server sent.
+    pub fn receive(&mut self, bytes: &[u8]) {
+        // Once most of the buffer is read, the rest moves to one of its own size, so each byte moves a
+        // bounded number of times, and the memory of a large packet is freed after it.
+        if self.next > self.received.len() / 2 {
+            self.received = self.received[self.next..].to_vec();
+            self.next = 0;
+        }
+        self.received.extend_from_slice(bytes);
+    }
+
+    /// Whether bytes were received that no payload answered so far holds.
+    pub fn has_unread(&self) -> bool {
+        self.next < self.received.len()
+    }
+
+    /// The next whole payload, its parts joined, or `None` until more of it arrives.
+    ///
+    /// An ERR out of order is `ConnectionError::ClosedByServer`, since a server that gives a connection up
+    /// sends it unasked, with a number of its own.
+    pub fn next_payload(&mut self) -> Result<Option<Vec<u8>>, ConnectionError> {
+        loop {
+            let [low, middle, high, number, rest @ ..] = &self.received[self.next..] else { return Ok(None) };
+            let length = u32::from_le_bytes([*low, *middle, *high, 0]) as usize;
+            if length > self.max_packet_bytes - self.joined.len() {
+                let limit = self.max_packet_bytes;
+                return Err(ConnectionError::Protocol(ProtocolError::PacketTooLarge { limit }));
+            }
+            let content = rest.get(..length);
+            if *number != self.number {
+                let error = ProtocolError::OutOfOrder { expected: self.number, received: *number };
+                let may_be_error = length > 0 && self.joined.is_empty();
+                return match (rest.first(), content) {
+                    (None, _) if may_be_error => Ok(None),
+                    (Some(&ERROR_HEADER), None) if may_be_error => Ok(None),
+                    (Some(&ERROR_HEADER), Some(payload)) if may_be_error => Err(closed_by_server(payload)),
+                    _ => Err(ConnectionError::Protocol(error)),
+                };
+            }
+            let Some(content) = content else { return Ok(None) };
+            self.joined.extend_from_slice(content);
+            self.next += HEADER_BYTES + length;
+            self.number = self.number.wrapping_add(1);
+            if length < FULL_PART_BYTES {
+                return Ok(Some(std::mem::take(&mut self.joined)));
+            }
+        }
+    }
+
+    /// Starts the numbers anew, as each command does.
+    pub fn start_command(&mut self) {
+        self.number = 0;
+    }
+
+    /// Puts `payload` into the output, cut into its parts.
+    pub fn write(&mut self, payload: &[u8]) {
+        let mut rest = payload;
+        loop {
+            let (part, after) = rest.split_at(rest.len().min(FULL_PART_BYTES));
+            let [low, middle, high, ..] = (part.len() as u32).to_le_bytes();
+            self.output.extend_from_slice(&[low, middle, high, self.number]);
+            self.output.extend_from_slice(part);
+            self.number = self.number.wrapping_add(1);
+            if part.len() < FULL_PART_BYTES {
+                return;
+            }
+            rest = after;
+        }
+    }
+
+    /// The bytes to send, each answered once.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.output)
+    }
+
+    /// Drops every byte of both directions, once the connection has failed.
+    pub fn clear(&mut self) {
+        self.received = Vec::new();
+        self.next = 0;
+        self.joined = Vec::new();
+        self.output = Vec::new();
+    }
+}

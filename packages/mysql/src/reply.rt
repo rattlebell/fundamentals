@@ -1,3 +1,71 @@
 #![dialect(Rust)]
 
 //! The two packets that end a command: OK and ERR.
+
+use crate::error::{ConnectionError, ProtocolError, ServerError};
+use crate::event::{Completion, TransactionState};
+use crate::wire::{lossy_text, Reader};
+
+/// The first byte of an OK that no rows came before.
+pub const OK_HEADER: u8 = 0x00;
+
+/// The first byte of the OK after the rows of a result.
+pub const ROWS_END_HEADER: u8 = 0xfe;
+
+/// The first byte of an ERR.
+pub const ERROR_HEADER: u8 = 0xff;
+
+/// The bits of the status an OK carries.
+const IN_TRANSACTION: u16 = 0x0001;
+const MORE_RESULTS: u16 = 0x0008;
+const READ_ONLY_TRANSACTION: u16 = 0x2000;
+
+/// Reads an OK, under either of its headers.
+pub fn read_ok(payload: &[u8]) -> Result<(Completion, TransactionState), ProtocolError> {
+    let mut reader = Reader::new(payload, "OK packet");
+    if !matches!(reader.u8()?, OK_HEADER | ROWS_END_HEADER) {
+        return Err(reader.malformed());
+    }
+    let affected_rows = reader.length_encoded_integer()?;
+    let last_insert_id = reader.length_encoded_integer()?;
+    let status = reader.u16()?;
+    let warnings = reader.u16()?;
+    // The manual gives the info no length, but both servers send one, and leave out an empty info whole.
+    let info = if reader.is_empty() { String::new() } else { reader.length_encoded_text()? };
+    reader.finish()?;
+    let has_more_results = status & MORE_RESULTS != 0;
+    let completion = Completion { affected_rows, last_insert_id, warnings, info, has_more_results };
+    Ok((completion, transaction_state(status)))
+}
+
+fn transaction_state(status: u16) -> TransactionState {
+    if status & IN_TRANSACTION == 0 {
+        TransactionState::None
+    } else if status & READ_ONLY_TRANSACTION == 0 {
+        TransactionState::ReadWrite
+    } else {
+        TransactionState::ReadOnly
+    }
+}
+
+/// Reads an ERR. One from before the login has no SQLSTATE, which a `#` announces.
+pub fn read_error(payload: &[u8]) -> Result<ServerError, ProtocolError> {
+    let mut reader = Reader::new(payload, "ERR packet");
+    if reader.u8()? != ERROR_HEADER {
+        return Err(reader.malformed());
+    }
+    let code = reader.u16()?;
+    let (sql_state, message) = match reader.rest() {
+        [b'#', rest @ ..] if rest.len() >= 5 => rest.split_at(5),
+        message => (b"HY000".as_slice(), message),
+    };
+    Ok(ServerError { code, sql_state: lossy_text(sql_state), message: lossy_text(message) })
+}
+
+/// The end of a connection whose server sent the ERR `payload` in place of what was due.
+pub fn closed_by_server(payload: &[u8]) -> ConnectionError {
+    match read_error(payload) {
+        Ok(error) => ConnectionError::ClosedByServer(error),
+        Err(error) => ConnectionError::Protocol(error),
+    }
+}

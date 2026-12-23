@@ -5,9 +5,77 @@
 mod login;
 mod values;
 
+use rattlebell__mysql::{Connection, ConnectionError, Event, NulByte, Options, SendError};
+
+use crate::splits::{self, answers_however_cut};
+
+/// The greeting of MySQL 8.4.
+pub const GREETING: &[u8] = b"\n8.4.13\0\x19\0\0\0lU&19^T\x11\0\
+    \xff\xff\xff\x02\0\xff\xdf\x15\0\0\0\0\0\0\0\0\0\0\
+    9=%A\x1d\x05\x1by2 u[\0caching_sha2_password\0";
+
 pub fn run() {
     values::run();
     login::run();
+}
+
+/// The options a maker gave, whose texts hold no NUL here.
+pub fn taken(options: Result<Options, NulByte>) -> Options {
+    match options {
+        Ok(options) => options,
+        Err(error) => panic!("no options: {}", error),
+    }
+}
+
+/// The next event of `connection`, which holds its failure if that is the answer.
+pub fn next_event(connection: &mut Connection) -> Result<Option<Event>, ConnectionError> {
+    let event = connection.next_event();
+    if let Err(error) = &event {
+        holds_failure(connection, error);
+    }
+    event
+}
+
+/// Every event `connection` has now, up to its failure.
+pub fn drain(connection: &mut Connection) -> (Vec<Event>, Option<ConnectionError>) {
+    splits::drain(connection, next_event)
+}
+
+/// Checks that every call on the failed `connection` answers `error`, and that nothing is left in it.
+pub fn holds_failure(connection: &mut Connection, error: &ConnectionError) {
+    assert_eq!(connection.receive(b"\x01\0\0\0\0"), Err(error.clone()));
+    assert_eq!(connection.next_event(), Err(error.clone()));
+    assert_eq!(connection.tls_established(), Err(SendError::Failed(error.clone())));
+    assert_eq!(connection.take_output(), Vec::new());
+    assert!(!connection.is_idle());
+}
+
+/// What `bytes` come to on the connection `build` gives, however they are cut: every event, and the
+/// error that ended them.
+pub fn outcome(build: impl Fn() -> Connection, bytes: &[u8]) -> (Vec<Event>, Option<ConnectionError>) {
+    answers_however_cut(bytes, build, Connection::receive, next_event)
+}
+
+/// A connection that got `greeting` and then TLS, with its events read and its output taken, so the
+/// packet 3 of the server is due.
+pub fn over_tls(options: &Options, greeting: &[u8]) -> Connection {
+    let mut connection = Connection::new(options);
+    assert_eq!(connection.receive(&packet(0, greeting)), Ok(()));
+    assert_eq!(drain(&mut connection), (vec![Event::StartTls], None));
+    connection.take_output();
+    assert_eq!(connection.tls_established(), Ok(()));
+    connection.take_output();
+    connection
+}
+
+/// A connection after a whole login over TLS, with its events read and its output taken.
+pub fn connected() -> Connection {
+    let mut connection = over_tls(&taken(Options::new("app")), GREETING);
+    assert_eq!(connection.receive(&packet(3, &ok(0, 0, 2, 0, ""))), Ok(()));
+    assert!(matches!(drain(&mut connection), (events, None) if events.len() == 1));
+    assert!(connection.is_idle());
+    assert_eq!(connection.take_output(), Vec::new());
+    connection
 }
 
 /// `payload` as the packet number `sequence`.

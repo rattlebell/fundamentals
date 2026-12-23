@@ -1,3 +1,272 @@
 #![dialect(Rust)]
 
 //! The state machine of the login, from the greeting of the server to its first OK.
+
+use crate::authentication::Method;
+use crate::error::{ConnectionError, ProtocolError};
+use crate::event::TransactionState;
+use crate::options::Options;
+use crate::reply::{closed_by_server, read_ok, ERROR_HEADER, OK_HEADER};
+use crate::statement::NONCE_BYTES;
+use crate::wire::{lossy_text, write_length_encoded, write_nul_terminated, Reader};
+
+/// The version of the protocol a greeting starts with.
+const PROTOCOL_VERSION: u8 = 10;
+
+/// The bits of the capabilities each login sends: the long password (0x1), which tells MariaDB a client
+/// of MySQL, the long flags of a column (0x4), the protocol of 4.1 (0x200), the status in an OK (0x2000),
+/// the nonce of 20 bytes (0x8000), several results of a statement (0x20000) and of a prepared one
+/// (0x40000), the methods by name (0x80000), and no EOF packet (0x1000000).
+const ALWAYS_SENT: u32 = 0x010e_a205;
+
+/// Those among them the connection cannot work without: 0x200, 0x8000, 0x80000, and 0x1000000.
+const REQUIRED: u32 = 0x0108_8200;
+
+/// The login packet names a database.
+const WITH_DATABASE: u32 = 0x0008;
+
+/// The connection goes on over TLS.
+const WITH_TLS: u32 = 0x0800;
+
+/// `utf8mb4_general_ci`, the collation of utf8mb4 that every server knows.
+const COLLATION: u8 = 45;
+
+/// The length the greeting gives its nonce, whose NUL it counts too.
+const ANNOUNCED_NONCE_BYTES: u8 = 21;
+
+/// How many bytes of the nonce stand in the first of its two parts.
+const FIRST_NONCE_BYTES: usize = 8;
+
+/// The first byte of the packet by which the server asks for another method.
+const SWITCH_HEADER: u8 = 0xfe;
+
+/// What `caching_sha2_password` says where its cache holds the password: an OK follows.
+const FAST_PATH: [u8; 2] = [0x01, 0x03];
+
+/// What `caching_sha2_password` says where it needs the password itself.
+const FULL_PATH: [u8; 2] = [0x01, 0x04];
+
+/// A login that has not ended. It holds the password, so it has no `Debug`, no comparison, and no
+/// `Hash`.
+pub struct Login {
+    options: Options,
+    state: State,
+}
+
+enum State {
+    /// The greeting is due.
+    Ungreeted,
+    Greeted { greeting: Greeting, due: Due },
+}
+
+/// What the login waits for after the greeting.
+#[derive(Clone, Copy)]
+enum Due {
+    /// The caller, which starts TLS.
+    Tls,
+    /// The verdict of the server on the answer of `method`.
+    Verdict { method: Method, may_switch: bool },
+    /// The OK, since nothing is left to prove.
+    Acceptance,
+}
+
+/// What stays of the greeting of a server.
+#[derive(Clone)]
+pub struct Greeting {
+    pub server_version: String,
+    pub connection_id: u32,
+    pub nonce: [u8; NONCE_BYTES],
+}
+
+/// What a packet of the server came to.
+pub enum Step {
+    /// The server says more by itself.
+    Wait,
+    /// This payload is the answer.
+    Send(Vec<u8>),
+    /// This payload asks the server for TLS, which the caller starts once it is written.
+    StartTls(Vec<u8>),
+    /// The server took the login.
+    Accepted { greeting: Greeting, transaction: TransactionState },
+}
+
+impl Login {
+    pub fn new(options: &Options) -> Login {
+        Login { options: options.clone(), state: State::Ungreeted }
+    }
+
+    /// Takes the next payload of the server.
+    pub fn take(&mut self, payload: &[u8]) -> Result<Step, ConnectionError> {
+        if payload.first() == Some(&ERROR_HEADER) {
+            return Err(closed_by_server(payload));
+        }
+        let (greeting, due) = match &mut self.state {
+            State::Ungreeted => return self.take_greeting(payload),
+            State::Greeted { greeting, due } => (greeting, due),
+        };
+        match (*due, payload) {
+            (Due::Verdict { .. } | Due::Acceptance, [OK_HEADER, ..]) => {
+                let (_, transaction) = read_ok(payload).map_err(ConnectionError::Protocol)?;
+                Ok(Step::Accepted { greeting: greeting.clone(), transaction })
+            }
+            (Due::Verdict { may_switch: true, .. }, [SWITCH_HEADER, ..]) => {
+                let (method, nonce) = read_switch(payload)?;
+                let answer = answer(method, &self.options, &nonce)?;
+                *due = Due::Verdict { method, may_switch: false };
+                Ok(Step::Send(answer))
+            }
+            (Due::Verdict { method: Method::CachingSha2Password, .. }, _) if payload == FAST_PATH => {
+                *due = Due::Acceptance;
+                Ok(Step::Wait)
+            }
+            (Due::Verdict { method: Method::CachingSha2Password, .. }, _) if payload == FULL_PATH => {
+                // The options that demand TLS never get here without it.
+                if !self.options.demands_tls {
+                    return Err(ConnectionError::PasswordNeedsTls);
+                }
+                *due = Due::Acceptance;
+                let mut password = Vec::new();
+                write_nul_terminated(&mut password, &self.options.password);
+                Ok(Step::Send(password))
+            }
+            _ => Err(ConnectionError::Protocol(ProtocolError::UnexpectedPacket)),
+        }
+    }
+
+    /// Whether the login waits for the caller to start TLS.
+    pub fn awaits_tls(&self) -> bool {
+        matches!(self.state, State::Greeted { due: Due::Tls, .. })
+    }
+
+    /// Goes on over TLS with the login packet it answers, or `None` where the login does not wait for it.
+    pub fn tls_established(&mut self) -> Result<Option<Vec<u8>>, ConnectionError> {
+        match &mut self.state {
+            State::Greeted { greeting, due } if matches!(due, Due::Tls) => {
+                let (packet, verdict) = login_packet(&self.options, &greeting.nonce)?;
+                *due = verdict;
+                Ok(Some(packet))
+            }
+            State::Ungreeted | State::Greeted { .. } => Ok(None),
+        }
+    }
+
+    fn take_greeting(&mut self, payload: &[u8]) -> Result<Step, ConnectionError> {
+        let (greeting, capabilities) = read_greeting(payload).map_err(ConnectionError::Protocol)?;
+        if self.options.demands_tls {
+            if capabilities & WITH_TLS == 0 {
+                return Err(ConnectionError::TlsUnavailable);
+            }
+            self.state = State::Greeted { greeting, due: Due::Tls };
+            return Ok(Step::StartTls(login_start(&self.options)));
+        }
+        let (packet, due) = login_packet(&self.options, &greeting.nonce)?;
+        self.state = State::Greeted { greeting, due };
+        Ok(Step::Send(packet))
+    }
+}
+
+/// Reads the greeting, and the capabilities of the server, among which are all `REQUIRED` ones.
+fn read_greeting(payload: &[u8]) -> Result<(Greeting, u32), ProtocolError> {
+    let mut reader = Reader::new(payload, "greeting");
+    let version = reader.u8()?;
+    if version != PROTOCOL_VERSION {
+        return Err(ProtocolError::UnsupportedVersion { version });
+    }
+    let server_version = lossy_text(reader.nul_terminated()?);
+    let connection_id = reader.u32()?;
+    let nonce_start = reader.bytes(FIRST_NONCE_BYTES)?;
+    reader.u8()?;
+    let low_capabilities = reader.u16()?;
+    // The collation of the server and its status, which the first OK tells again.
+    reader.bytes(3)?;
+    let capabilities = u32::from(low_capabilities) | u32::from(reader.u16()?) << 16;
+    if capabilities & REQUIRED != REQUIRED {
+        return Err(ProtocolError::MissingCapabilities);
+    }
+    if reader.u8()? != ANNOUNCED_NONCE_BYTES {
+        return Err(reader.malformed());
+    }
+    reader.bytes(10)?;
+    let mut nonce = [0; NONCE_BYTES];
+    let (start, end) = nonce.split_at_mut(FIRST_NONCE_BYTES);
+    start.copy_from_slice(nonce_start);
+    end.copy_from_slice(reader.bytes(NONCE_BYTES - FIRST_NONCE_BYTES)?);
+    read_nul(&mut reader)?;
+    // The default method of the server says nothing about the account, so the login does not follow it.
+    reader.nul_terminated()?;
+    reader.finish()?;
+    Ok((Greeting { server_version, connection_id, nonce }, capabilities))
+}
+
+/// Reads the request for another method, with the nonce that method has to answer.
+fn read_switch(payload: &[u8]) -> Result<(Method, [u8; NONCE_BYTES]), ConnectionError> {
+    if payload.len() == 1 {
+        // Servers from before 4.1 name no method, since they had one alone.
+        return Err(unsupported("mysql_old_password"));
+    }
+    let mut reader = Reader::new(payload, "switch of the authentication method");
+    reader.u8().map_err(ConnectionError::Protocol)?;
+    let name = reader.nul_terminated().map_err(ConnectionError::Protocol)?;
+    // The nonce of an unknown method may have any form, so the name is judged first.
+    let method = Method::named(name).ok_or_else(|| unsupported(&lossy_text(name)))?;
+    let nonce = read_switch_nonce(&mut reader).map_err(ConnectionError::Protocol)?;
+    Ok((method, nonce))
+}
+
+fn read_switch_nonce(reader: &mut Reader<'_>) -> Result<[u8; NONCE_BYTES], ProtocolError> {
+    let nonce = reader.array()?;
+    read_nul(reader)?;
+    reader.finish()?;
+    Ok(nonce)
+}
+
+/// Reads the NUL that ends a nonce.
+fn read_nul(reader: &mut Reader<'_>) -> Result<(), ProtocolError> {
+    if reader.u8()? != 0 {
+        return Err(reader.malformed());
+    }
+    Ok(())
+}
+
+fn unsupported(method: &str) -> ConnectionError {
+    ConnectionError::UnsupportedAuthentication { method: String::from(method) }
+}
+
+/// What `method` answers to `nonce` for the account of `options`.
+fn answer(method: Method, options: &Options, nonce: &[u8; NONCE_BYTES]) -> Result<Vec<u8>, ConnectionError> {
+    method.answer(&options.password, nonce).ok_or_else(|| unsupported(method.name()))
+}
+
+/// The login packet, and the verdict due on it.
+///
+/// It always answers by `caching_sha2_password`: a server whose account has another method asks for that
+/// one then, whatever its greeting named.
+fn login_packet(options: &Options, nonce: &[u8; NONCE_BYTES]) -> Result<(Vec<u8>, Due), ConnectionError> {
+    let method = Method::CachingSha2Password;
+    let mut packet = login_start(options);
+    write_nul_terminated(&mut packet, &options.user);
+    write_length_encoded(&mut packet, &answer(method, options, nonce)?);
+    if let Some(database) = &options.database {
+        write_nul_terminated(&mut packet, database);
+    }
+    write_nul_terminated(&mut packet, method.name());
+    Ok((packet, Due::Verdict { method, may_switch: true }))
+}
+
+/// The start of the login packet, which alone is the request for TLS.
+fn login_start(options: &Options) -> Vec<u8> {
+    let mut capabilities = ALWAYS_SENT;
+    if options.database.is_some() {
+        capabilities |= WITH_DATABASE;
+    }
+    if options.demands_tls {
+        capabilities |= WITH_TLS;
+    }
+    let max_packet_bytes = u32::try_from(options.limits.max_packet_bytes()).unwrap_or(u32::MAX);
+    let mut start = Vec::new();
+    start.extend_from_slice(&capabilities.to_le_bytes());
+    start.extend_from_slice(&max_packet_bytes.to_le_bytes());
+    start.push(COLLATION);
+    start.extend_from_slice(&[0; 23]);
+    start
+}
