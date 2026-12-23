@@ -1,0 +1,79 @@
+# @rattlebell/modular
+
+Arithmetic modulo an odd number of a fixed count of 64-bit limbs, in Montgomery form: the ground for a
+curve or for RSA. A residue may hold a secret, since its sum, difference, and product have no branch
+and no index that depends on it. No input aborts, and no function does IO.
+
+Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+
+## Example
+
+```rust
+use rattlebell__modular::{sum_of_multiples, Modulus};
+
+/// Names the modulus 2^61 - 1.
+struct Field;
+
+let field = Modulus::<Field, 1>::from_be_bytes(&[0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).unwrap();
+let three = field.residue(&[3]).unwrap();
+
+// The inverse of a residue modulo a prime p is its power by p - 2.
+let inverse = field.power(&three, &[0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfd]);
+assert!(field.multiply(&three, &inverse).is_equal(&field.one()));
+
+// 3 * 5 + 2 * 7, by the walk a curve takes over its points.
+let five = field.residue(&[5]).unwrap();
+let seven = field.residue(&[7]).unwrap();
+let sum = sum_of_multiples(
+    field.zero(),
+    &[(five, &[3]), (seven, &[2])],
+    |left, right| field.add(left, right),
+    |term| field.add(term, term),
+);
+assert_eq!(field.to_be_bytes(&sum), [0, 0, 0, 0, 0, 0, 0, 29]);
+```
+
+## API
+
+- `Modulus<M, const N: usize>`: an odd modulus of `N` limbs of 64 bits, the lowest limb first. `M` is
+  a marker type of the caller, one per modulus, so a residue of one modulus does not compile with
+  another. It has `Clone`, `Copy`, `Debug`, and the lawful `Eq`, `Ord`, and `Hash` where `M` has them.
+  - `from_be_bytes(&[u8]) -> Result<Modulus<M, N>, ModulusError>`: checks a modulus.
+  - `zero()` and `one()`: the residues 0 and 1.
+  - `residue(&[u8]) -> Result<Residue<M, N>, NotReduced>`: a number below the modulus.
+  - `reduce(&[u8]) -> Residue<M, N>`: a number of any length, modulo the modulus.
+  - `to_be_bytes(&Residue<M, N>) -> Vec<u8>`: its `8 * N` bytes.
+  - `add`, `subtract`, `multiply`, `square`: of residues, each by reference.
+  - `power(&Residue<M, N>, exponent: &[u8]) -> Residue<M, N>`: with a public exponent.
+- `Residue<M, const N: usize>`: a number below the modulus, with `Clone` and `Copy`. It may hold a
+  secret, so it has no `Debug`, no comparison, and no `Hash`.
+  - `is_equal(&self, other: &Residue<M, N>) -> bool`: reads every limb and looks once at the result.
+- `swap_if(choice: bool, &mut Residue<M, N>, &mut Residue<M, N>)`: swaps the two when `choice` is
+  true, through a mask, so `choice` may be a secret.
+- `sum_of_multiples(identity, terms: &[(T, &[u8])], add, double) -> T`: the sum of each term times its
+  public number, for any type with an addition, such as the points of a curve.
+- `ModulusError`: `TooLarge`, `TooSmall`, or `Even`; `NotReduced`: a unit struct. Both have `Display`
+  and the lawful `Eq`, `Ord`, and `Hash`.
+
+Every number is read and written as big-endian bytes, with any count of leading zeros; the empty slice
+is 0.
+
+## Limits
+
+- What may be a secret: a residue in `add`, `subtract`, `multiply`, `square`, `to_be_bytes`, `is_equal`,
+  and `swap_if`, the base of `power`, the `choice` of `swap_if`, and the bytes of `reduce` and
+  `residue`, whose steps depend on their length and on whether `residue` refuses them.
+- What has to be public: the modulus, the exponent of `power`, and the numbers of `sum_of_multiples`,
+  which branch on them.
+- Rattle proves nothing about timing, and no build can promise what the compiled code does about it, so
+  the rules above are how the code is written and no proof against a timing side channel. The code was
+  not audited.
+- Residues are not erased from memory when they end.
+- An even modulus is refused, since Montgomery form needs an odd one, and so are 0 and 1.
+- A modulus shorter than `N` limbs works, and each product still costs what `N` limbs cost.
+- The work of `reduce`, `power`, and `sum_of_multiples` grows with the length of the bytes they read,
+  so bound a length that comes from a peer.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).
