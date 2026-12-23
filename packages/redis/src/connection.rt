@@ -5,68 +5,14 @@ use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use crate::command::Command;
-use crate::decode::{split_kind, Decoder, Frame};
+use crate::decode::{Decoder, Frame};
 use crate::error::{ProtocolError, ProtocolErrorKind, ServerError};
+use crate::event::{Event, RequestId};
 use crate::options::{Options, Protocol};
 use crate::reply::Reply;
 use crate::script::Script;
 use crate::subscription::{self, Notice, SubscriptionKind};
-use crate::transaction::{Execution, Gathering};
-
-/// The name of one request of a connection, which the event that answers it carries. Each request of a
-/// connection has another, in the order they were sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RequestId {
-    number: u64,
-}
-
-/// What the bytes of the server came to.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Event {
-    /// The server accepted the handshake. It is the first event of every connection.
-    Ready {
-        /// What the server told about itself in answer to `HELLO`, a map with its `version` and its
-        /// `role` among others, or `None` under RESP2, which sends no `HELLO`.
-        hello: Option<Reply>,
-    },
-    /// The reply to a command or a script, or the error of a refused subscription.
-    Reply {
-        /// The request it answers.
-        request: RequestId,
-        /// The reply, which is `Reply::Error` where the server refused or failed the command.
-        reply: Reply,
-    },
-    /// The outcome of a transaction.
-    Executed {
-        /// The transaction.
-        request: RequestId,
-        /// What came of it.
-        execution: Execution,
-    },
-    /// The server confirmed every channel or pattern of a request to subscribe or to unsubscribe.
-    Subscribed {
-        /// The request.
-        request: RequestId,
-        /// How many channels and patterns the connection is subscribed to now.
-        subscriptions: u64,
-    },
-    /// A message of a channel the connection is subscribed to.
-    Message {
-        /// The pattern it matched, or `None` for a subscription to the channel itself.
-        pattern: Option<Vec<u8>>,
-        /// The channel it was published to.
-        channel: Vec<u8>,
-        /// The message.
-        payload: Vec<u8>,
-    },
-    /// Any other push of the server, such as `invalidate` after `CLIENT TRACKING`.
-    Push {
-        /// The kind of the push.
-        kind: Vec<u8>,
-        /// What follows the kind.
-        data: Vec<Reply>,
-    },
-}
+use crate::transaction::{Gathering, Progress};
 
 /// Why a connection takes no further use. Every request without an event will get none.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -77,6 +23,10 @@ pub enum ConnectionError {
     /// quote mark of the server, since a server that does not know `HELLO` repeats the password in
     /// one.
     Refused(ServerError),
+    /// The server refused `EXEC` with this error and did not end the transaction, as Redis before 6.0.6
+    /// does for `BUSY` or `LOADING`, so it would only queue each later command. Close the socket, which
+    /// discards the commands it queued.
+    TransactionOpen(ServerError),
 }
 
 impl fmt::Display for ConnectionError {
@@ -84,6 +34,7 @@ impl fmt::Display for ConnectionError {
         match self {
             ConnectionError::Protocol(error) => write!(f, "{}", error),
             ConnectionError::Refused(error) => write!(f, "handshake refused: {}", error),
+            ConnectionError::TransactionOpen(error) => write!(f, "transaction left open by refused EXEC: {}", error),
         }
     }
 }
@@ -136,8 +87,12 @@ pub struct Connection {
     decoder: Decoder,
     /// The bytes the caller has not taken yet.
     output: Vec<u8>,
-    /// What waits for a reply.
-    queue: Queue,
+    /// The requests without an event, in the order their replies are due.
+    queue: VecDeque<Pending>,
+    /// How many of `queue` are a `Pending::Script`, so a long pipeline is not searched on each call.
+    open_scripts: usize,
+    /// How many of `queue` are a `Pending::Subscription`.
+    open_subscriptions: usize,
     /// The number of the next request.
     next_request: u64,
     /// The count that the last confirmation carried.
@@ -149,6 +104,8 @@ pub struct Connection {
 enum Phase {
     /// A step of the handshake is unanswered.
     Handshaking {
+        /// How many steps are unanswered, at least one.
+        steps: usize,
         /// The bytes of the requests sent so far, which would run as the wrong user or on the wrong
         /// database if the server took them after a step it refused.
         held: Vec<u8>,
@@ -159,10 +116,8 @@ enum Phase {
     Failed(ConnectionError),
 }
 
-/// Something sent whose reply, or the last of whose replies, has not arrived.
+/// A request whose reply, or the last of whose replies, has not arrived.
 enum Pending {
-    /// A step of the handshake.
-    Handshake { is_hello: bool },
     Command { request: RequestId },
     /// An `EVALSHA`, with the `EVAL` to send if the server does not hold the script.
     Script { request: RequestId, by_source: Command },
@@ -171,80 +126,30 @@ enum Pending {
     Subscription { request: RequestId, kind: SubscriptionKind, remaining: usize },
 }
 
-/// What waits for a reply, the oldest first, with a count of the kinds that `send` and `subscribe` ask
-/// for, so a long pipeline is not searched on each call.
-struct Queue {
-    entries: VecDeque<Pending>,
-    scripts: usize,
-    subscriptions: usize,
-}
-
-impl Queue {
-    fn new() -> Queue {
-        Queue { entries: VecDeque::new(), scripts: 0, subscriptions: 0 }
-    }
-
-    fn push_back(&mut self, pending: Pending) {
-        if let Some(count) = self.count_of(&pending) {
-            *count += 1;
-        }
-        self.entries.push_back(pending);
-    }
-
-    /// Puts back what `pop_front` took and what waits for more replies.
-    fn push_front(&mut self, pending: Pending) {
-        if let Some(count) = self.count_of(&pending) {
-            *count += 1;
-        }
-        self.entries.push_front(pending);
-    }
-
-    fn pop_front(&mut self) -> Option<Pending> {
-        let pending = self.entries.pop_front()?;
-        if let Some(count) = self.count_of(&pending) {
-            *count -= 1;
-        }
-        Some(pending)
-    }
-
-    fn count_of(&mut self, pending: &Pending) -> Option<&mut usize> {
-        match pending {
-            Pending::Script { .. } => Some(&mut self.scripts),
-            Pending::Subscription { .. } => Some(&mut self.subscriptions),
-            _ => None,
-        }
-    }
-
-    /// How many entries are requests of the caller. The steps of the handshake stand before them.
-    fn requests(&self) -> usize {
-        let steps = self.entries.iter().take_while(|pending| matches!(pending, Pending::Handshake { .. })).count();
-        self.entries.len() - steps
-    }
-}
-
 impl Connection {
     /// A connection at its start, with the handshake that `options` ask for in its output.
     pub fn new(options: &Options) -> Connection {
-        let mut connection = Connection {
-            protocol: options.protocol(),
-            phase: Phase::Handshaking { held: Vec::new(), hello: None },
-            decoder: Decoder::new(options.limits()),
-            output: Vec::new(),
-            queue: Queue::new(),
+        let steps = options.handshake();
+        let mut output = Vec::new();
+        for step in &steps {
+            step.write_to(&mut output);
+        }
+        let (phase, ready) = match steps.len() {
+            0 => (Phase::Ready, Some(Event::Ready { hello: None })),
+            steps => (Phase::Handshaking { steps, held: Vec::new(), hello: None }, None),
+        };
+        Connection {
+            protocol: options.protocol,
+            phase,
+            decoder: Decoder::new(options.limits),
+            output,
+            queue: VecDeque::new(),
+            open_scripts: 0,
+            open_subscriptions: 0,
             next_request: 0,
             subscriptions: 0,
-            ready: None,
-        };
-        let steps = options.handshake();
-        if steps.is_empty() {
-            connection.phase = Phase::Ready;
-            connection.ready = Some(Event::Ready { hello: None });
+            ready,
         }
-        for step in steps {
-            step.write_to(&mut connection.output);
-            connection.queue.push_back(Pending::Handshake { is_hello: step.name() == b"HELLO" });
-        }
-        connection
     }
 
     /// Sends `command`, which `Event::Reply` answers.
@@ -253,17 +158,15 @@ impl Connection {
     /// `MULTI`, `SUBSCRIBE`, `MONITOR`, or `CLIENT REPLY`. Under RESP2 a connection with a subscription,
     /// or with a request to subscribe or to unsubscribe that is not confirmed yet, takes `PING` alone.
     pub fn send(&mut self, command: &Command) -> Result<RequestId, SendError> {
-        self.check_open()?;
+        self.check_open().map_err(SendError::Failed)?;
         if let Some(name) = reserved(command) {
             return Err(SendError::Reserved { name });
         }
         if !command.name().eq_ignore_ascii_case(b"PING") {
             self.check_unsubscribed()?;
         }
-        command.write_to(self.sink());
-        let request = self.new_request();
-        self.queue.push_back(Pending::Command { request });
-        Ok(request)
+        self.write(command);
+        Ok(self.enqueue(|request| Pending::Command { request }))
     }
 
     /// Sends `commands` as one transaction between `MULTI` and `EXEC`, which `Event::Executed` answers.
@@ -271,7 +174,7 @@ impl Connection {
     /// `WATCH` is refused among them, as is each command `send` refuses. To run only if a key has not
     /// changed, `send` the `WATCH` and the reads before it.
     pub fn send_transaction(&mut self, commands: &[Command]) -> Result<RequestId, SendError> {
-        self.check_open()?;
+        self.check_open().map_err(SendError::Failed)?;
         for command in commands {
             let watch = command.name().eq_ignore_ascii_case(b"WATCH").then_some("WATCH");
             if let Some(name) = reserved(command).or(watch) {
@@ -279,15 +182,13 @@ impl Connection {
             }
         }
         self.check_unsubscribed()?;
-        let output = self.sink();
-        Command::new("MULTI").write_to(output);
+        self.write(&Command::new("MULTI"));
         for command in commands {
-            command.write_to(output);
+            self.write(command);
         }
-        Command::new("EXEC").write_to(output);
-        let request = self.new_request();
-        self.queue.push_back(Pending::Transaction { request, gathering: Gathering::new(commands.len()) });
-        Ok(request)
+        self.write(&Command::new("EXEC"));
+        let gathering = Gathering::new(commands.len());
+        Ok(self.enqueue(|request| Pending::Transaction { request, gathering }))
     }
 
     /// Runs `script` with `keys` as `KEYS` and `arguments` as `ARGV`, which `Event::Reply` answers.
@@ -301,12 +202,12 @@ impl Connection {
         keys: &[&[u8]],
         arguments: &[&[u8]],
     ) -> Result<RequestId, SendError> {
-        self.check_open()?;
+        self.check_open().map_err(SendError::Failed)?;
         self.check_unsubscribed()?;
-        script.by_digest(keys, arguments).write_to(self.sink());
-        let request = self.new_request();
-        self.queue.push_back(Pending::Script { request, by_source: script.by_source(keys, arguments) });
-        Ok(request)
+        self.write(&script.by_digest(keys, arguments));
+        self.open_scripts += 1;
+        let by_source = script.by_source(keys, arguments);
+        Ok(self.enqueue(|request| Pending::Script { request, by_source }))
     }
 
     /// Subscribes to `channels`, which one `Event::Subscribed` answers after the last of them, or
@@ -343,45 +244,46 @@ impl Connection {
     /// Takes `bytes` as the next part of what the socket received. They are only stored; `next_event`
     /// reads them, so call it until it answers `None` before you take more from the socket.
     pub fn receive(&mut self, bytes: &[u8]) -> Result<(), ConnectionError> {
-        if let Phase::Failed(error) = &self.phase {
-            return Err(error.clone());
-        }
+        self.check_open()?;
         self.decoder.receive(bytes).map_err(ConnectionError::Protocol)
     }
 
     /// The next event of the bytes received, or `None` until more of them arrive. Call `take_output`
     /// after the `None`, since the connection may have more to send then.
     pub fn next_event(&mut self) -> Result<Option<Event>, ConnectionError> {
-        if let Phase::Failed(error) = &self.phase {
-            return Err(error.clone());
-        }
+        self.check_open()?;
         if let Some(event) = self.ready.take() {
             return Ok(Some(event));
         }
         let read = self.read_event();
         if let Err(error) = &read {
-            self.phase = Phase::Failed(error.clone());
-            self.queue = Queue::new();
-            self.output = Vec::new();
+            self.fail(error.clone());
         }
         read
     }
 
     /// How many requests have no event yet. A connection that failed has none.
     pub fn pending(&self) -> usize {
-        self.queue.requests()
+        self.queue.len()
     }
 
-    fn check_open(&self) -> Result<(), SendError> {
+    fn check_open(&self) -> Result<(), ConnectionError> {
         match &self.phase {
-            Phase::Failed(error) => Err(SendError::Failed(error.clone())),
-            _ => Ok(()),
+            Phase::Handshaking { .. } | Phase::Ready => Ok(()),
+            Phase::Failed(error) => Err(error.clone()),
         }
+    }
+
+    /// Ends the connection, which answers `error` to every later call.
+    fn fail(&mut self, error: ConnectionError) {
+        self.phase = Phase::Failed(error);
+        self.queue = VecDeque::new();
+        self.output = Vec::new();
     }
 
     /// Refuses what a server of RESP2 takes only from a connection without a subscription.
     fn check_unsubscribed(&self) -> Result<(), SendError> {
-        if self.is_resp2() && (self.subscriptions > 0 || self.queue.subscriptions > 0) {
+        if self.is_resp2() && (self.subscriptions > 0 || self.open_subscriptions > 0) {
             return Err(SendError::Subscribed);
         }
         Ok(())
@@ -391,44 +293,47 @@ impl Connection {
         matches!(self.protocol, Protocol::Resp2)
     }
 
-    /// Where the bytes of a request go.
-    fn sink(&mut self) -> &mut Vec<u8> {
+    /// Writes `command` to the output, or to what the handshake holds back. A connection that failed has
+    /// no place for it.
+    fn write(&mut self, command: &Command) {
         match &mut self.phase {
-            Phase::Handshaking { held, .. } => held,
-            _ => &mut self.output,
+            Phase::Handshaking { held, .. } => command.write_to(held),
+            Phase::Ready => command.write_to(&mut self.output),
+            Phase::Failed(_) => {}
         }
     }
 
-    fn new_request(&mut self) -> RequestId {
+    /// Puts what `pending` makes of the next request behind all that waits for a reply.
+    fn enqueue(&mut self, pending: impl FnOnce(RequestId) -> Pending) -> RequestId {
         let request = RequestId { number: self.next_request };
         self.next_request += 1;
+        self.queue.push_back(pending(request));
         request
     }
 
     fn change_subscriptions(&mut self, kind: SubscriptionKind, channels: &[&[u8]]) -> Result<RequestId, SendError> {
-        self.check_open()?;
+        self.check_open().map_err(SendError::Failed)?;
         if channels.is_empty() {
             return Err(SendError::NoChannels);
         }
         let adds = matches!(kind, SubscriptionKind::Subscribe | SubscriptionKind::PSubscribe);
-        if adds && self.is_resp2() && self.queue.scripts > 0 {
+        if adds && self.is_resp2() && self.open_scripts > 0 {
             return Err(SendError::ScriptUnanswered);
         }
-        Command::new(kind.command_name()).args(channels).write_to(self.sink());
-        let request = self.new_request();
-        self.queue.push_back(Pending::Subscription { request, kind, remaining: channels.len() });
-        Ok(request)
+        self.write(&Command::new(kind.command_name()).args(channels));
+        self.open_subscriptions += 1;
+        Ok(self.enqueue(|request| Pending::Subscription { request, kind, remaining: channels.len() }))
     }
 
     /// Reads frames until one of them is an event.
     fn read_event(&mut self) -> Result<Option<Event>, ConnectionError> {
         while let Some(frame) = self.decoder.next_frame().map_err(ConnectionError::Protocol)? {
             let event = match frame {
-                Frame::Push { kind, data } => self.take_push(kind, data)?,
-                Frame::Reply(Reply::Array(items)) if self.expects_messages() && subscription::is_frame(&items) => {
-                    let (kind, data) = split_kind(items).ok_or_else(|| self.unexpected())?;
-                    self.take_push(kind, data)?
-                }
+                Frame::Push { kind, data } => self.take_notice(subscription::read_push(kind, data))?,
+                Frame::Reply(Reply::Array(items)) if self.expects_messages() => match subscription::read_array(items) {
+                    Ok(notice) => self.take_notice(notice)?,
+                    Err(items) => self.take_reply(Reply::Array(items))?,
+                },
                 Frame::Reply(reply) => self.take_reply(reply)?,
             };
             if event.is_some() {
@@ -440,100 +345,118 @@ impl Connection {
 
     /// Whether an array may be a frame of publish and subscribe, which only RESP2 sends as one.
     fn expects_messages(&self) -> bool {
-        self.is_resp2()
-            && (self.subscriptions > 0 || matches!(self.queue.entries.front(), Some(Pending::Subscription { .. })))
+        let confirmation_is_due = match self.queue.front() {
+            Some(Pending::Subscription { .. }) => true,
+            Some(Pending::Command { .. } | Pending::Script { .. } | Pending::Transaction { .. }) | None => false,
+        };
+        self.is_resp2() && (self.subscriptions > 0 || confirmation_is_due)
     }
 
     /// The error of the frame read last, which is valid but fits nothing that was sent.
     fn unexpected(&self) -> ConnectionError {
-        self.fault(ProtocolErrorKind::UnexpectedReply)
-    }
-
-    fn fault(&self, kind: ProtocolErrorKind) -> ConnectionError {
+        let kind = ProtocolErrorKind::UnexpectedReply;
         ConnectionError::Protocol(ProtocolError { kind, offset: self.decoder.last_frame_offset })
     }
 
-    /// Gives `reply` to the oldest of what waits for one.
+    /// Gives `reply` to the step of the handshake that is due, or else to the oldest request.
     fn take_reply(&mut self, reply: Reply) -> Result<Option<Event>, ConnectionError> {
+        match &mut self.phase {
+            Phase::Handshaking { steps, held, hello } => {
+                // `Options::handshake` sends `HELLO` first under RESP3, and under RESP2 not at all.
+                let hello_is_due = matches!(self.protocol, Protocol::Resp3) && hello.is_none();
+                match reply {
+                    Reply::Error(error) => return Err(ConnectionError::Refused(without_quotes(error))),
+                    Reply::Map(_) if hello_is_due => *hello = Some(reply),
+                    Reply::Simple(text) if !hello_is_due && text == b"OK" => {}
+                    _ => return Err(self.unexpected()),
+                }
+                *steps -= 1;
+                if *steps > 0 {
+                    return Ok(None);
+                }
+                self.output.append(held);
+                let hello = hello.take();
+                self.phase = Phase::Ready;
+                Ok(Some(Event::Ready { hello }))
+            }
+            Phase::Ready => self.answer_oldest(reply),
+            Phase::Failed(error) => Err(error.clone()),
+        }
+    }
+
+    /// Gives `reply` to the oldest request.
+    fn answer_oldest(&mut self, reply: Reply) -> Result<Option<Event>, ConnectionError> {
         match self.queue.pop_front() {
             None => Err(self.unexpected()),
-            Some(Pending::Handshake { is_hello }) => self.take_step(is_hello, reply),
             Some(Pending::Command { request }) => Ok(Some(Event::Reply { request, reply })),
             Some(Pending::Script { request, by_source }) => {
+                self.open_scripts -= 1;
                 if !matches!(&reply, Reply::Error(error) if error.code == "NOSCRIPT") {
                     return Ok(Some(Event::Reply { request, reply }));
                 }
-                by_source.write_to(&mut self.output);
+                self.write(&by_source);
                 self.queue.push_back(Pending::Command { request });
                 Ok(None)
             }
-            Some(Pending::Transaction { request, mut gathering }) => {
-                match gathering.take(reply).map_err(|kind| self.fault(kind))? {
-                    Some(execution) => Ok(Some(Event::Executed { request, execution })),
-                    None => {
-                        self.queue.push_front(Pending::Transaction { request, gathering });
-                        Ok(None)
-                    }
+            Some(Pending::Transaction { request, mut gathering }) => match gathering.take(reply) {
+                None => Err(self.unexpected()),
+                Some(Progress::Waiting) => {
+                    self.queue.push_front(Pending::Transaction { request, gathering });
+                    Ok(None)
                 }
-            }
+                Some(Progress::Ended(execution)) => Ok(Some(Event::Executed { request, execution })),
+                Some(Progress::LeftOpen { execution, error }) => {
+                    self.fail(ConnectionError::TransactionOpen(error));
+                    Ok(Some(Event::Executed { request, execution }))
+                }
+            },
             Some(Pending::Subscription { request, .. }) => match reply {
-                Reply::Error(_) => Ok(Some(Event::Reply { request, reply })),
+                Reply::Error(_) => {
+                    self.open_subscriptions -= 1;
+                    Ok(Some(Event::Reply { request, reply }))
+                }
                 _ => Err(self.unexpected()),
             },
         }
     }
 
-    /// Takes the reply to a step of the handshake, and ends the handshake with the last of them.
-    fn take_step(&mut self, is_hello: bool, reply: Reply) -> Result<Option<Event>, ConnectionError> {
-        let answer = match reply {
-            Reply::Error(error) => return Err(ConnectionError::Refused(without_quotes(error))),
-            Reply::Map(_) if is_hello => Some(reply),
-            Reply::Simple(text) if !is_hello && text == b"OK" => None,
-            _ => return Err(self.unexpected()),
-        };
-        if let Phase::Handshaking { hello, .. } = &mut self.phase {
-            if is_hello {
-                *hello = answer;
-            }
-        }
-        if matches!(self.queue.entries.front(), Some(Pending::Handshake { .. })) {
-            return Ok(None);
-        }
-        let Phase::Handshaking { held, hello } = std::mem::replace(&mut self.phase, Phase::Ready) else {
-            return Err(self.unexpected());
-        };
-        self.output.extend_from_slice(&held);
-        Ok(Some(Event::Ready { hello }))
-    }
-
-    /// Takes a push of RESP3, or the array that stands for one under RESP2.
-    fn take_push(&mut self, kind: Vec<u8>, data: Vec<Reply>) -> Result<Option<Event>, ConnectionError> {
-        // Nothing asked for a push before the handshake ended, and `Event::Ready` is the first event.
-        if matches!(self.phase, Phase::Handshaking { .. }) {
-            return Err(self.unexpected());
-        }
-        match subscription::read(kind, data) {
-            Some(Notice::Message { pattern, channel, payload }) => {
-                Ok(Some(Event::Message { pattern, channel, payload }))
-            }
-            Some(Notice::Other { kind, data }) => Ok(Some(Event::Push { kind, data })),
-            Some(Notice::Confirmation { kind, subscriptions }) => self.confirm(kind, subscriptions),
-            None => Err(self.unexpected()),
+    /// Takes what a push of RESP3 says, or the array that stands for one under RESP2. `None` is a
+    /// confirmation that cannot be read.
+    fn take_notice(&mut self, notice: Option<Notice>) -> Result<Option<Event>, ConnectionError> {
+        match &self.phase {
+            // Nothing asked for a push before the handshake ended, and `Event::Ready` is the first event.
+            Phase::Handshaking { .. } => Err(self.unexpected()),
+            Phase::Ready => match notice {
+                Some(Notice::Event(event)) => Ok(Some(event)),
+                Some(Notice::Confirmation { kind, subscriptions }) => self.confirm(kind, subscriptions),
+                None => Err(self.unexpected()),
+            },
+            Phase::Failed(error) => Err(error.clone()),
         }
     }
 
-    /// Takes the confirmation of one channel or pattern of the oldest request, which must be of `kind`.
+    /// Takes the confirmation of one channel or pattern of the oldest request, which must be of the kind
+    /// `confirmed`, and after which the connection has `subscriptions`.
     fn confirm(&mut self, confirmed: SubscriptionKind, subscriptions: u64) -> Result<Option<Event>, ConnectionError> {
-        match self.queue.pop_front() {
-            Some(Pending::Subscription { request, kind, remaining }) if kind == confirmed => {
+        match self.queue.front_mut() {
+            Some(Pending::Subscription { request, kind, remaining }) if *kind == confirmed => {
+                let request = *request;
                 self.subscriptions = subscriptions;
-                if remaining == 1 {
-                    return Ok(Some(Event::Subscribed { request, subscriptions }));
+                *remaining -= 1;
+                if *remaining > 0 {
+                    return Ok(None);
                 }
-                self.queue.push_front(Pending::Subscription { request, kind, remaining: remaining - 1 });
-                Ok(None)
+                self.queue.pop_front();
+                self.open_subscriptions -= 1;
+                Ok(Some(Event::Subscribed { request, subscriptions }))
             }
-            _ => Err(self.unexpected()),
+            Some(
+                Pending::Subscription { .. }
+                | Pending::Command { .. }
+                | Pending::Script { .. }
+                | Pending::Transaction { .. },
+            )
+            | None => Err(self.unexpected()),
         }
     }
 }

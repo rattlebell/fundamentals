@@ -2,7 +2,7 @@
 
 use std::lang::rust::native::{Eq, Hash, PartialEq};
 
-use crate::error::{ProtocolErrorKind, ServerError};
+use crate::error::ServerError;
 use crate::reply::Reply;
 
 /// What came of a transaction, the commands sent between one `MULTI` and its `EXEC`.
@@ -49,44 +49,56 @@ enum Stage {
     Separate { error: ServerError, replies: Vec<Reply> },
 }
 
+/// How a transaction stands after a reply.
+pub(crate) enum Progress {
+    /// More replies are due.
+    Waiting,
+    /// The reply to `EXEC` ended it.
+    Ended(Execution),
+    /// The server refused `EXEC` with `error` and did not end the transaction, so it only queues each
+    /// command after it.
+    LeftOpen { execution: Execution, error: ServerError },
+}
+
 impl Gathering {
     /// The replies to a transaction of `commands` commands, before the first one arrived.
     pub(crate) fn new(commands: usize) -> Gathering {
         Gathering { commands, stage: Stage::Opening }
     }
 
-    /// Takes the next reply. It answers what came of the transaction once that is the reply to `EXEC`,
-    /// after which there is none left to take, and an error for a reply that cannot stand there.
-    pub(crate) fn take(&mut self, reply: Reply) -> Result<Option<Execution>, ProtocolErrorKind> {
+    /// Takes the next reply, or answers `None` for one that cannot stand there. After the reply to
+    /// `EXEC` there is none left to take.
+    pub(crate) fn take(&mut self, reply: Reply) -> Option<Progress> {
         match &mut self.stage {
             Stage::Opening => {
                 self.stage = match reply {
                     Reply::Error(error) => Stage::Separate { error, replies: Vec::new() },
                     Reply::Simple(text) if text == b"OK" => Stage::Queueing(Vec::new()),
-                    _ => return Err(ProtocolErrorKind::UnexpectedReply),
+                    _ => return None,
                 };
             }
             Stage::Queueing(refusals) if refusals.len() < self.commands => refusals.push(match reply {
                 Reply::Error(error) => Some(error),
                 Reply::Simple(text) if text == b"QUEUED" => None,
-                _ => return Err(ProtocolErrorKind::UnexpectedReply),
+                _ => return None,
             }),
-            Stage::Queueing(refusals) => return execute(std::mem::take(refusals), reply).map(Some),
+            Stage::Queueing(refusals) => return read_execution(std::mem::take(refusals), reply),
             Stage::Separate { replies, .. } if replies.len() < self.commands => replies.push(reply),
             Stage::Separate { error, replies } => {
                 if !matches!(reply, Reply::Error(_)) {
-                    return Err(ProtocolErrorKind::UnexpectedReply);
+                    return None;
                 }
-                return Ok(Some(Execution::Separate { error: error.clone(), replies: std::mem::take(replies) }));
+                let replies = std::mem::take(replies);
+                return Some(Progress::Ended(Execution::Separate { error: error.clone(), replies }));
             }
         }
-        Ok(None)
+        Some(Progress::Waiting)
     }
 }
 
 /// What the reply to `EXEC` says of a transaction whose commands met `refusals`, `None` for each one
-/// the server queued.
-fn execute(refusals: Vec<Option<ServerError>>, reply: Reply) -> Result<Execution, ProtocolErrorKind> {
+/// the server queued. It is `None` for a reply that `EXEC` cannot have.
+fn read_execution(refusals: Vec<Option<ServerError>>, reply: Reply) -> Option<Progress> {
     match reply {
         // Redis 5 and 7 refuse `WATCH` inside `MULTI` and run the rest all the same, so its error goes
         // to its place among the replies.
@@ -96,16 +108,29 @@ fn execute(refusals: Vec<Option<ServerError>>, reply: Reply) -> Result<Execution
             for refusal in refusals {
                 replies.extend(refusal.map(Reply::Error).or_else(|| items.next()));
             }
-            Ok(Execution::Done(replies))
+            Some(Progress::Ended(Execution::Done(replies)))
         }
-        Reply::Null => Ok(Execution::Conflict),
+        Reply::Null => Some(Progress::Ended(Execution::Conflict)),
         Reply::Error(of_exec) => {
             let refused = refusals.into_iter().enumerate().find_map(|(index, refusal)| Some((index, refusal?)));
-            Ok(match refused {
+            let execution = match refused {
                 Some((index, error)) => Execution::Refused { command: Some(index), error },
-                None => Execution::Refused { command: None, error: of_exec },
+                None => Execution::Refused { command: None, error: of_exec.clone() },
+            };
+            Some(if ends_transaction(&of_exec.code) {
+                Progress::Ended(execution)
+            } else {
+                Progress::LeftOpen { execution, error: of_exec }
             })
         }
-        _ => Err(ProtocolErrorKind::UnexpectedReply),
+        _ => None,
     }
+}
+
+/// Whether a server that refuses `EXEC` with `code` ends the transaction by it. From Redis 6.0.6 on each
+/// refusal is `EXECABORT`. A server before it also ends the transaction where it turned into a replica
+/// that takes no write, which is `ERR`, and where a cluster redirects it, but not for any other code,
+/// such as `BUSY` or `LOADING`.
+fn ends_transaction(code: &str) -> bool {
+    matches!(code, "EXECABORT" | "ERR" | "MOVED" | "ASK" | "CROSSSLOT" | "TRYAGAIN" | "CLUSTERDOWN")
 }

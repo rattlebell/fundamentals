@@ -6,7 +6,9 @@ use rattlebell__redis::{
     ProtocolErrorKind, Reply, ReplyError, RequestId, Script, SendError, ServerError,
 };
 
+use super::{bulk, command, server_error, simple, unexpected};
 use crate::lawful;
+use crate::splits::same_however_cut;
 
 /// What Redis 7.0 answers to `HELLO 3`.
 const HELLO: &[u8] = b"%7\r\n\
@@ -31,6 +33,7 @@ pub fn run() {
     held_requests();
     pipelines();
     transactions();
+    open_transactions();
     transaction_bytes();
     script_values();
     script_fallback();
@@ -43,25 +46,6 @@ pub fn run() {
     unexpected_replies();
     protocol_faults();
     lawful_traits();
-}
-
-fn bulk(text: &str) -> Reply {
-    Reply::Bulk(text.as_bytes().to_vec())
-}
-
-fn simple(text: &str) -> Reply {
-    Reply::Simple(text.as_bytes().to_vec())
-}
-
-fn server_error(code: &str, message: &str) -> ServerError {
-    ServerError { code: String::from(code), message: String::from(message) }
-}
-
-/// The command of the words of `line`.
-fn command(line: &str) -> Command {
-    let mut words = line.split(' ');
-    let name = words.next().unwrap_or("");
-    words.fold(Command::new(name), |command, word| command.arg(word.as_bytes()))
 }
 
 /// The name every connection gives its request `index`, counted from 0.
@@ -146,16 +130,9 @@ fn events_in_parts(mut connection: Connection, parts: &[&[u8]]) -> (Vec<Event>, 
     (events, None)
 }
 
-/// What `bytes` come to on the connection `build` gives, which is the same whether they arrive at once,
-/// one by one, or cut in two at any byte.
+/// What `bytes` come to on the connection `build` gives, however they are cut.
 fn outcome(build: impl Fn() -> Connection, bytes: &[u8]) -> (Vec<Event>, Option<ConnectionError>) {
-    let whole = events_in_parts(build(), &[bytes]);
-    let single: Vec<&[u8]> = bytes.chunks(1).collect();
-    assert_eq!(events_in_parts(build(), &single), whole);
-    for cut in 1..bytes.len() {
-        assert_eq!(events_in_parts(build(), &[&bytes[..cut], &bytes[cut..]]), whole);
-    }
-    whole
+    same_however_cut(bytes, |parts| events_in_parts(build(), parts))
 }
 
 fn events(build: impl Fn() -> Connection, bytes: &[u8]) -> Vec<Event> {
@@ -458,6 +435,40 @@ fn transactions() {
     assert_eq!(events(around, b"+PONG\r\n+OK\r\n+QUEUED\r\n*1\r\n$1\r\n1\r\n$1\r\n2\r\n"), expected);
 }
 
+/// An `EXEC` whose refusal leaves the transaction open, as Redis before 6.0.6 does, ends the connection
+/// after its event. One whose refusal ends the transaction leaves the connection as it is.
+fn open_transactions() {
+    let build = || {
+        let mut connection = with_transaction(Protocol::Resp2, &["GET a"]);
+        assert!(connection.send(&command("SET a 1")).is_ok());
+        connection
+    };
+    let refused = |command: Option<usize>, error: ServerError| executed(Execution::Refused { command, error });
+
+    // The event has the error of the first refused command, and the connection that of `EXEC`.
+    let left_open = |of_command: &str, code: &str, command: Option<usize>, error: ServerError| {
+        let bytes = format!("+OK\r\n{}\r\n-{} x\r\n+QUEUED\r\n", of_command, code);
+        let open = ConnectionError::TransactionOpen(server_error(code, "x"));
+        assert_eq!(outcome(build, bytes.as_bytes()), (vec![refused(command, error)], Some(open)));
+    };
+    left_open("-BUSY x", "BUSY", Some(0), server_error("BUSY", "x"));
+    left_open("-ERR unknown command", "BUSY", Some(0), server_error("ERR", "unknown command"));
+    for code in ["BUSY", "LOADING", "MASTERDOWN", "NOPERM", "OOM"] {
+        left_open("+QUEUED", code, None, server_error(code, "x"));
+    }
+
+    for code in ["EXECABORT", "ERR", "MOVED", "ASK", "CROSSSLOT", "TRYAGAIN", "CLUSTERDOWN"] {
+        let bytes = format!("+OK\r\n+QUEUED\r\n-{} x\r\n+OK\r\n", code);
+        let expected = vec![refused(None, server_error(code, "x")), replied(1, simple("OK"))];
+        assert_eq!(events(build, bytes.as_bytes()), expected);
+    }
+
+    // Without its `MULTI` there is no transaction to leave open.
+    let separate = Execution::Separate { error: server_error("BUSY", "x"), replies: vec![Reply::Null] };
+    let expected = vec![executed(separate), replied(1, simple("OK"))];
+    assert_eq!(events(build, b"-BUSY x\r\n$-1\r\n-BUSY x\r\n+OK\r\n"), expected);
+}
+
 fn transaction_bytes() {
     let mut connection = with_transaction(Protocol::Resp3, &["SET a 1", "GET a"]);
     let expected = b"*1\r\n$5\r\nMULTI\r\n\
@@ -479,13 +490,13 @@ fn script_values() {
     assert_eq!(by_digest, command(&format!("EVALSHA {} 1 k x y", DIGEST)));
     assert_eq!(script().by_source(&[b"k"], &[b"x", b"y"]), command("EVAL return(1) 1 k x y"));
 
-    let unexpected = || Err(ReplyError::Unexpected { expected: "a digest of 40 hexadecimal digits" });
+    let refused = || Err(unexpected("a digest of 40 hexadecimal digits"));
     let no_digest = format!("{}zz", &DIGEST[..38]);
     for text in ["", "OK", &DIGEST[..38], &DIGEST[..39], &format!("{}00", DIGEST), &no_digest] {
-        assert_eq!(Script::loaded(b"return(1)", bulk(text)), unexpected());
+        assert_eq!(Script::loaded(b"return(1)", bulk(text)), refused());
     }
-    assert_eq!(Script::loaded(b"return(1)", Reply::Bulk(vec![0xff; 40])), unexpected());
-    assert_eq!(Script::loaded(b"return(1)", Reply::Integer(1)), unexpected());
+    assert_eq!(Script::loaded(b"return(1)", Reply::Bulk(vec![0xff; 40])), refused());
+    assert_eq!(Script::loaded(b"return(1)", Reply::Integer(1)), refused());
     let error = server_error("ERR", "Error compiling script");
     assert_eq!(Script::loaded(b"return", Reply::Error(error.clone())), Err(ReplyError::Server(error)));
 }
@@ -833,6 +844,8 @@ fn lawful_traits() {
     assert!(lawful::holds_laws(&unexpected_at(0), &unexpected_at(0), &refused()));
     assert_eq!(unexpected_at(3).to_string(), "reply that fits no request at byte 3");
     assert_eq!(refused().to_string(), "handshake refused: WRONGPASS no");
+    let open = ConnectionError::TransactionOpen(server_error("BUSY", "x"));
+    assert_eq!(open.to_string(), "transaction left open by refused EXEC: BUSY x");
 
     let failed = || SendError::Failed(refused());
     assert!(lawful::holds_laws(&failed(), &failed(), &SendError::NoChannels));
@@ -847,10 +860,6 @@ fn lawful_traits() {
     assert!(lawful::holds_laws(&script(), &script(), &Script::new(b"return(2)", [0; 20])));
 
     let done = || Execution::Done(vec![bulk("1")]);
-    assert!(lawful::is_same(&done(), &done()));
-    assert!(!lawful::is_same(&done(), &Execution::Conflict));
-    assert!(lawful::hashes_alike(&done(), &done()));
-    assert!(lawful::is_same(&executed(done()), &executed(done())));
-    assert!(!lawful::is_same(&executed(done()), &subscribed(0, 1)));
-    assert!(lawful::hashes_alike(&executed(done()), &executed(done())));
+    assert!(lawful::holds_equality(&done(), &done(), &Execution::Conflict));
+    assert!(lawful::holds_equality(&executed(done()), &executed(done()), &subscribed(0, 1)));
 }
