@@ -17,8 +17,8 @@ struct Field;
 let field = Modulus::<Field, 1>::from_be_bytes(&[0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).unwrap();
 let three = field.residue(&[3]).unwrap();
 
-// The inverse of a residue modulo a prime p is its power by p - 2.
-let inverse = field.power(&three, &[0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfd]);
+// 2^61 - 1 is a prime, so every residue but 0 has an inverse.
+let inverse = field.inverse_modulo_prime(&three);
 assert!(field.multiply(&three, &inverse).is_equal(&field.one()));
 
 // 3 * 5 + 2 * 7, by the walk a curve takes over its points.
@@ -46,6 +46,8 @@ assert_eq!(field.to_be_bytes(&sum), [0, 0, 0, 0, 0, 0, 0, 29]);
   - `to_be_bytes(&Residue<M, N>) -> Vec<u8>`: its `8 * N` bytes.
   - `add`, `subtract`, `multiply`, `square`: of residues, each by reference.
   - `power(&Residue<M, N>, exponent: &[u8]) -> Residue<M, N>`: with a public exponent.
+  - `inverse_modulo_prime(&Residue<M, N>) -> Residue<M, N>`: the inverse where the modulus is a prime,
+    which the package does not check; 0 gives 0.
 - `Residue<M, const N: usize>`: a number below the modulus, with `Clone` and `Copy`. It may hold a
   secret, so it has no `Debug`, no comparison, and no `Hash`.
   - `is_equal(&self, other: &Residue<M, N>) -> bool`: reads every limb and looks once at the result.
@@ -62,8 +64,8 @@ is 0.
 ## Limits
 
 - What may be a secret: a residue in `add`, `subtract`, `multiply`, `square`, `to_be_bytes`, `is_equal`,
-  and `swap_if`, the base of `power`, the `choice` of `swap_if`, and the bytes of `reduce` and
-  `residue`, whose steps depend on their length and on whether `residue` refuses them.
+  `inverse_modulo_prime`, and `swap_if`, the base of `power`, the `choice` of `swap_if`, and the bytes
+  of `reduce` and `residue`, whose steps depend on their length and on whether `residue` refuses them.
 - What has to be public: the modulus, the exponent of `power`, and the numbers of `sum_of_multiples`,
   which branch on them.
 - Rattle proves nothing about timing, and no build can promise what the compiled code does about it, so
