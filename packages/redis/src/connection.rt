@@ -88,11 +88,7 @@ pub struct Connection {
     /// The bytes the caller has not taken yet.
     output: Vec<u8>,
     /// The requests without an event, in the order their replies are due.
-    queue: VecDeque<Pending>,
-    /// How many of `queue` are a `Pending::Script`, so a long pipeline is not searched on each call.
-    open_scripts: usize,
-    /// How many of `queue` are a `Pending::Subscription`.
-    open_subscriptions: usize,
+    queue: Queue,
     /// The number of the next request.
     next_request: u64,
     /// The count that the last confirmation carried.
@@ -126,6 +122,53 @@ enum Pending {
     Subscription { request: RequestId, kind: SubscriptionKind, remaining: usize },
 }
 
+/// The requests without an event, in the order their replies are due. It alone counts those that hold
+/// back another request, so a long pipeline is not searched on each call.
+#[derive(Default)]
+struct Queue {
+    entries: VecDeque<Pending>,
+    /// How many entries are a `Pending::Script`.
+    scripts: usize,
+    /// How many entries are a `Pending::Subscription`.
+    subscriptions: usize,
+}
+
+impl Queue {
+    /// Puts `pending` behind all others.
+    fn push(&mut self, pending: Pending) {
+        if let Some(count) = self.count_of(&pending) {
+            *count += 1;
+        }
+        self.entries.push_back(pending);
+    }
+
+    /// Takes the oldest entry.
+    fn pop(&mut self) -> Option<Pending> {
+        let pending = self.entries.pop_front()?;
+        if let Some(count) = self.count_of(&pending) {
+            *count -= 1;
+        }
+        Some(pending)
+    }
+
+    /// Puts `pending` before all others, for a transaction that still waits for its replies.
+    fn put_back(&mut self, pending: Pending) {
+        if let Some(count) = self.count_of(&pending) {
+            *count += 1;
+        }
+        self.entries.push_front(pending);
+    }
+
+    /// The count of the kind of `pending`, if that kind has one.
+    fn count_of(&mut self, pending: &Pending) -> Option<&mut usize> {
+        match pending {
+            Pending::Script { .. } => Some(&mut self.scripts),
+            Pending::Subscription { .. } => Some(&mut self.subscriptions),
+            Pending::Command { .. } | Pending::Transaction { .. } => None,
+        }
+    }
+}
+
 impl Connection {
     /// A connection at its start, with the handshake that `options` ask for in its output.
     pub fn new(options: &Options) -> Connection {
@@ -143,9 +186,7 @@ impl Connection {
             phase,
             decoder: Decoder::new(options.limits),
             output,
-            queue: VecDeque::new(),
-            open_scripts: 0,
-            open_subscriptions: 0,
+            queue: Queue::default(),
             next_request: 0,
             subscriptions: 0,
             ready,
@@ -205,7 +246,6 @@ impl Connection {
         self.check_open().map_err(SendError::Failed)?;
         self.check_unsubscribed()?;
         self.write(&script.by_digest(keys, arguments));
-        self.open_scripts += 1;
         let by_source = script.by_source(keys, arguments);
         Ok(self.enqueue(|request| Pending::Script { request, by_source }))
     }
@@ -264,7 +304,7 @@ impl Connection {
 
     /// How many requests have no event yet. A connection that failed has none.
     pub fn pending(&self) -> usize {
-        self.queue.len()
+        self.queue.entries.len()
     }
 
     fn check_open(&self) -> Result<(), ConnectionError> {
@@ -277,13 +317,13 @@ impl Connection {
     /// Ends the connection, which answers `error` to every later call.
     fn fail(&mut self, error: ConnectionError) {
         self.phase = Phase::Failed(error);
-        self.queue = VecDeque::new();
+        self.queue = Queue::default();
         self.output = Vec::new();
     }
 
     /// Refuses what a server of RESP2 takes only from a connection without a subscription.
     fn check_unsubscribed(&self) -> Result<(), SendError> {
-        if self.is_resp2() && (self.subscriptions > 0 || self.open_subscriptions > 0) {
+        if self.is_resp2() && (self.subscriptions > 0 || self.queue.subscriptions > 0) {
             return Err(SendError::Subscribed);
         }
         Ok(())
@@ -307,7 +347,7 @@ impl Connection {
     fn enqueue(&mut self, pending: impl FnOnce(RequestId) -> Pending) -> RequestId {
         let request = RequestId { number: self.next_request };
         self.next_request += 1;
-        self.queue.push_back(pending(request));
+        self.queue.push(pending(request));
         request
     }
 
@@ -317,11 +357,10 @@ impl Connection {
             return Err(SendError::NoChannels);
         }
         let adds = matches!(kind, SubscriptionKind::Subscribe | SubscriptionKind::PSubscribe);
-        if adds && self.is_resp2() && self.open_scripts > 0 {
+        if adds && self.is_resp2() && self.queue.scripts > 0 {
             return Err(SendError::ScriptUnanswered);
         }
         self.write(&Command::new(kind.command_name()).args(channels));
-        self.open_subscriptions += 1;
         Ok(self.enqueue(|request| Pending::Subscription { request, kind, remaining: channels.len() }))
     }
 
@@ -345,7 +384,7 @@ impl Connection {
 
     /// Whether an array may be a frame of publish and subscribe, which only RESP2 sends as one.
     fn expects_messages(&self) -> bool {
-        let confirmation_is_due = match self.queue.front() {
+        let confirmation_is_due = match self.queue.entries.front() {
             Some(Pending::Subscription { .. }) => true,
             Some(Pending::Command { .. } | Pending::Script { .. } | Pending::Transaction { .. }) | None => false,
         };
@@ -386,22 +425,21 @@ impl Connection {
 
     /// Gives `reply` to the oldest request.
     fn answer_oldest(&mut self, reply: Reply) -> Result<Option<Event>, ConnectionError> {
-        match self.queue.pop_front() {
+        match self.queue.pop() {
             None => Err(self.unexpected()),
             Some(Pending::Command { request }) => Ok(Some(Event::Reply { request, reply })),
             Some(Pending::Script { request, by_source }) => {
-                self.open_scripts -= 1;
                 if !matches!(&reply, Reply::Error(error) if error.code == "NOSCRIPT") {
                     return Ok(Some(Event::Reply { request, reply }));
                 }
                 self.write(&by_source);
-                self.queue.push_back(Pending::Command { request });
+                self.queue.push(Pending::Command { request });
                 Ok(None)
             }
             Some(Pending::Transaction { request, mut gathering }) => match gathering.take(reply) {
                 None => Err(self.unexpected()),
                 Some(Progress::Waiting) => {
-                    self.queue.push_front(Pending::Transaction { request, gathering });
+                    self.queue.put_back(Pending::Transaction { request, gathering });
                     Ok(None)
                 }
                 Some(Progress::Ended(execution)) => Ok(Some(Event::Executed { request, execution })),
@@ -411,10 +449,7 @@ impl Connection {
                 }
             },
             Some(Pending::Subscription { request, .. }) => match reply {
-                Reply::Error(_) => {
-                    self.open_subscriptions -= 1;
-                    Ok(Some(Event::Reply { request, reply }))
-                }
+                Reply::Error(_) => Ok(Some(Event::Reply { request, reply })),
                 _ => Err(self.unexpected()),
             },
         }
@@ -438,7 +473,7 @@ impl Connection {
     /// Takes the confirmation of one channel or pattern of the oldest request, which must be of the kind
     /// `confirmed`, and after which the connection has `subscriptions`.
     fn confirm(&mut self, confirmed: SubscriptionKind, subscriptions: u64) -> Result<Option<Event>, ConnectionError> {
-        match self.queue.front_mut() {
+        match self.queue.entries.front_mut() {
             Some(Pending::Subscription { request, kind, remaining }) if *kind == confirmed => {
                 let request = *request;
                 self.subscriptions = subscriptions;
@@ -446,8 +481,7 @@ impl Connection {
                 if *remaining > 0 {
                     return Ok(None);
                 }
-                self.queue.pop_front();
-                self.open_subscriptions -= 1;
+                self.queue.pop();
                 Ok(Some(Event::Subscribed { request, subscriptions }))
             }
             Some(
