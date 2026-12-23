@@ -1,3 +1,191 @@
 #![dialect(Rust)]
 
 //! The binary protocol of prepared statements: a row into values, and parameters into bytes.
+
+use crate::column::{self, Column, ValueKind};
+use crate::error::ProtocolError;
+use crate::temporal::{Date, DateTime, Time};
+use crate::text;
+use crate::value::Value;
+use crate::wire::{write_length_encoded, Reader};
+
+/// The bit of the first column in the bitmap of a row, whose bits before it stay unused.
+const FIRST_COLUMN_BIT: usize = 2;
+
+/// The byte behind the type code of a parameter that is unsigned.
+const UNSIGNED: u8 = 0x80;
+
+const HOURS_PER_DAY: u16 = 24;
+
+/// The values of a row of the binary protocol, one for each of `columns`.
+pub fn read_row(payload: &[u8], columns: &[Column]) -> Result<Vec<Value>, ProtocolError> {
+    let mut reader = Reader::new(payload, text::ROW);
+    if reader.u8()? != 0 {
+        return Err(reader.malformed());
+    }
+    let nulls = reader.bytes((columns.len() + FIRST_COLUMN_BIT).div_ceil(8))?;
+    let mut row = Vec::with_capacity(columns.len());
+    for (index, column) in columns.iter().enumerate() {
+        row.push(if is_set(nulls, index + FIRST_COLUMN_BIT) {
+            Value::Null
+        } else {
+            read_value(&mut reader, column)?
+        });
+    }
+    reader.finish()?;
+    Ok(row)
+}
+
+fn is_set(bitmap: &[u8], bit: usize) -> bool {
+    bitmap.get(bit / 8).is_some_and(|byte| byte >> (bit % 8) & 1 == 1)
+}
+
+fn read_value(reader: &mut Reader<'_>, column: &Column) -> Result<Value, ProtocolError> {
+    match column.kind() {
+        ValueKind::Int => Ok(Value::Int(i64::from_le_bytes(read_integer(reader, column)?))),
+        ValueKind::UInt => Ok(Value::UInt(u64::from_le_bytes(read_integer(reader, column)?))),
+        ValueKind::Double => {
+            let value = if column.type_code == column::FLOAT {
+                f64::from(f32::from_le_bytes(reader.array()?))
+            } else {
+                f64::from_le_bytes(reader.array()?)
+            };
+            text::finite(value).ok_or(reader.malformed())
+        }
+        ValueKind::Date => Ok(Value::Date(read_date_time(reader)?.date())),
+        ValueKind::Time => Ok(Value::Time(read_time(reader)?)),
+        ValueKind::DateTime => Ok(Value::DateTime(read_date_time(reader)?)),
+        ValueKind::Decimal | ValueKind::Text | ValueKind::Bytes | ValueKind::Json => {
+            let bytes = reader.length_encoded_bytes()?;
+            text::read_value(bytes, column).ok_or(reader.malformed())
+        }
+    }
+}
+
+/// The bytes of an integer in the width of its column, widened to those of the same number in 64 bits.
+fn read_integer(reader: &mut Reader<'_>, column: &Column) -> Result<[u8; 8], ProtocolError> {
+    let width = match column.type_code {
+        column::TINY => 1,
+        column::SHORT | column::YEAR => 2,
+        column::LONG | column::INT24 => 4,
+        _ => 8,
+    };
+    let bytes = reader.bytes(width)?;
+    let is_negative = !column.is_unsigned && bytes.last().is_some_and(|&highest| highest >= 0x80);
+    Ok(widened(bytes, if is_negative { 0xff } else { 0 }))
+}
+
+/// A date and time of 0, 4, 7, or 11 bytes, whose parts the server leaves out are 0.
+fn read_date_time(reader: &mut Reader<'_>) -> Result<DateTime, ProtocolError> {
+    let bytes = read_parts(reader, &[0, 4, 7, 11])?;
+    let [year_low, year_high, month, day, hour, minute, second, microsecond @ ..]: [u8; 11] = bytes;
+    Date::new(u16::from_le_bytes([year_low, year_high]), month, day)
+        .and_then(|date| DateTime::new(date, hour, minute, second, u32::from_le_bytes(microsecond)))
+        .map_err(|_| reader.malformed())
+}
+
+/// A span of 0, 8, or 12 bytes, which counts its days apart from its hours.
+fn read_time(reader: &mut Reader<'_>) -> Result<Time, ProtocolError> {
+    let bytes = read_parts(reader, &[0, 8, 12])?;
+    let [sign, first, second, third, fourth, hours, minutes, seconds, microseconds @ ..]: [u8; 12] = bytes;
+    let days = u32::from_le_bytes([first, second, third, fourth]);
+    let hours = u64::from(days) * u64::from(HOURS_PER_DAY) + u64::from(hours);
+    let hours = u16::try_from(hours).map_err(|_| reader.malformed())?;
+    Time::new(sign != 0, hours, minutes, seconds, u32::from_le_bytes(microseconds)).map_err(|_| reader.malformed())
+}
+
+/// The parts of a date or a time behind their length, which is one of `lengths`, filled up with 0.
+fn read_parts<const N: usize>(reader: &mut Reader<'_>, lengths: &[u8]) -> Result<[u8; N], ProtocolError> {
+    let length = reader.u8()?;
+    if !lengths.contains(&length) {
+        return Err(reader.malformed());
+    }
+    Ok(widened(reader.bytes(usize::from(length))?, 0))
+}
+
+/// `bytes`, and behind them `fill` up to `N` bytes.
+fn widened<const N: usize>(bytes: &[u8], fill: u8) -> [u8; N] {
+    let mut wide = [fill; N];
+    for (place, &byte) in wide.iter_mut().zip(bytes) {
+        *place = byte;
+    }
+    wide
+}
+
+/// Writes what an execute holds behind its iteration count: which parameters are `NULL`, their types,
+/// and the values of the others. A statement without parameters has none of it.
+pub fn write_parameters(output: &mut Vec<u8>, parameters: &[Value]) {
+    if parameters.is_empty() {
+        return;
+    }
+    for eight in parameters.chunks(8) {
+        let mut nulls = 0;
+        for (bit, parameter) in eight.iter().enumerate() {
+            if matches!(parameter, Value::Null) {
+                nulls |= 1u8 << bit;
+            }
+        }
+        output.push(nulls);
+    }
+    // The types follow, instead of those of the execute before.
+    output.push(1);
+    for parameter in parameters {
+        output.extend_from_slice(&parameter_type(parameter));
+    }
+    for parameter in parameters {
+        write_value(output, parameter);
+    }
+}
+
+/// The type code of a parameter and the byte that says whether it is unsigned.
+fn parameter_type(parameter: &Value) -> [u8; 2] {
+    match parameter {
+        Value::Null => [column::NULL, 0],
+        Value::Int(_) => [column::LONGLONG, 0],
+        Value::UInt(_) => [column::LONGLONG, UNSIGNED],
+        Value::Double(_) => [column::DOUBLE, 0],
+        Value::Decimal(_) => [column::NEWDECIMAL, 0],
+        Value::Text(_) | Value::Json(_) => [column::VAR_STRING, 0],
+        Value::Bytes(_) => [column::BLOB, 0],
+        Value::Date(_) => [column::DATE, 0],
+        Value::Time(_) => [column::TIME, 0],
+        Value::DateTime(_) => [column::DATETIME, 0],
+    }
+}
+
+fn write_value(output: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Null => {}
+        Value::Int(value) => output.extend_from_slice(&value.to_le_bytes()),
+        Value::UInt(value) => output.extend_from_slice(&value.to_le_bytes()),
+        Value::Double(value) => output.extend_from_slice(&value.to_le_bytes()),
+        Value::Decimal(value) => write_length_encoded(output, value.as_str().as_bytes()),
+        Value::Text(text) | Value::Json(text) => write_length_encoded(output, text.as_bytes()),
+        Value::Bytes(bytes) => write_length_encoded(output, bytes),
+        Value::Date(date) => {
+            output.push(4);
+            write_date(output, *date);
+        }
+        Value::Time(time) => write_time(output, *time),
+        Value::DateTime(value) => {
+            output.push(11);
+            write_date(output, value.date());
+            output.extend_from_slice(&[value.hour(), value.minute(), value.second()]);
+            output.extend_from_slice(&value.microsecond().to_le_bytes());
+        }
+    }
+}
+
+fn write_date(output: &mut Vec<u8>, date: Date) {
+    output.extend_from_slice(&date.year().to_le_bytes());
+    output.extend_from_slice(&[date.month(), date.day()]);
+}
+
+fn write_time(output: &mut Vec<u8>, time: Time) {
+    let days = u32::from(time.hours() / HOURS_PER_DAY);
+    let hours = (time.hours() % HOURS_PER_DAY) as u8;
+    output.extend_from_slice(&[12, u8::from(time.is_negative())]);
+    output.extend_from_slice(&days.to_le_bytes());
+    output.extend_from_slice(&[hours, time.minutes(), time.seconds()]);
+    output.extend_from_slice(&time.microseconds().to_le_bytes());
+}

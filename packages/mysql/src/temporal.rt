@@ -1,6 +1,20 @@
 #![dialect(Rust)]
 
+use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::str::FromStr;
+
+use crate::error::InvalidValue;
+
+const LAST_YEAR: u16 = 9999;
+const MOST_HOURS: u16 = 838;
+const LAST_MICROSECOND: u32 = 999_999;
+/// How many digits a fraction of a second has at most, and how many `Display` writes.
+const FRACTION_DIGITS: usize = 6;
+
+const MICROSECONDS_PER_SECOND: u64 = 1_000_000;
+const MICROSECONDS_PER_MINUTE: u64 = 60_000_000;
+const MICROSECONDS_PER_HOUR: u64 = 3_600_000_000;
 
 /// A date of MySQL, from the year 0 to 9999.
 ///
@@ -13,12 +27,119 @@ pub struct Date {
     day: u8,
 }
 
+impl Date {
+    /// The date of a year up to 9999, a month up to 12, and a day up to 31, each from 0.
+    pub fn new(year: u16, month: u8, day: u8) -> Result<Date, InvalidValue> {
+        if year > LAST_YEAR || month > 12 || day > 31 {
+            return Err(InvalidValue::Date);
+        }
+        Ok(Date { year, month, day })
+    }
+
+    /// The year, 0 to 9999.
+    pub fn year(&self) -> u16 {
+        self.year
+    }
+
+    /// The month, 1 to 12, or 0 for none.
+    pub fn month(&self) -> u8 {
+        self.month
+    }
+
+    /// The day of the month, 1 to 31, or 0 for none.
+    pub fn day(&self) -> u8 {
+        self.day
+    }
+
+    /// The date `text` writes in the form of `Display`.
+    pub(crate) fn from_text(text: &str) -> Option<Date> {
+        let [year, month, day] = three_parts(text, '-')?;
+        Date::new(digits(year, 4)?, digits(month, 2)?, digits(day, 2)?).ok()
+    }
+}
+
+/// The date as MySQL writes it, such as `2024-02-29`.
+impl fmt::Display for Date {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+}
+
 /// A `TIME` of MySQL: a span of up to 838:59:59.999999 in either direction, of which a time of day is
 /// one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Time {
     /// The whole span in microseconds, so that the derived order is that of the spans.
     microseconds: i64,
+}
+
+impl Time {
+    /// The span of up to 838 hours, 59 minutes, 59 seconds, and 999,999 microseconds, before zero where
+    /// it `is_negative`. A negative span of zero is zero.
+    pub fn new(
+        is_negative: bool,
+        hours: u16,
+        minutes: u8,
+        seconds: u8,
+        microseconds: u32,
+    ) -> Result<Time, InvalidValue> {
+        if hours > MOST_HOURS || !is_in_hour(minutes, seconds, microseconds) {
+            return Err(InvalidValue::Time);
+        }
+        let magnitude = u64::from(hours) * MICROSECONDS_PER_HOUR
+            + u64::from(minutes) * MICROSECONDS_PER_MINUTE
+            + u64::from(seconds) * MICROSECONDS_PER_SECOND
+            + u64::from(microseconds);
+        let magnitude = magnitude as i64;
+        Ok(Time { microseconds: if is_negative { -magnitude } else { magnitude } })
+    }
+
+    /// Whether the span is below zero. The other parts have no sign.
+    pub fn is_negative(&self) -> bool {
+        self.microseconds < 0
+    }
+
+    /// The whole hours, 0 to 838.
+    pub fn hours(&self) -> u16 {
+        (self.magnitude() / MICROSECONDS_PER_HOUR) as u16
+    }
+
+    /// The minutes after the hours, 0 to 59.
+    pub fn minutes(&self) -> u8 {
+        (self.magnitude() / MICROSECONDS_PER_MINUTE % 60) as u8
+    }
+
+    /// The seconds after the minutes, 0 to 59.
+    pub fn seconds(&self) -> u8 {
+        (self.magnitude() / MICROSECONDS_PER_SECOND % 60) as u8
+    }
+
+    /// The microseconds after the seconds, 0 to 999,999.
+    pub fn microseconds(&self) -> u32 {
+        (self.magnitude() % MICROSECONDS_PER_SECOND) as u32
+    }
+
+    fn magnitude(&self) -> u64 {
+        self.microseconds.unsigned_abs()
+    }
+
+    /// The span `text` writes in the form of `Display`, with a fraction of 1 to 6 digits or none.
+    pub(crate) fn from_text(text: &str) -> Option<Time> {
+        let unsigned = text.strip_prefix('-');
+        let (hours, minutes, seconds, microseconds) = clock(unsigned.unwrap_or(text), 3)?;
+        Time::new(unsigned.is_some(), hours, minutes, seconds, microseconds).ok()
+    }
+}
+
+/// The span as MySQL writes it, such as `-838:59:58.000001`: the fraction only where it is not zero.
+impl fmt::Display for Time {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_negative() {
+            write!(f, "-")?;
+        }
+        write!(f, "{:02}:{:02}:{:02}", self.hours(), self.minutes(), self.seconds())?;
+        write_fraction(f, self.microseconds())
+    }
 }
 
 /// A date with a time of day, of a `DATETIME` or a `TIMESTAMP` column. It names no time zone, since
@@ -30,4 +151,104 @@ pub struct DateTime {
     minute: u8,
     second: u8,
     microsecond: u32,
+}
+
+impl DateTime {
+    /// The time of day from 00:00:00 to 23:59:59.999999 on `date`.
+    pub fn new(date: Date, hour: u8, minute: u8, second: u8, microsecond: u32) -> Result<DateTime, InvalidValue> {
+        if hour > 23 || !is_in_hour(minute, second, microsecond) {
+            return Err(InvalidValue::DateTime);
+        }
+        Ok(DateTime { date, hour, minute, second, microsecond })
+    }
+
+    /// The date.
+    pub fn date(&self) -> Date {
+        self.date
+    }
+
+    /// The hour, 0 to 23.
+    pub fn hour(&self) -> u8 {
+        self.hour
+    }
+
+    /// The minute, 0 to 59.
+    pub fn minute(&self) -> u8 {
+        self.minute
+    }
+
+    /// The second, 0 to 59.
+    pub fn second(&self) -> u8 {
+        self.second
+    }
+
+    /// The microseconds after the second, 0 to 999,999.
+    pub fn microsecond(&self) -> u32 {
+        self.microsecond
+    }
+
+    /// The date and time `text` writes in the form of `Display`, with a fraction of 1 to 6 digits or none.
+    pub(crate) fn from_text(text: &str) -> Option<DateTime> {
+        let (date, time) = text.split_once(' ')?;
+        let (hour, minute, second, microsecond) = clock(time, 2)?;
+        DateTime::new(Date::from_text(date)?, hour, minute, second, microsecond).ok()
+    }
+}
+
+/// The date and time as MySQL writes them, such as `2024-02-29 13:14:15.123456`: the fraction only where
+/// it is not zero.
+impl fmt::Display for DateTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {:02}:{:02}:{:02}", self.date, self.hour, self.minute, self.second)?;
+        write_fraction(f, self.microsecond)
+    }
+}
+
+/// Whether the parts below the hour are each in their range.
+fn is_in_hour(minutes: u8, seconds: u8, microseconds: u32) -> bool {
+    minutes <= 59 && seconds <= 59 && microseconds <= LAST_MICROSECOND
+}
+
+fn write_fraction(f: &mut fmt::Formatter<'_>, microseconds: u32) -> fmt::Result {
+    if microseconds == 0 {
+        return Ok(());
+    }
+    write!(f, ".{:06}", microseconds)
+}
+
+/// The hours, minutes, seconds, and microseconds of `hh:mm:ss` with an optional fraction, where the
+/// hours have 2 to `most_hour_digits` digits.
+fn clock<Hours: FromStr>(text: &str, most_hour_digits: usize) -> Option<(Hours, u8, u8, u32)> {
+    let (whole, microseconds) = match text.split_once('.') {
+        Some((whole, fraction)) => (whole, fraction_microseconds(fraction)?),
+        None => (text, 0),
+    };
+    let [hours, minutes, seconds] = three_parts(whole, ':')?;
+    let hours = digits(hours, hours.len().clamp(2, most_hour_digits))?;
+    Some((hours, digits(minutes, 2)?, digits(seconds, 2)?, microseconds))
+}
+
+/// The microseconds of the 1 to 6 digits behind the point.
+fn fraction_microseconds(text: &str) -> Option<u32> {
+    let mut microseconds: u32 = digits(text, text.len().clamp(1, FRACTION_DIGITS))?;
+    for _ in text.len()..FRACTION_DIGITS {
+        microseconds *= 10;
+    }
+    Some(microseconds)
+}
+
+/// The parts of `text` around its first two separators. A third one stays in the last part, where no
+/// digit is.
+fn three_parts(text: &str, separator: char) -> Option<[&str; 3]> {
+    let (first, rest) = text.split_once(separator)?;
+    let (second, third) = rest.split_once(separator)?;
+    Some([first, second, third])
+}
+
+/// The number `text` writes in exactly `width` digits.
+fn digits<Number: FromStr>(text: &str, width: usize) -> Option<Number> {
+    if text.len() != width || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
 }

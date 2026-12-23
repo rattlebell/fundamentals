@@ -2,6 +2,9 @@
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
+use crate::error::ProtocolError;
+use crate::wire::Reader;
+
 /// A column of a result, as the server describes it. Bytes of a name that are no UTF-8 are replaced by
 /// U+FFFD.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -29,4 +32,104 @@ pub struct Column {
     pub is_unsigned: bool,
     /// Whether the column can be `NULL`.
     pub is_nullable: bool,
+}
+
+// The type codes, by the names of the manual.
+const DECIMAL: u8 = 0;
+pub(crate) const TINY: u8 = 1;
+pub(crate) const SHORT: u8 = 2;
+pub(crate) const LONG: u8 = 3;
+pub(crate) const FLOAT: u8 = 4;
+pub(crate) const DOUBLE: u8 = 5;
+pub(crate) const NULL: u8 = 6;
+const TIMESTAMP: u8 = 7;
+pub(crate) const LONGLONG: u8 = 8;
+pub(crate) const INT24: u8 = 9;
+pub(crate) const DATE: u8 = 10;
+pub(crate) const TIME: u8 = 11;
+pub(crate) const DATETIME: u8 = 12;
+pub(crate) const YEAR: u8 = 13;
+const VARCHAR: u8 = 15;
+const JSON: u8 = 245;
+pub(crate) const NEWDECIMAL: u8 = 246;
+/// The first of the codes up to `STRING` that all hold a text or bytes: `ENUM`, `SET`, and the `BLOB`
+/// and `TEXT` types.
+const ENUM: u8 = 247;
+pub(crate) const BLOB: u8 = 252;
+pub(crate) const VAR_STRING: u8 = 253;
+const STRING: u8 = 254;
+
+/// The collation of a column that is no text.
+const BINARY_COLLATION: u16 = 63;
+
+// The bits of the flags of a definition.
+const NOT_NULL: u16 = 0x1;
+const UNSIGNED: u16 = 0x20;
+
+/// The part a malformed definition is named by.
+const PART: &str = "column definition";
+
+/// Which case of `Value` a column gives, in both protocols.
+pub(crate) enum ValueKind {
+    Int,
+    UInt,
+    Double,
+    Decimal,
+    Text,
+    Bytes,
+    Json,
+    Date,
+    Time,
+    DateTime,
+}
+
+impl Column {
+    /// The column a packet of a result defines.
+    pub(crate) fn parse(payload: &[u8]) -> Result<Column, ProtocolError> {
+        let mut reader = Reader::new(payload, PART);
+        let _catalogue = reader.length_encoded_bytes()?;
+        let schema = reader.length_encoded_text()?;
+        let table = reader.length_encoded_text()?;
+        let original_table = reader.length_encoded_text()?;
+        let name = reader.length_encoded_text()?;
+        let original_name = reader.length_encoded_text()?;
+        // A later server may put more behind the parts known today, so the end of these is not checked.
+        let mut fixed = Reader::new(reader.length_encoded_bytes()?, PART);
+        reader.finish()?;
+        let collation = fixed.u16()?;
+        let length = fixed.u32()?;
+        let type_code = fixed.u8()?;
+        let flags = fixed.u16()?;
+        let decimals = fixed.u8()?;
+        Ok(Column {
+            name,
+            original_name,
+            table,
+            original_table,
+            schema,
+            type_code,
+            collation,
+            length,
+            decimals,
+            is_unsigned: flags & UNSIGNED != 0,
+            is_nullable: flags & NOT_NULL == 0,
+        })
+    }
+
+    /// The case of the values of this column. A type this package does not know gives `Bytes`, since
+    /// each type but those of a fixed width travels with its length in both protocols.
+    pub(crate) fn kind(&self) -> ValueKind {
+        match self.type_code {
+            TINY | SHORT | LONG | LONGLONG | INT24 | YEAR if self.is_unsigned => ValueKind::UInt,
+            TINY | SHORT | LONG | LONGLONG | INT24 | YEAR => ValueKind::Int,
+            FLOAT | DOUBLE => ValueKind::Double,
+            DECIMAL | NEWDECIMAL => ValueKind::Decimal,
+            DATE => ValueKind::Date,
+            TIME => ValueKind::Time,
+            DATETIME | TIMESTAMP => ValueKind::DateTime,
+            JSON => ValueKind::Json,
+            VARCHAR | ENUM..=STRING if self.collation != BINARY_COLLATION => ValueKind::Text,
+            _ => ValueKind::Bytes,
+        }
+    }
 }
