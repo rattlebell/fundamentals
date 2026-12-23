@@ -1,0 +1,244 @@
+#![dialect(Rust)]
+
+//! The messages of the server: `Inbox` cuts them out of the stream, and the readers below parse each.
+//! Nothing past this file reads a byte of a message but the two texts of SCRAM, which it hands on as they
+//! came and `scram.rt` reads.
+
+use crate::bytes::{Reader, LENGTH_BYTES};
+use crate::data_type::{DataType, Format};
+use crate::diagnostic::{Diagnostic, Severity, SqlState};
+use crate::error::{ProtocolError, ProtocolErrorKind};
+use crate::event::{Column, CommandTag, Event, Notification, Row, TransactionStatus};
+
+/// A message of the server.
+pub(crate) enum BackendMessage {
+    Authentication(AuthenticationRequest),
+    CancelKey(CancelKey),
+    /// Everything that is for the caller, as the server says it.
+    Event(Event),
+}
+
+/// What the server says in the exchange of the login.
+pub(crate) enum AuthenticationRequest {
+    Ok,
+    ClearTextPassword,
+    /// The mechanisms the server offers, of which the package knows two.
+    Sasl { has_scram: bool, has_scram_plus: bool },
+    SaslContinue(Vec<u8>),
+    SaslFinal(Vec<u8>),
+    /// A method the package does not speak, by its number.
+    Other(i32),
+}
+
+/// What a request to cancel names the session by, which goes back to the server as it came. It is a
+/// secret, so the type has no `Debug`, no comparison, and no `Hash`.
+pub(crate) struct CancelKey(pub(crate) [u8; 8]);
+
+/// The bytes received, up to the message that is not whole yet.
+pub(crate) struct Inbox {
+    buffer: Vec<u8>,
+    /// Where the next message starts.
+    next: usize,
+    max_message_length: usize,
+}
+
+impl Inbox {
+    pub(crate) fn new(max_message_length: usize) -> Inbox {
+        Inbox { buffer: Vec::new(), next: 0, max_message_length }
+    }
+
+    pub(crate) fn receive(&mut self, bytes: &[u8]) {
+        // Once most of the buffer is read, the rest moves to one of its own size, so each byte moves a
+        // bounded number of times, and the memory of a long message is freed after it.
+        if self.next > self.buffer.len() / 2 {
+            self.buffer = self.buffer[self.next..].to_vec();
+            self.next = 0;
+        }
+        self.buffer.extend_from_slice(bytes);
+    }
+
+    /// Drops all that was received.
+    pub(crate) fn clear(&mut self) {
+        self.buffer = Vec::new();
+        self.next = 0;
+    }
+
+    /// The next message with its tag, or `None` until the whole of it is there. A length over the limit
+    /// is refused before the message arrives.
+    pub(crate) fn next_message(&mut self) -> Result<Option<(u8, BackendMessage)>, ProtocolError> {
+        let mut reader = Reader::new(&self.buffer[self.next..]);
+        let (Some(tag), Some(length)) = (reader.u8(), reader.i32()) else { return Ok(None) };
+        let fault = |kind| ProtocolError { tag, kind };
+        let length = usize::try_from(length).map_err(|_| fault(ProtocolErrorKind::InvalidLength))?;
+        let body_length =
+            length.checked_sub(LENGTH_BYTES).ok_or(fault(ProtocolErrorKind::InvalidLength))?;
+        if length > self.max_message_length {
+            return Err(fault(ProtocolErrorKind::TooLong));
+        }
+        let Some(body) = reader.take(body_length) else { return Ok(None) };
+        let message = read_message(tag, body)?;
+        self.next += 1 + length;
+        Ok(Some((tag, message)))
+    }
+}
+
+/// Parses the body of the message that `tag` names.
+fn read_message(tag: u8, body: &[u8]) -> Result<BackendMessage, ProtocolError> {
+    let fault = |kind| ProtocolError { tag, kind };
+    let mut reader = Reader::new(body);
+    let message = match tag {
+        b'R' => read_authentication(&mut reader).map(BackendMessage::Authentication),
+        b'K' => reader.array().map(|key| BackendMessage::CancelKey(CancelKey(key))),
+        b'G' | b'H' | b'W' => return Err(fault(ProtocolErrorKind::Copy)),
+        _ => {
+            let event = match tag {
+                b'S' => read_parameter_status(&mut reader),
+                b'Z' => read_ready(&mut reader),
+                b'1' => Some(Event::ParseComplete),
+                b'2' => Some(Event::BindComplete),
+                b'3' => Some(Event::CloseComplete),
+                b't' => read_parameter_types(&mut reader),
+                b'T' => read_columns(&mut reader),
+                b'n' => Some(Event::NoData),
+                b'D' => read_row(&mut reader),
+                b'C' => read_text(&mut reader).map(|tag| Event::Complete(CommandTag::new(tag))),
+                b'I' => Some(Event::EmptyQuery),
+                b's' => Some(Event::PortalSuspended),
+                b'E' => read_diagnostic(&mut reader).map(Event::Error),
+                b'N' => read_diagnostic(&mut reader).map(Event::Notice),
+                b'A' => read_notification(&mut reader),
+                _ => return Err(fault(ProtocolErrorKind::Unknown)),
+            };
+            event.map(BackendMessage::Event)
+        }
+    };
+    let malformed = fault(ProtocolErrorKind::Malformed);
+    reader.finish().ok_or(malformed)?;
+    message.ok_or(malformed)
+}
+
+fn read_authentication(reader: &mut Reader<'_>) -> Option<AuthenticationRequest> {
+    let request = match reader.i32()? {
+        0 => AuthenticationRequest::Ok,
+        3 => AuthenticationRequest::ClearTextPassword,
+        10 => {
+            let mut has_scram = false;
+            let mut has_scram_plus = false;
+            loop {
+                match reader.text()? {
+                    b"" => break,
+                    b"SCRAM-SHA-256" => has_scram = true,
+                    b"SCRAM-SHA-256-PLUS" => has_scram_plus = true,
+                    _ => {}
+                }
+            }
+            AuthenticationRequest::Sasl { has_scram, has_scram_plus }
+        }
+        11 => AuthenticationRequest::SaslContinue(reader.rest().to_vec()),
+        12 => AuthenticationRequest::SaslFinal(reader.rest().to_vec()),
+        code => {
+            // Some carry data of their own, such as the salt of MD5.
+            reader.rest();
+            AuthenticationRequest::Other(code)
+        }
+    };
+    Some(request)
+}
+
+fn read_parameter_status(reader: &mut Reader<'_>) -> Option<Event> {
+    Some(Event::ParameterStatus { name: read_text(reader)?, value: read_text(reader)? })
+}
+
+fn read_ready(reader: &mut Reader<'_>) -> Option<Event> {
+    let status = match reader.u8()? {
+        b'I' => TransactionStatus::Idle,
+        b'T' => TransactionStatus::Open,
+        b'E' => TransactionStatus::Failed,
+        _ => return None,
+    };
+    Some(Event::Ready(status))
+}
+
+fn read_parameter_types(reader: &mut Reader<'_>) -> Option<Event> {
+    let mut types = Vec::new();
+    for _ in 0..reader.u16()? {
+        types.push(DataType::from_oid(reader.u32()?));
+    }
+    Some(Event::ParameterTypes(types))
+}
+
+fn read_columns(reader: &mut Reader<'_>) -> Option<Event> {
+    let mut columns = Vec::new();
+    for _ in 0..reader.u16()? {
+        columns.push(Column {
+            name: read_text(reader)?,
+            table_oid: reader.u32()?,
+            table_column: reader.i16()?,
+            data_type: DataType::from_oid(reader.u32()?),
+            type_length: reader.i16()?,
+            type_modifier: reader.i32()?,
+            format: Some(Format::from_code(reader.u16()?)?),
+        });
+    }
+    Some(Event::Columns(columns))
+}
+
+fn read_row(reader: &mut Reader<'_>) -> Option<Event> {
+    let mut values = Vec::new();
+    for _ in 0..reader.u16()? {
+        values.push(reader.nullable_bytes()?.map(<[u8]>::to_vec));
+    }
+    Some(Event::Row(Row { values }))
+}
+
+/// Reads the fields of an `ErrorResponse` or a `NoticeResponse`: each a byte that names it and a text,
+/// and a zero byte behind the last. `None` if the bytes have another form or a required field is missing.
+fn read_diagnostic(reader: &mut Reader<'_>) -> Option<Diagnostic> {
+    // Every field by the byte that names it, so one the package does not know is passed over, as the
+    // protocol asks of a client. Of a field sent twice the last counts.
+    let mut fields: [Option<&[u8]>; 256] = [None; 256];
+    loop {
+        let name = reader.u8()?;
+        if name == 0 {
+            break;
+        }
+        fields[usize::from(name)] = Some(reader.text()?);
+    }
+    let field = |name: u8| fields[usize::from(name)];
+    let text = |name: u8| field(name).map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+    let number = |name: u8| std::str::from_utf8(field(name)?).ok()?.parse::<u32>().ok();
+    let severity = |name: u8| field(name).and_then(Severity::from_name);
+    Some(Diagnostic {
+        // `S` is the severity in the language of the server and `V` the one that is always English, which a
+        // server since 9.6 sends too, and a pooler such as PgBouncer does not.
+        severity: severity(b'V').or(severity(b'S'))?,
+        code: SqlState::from_bytes(field(b'C')?)?,
+        message: text(b'M')?,
+        detail: text(b'D'),
+        hint: text(b'H'),
+        position: number(b'P'),
+        internal_position: number(b'p'),
+        internal_query: text(b'q'),
+        context: text(b'W'),
+        schema: text(b's'),
+        table: text(b't'),
+        column: text(b'c'),
+        data_type: text(b'd'),
+        constraint: text(b'n'),
+        file: text(b'F'),
+        line: number(b'L'),
+        routine: text(b'R'),
+    })
+}
+
+fn read_notification(reader: &mut Reader<'_>) -> Option<Event> {
+    let process_id = reader.i32()?;
+    let channel = read_text(reader)?;
+    let payload = read_text(reader)?;
+    Some(Event::Notification(Notification { process_id, channel, payload }))
+}
+
+/// A text up to its zero byte. The server sends UTF-8; a byte that is none reads as U+FFFD.
+fn read_text(reader: &mut Reader<'_>) -> Option<String> {
+    reader.text().map(|text| String::from_utf8_lossy(text).into_owned())
+}

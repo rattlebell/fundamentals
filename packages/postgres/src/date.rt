@@ -1,0 +1,173 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__datetime::{civil_from_days, days_from_civil, DateTime, FieldError};
+
+use crate::decode_error::DecodeErrorKind;
+use crate::scalar::{is_digits, read_array, read_utf8};
+
+pub(crate) const SECONDS_PER_DAY: i64 = 86_400;
+/// The day the server counts from, 2000-01-01, in days from 1970-01-01.
+pub(crate) const EPOCH_IN_UNIX_DAYS: i32 = 10_957;
+/// The first day of the server, 4714-11-24 BC.
+pub(crate) const FIRST_DAY: i64 = -2_451_545;
+/// The last day of the server, 5874897-12-31.
+const LAST_DAY: i64 = 2_145_031_948;
+
+/// What stands behind the text of a day before the year 1.
+const BEFORE_CHRIST: &str = " BC";
+
+/// A `date`: a day of the proleptic Gregorian calendar from 4714-11-24 BC to 5874897-12-31, or one of
+/// the infinities, which stand before and after every day.
+///
+/// `Display` is the text form of the server, such as `2024-02-29` or `0044-03-15 BC`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Date {
+    /// The days from 2000-01-01, where the ends of the type stand for the infinities.
+    days: i32,
+}
+
+/// Why a year, a month, and a day are no `Date`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DateError {
+    /// The calendar has no such month or day.
+    Field(FieldError),
+    /// The day falls outside 4714-11-24 BC to 5874897-12-31.
+    OutOfRange,
+}
+
+impl fmt::Display for DateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DateError::Field(error) => write!(f, "{}", error),
+            DateError::OutOfRange => write!(f, "day outside 4714-11-24 BC to 5874897-12-31"),
+        }
+    }
+}
+
+impl Date {
+    /// `-infinity`, before every day.
+    pub const NEGATIVE_INFINITY: Date = Date { days: i32::MIN };
+    /// `infinity`, after every day.
+    pub const INFINITY: Date = Date { days: i32::MAX };
+
+    /// The day of the calendar. The year 0 is 1 BC, and the year -1 is 2 BC.
+    pub fn new(year: i32, month: u8, day: u8) -> Result<Date, DateError> {
+        let unix_days = days_from_civil(year, month, day).map_err(DateError::Field)?;
+        Date::from_days(unix_days - EPOCH_IN_UNIX_DAYS as i64).ok_or(DateError::OutOfRange)
+    }
+
+    /// The year, the month, and the day, or `None` for an infinity. The year 0 is 1 BC.
+    pub fn year_month_day(self) -> Option<(i32, u8, u8)> {
+        let is_finite = self != Date::NEGATIVE_INFINITY && self != Date::INFINITY;
+        is_finite.then(|| civil_of(self.days))
+    }
+
+    /// The first instant of the day in UTC, or `None` for an infinity and for a year `DateTime` does not
+    /// hold, before 0 or after 9999.
+    pub fn to_datetime(self) -> Option<DateTime> {
+        let (year, month, day) = self.year_month_day()?;
+        DateTime::new(u16::try_from(year).ok()?, month, day, 0, 0, 0, 0).ok()
+    }
+
+    fn from_days(days: i64) -> Option<Date> {
+        (FIRST_DAY..=LAST_DAY).contains(&days).then(|| Date { days: days as i32 })
+    }
+
+    pub(crate) fn from_binary(bytes: &[u8]) -> Result<Date, DecodeErrorKind> {
+        match i32::from_be_bytes(read_array(bytes)?) {
+            i32::MIN => Ok(Date::NEGATIVE_INFINITY),
+            i32::MAX => Ok(Date::INFINITY),
+            days => Date::from_days(days as i64).ok_or(DecodeErrorKind::OutOfRange),
+        }
+    }
+
+    pub(crate) fn to_binary(self) -> [u8; 4] {
+        self.days.to_be_bytes()
+    }
+
+    pub(crate) fn from_text(bytes: &[u8]) -> Result<Date, DecodeErrorKind> {
+        match read_utf8(bytes)? {
+            "-infinity" => Ok(Date::NEGATIVE_INFINITY),
+            "infinity" => Ok(Date::INFINITY),
+            text => {
+                let (day, is_before_christ) = split_era(text);
+                Date::from_days(read_day(day, is_before_christ)?).ok_or(DecodeErrorKind::OutOfRange)
+            }
+        }
+    }
+}
+
+/// The day of an instant in UTC. Its time of day is dropped.
+impl From<DateTime> for Date {
+    fn from(datetime: DateTime) -> Date {
+        let unix_days = datetime.unix_seconds().div_euclid(SECONDS_PER_DAY);
+        // The years 0 to 9999 of a `DateTime` stand far within the range.
+        Date { days: unix_days as i32 - EPOCH_IN_UNIX_DAYS }
+    }
+}
+
+impl fmt::Display for Date {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Date::NEGATIVE_INFINITY => write!(f, "-infinity"),
+            Date::INFINITY => write!(f, "infinity"),
+            Date { days } => {
+                let (day, era) = day_text(days);
+                write!(f, "{}{}", day, era)
+            }
+        }
+    }
+}
+
+/// The year, the month, and the day of `days` from 2000-01-01, none of them near the ends of `i32`.
+fn civil_of(days: i32) -> (i32, u8, u8) {
+    civil_from_days(days + EPOCH_IN_UNIX_DAYS)
+}
+
+/// The text of the day `days` from 2000-01-01, and what stands at the end of the whole text for its era.
+pub(crate) fn day_text(days: i32) -> (String, &'static str) {
+    let (year, month, day) = civil_of(days);
+    let (year, era) = if year > 0 { (year, "") } else { (1 - year, BEFORE_CHRIST) };
+    (format!("{:04}-{:02}-{:02}", year, month, day), era)
+}
+
+/// `text` without the mark of its era, and whether that is the one before the year 1.
+pub(crate) fn split_era(text: &str) -> (&str, bool) {
+    match text.strip_suffix(BEFORE_CHRIST) {
+        Some(text) => (text, true),
+        None => (text, false),
+    }
+}
+
+/// The days from 2000-01-01 of a text such as `2024-02-29`, whose year has four digits or more. The day
+/// may stand outside the range of the server.
+pub(crate) fn read_day(text: &str, is_before_christ: bool) -> Result<i64, DecodeErrorKind> {
+    let malformed = DecodeErrorKind::Malformed;
+    let mut fields = text.split('-');
+    let year = fields.next().filter(|year| year.len() >= 4 && is_digits(year)).ok_or(malformed)?;
+    let month = fields.next().and_then(two_digits).ok_or(malformed)?;
+    let day = fields.next().and_then(two_digits).ok_or(malformed)?;
+    if fields.next().is_some() {
+        return Err(malformed);
+    }
+    let year: i32 = year.parse().map_err(|_| DecodeErrorKind::OutOfRange)?;
+    if year == 0 {
+        // The year before 1 is 1 BC in text.
+        return Err(malformed);
+    }
+    let year = if is_before_christ { 1 - year } else { year };
+    let unix_days = days_from_civil(year, month, day).map_err(|_| DecodeErrorKind::OutOfRange)?;
+    Ok(unix_days - EPOCH_IN_UNIX_DAYS as i64)
+}
+
+/// The number of exactly two digits.
+pub(crate) fn two_digits(text: &str) -> Option<u8> {
+    if text.len() == 2 && is_digits(text) {
+        text.parse().ok()
+    } else {
+        None
+    }
+}

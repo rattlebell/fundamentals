@@ -1,0 +1,587 @@
+//! The requests of an open session: the bytes of each, the one event that closes it, and what an error
+//! leaves of those behind it.
+
+use rattlebell__postgres::{
+    Column, CommandTag, Connection, ConnectionError, DataType, Diagnostic, Event, Format, MessageError,
+    Notification, Parameter, Row, SendError, Severity, SqlState, TransactionStatus, Value,
+};
+
+use super::{diagnostic, drain, message, open_connection, outlines, receive, trusting_start, IDLE};
+use crate::lawful;
+
+/// What `outlines` makes of `error`.
+const ERROR: &str = "ERROR: division by zero (SQLSTATE 22012)";
+
+pub fn run() {
+    request_bytes();
+    refused_requests();
+    simple_queries();
+    extended_queries();
+    described_statements();
+    pipelines_with_an_error();
+    errors_at_each_request();
+    errors_of_a_commit();
+    requests_after_an_error();
+    asynchronous_messages();
+    diagnostics();
+    ends_of_a_session();
+    command_tags();
+    lawful_traits();
+}
+
+/// What `request` puts into the output of an open connection.
+fn output_of(request: impl Fn(&mut Connection) -> Result<(), SendError>) -> Vec<u8> {
+    let mut connection = open_connection();
+    assert_eq!(request(&mut connection), Ok(()));
+    connection.take_output()
+}
+
+fn text_parameter(text: &str) -> Parameter {
+    Value::from(text).encode(Format::Text)
+}
+
+/// The description of columns of a name and a type, in the text format.
+fn columns(columns: &[(&str, u32)]) -> Vec<u8> {
+    let mut body = (columns.len() as u16).to_be_bytes().to_vec();
+    for (name, oid) in columns {
+        body.extend_from_slice(name.as_bytes());
+        body.extend_from_slice(&[0, 0, 0, 0x40, 1, 0, 2]);
+        body.extend_from_slice(&oid.to_be_bytes());
+        body.extend_from_slice(&[0, 4, 0xff, 0xff, 0xff, 0xff, 0, 0]);
+    }
+    message(b'T', &body)
+}
+
+/// The column that `columns` describes, with `format` as the caller sees it.
+fn column(name: &str, data_type: DataType, format: Option<Format>) -> Column {
+    Column {
+        name: String::from(name),
+        table_oid: 0x4001,
+        table_column: 2,
+        data_type,
+        type_length: 4,
+        type_modifier: -1,
+        format,
+    }
+}
+
+fn row(values: &[Option<&str>]) -> Vec<u8> {
+    let mut body = (values.len() as u16).to_be_bytes().to_vec();
+    for value in values {
+        match value {
+            None => body.extend_from_slice(&[0xff; 4]),
+            Some(text) => {
+                body.extend_from_slice(&(text.len() as i32).to_be_bytes());
+                body.extend_from_slice(text.as_bytes());
+            }
+        }
+    }
+    message(b'D', &body)
+}
+
+fn row_event(values: &[Option<&str>]) -> Event {
+    Event::Row(Row { values: values.iter().map(|value| value.map(|text| text.as_bytes().to_vec())).collect() })
+}
+
+fn complete(tag: &str) -> Vec<u8> {
+    message(b'C', format!("{}\0", tag).as_bytes())
+}
+
+fn ready(status: u8) -> Vec<u8> {
+    message(b'Z', &[status])
+}
+
+fn error() -> Vec<u8> {
+    diagnostic(b'E', "ERROR", "22012", "division by zero")
+}
+
+fn request_bytes() {
+    assert_eq!(output_of(|connection| connection.simple_query("SELECT 1")), b"Q\0\0\0\x0dSELECT 1\0");
+    assert_eq!(
+        output_of(|connection| connection.parse("s", "SELECT $1", &[DataType::INT4, DataType::UNSPECIFIED])),
+        b"P\0\0\0\x1as\0SELECT $1\0\0\x02\0\0\0\x17\0\0\0\0"
+    );
+    assert_eq!(output_of(|connection| connection.parse("", "", &[])), b"P\0\0\0\x08\0\0\0\0");
+    let parameters = [Value::Int4(258).encode(Format::Binary), Value::Null.encode(Format::Text), text_parameter("")];
+    assert_eq!(
+        output_of(|connection| connection.bind("p", "s", &parameters, &[Format::Text, Format::Binary])),
+        b"B\0\0\0\x28p\0s\0\0\x03\0\x01\0\0\0\0\0\x03\0\0\0\x04\0\0\x01\x02\xff\xff\xff\xff\0\0\0\0\0\x02\0\0\0\x01"
+    );
+    assert_eq!(output_of(|connection| connection.bind("", "", &[], &[])), b"B\0\0\0\x0c\0\0\0\0\0\0\0\0");
+    assert_eq!(output_of(|connection| connection.describe_statement("s")), b"D\0\0\0\x07Ss\0");
+    assert_eq!(output_of(|connection| connection.describe_portal("p")), b"D\0\0\0\x07Pp\0");
+    assert_eq!(output_of(|connection| connection.close_statement("s")), b"C\0\0\0\x07Ss\0");
+    assert_eq!(output_of(|connection| connection.close_portal("")), b"C\0\0\0\x06P\0");
+    assert_eq!(output_of(|connection| connection.execute("p", 0)), b"E\0\0\0\x0ap\0\0\0\0\0");
+    assert_eq!(output_of(|connection| connection.execute("", 258)), b"E\0\0\0\x09\0\0\0\x01\x02");
+    assert_eq!(output_of(|connection| connection.execute("", u32::MAX)), b"E\0\0\0\x09\0\x7f\xff\xff\xff");
+    assert_eq!(output_of(|connection| connection.flush()), b"H\0\0\0\x04");
+    assert_eq!(output_of(|connection| connection.sync()), b"S\0\0\0\x04");
+    assert_eq!(output_of(|connection| connection.terminate()), b"X\0\0\0\x04");
+}
+
+/// A request that fits no message changes nothing.
+fn refused_requests() {
+    let mut connection = open_connection();
+    let zero_byte = Err(SendError::Message(MessageError::ZeroByte));
+    assert_eq!(connection.simple_query("SELECT 1\0; DROP TABLE t"), zero_byte);
+    assert_eq!(connection.parse("a\0", "", &[]), zero_byte);
+    assert_eq!(connection.parse("", "a\0", &[]), zero_byte);
+    assert_eq!(connection.bind("a\0", "", &[], &[]), zero_byte);
+    assert_eq!(connection.bind("", "a\0", &[], &[]), zero_byte);
+    assert_eq!(connection.describe_statement("a\0"), zero_byte);
+    assert_eq!(connection.describe_portal("a\0"), zero_byte);
+    assert_eq!(connection.execute("a\0", 0), zero_byte);
+    assert_eq!(connection.close_statement("a\0"), zero_byte);
+    assert_eq!(connection.close_portal("a\0"), zero_byte);
+
+    let too_many = Err(SendError::Message(MessageError::TooManyValues));
+    let nulls = vec![Value::Null.encode(Format::Text); 65_536];
+    assert_eq!(connection.bind("", "", &nulls, &[]), too_many);
+    assert_eq!(connection.bind("", "", &[], &vec![Format::Text; 65_536]), too_many);
+    assert_eq!(connection.parse("", "", &vec![DataType::INT4; 65_536]), too_many);
+    assert_eq!((connection.pending(), connection.take_output().len()), (0, 0));
+
+    assert_eq!(connection.bind("", "", &nulls[1..], &[]), Ok(()));
+    assert_eq!(connection.pending(), 1);
+    // The tag, the length, two names, three counts, and a format and a length for each parameter.
+    assert_eq!(connection.take_output().len(), 1 + 4 + 2 + 6 + 65_535 * 6);
+    // A value may hold a zero byte, since it goes with its length.
+    assert_eq!(connection.bind("", "", &[Value::from(vec![0u8]).encode(Format::Binary)], &[]), Ok(()));
+}
+
+fn simple_queries() {
+    let mut connection = open_connection();
+    assert_eq!(connection.simple_query("SELECT ...; INSERT ...; SELECT"), Ok(()));
+    assert_eq!(connection.pending(), 1);
+    let answers = [
+        columns(&[("n", 23), ("t", 25)]),
+        row(&[Some("1"), None]),
+        row(&[Some("2"), Some("")]),
+        complete("SELECT 2"),
+        complete("INSERT 0 1"),
+        columns(&[]),
+        row(&[]),
+        complete("SELECT 1"),
+    ];
+    let (events, fault) = receive(&mut connection, &answers.concat());
+    let text = Some(Format::Text);
+    let expected = vec![
+        Event::Columns(vec![column("n", DataType::INT4, text), column("t", DataType::TEXT, text)]),
+        row_event(&[Some("1"), None]),
+        row_event(&[Some("2"), Some("")]),
+    ];
+    assert_eq!((&events[..3], fault), (&expected[..], None));
+    assert_eq!(outlines(&events[3..]), ["SELECT 2", "INSERT 0 1", "columns ", "row ", "SELECT 1"]);
+    assert_eq!(connection.pending(), 1);
+    assert_eq!(receive(&mut connection, &ready(b'I')), (vec![IDLE], None));
+    assert_eq!(connection.pending(), 0);
+
+    // Two queries at once, the first of which fails after a row, and an empty one.
+    for sql in ["SELECT 1 / n", "SELECT 1", ""] {
+        assert_eq!(connection.simple_query(sql), Ok(()));
+    }
+    let answers = [
+        columns(&[("n", 23)]),
+        row(&[Some("1")]),
+        error(),
+        ready(b'I'),
+        columns(&[("n", 23)]),
+        row(&[Some("1")]),
+        complete("SELECT 1"),
+        ready(b'I'),
+        message(b'I', b""),
+        ready(b'I'),
+    ];
+    let (events, fault) = receive(&mut connection, &answers.concat());
+    assert_eq!(fault, None);
+    let expected = [
+        "columns n 23 Text",
+        "row 1",
+        ERROR,
+        "ready Idle",
+        "columns n 23 Text",
+        "row 1",
+        "SELECT 1",
+        "ready Idle",
+        "EmptyQuery",
+        "ready Idle",
+    ];
+    assert_eq!(outlines(&events), expected);
+    assert_eq!(connection.pending(), 0);
+
+    // The state of the transaction comes with each `Ready`.
+    for (byte, status) in [(b'I', TransactionStatus::Idle), (b'T', TransactionStatus::Open), (b'E', TransactionStatus::Failed)] {
+        assert_eq!(connection.simple_query("SELECT"), Ok(()));
+        let answers = [message(b'I', b""), ready(byte)].concat();
+        assert_eq!(receive(&mut connection, &answers), (vec![Event::EmptyQuery, Event::Ready(status)], None));
+    }
+}
+
+fn extended_queries() {
+    let mut connection = open_connection();
+    let requests = [
+        connection.parse("s", "SELECT ...", &[]),
+        connection.bind("p", "s", &[], &[Format::Binary]),
+        connection.describe_portal("p"),
+        connection.execute("p", 1),
+        connection.flush(),
+        connection.execute("p", 0),
+        connection.close_portal("p"),
+        connection.close_statement("s"),
+        connection.sync(),
+    ];
+    assert!(requests.iter().all(Result::is_ok));
+    assert_eq!(connection.pending(), 8);
+    let answers = [
+        (message(b'1', b""), Event::ParseComplete, 7),
+        (message(b'2', b""), Event::BindComplete, 6),
+        (
+            columns(&[("n", 23)]),
+            Event::Columns(vec![column("n", DataType::INT4, Some(Format::Text))]),
+            5,
+        ),
+        (row(&[Some("1")]), row_event(&[Some("1")]), 5),
+        (message(b's', b""), Event::PortalSuspended, 4),
+        (row(&[Some("2")]), row_event(&[Some("2")]), 4),
+    ];
+    for (bytes, event, pending) in answers {
+        assert_eq!(receive(&mut connection, &bytes), (vec![event], None));
+        assert_eq!(connection.pending(), pending);
+    }
+    let answers = [complete("SELECT 1"), message(b'3', b""), message(b'3', b""), ready(b'T')].concat();
+    let (events, fault) = receive(&mut connection, &answers);
+    assert_eq!(fault, None);
+    assert_eq!(outlines(&events), ["SELECT 1", "CloseComplete", "CloseComplete", "ready Open"]);
+    assert_eq!(connection.pending(), 0);
+}
+
+/// The types come before the columns, whose format nobody chose yet.
+fn described_statements() {
+    let mut connection = open_connection();
+    for _ in 0..2 {
+        assert_eq!(connection.describe_statement("s"), Ok(()));
+    }
+    let types = message(b't', &[0, 2, 0, 0, 0, 23, 0, 0, 0, 25]);
+    let (events, fault) = receive(&mut connection, &types);
+    assert_eq!((events, fault), (vec![Event::ParameterTypes(vec![DataType::INT4, DataType::TEXT])], None));
+    assert_eq!(connection.pending(), 2);
+    let described = Event::Columns(vec![column("n", DataType::INT4, None)]);
+    assert_eq!(receive(&mut connection, &columns(&[("n", 23)])), (vec![described], None));
+    assert_eq!(connection.pending(), 1);
+    let answers = [message(b't', &[0, 0]), message(b'n', b"")].concat();
+    let expected = vec![Event::ParameterTypes(Vec::new()), Event::NoData];
+    assert_eq!(receive(&mut connection, &answers), (expected, None));
+    assert_eq!(connection.pending(), 0);
+}
+
+/// Queues parse, bind, execute, and sync.
+fn queue_statement(connection: &mut Connection) {
+    assert_eq!(connection.parse("", "SELECT 6 / $1", &[]), Ok(()));
+    assert_eq!(connection.bind("", "", &[text_parameter("0")], &[]), Ok(()));
+    assert_eq!(connection.execute("", 0), Ok(()));
+    assert_eq!(connection.sync(), Ok(()));
+}
+
+fn pipelines_with_an_error() {
+    let mut connection = open_connection();
+    queue_statement(&mut connection);
+    queue_statement(&mut connection);
+    let good = [message(b'1', b""), message(b'2', b""), row(&[Some("2")]), complete("SELECT 1"), ready(b'I')];
+    let good_outlines = ["ParseComplete", "BindComplete", "row 2", "SELECT 1", "ready Idle"];
+
+    // The first fails when it runs, so nothing is skipped before its sync.
+    let answers = [message(b'1', b""), message(b'2', b""), error(), ready(b'I'), good.concat()].concat();
+    let (events, fault) = receive(&mut connection, &answers);
+    assert_eq!(fault, None);
+    let expected = [&["ParseComplete", "BindComplete", ERROR, "ready Idle"][..], &good_outlines].concat();
+    assert_eq!(outlines(&events), expected);
+
+    // Each of these skips the requests between it and its sync, and the second statement runs.
+    let failures: [(&[&[u8]], &[&str]); 2] = [
+        (&[], &[ERROR, "Skipped", "Skipped", "ready Idle"]),
+        (&[b"1\0\0\0\x04"], &["ParseComplete", ERROR, "Skipped", "ready Idle"]),
+    ];
+    for (before, expected) in failures {
+        queue_statement(&mut connection);
+        queue_statement(&mut connection);
+        let answers = [before.concat(), error(), ready(b'I'), good.concat()].concat();
+        let (events, fault) = receive(&mut connection, &answers);
+        assert_eq!(fault, None);
+        assert_eq!(outlines(&events), [expected, &good_outlines].concat());
+        assert_eq!(connection.pending(), 0);
+    }
+}
+
+/// Whatever request fails, each one gets one closing event, and the skipped ones need no bytes.
+fn errors_at_each_request() {
+    let requests: [fn(&mut Connection) -> Result<(), SendError>; 8] = [
+        |connection| connection.parse("", "", &[]),
+        |connection| connection.bind("", "", &[], &[]),
+        |connection| connection.describe_statement(""),
+        |connection| connection.describe_portal(""),
+        |connection| connection.execute("", 0),
+        |connection| connection.close_statement(""),
+        |connection| connection.close_portal(""),
+        |connection| connection.simple_query(""),
+    ];
+    // All but the simple query, which has a `Ready` of its own, may fail and be skipped.
+    for failing in &requests[..7] {
+        let mut connection = open_connection();
+        assert_eq!(failing(&mut connection), Ok(()));
+        for request in &requests {
+            assert_eq!(request(&mut connection), Ok(()));
+        }
+        assert_eq!(connection.sync(), Ok(()));
+        let (events, fault) = receive(&mut connection, &error());
+        assert_eq!(fault, None);
+        assert_eq!(outlines(&events), [&[ERROR][..], &["Skipped"; 8]].concat());
+        assert_eq!(connection.pending(), 1);
+        assert_eq!(receive(&mut connection, &ready(b'I')), (vec![IDLE], None));
+    }
+
+    // An error in the middle of what a request answers closes it too.
+    let mut connection = open_connection();
+    assert_eq!(connection.describe_statement(""), Ok(()));
+    assert_eq!(connection.execute("", 0), Ok(()));
+    assert_eq!(connection.sync(), Ok(()));
+    let answers = [message(b't', &[0, 0]), error(), ready(b'E')].concat();
+    let (events, fault) = receive(&mut connection, &answers);
+    assert_eq!(fault, None);
+    assert_eq!(outlines(&events), ["types ", ERROR, "Skipped", "ready Failed"]);
+    assert_eq!(connection.execute("", 0), Ok(()));
+    assert_eq!(connection.sync(), Ok(()));
+    let answers = [row(&[None]), error(), ready(b'E')].concat();
+    let (events, fault) = receive(&mut connection, &answers);
+    assert_eq!(fault, None);
+    assert_eq!(outlines(&events), ["row NULL", ERROR, "ready Failed"]);
+}
+
+/// A constraint checked at the commit fails the `sync` itself, whose `Ready` still follows.
+fn errors_of_a_commit() {
+    let mut connection = open_connection();
+    assert_eq!(connection.sync(), Ok(()));
+    assert_eq!(connection.parse("", "", &[]), Ok(()));
+    assert_eq!(connection.sync(), Ok(()));
+    let (events, fault) = receive(&mut connection, &error());
+    assert_eq!(fault, None);
+    assert_eq!(outlines(&events), [ERROR]);
+    assert_eq!(connection.pending(), 3);
+    let answers = [ready(b'I'), message(b'1', b""), ready(b'I')].concat();
+    let (events, fault) = receive(&mut connection, &answers);
+    assert_eq!(fault, None);
+    assert_eq!(outlines(&events), ["ready Idle", "ParseComplete", "ready Idle"]);
+}
+
+/// The server passes over what comes after an error, also what is sent once the error is known.
+fn requests_after_an_error() {
+    let mut connection = open_connection();
+    assert_eq!(connection.parse("", "", &[]), Ok(()));
+    assert_eq!(connection.flush(), Ok(()));
+    let (events, fault) = receive(&mut connection, &error());
+    assert_eq!(fault, None);
+    assert_eq!(outlines(&events), [ERROR]);
+    assert_eq!(connection.pending(), 0);
+    assert_eq!(connection.simple_query("SELECT 1"), Ok(()));
+    assert_eq!(connection.bind("", "", &[], &[]), Ok(()));
+    assert_eq!(connection.pending(), 2);
+    assert_eq!(drain(&mut connection), (vec![Event::Skipped, Event::Skipped], None));
+    assert_eq!(connection.sync(), Ok(()));
+    assert_eq!(connection.simple_query(""), Ok(()));
+    assert_eq!(drain(&mut connection), (Vec::new(), None));
+    let answers = [ready(b'I'), message(b'I', b""), ready(b'I')].concat();
+    let (events, fault) = receive(&mut connection, &answers);
+    assert_eq!(fault, None);
+    assert_eq!(outlines(&events), ["ready Idle", "EmptyQuery", "ready Idle"]);
+}
+
+/// Messages that answer no request may come at any time.
+fn asynchronous_messages() {
+    let notification = message(b'A', b"\0\0\x30\x39news\0hello\0");
+    let others = [
+        message(b'S', b"TimeZone\0UTC\0"),
+        diagnostic(b'N', "NOTICE", "00000", "a note"),
+        notification.clone(),
+    ];
+    let expected = [
+        "ParameterStatus { name: \"TimeZone\", value: \"UTC\" }",
+        "NOTICE: a note (SQLSTATE 00000)",
+        "news: hello",
+    ];
+    let mut connection = open_connection();
+    let (events, fault) = receive(&mut connection, &others.concat());
+    assert_eq!(fault, None);
+    assert_eq!(outlines(&events), expected);
+    assert_eq!(connection.pending(), 0);
+
+    assert_eq!(connection.execute("", 0), Ok(()));
+    assert_eq!(connection.sync(), Ok(()));
+    let answers = [others.concat(), row(&[None]), others.concat(), complete("SELECT 1"), notification].concat();
+    let (events, fault) = receive(&mut connection, &[answers, ready(b'I')].concat());
+    assert_eq!(fault, None);
+    let all = [&expected[..], &["row NULL"], &expected, &["SELECT 1", "news: hello", "ready Idle"]].concat();
+    assert_eq!(outlines(&events), all);
+    let sent = Notification { process_id: 12_345, channel: String::from("news"), payload: String::from("hello") };
+    assert_eq!(events.last_chunk(), Some(&[Event::Notification(sent), IDLE]));
+
+    // A session that leaves UTF-8 ends, since nothing it sends could be trusted to be text.
+    let (events, fault) = receive(&mut connection, &message(b'S', b"client_encoding\0LATIN1\0"));
+    assert!(events.is_empty() && matches!(fault, Some(ConnectionError::Protocol(_))));
+}
+
+fn diagnostics() {
+    let text = |text: &str| Some(String::from(text));
+    let full = notice_of(
+        "SHINWEIS|VNOTICE|C23505|Mmessage|Ddetail|Hhint|P7|p8|qquery|Wcontext|sschema|ttable|ccolumn|dtype|\
+         nconstraint|Ffile.c|L42|Rroutine|Xof a later version|",
+    );
+    let expected = Diagnostic {
+        severity: Severity::Notice,
+        code: SqlState::UNIQUE_VIOLATION,
+        message: String::from("message"),
+        detail: text("detail"),
+        hint: text("hint"),
+        position: Some(7),
+        internal_position: Some(8),
+        internal_query: text("query"),
+        context: text("context"),
+        schema: text("schema"),
+        table: text("table"),
+        column: text("column"),
+        data_type: text("type"),
+        constraint: text("constraint"),
+        file: text("file.c"),
+        line: Some(42),
+        routine: text("routine"),
+    };
+    assert_eq!(full, expected);
+    assert_eq!(format!("{}", full), "NOTICE: message (SQLSTATE 23505)");
+
+    // A pooler sends no `V`, and the order of the fields is free.
+    let short = notice_of("Mmessage|C57014|SWARNING|Pseven|");
+    assert_eq!((short.severity, short.code), (Severity::Warning, SqlState::QUERY_CANCELED));
+    assert_eq!((short.position, short.detail), (None, None));
+    // Of a field sent twice the last counts, and a `V` that names no severity leaves the `S`.
+    let twice = notice_of("SLOG|VWARNUNG|C00000|C57014|Mfirst|Msecond|P7|Pseven|");
+    assert_eq!((twice.severity, twice.code), (Severity::Log, SqlState::QUERY_CANCELED));
+    assert_eq!((twice.message.as_str(), twice.position), ("second", None));
+    let names = ["DEBUG", "LOG", "INFO", "NOTICE", "WARNING", "ERROR", "FATAL", "PANIC"];
+    let severities = names.map(|name| notice_of(&format!("S{}|C00000|M|", name)).severity);
+    assert!(severities.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(severities.map(|severity| severity.to_string()), names);
+
+    assert_eq!(SqlState::new("40001"), Some(SqlState::SERIALIZATION_FAILURE));
+    assert_eq!(SqlState::new("40P01"), Some(SqlState::DEADLOCK_DETECTED));
+    assert_eq!(SqlState::new("23503"), Some(SqlState::FOREIGN_KEY_VIOLATION));
+    assert_eq!(SqlState::DEADLOCK_DETECTED.class(), "40");
+    assert_eq!(SqlState::DEADLOCK_DETECTED.as_str(), "40P01");
+    for code in ["", "2350", "235055", "2350a", "2350-", "\u{fc}\u{fc}1"] {
+        assert_eq!(SqlState::new(code), None);
+    }
+}
+
+fn ends_of_a_session() {
+    // The server ends it, whatever waits.
+    for severity in ["FATAL", "PANIC"] {
+        let mut connection = open_connection();
+        queue_statement(&mut connection);
+        let end = diagnostic(b'E', severity, "57P01", "terminating connection");
+        let (events, fault) = receive(&mut connection, &[end, message(b'1', b"")].concat());
+        assert_eq!(fault, Some(ConnectionError::Closed));
+        assert_eq!(outlines(&events), [format!("{}: terminating connection (SQLSTATE 57P01)", severity)]);
+        assert_eq!(connection.pending(), 0);
+        assert_eq!(connection.cancel_request(), None);
+        assert!(connection.take_output().is_empty());
+        assert_eq!(connection.sync(), Err(SendError::Ended(ConnectionError::Closed)));
+    }
+    // It may do so while nothing is asked.
+    let mut connection = open_connection();
+    let (events, fault) = receive(&mut connection, &diagnostic(b'E', "FATAL", "57P01", "terminating connection"));
+    assert_eq!(fault, Some(ConnectionError::Closed));
+    assert_eq!(outlines(&events), ["FATAL: terminating connection (SQLSTATE 57P01)"]);
+
+    // The caller ends it, and what is queued still goes out before.
+    let mut connection = open_connection();
+    assert_eq!(connection.simple_query(""), Ok(()));
+    assert_eq!(connection.terminate(), Ok(()));
+    assert_eq!(connection.take_output(), b"Q\0\0\0\x05\0X\0\0\0\x04");
+    assert!(connection.take_output().is_empty());
+    assert_eq!(connection.pending(), 0);
+    assert_eq!(connection.cancel_request(), None);
+    assert_eq!(connection.next_event(), Err(ConnectionError::Closed));
+    assert_eq!(connection.receive(&trusting_start()), Err(ConnectionError::Closed));
+    assert_eq!(connection.terminate(), Err(SendError::Ended(ConnectionError::Closed)));
+
+    // After an error that awaits its sync it can end too.
+    let mut connection = open_connection();
+    assert_eq!(connection.parse("", "", &[]), Ok(()));
+    receive(&mut connection, &error());
+    connection.take_output();
+    assert_eq!(connection.terminate(), Ok(()));
+    assert_eq!(connection.take_output(), b"X\0\0\0\x04");
+}
+
+fn command_tags() {
+    let tags = [
+        ("INSERT 0 5", Some(5)),
+        ("SELECT 18446744073709551615", Some(u64::MAX)),
+        ("SELECT 18446744073709551616", None),
+        ("UPDATE 0", Some(0)),
+        ("CREATE TABLE", None),
+        ("BEGIN", None),
+        ("", None),
+    ];
+    for (text, rows) in tags {
+        let read = tag(text);
+        assert_eq!((read.as_str(), read.rows()), (text, rows));
+        assert_eq!(format!("{}", read), text);
+    }
+}
+
+fn lawful_traits() {
+    assert!(lawful::holds_laws(&Event::ParseComplete, &Event::ParseComplete, &Event::BindComplete));
+    let (idle, failed) = (TransactionStatus::Idle, TransactionStatus::Failed);
+    assert!(lawful::holds_laws(&idle, &idle, &failed));
+    let column = |name| column(name, DataType::INT4, None);
+    assert!(lawful::holds_laws(&column("a"), &column("a"), &column("b")));
+    let row = |value: u8| Row { values: vec![None, Some(vec![value])] };
+    assert!(lawful::holds_laws(&row(1), &row(1), &row(2)));
+    let news = |payload: &str| Notification {
+        process_id: 1,
+        channel: String::from("news"),
+        payload: String::from(payload),
+    };
+    assert!(lawful::holds_laws(&news("a"), &news("a"), &news("b")));
+    assert!(lawful::holds_laws(&Severity::Error, &Severity::Error, &Severity::Fatal));
+    let (early, late) = (SqlState::FOREIGN_KEY_VIOLATION, SqlState::UNIQUE_VIOLATION);
+    assert!(lawful::holds_laws(&early, &early, &late));
+    let tags: Vec<CommandTag> = ["INSERT 0 1", "INSERT 0 1", "SELECT 1"].map(tag).to_vec();
+    assert!(lawful::holds_laws(&tags[0], &tags[1], &tags[2]));
+    let errors: Vec<Diagnostic> = ["a", "a", "b"].map(notice).to_vec();
+    assert!(lawful::holds_laws(&errors[0], &errors[1], &errors[2]));
+    let not_ready = SendError::NotReady;
+    assert!(lawful::holds_laws(&not_ready, &not_ready, &SendError::Ended(ConnectionError::Closed)));
+    assert_eq!(format!("{}", not_ready), "session is not ready yet");
+}
+
+fn tag(text: &str) -> CommandTag {
+    let mut connection = open_connection();
+    assert_eq!(connection.execute("", 0), Ok(()));
+    match receive(&mut connection, &complete(text)).0.pop() {
+        Some(Event::Complete(tag)) => tag,
+        other => panic!("no tag: {:?}", other),
+    }
+}
+
+fn notice(text: &str) -> Diagnostic {
+    notice_of(&format!("SNOTICE|C00000|M{}|", text))
+}
+
+/// The notice of `fields`, each with a `|` behind it.
+fn notice_of(fields: &str) -> Diagnostic {
+    let body = [fields.replace('|', "\0").as_bytes(), &[0]].concat();
+    match receive(&mut open_connection(), &message(b'N', &body)).0.pop() {
+        Some(Event::Notice(notice)) => notice,
+        other => panic!("no notice: {:?}", other),
+    }
+}

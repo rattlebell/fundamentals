@@ -1,0 +1,131 @@
+//! The checks of rattlebell__postgres: the login by the exchange of RFC 7677, what each request makes of
+//! the answers of a server, what a hostile server gets, the text and the binary form of each type, and a
+//! whole session recorded with PostgreSQL 16 and a login with 18.
+
+mod hostile;
+mod queries;
+mod recorded;
+mod sessions;
+mod startup;
+mod values;
+
+use rattlebell__hex as hex;
+use rattlebell__postgres::{
+    Connection, ConnectionError, Event, Options, ProtocolError, ProtocolErrorKind, TransactionStatus,
+};
+
+pub fn run() {
+    startup::run();
+    queries::run();
+    hostile::run();
+    values::run();
+    sessions::run();
+}
+
+/// The bytes whose base64 is `rOprNGfwEbeRWgbNEkqO`, the nonce of the client in RFC 7677.
+const NONCE: [u8; 15] =
+    [0xac, 0xea, 0x6b, 0x34, 0x67, 0xf0, 0x11, 0xb7, 0x91, 0x5a, 0x06, 0xcd, 0x12, 0x4a, 0x8e];
+
+/// The key of the session `open_connection` starts.
+const CANCEL_KEY: [u8; 8] = [0, 0, 0x30, 0x39, 0xde, 0xad, 0xbe, 0xef];
+
+const IDLE: Event = Event::Ready(TransactionStatus::Idle);
+
+fn connect(options: Options) -> Connection {
+    Connection::new(options, NONCE).unwrap()
+}
+
+fn fault(tag: u8, kind: ProtocolErrorKind) -> ConnectionError {
+    ConnectionError::Protocol(ProtocolError { tag, kind })
+}
+
+fn bytes_of(digits: &str) -> Vec<u8> {
+    hex::decode(digits).unwrap()
+}
+
+/// A message with its tag and its length.
+fn message(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut message = vec![tag];
+    message.extend_from_slice(&(body.len() as i32 + 4).to_be_bytes());
+    message.extend_from_slice(body);
+    message
+}
+
+fn authentication(code: i32, data: &[u8]) -> Vec<u8> {
+    message(b'R', &[&code.to_be_bytes(), data].concat())
+}
+
+/// An error or a notice of the fields a server always sends.
+fn diagnostic(tag: u8, severity: &str, code: &str, text: &str) -> Vec<u8> {
+    message(tag, format!("S{}\0V{}\0C{}\0M{}\0\0", severity, severity, code, text).as_bytes())
+}
+
+/// What a server that trusts the user says up to the first `Ready`.
+fn trusting_start() -> Vec<u8> {
+    [authentication(0, &[]), message(b'K', &CANCEL_KEY), message(b'Z', b"I")].concat()
+}
+
+/// A connection that takes requests, with nothing in its output.
+fn open_connection() -> Connection {
+    let mut connection = connect(Options::new("app"));
+    connection.take_output();
+    assert!(connection.receive(&trusting_start()).is_ok());
+    assert_eq!(drain(&mut connection).0.len(), 1);
+    connection
+}
+
+/// Every event there is, and the reason if the connection ended after them.
+fn drain(connection: &mut Connection) -> (Vec<Event>, Option<ConnectionError>) {
+    let mut events = Vec::new();
+    loop {
+        match connection.next_event() {
+            Ok(Some(event)) => events.push(event),
+            Ok(None) => return (events, None),
+            Err(error) => return (events, Some(error)),
+        }
+    }
+}
+
+/// `drain` after `bytes`.
+fn receive(connection: &mut Connection, bytes: &[u8]) -> (Vec<Event>, Option<ConnectionError>) {
+    match connection.receive(bytes) {
+        Ok(()) => drain(connection),
+        Err(error) => (Vec::new(), Some(error)),
+    }
+}
+
+fn outlines(events: &[Event]) -> Vec<String> {
+    events.iter().map(outline).collect()
+}
+
+/// An event in a line.
+fn outline(event: &Event) -> String {
+    match event {
+        Event::Ready(status) => format!("ready {:?}", status),
+        Event::ParameterTypes(types) => {
+            format!("types {}", join(types.iter().map(|data_type| data_type.oid().to_string())))
+        }
+        Event::Columns(columns) => {
+            let columns = columns.iter().map(|column| match column.format {
+                None => format!("{} {}", column.name, column.data_type.oid()),
+                Some(format) => format!("{} {} {:?}", column.name, column.data_type.oid(), format),
+            });
+            format!("columns {}", join(columns))
+        }
+        Event::Row(row) => {
+            let values = row.values.iter().map(|value| match value {
+                None => String::from("NULL"),
+                Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            });
+            format!("row {}", join(values))
+        }
+        Event::Complete(tag) => tag.to_string(),
+        Event::Error(diagnostic) | Event::Notice(diagnostic) => diagnostic.to_string(),
+        Event::Notification(notification) => format!("{}: {}", notification.channel, notification.payload),
+        other => format!("{:?}", other),
+    }
+}
+
+fn join(parts: impl Iterator<Item = String>) -> String {
+    parts.collect::<Vec<_>>().join(", ")
+}

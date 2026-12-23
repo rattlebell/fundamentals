@@ -1,0 +1,512 @@
+//! A connection up to the first `Ready`: the request for TLS, the startup message, and the login. The
+//! exchange of SCRAM is the example of RFC 7677, section 3. Its other forms, with a channel binding and
+//! with a name to escape, have no published answers; those here come from Python's `hashlib` and `hmac`,
+//! which give the answers of the RFC for its example.
+
+use rattlebell__postgres::{
+    read_tls_answer, AuthenticationError, Connection, ConnectionError, Event, MessageError, Options,
+    OptionsError, ProtocolErrorKind, SendError, SqlState, TlsAnswer, TlsAnswerError, TLS_REQUEST,
+};
+
+use super::{
+    authentication, connect, diagnostic, drain, fault, message, outlines, receive, trusting_start, CANCEL_KEY,
+    IDLE, NONCE,
+};
+use crate::lawful;
+use crate::splits::same_however_cut;
+
+const CLIENT_FIRST: &str = "n,,n=user,r=rOprNGfwEbeRWgbNEkqO";
+const SERVER_FIRST: &str =
+    "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+const CLIENT_FINAL: &str = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
+    p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+const SERVER_FINAL: &str = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+
+/// The mechanisms of a server with TLS, and of one without.
+const WITH_BINDING: &[u8] = b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0";
+const WITHOUT_BINDING: &[u8] = b"SCRAM-SHA-256\0\0";
+
+pub fn run() {
+    tls_answers();
+    startup_messages();
+    refused_options();
+    scram_of_the_rfc();
+    scram_with_binding();
+    scram_escapes_the_user();
+    broken_server_first();
+    broken_server_final();
+    iteration_bounds();
+    unproven_servers();
+    clear_text();
+    methods_and_mechanisms();
+    settings_and_key();
+    notification_of_the_login();
+    refused_logins();
+    requests_before_ready();
+    lawful_traits();
+}
+
+fn user_options() -> Options {
+    Options::new("user").with_password(b"pencil")
+}
+
+/// A connection of `options` once it took `received`, with the startup message out of the way.
+fn after(options: Options, received: &[&[u8]]) -> (Connection, Option<ConnectionError>) {
+    let mut connection = connect(options);
+    connection.take_output();
+    let (_, fault) = receive(&mut connection, &received.concat());
+    (connection, fault)
+}
+
+/// Why a login by `options` ends after `received`.
+fn login_fault(options: Options, received: &[&[u8]]) -> Option<AuthenticationError> {
+    match after(options, received).1 {
+        Some(ConnectionError::Authentication(error)) => Some(error),
+        None => None,
+        Some(other) => panic!("another end: {}", other),
+    }
+}
+
+fn sasl(mechanisms: &[u8]) -> Vec<u8> {
+    authentication(10, mechanisms)
+}
+
+fn server_first(text: &str) -> Vec<u8> {
+    authentication(11, text.as_bytes())
+}
+
+fn server_final(text: &str) -> Vec<u8> {
+    authentication(12, text.as_bytes())
+}
+
+fn initial_response(mechanism: &str, response: &str) -> Vec<u8> {
+    let length = (response.len() as i32).to_be_bytes();
+    message(b'p', &[mechanism.as_bytes(), &[0], &length, response.as_bytes()].concat())
+}
+
+fn tls_answers() {
+    assert_eq!(TLS_REQUEST, [0, 0, 0, 8, 4, 210, 22, 47]);
+    assert_eq!(read_tls_answer(b""), Ok(None));
+    assert_eq!(read_tls_answer(b"S"), Ok(Some(TlsAnswer::Accepted)));
+    assert_eq!(read_tls_answer(b"N"), Ok(Some(TlsAnswer::Refused)));
+    assert_eq!(read_tls_answer(b"SR"), Err(TlsAnswerError::ExtraBytes));
+    assert_eq!(read_tls_answer(b"NS"), Err(TlsAnswerError::ExtraBytes));
+    assert_eq!(read_tls_answer(b"E"), Err(TlsAnswerError::ServerError));
+    assert_eq!(read_tls_answer(b"E\0\0\0\x20Sgive me the password"), Err(TlsAnswerError::ServerError));
+    assert_eq!(read_tls_answer(b"HTTP/1.1 400"), Err(TlsAnswerError::UnknownAnswer));
+    assert_eq!(read_tls_answer(b"\0"), Err(TlsAnswerError::UnknownAnswer));
+    assert!(!format!("{}", TlsAnswerError::ServerError).contains("password"));
+}
+
+fn startup_messages() {
+    let startup = |options: Options| connect(options).take_output();
+    let settings = |text: &str| {
+        let length = (text.len() as i32 + 9).to_be_bytes();
+        [&length[..], &[0, 3, 0, 0], text.as_bytes(), &[0]].concat()
+    };
+    let plain = settings("user\0app\0client_encoding\0UTF8\0DateStyle\0ISO\0");
+    assert_eq!(startup(Options::new("app")), plain);
+    // A password is not named before the server asks for it.
+    assert_eq!(startup(Options::new("app").with_password(b"pencil")), plain);
+    let options = Options::new("app")
+        .with_parameter("application_name", "shop")
+        .with_database("orders")
+        .with_parameter("search_path", "a, b");
+    let expected = "user\0app\0database\0orders\0client_encoding\0UTF8\0DateStyle\0ISO\0\
+        application_name\0shop\0search_path\0a, b\0";
+    assert_eq!(startup(options), settings(expected));
+
+    let mut connection = connect(Options::new("app"));
+    assert!(!connection.take_output().is_empty());
+    assert!(connection.take_output().is_empty());
+}
+
+fn refused_options() {
+    let refusal = |options: Options| Connection::new(options, NONCE).err();
+    let reserved = [
+        "user", "USER", "database", "replication", "client_encoding", "Client_Encoding", "DateStyle", "datestyle",
+        "_pq_.x", "_PQ_.x",
+    ];
+    for name in reserved {
+        let expected = OptionsError::ReservedParameter { name: String::from(name) };
+        assert_eq!(refusal(Options::new("app").with_parameter(name, "x")), Some(expected));
+    }
+    let nameless = Options::new("app").with_parameter("", "x");
+    assert_eq!(refusal(nameless), Some(OptionsError::EmptyParameterName));
+
+    let zero_byte = Some(OptionsError::Message(MessageError::ZeroByte));
+    assert_eq!(refusal(Options::new("a\0b")), zero_byte);
+    assert_eq!(refusal(Options::new("app").with_database("a\0b")), zero_byte);
+    assert_eq!(refusal(Options::new("app").with_password(b"a\0b")), zero_byte);
+    assert_eq!(refusal(Options::new("app").with_parameter("a\0b", "x")), zero_byte);
+    assert_eq!(refusal(Options::new("app").with_parameter("x", "a\0b")), zero_byte);
+
+    // The server takes 10000 bytes behind the length, 46 of which are there without a user.
+    assert_eq!(refusal(Options::new(&"a".repeat(9954))), None);
+    let too_long = Some(OptionsError::Message(MessageError::TooLong));
+    assert_eq!(refusal(Options::new(&"a".repeat(9955))), too_long);
+
+    for length in [1, 32, 64] {
+        assert_eq!(refusal(user_options().with_channel_binding(&vec![1; length])), None);
+    }
+    for length in [0, 65] {
+        let options = user_options().with_channel_binding(&vec![1; length]);
+        assert_eq!(refusal(options), Some(OptionsError::ChannelBinding));
+    }
+    let nothing_to_bind = Options::new("app").with_channel_binding(&[1; 32]);
+    assert_eq!(refusal(nothing_to_bind), Some(OptionsError::ChannelBindingWithoutPassword));
+
+    let bounded = |least, greatest| {
+        refusal(user_options().with_min_iterations(least).with_max_iterations(greatest))
+    };
+    for (least, greatest) in [(0, 1), (1, 1), (4096, 4096), (0, u32::MAX), (u32::MAX, u32::MAX)] {
+        assert_eq!(bounded(least, greatest), None);
+    }
+    for (least, greatest) in [(0, 0), (1, 0), (4097, 4096), (u32::MAX, 1)] {
+        assert_eq!(bounded(least, greatest), Some(OptionsError::Iterations));
+    }
+    // One bound alone meets the default of the other.
+    assert_eq!(refusal(user_options().with_max_iterations(4095)), Some(OptionsError::Iterations));
+    assert_eq!(refusal(user_options().with_min_iterations(1_000_001)), Some(OptionsError::Iterations));
+}
+
+/// Runs the exchange and checks both messages of the client, then that the server took the login.
+fn check_exchange(
+    options: Options,
+    mechanisms: &[u8],
+    (mechanism, client_first): (&str, &str),
+    client_final: &str,
+    signature: &str,
+) {
+    let mut connection = connect(options);
+    connection.take_output();
+    assert_eq!(receive(&mut connection, &sasl(mechanisms)), (Vec::new(), None));
+    assert_eq!(connection.take_output(), initial_response(mechanism, client_first));
+    assert_eq!(receive(&mut connection, &server_first(SERVER_FIRST)), (Vec::new(), None));
+    assert_eq!(connection.take_output(), message(b'p', client_final.as_bytes()));
+    assert_eq!(receive(&mut connection, &server_final(signature)), (Vec::new(), None));
+    assert!(connection.take_output().is_empty());
+    assert_eq!(receive(&mut connection, &trusting_start()), (vec![IDLE], None));
+}
+
+fn scram_of_the_rfc() {
+    let exchange = ("SCRAM-SHA-256", CLIENT_FIRST);
+    check_exchange(user_options(), WITHOUT_BINDING, exchange, CLIENT_FINAL, SERVER_FINAL);
+    // Without data to bind, an offer to bind changes nothing.
+    check_exchange(user_options(), WITH_BINDING, exchange, CLIENT_FINAL, SERVER_FINAL);
+    // An unknown mechanism is passed over.
+    let mechanisms = b"SCRAM-SHA-512\0SCRAM-SHA-256\0OAUTHBEARER\0\0";
+    check_exchange(user_options(), mechanisms, exchange, CLIENT_FINAL, SERVER_FINAL);
+
+    // Every cut of the bytes of the server gives the same answers, which need all of them.
+    let first = [sasl(WITHOUT_BINDING), server_first(SERVER_FIRST)].concat();
+    let sent = same_however_cut(&first, |parts| {
+        let mut connection = connect(user_options());
+        connection.take_output();
+        let events: Vec<_> = parts.iter().map(|part| receive(&mut connection, part)).collect();
+        assert!(events.iter().all(|(events, fault)| events.is_empty() && fault.is_none()));
+        connection.take_output()
+    });
+    let final_message = message(b'p', CLIENT_FINAL.as_bytes());
+    assert_eq!(sent, [initial_response("SCRAM-SHA-256", CLIENT_FIRST), final_message].concat());
+}
+
+fn scram_with_binding() {
+    let data: Vec<u8> = (0..32).collect();
+    let options = || user_options().with_channel_binding(&data);
+    check_exchange(
+        options(),
+        WITH_BINDING,
+        ("SCRAM-SHA-256-PLUS", "p=tls-server-end-point,,n=user,r=rOprNGfwEbeRWgbNEkqO"),
+        "c=cD10bHMtc2VydmVyLWVuZC1wb2ludCwsAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=,\
+         r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=nY1Wus9a+gM2DrbQ1msXFgyhW6KM5ktOxWiU+/P/EGY=",
+        "v=RwppMGddhz/J0lFYaRReBjXcQeNUFP5Qc76Lo5Exrig=",
+    );
+    // Someone between the two may have taken the offer to bind out, so the client gives no proof without it.
+    let unbound = Some(AuthenticationError::UnboundChannel);
+    for mechanisms in [WITHOUT_BINDING, b"SCRAM-SHA-1\0\0", b"\0"] {
+        assert_eq!(login_fault(options(), &[&sasl(mechanisms)]), unbound);
+    }
+}
+
+fn scram_escapes_the_user() {
+    check_exchange(
+        Options::new("a=b,c").with_password(b"pencil"),
+        WITHOUT_BINDING,
+        ("SCRAM-SHA-256", "n,,n=a=3Db=2Cc,r=rOprNGfwEbeRWgbNEkqO"),
+        "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
+         p=bJKq6Cr+J+Orrk2OQPQOAHxO19l/M9lTgL7yO1DpR34=",
+        "v=C5fab32g43kr9kl0OOZIuxs9xxu42NlEjGXB364T6vE=",
+    );
+}
+
+fn broken_server_first() {
+    let fault = |first: &[u8]| {
+        login_fault(user_options(), &[&sasl(WITHOUT_BINDING), &authentication(11, first)])
+    };
+    assert_eq!(fault(SERVER_FIRST.as_bytes()), None);
+    assert_eq!(fault(format!("{},x=an extension", SERVER_FIRST).as_bytes()), None);
+
+    let nonce = "r=rOprNGfwEbeRWgbNEkqO";
+    for first in [
+        // The nonce of the client alone, cut, changed, and in another place.
+        format!("{},s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", nonce),
+        String::from("r=rOprNGfwEbeRWgbNEkq,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"),
+        String::from("r=rOprNGfwEbeRWgbNEkqo+more,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"),
+        String::from("r=more+rOprNGfwEbeRWgbNEkqO,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"),
+        String::from("r=,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"),
+    ] {
+        assert_eq!(fault(first.as_bytes()), Some(AuthenticationError::WrongNonce), "{}", first);
+    }
+    let malformed = [
+        String::new(),
+        String::from("e=other-error"),
+        format!("{}+more", nonce),
+        format!("{}+more,s=W22ZaJ0SNY7soEsUEjb6gQ==", nonce),
+        format!("{}+more,i=4096", nonce),
+        format!("{}+more,i=4096,s=W22ZaJ0SNY7soEsUEjb6gQ==", nonce),
+        format!("m=must know,{}+more,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", nonce),
+        format!("{}+more,s=W22ZaJ0SNY7soEsUEjb6gQ=,i=4096", nonce),
+        format!("{}+more,s=W22Z*J0SNY7soEsUEjb6gQ==,i=4096", nonce),
+        format!("{}+more,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=", nonce),
+        format!("{}+more,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=+4096", nonce),
+        format!("{}+more,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=-4096", nonce),
+        format!("{}+more,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096 ", nonce),
+        format!("{}+more,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4294967296", nonce),
+        format!("{}{},s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", nonce, "x".repeat(1024)),
+    ];
+    for first in malformed {
+        assert_eq!(fault(first.as_bytes()), Some(AuthenticationError::MalformedMessage), "{}", first);
+    }
+    assert_eq!(fault(b"r=rOprNGfwEbeRWgbNEkqO\xff,s=AAAA,i=4096"), Some(AuthenticationError::MalformedMessage));
+}
+
+fn broken_server_final() {
+    let fault = |text: &str| {
+        let exchange = [sasl(WITHOUT_BINDING), server_first(SERVER_FIRST), server_final(text)].concat();
+        login_fault(user_options(), &[&exchange])
+    };
+    assert_eq!(fault(SERVER_FINAL), None);
+    assert_eq!(fault(&format!("{},x=an extension", SERVER_FINAL)), None);
+    let wrong = [
+        // The signature with its first and its last byte changed, one cut short, one too long, and none.
+        "v=7rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=",
+        "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G8=",
+        "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95A==",
+        "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4A",
+        "v=",
+        // That of an exchange for another user.
+        "v=C5fab32g43kr9kl0OOZIuxs9xxu42NlEjGXB364T6vE=",
+    ];
+    for text in wrong {
+        assert_eq!(fault(text), Some(AuthenticationError::WrongServerSignature), "{}", text);
+    }
+    assert_eq!(fault("e=invalid-proof"), Some(AuthenticationError::RefusedProof));
+    for text in ["", "v", "x=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", "v=6rri*"] {
+        assert_eq!(fault(text), Some(AuthenticationError::MalformedMessage), "{}", text);
+    }
+}
+
+fn iteration_bounds() {
+    let fault = |options: Options, count: u32| {
+        let first = format!("r=rOprNGfwEbeRWgbNEkqO+more,s=W22ZaJ0SNY7soEsUEjb6gQ==,i={}", count);
+        login_fault(options, &[&sasl(WITHOUT_BINDING), &server_first(&first)])
+    };
+    let refused = |count| Some(AuthenticationError::Iterations { count });
+    assert_eq!(fault(user_options(), 4095), refused(4095));
+    assert_eq!(fault(user_options(), 4096), None);
+    assert_eq!(fault(user_options(), 1_000_001), refused(1_000_001));
+    assert_eq!(fault(user_options(), u32::MAX), refused(u32::MAX));
+    let narrow = || user_options().with_min_iterations(5).with_max_iterations(6);
+    let answers = [4, 5, 6, 7].map(|count| fault(narrow(), count));
+    assert_eq!(answers, [refused(4), None, None, refused(7)]);
+    // The bounds may take 0, and the algorithm does not.
+    assert_eq!(fault(user_options().with_min_iterations(0), 0), refused(0));
+    assert_eq!(fault(user_options().with_min_iterations(0), 1), None);
+}
+
+/// The server says that all is well before it proved that it knows the password.
+fn unproven_servers() {
+    let taken = authentication(0, &[]);
+    let unproven = Some(AuthenticationError::UnprovenServer);
+    let first = server_first(SERVER_FIRST);
+    assert_eq!(login_fault(user_options(), &[&taken]), unproven);
+    assert_eq!(login_fault(user_options(), &[&sasl(WITHOUT_BINDING), &taken]), unproven);
+    assert_eq!(login_fault(user_options(), &[&sasl(WITHOUT_BINDING), &first, &taken]), unproven);
+    assert_eq!(login_fault(Options::new("user"), &[&taken]), None);
+    let allowed = user_options().with_clear_text_password_allowed();
+    assert_eq!(login_fault(allowed, &[&taken]), unproven);
+    assert_eq!(login_fault(user_options().with_channel_binding(&[1; 32]), &[&taken]), unproven);
+
+    // Every other step out of its order is a fault of the protocol, a second login among them.
+    let out_of_order = Some(fault(b'R', ProtocolErrorKind::Unexpected));
+    let last = server_final(SERVER_FINAL);
+    let offer = sasl(WITHOUT_BINDING);
+    let clear_text = authentication(3, &[]);
+    let orders: [&[&[u8]]; 10] = [
+        &[&first],
+        &[&last],
+        &[&offer, &offer],
+        &[&offer, &last],
+        &[&offer, &clear_text],
+        &[&offer, &first, &first],
+        &[&offer, &first, &offer],
+        &[&offer, &first, &last, &last],
+        &[&offer, &first, &last, &offer],
+        &[&offer, &first, &last, &taken, &taken],
+    ];
+    for order in orders {
+        assert_eq!(after(user_options(), order).1, out_of_order);
+    }
+}
+
+fn clear_text() {
+    let asks = authentication(3, &[]);
+    assert_eq!(login_fault(user_options(), &[&asks]), Some(AuthenticationError::ClearTextPassword));
+    let nothing = Options::new("user").with_clear_text_password_allowed();
+    assert_eq!(login_fault(nothing, &[&asks]), Some(AuthenticationError::MissingPassword));
+    // Clear text binds to no channel, whether it is allowed or not.
+    let bound = || user_options().with_channel_binding(&[1; 32]);
+    for options in [bound(), bound().with_clear_text_password_allowed()] {
+        assert_eq!(login_fault(options, &[&asks]), Some(AuthenticationError::UnboundChannel));
+    }
+
+    let allowed = || user_options().with_clear_text_password_allowed();
+    let (mut connection, end) = after(allowed(), &[&asks]);
+    assert_eq!(end, None);
+    assert_eq!(connection.take_output(), message(b'p', b"pencil\0"));
+    assert_eq!(receive(&mut connection, &trusting_start()), (vec![IDLE], None));
+    let twice = after(allowed(), &[&asks, &asks]);
+    assert!(matches!(twice.1, Some(ConnectionError::Protocol(_))));
+}
+
+fn methods_and_mechanisms() {
+    for code in [2, 5, 6, 7, 8, 9, 13, -1] {
+        let asks = authentication(code, b"salt");
+        assert_eq!(
+            login_fault(user_options(), &[&asks]),
+            Some(AuthenticationError::UnsupportedMethod { code })
+        );
+    }
+    let unsupported = Some(AuthenticationError::UnsupportedMechanism);
+    for mechanisms in [&b"\0"[..], b"SCRAM-SHA-1\0\0", b"SCRAM-SHA-256-PLUS\0\0"] {
+        assert_eq!(login_fault(user_options(), &[&sasl(mechanisms)]), unsupported);
+    }
+    let bound = user_options().with_channel_binding(&[1; 32]);
+    assert_eq!(login_fault(bound, &[&sasl(b"SCRAM-SHA-256-PLUS\0\0")]), None);
+    let missing = Some(AuthenticationError::MissingPassword);
+    assert_eq!(login_fault(Options::new("user"), &[&sasl(WITHOUT_BINDING)]), missing);
+}
+
+fn settings_and_key() {
+    let setting = |name: &str, value: &str| message(b'S', format!("{}\0{}\0", name, value).as_bytes());
+    let start = [
+        authentication(0, &[]),
+        setting("server_version", "18.1"),
+        diagnostic(b'N', "WARNING", "01000", "a collation changed"),
+        setting("client_encoding", "UTF8"),
+        message(b'K', &CANCEL_KEY),
+    ];
+    let (mut connection, _) = after(Options::new("app"), &[]);
+    assert_eq!(connection.cancel_request(), None);
+    let (events, end) = receive(&mut connection, &start.concat());
+    assert_eq!(end, None);
+    let expected = Event::ParameterStatus { name: String::from("server_version"), value: String::from("18.1") };
+    assert_eq!(events.first(), Some(&expected));
+    assert!(matches!(events.get(1), Some(Event::Notice(_))));
+    assert_eq!(events.len(), 3);
+    let request = [&[0, 0, 0, 16, 4, 210, 22, 46][..], &CANCEL_KEY].concat();
+    assert_eq!(connection.cancel_request(), Some(request.clone()));
+    assert_eq!(receive(&mut connection, &message(b'Z', b"I")), (vec![IDLE], None));
+    assert_eq!(connection.cancel_request(), Some(request));
+
+    // A server or a pooler may give no key.
+    let without_key = [authentication(0, &[]), message(b'Z', b"I")].concat();
+    let (connection, end) = after(Options::new("app"), &[&without_key]);
+    assert_eq!((connection.cancel_request(), end), (None, None));
+
+    // UTF-8 goes by several names, and nothing else is taken.
+    let encoded = |value: &str| {
+        let start = [authentication(0, &[]), setting("client_encoding", value)];
+        after(Options::new("app"), &[&start.concat()]).1
+    };
+    for name in ["UTF8", "utf-8", "UTF_8", "Unicode"] {
+        assert_eq!(encoded(name), None, "{}", name);
+    }
+    for name in ["LATIN1", "SQL_ASCII", "UTF16", ""] {
+        assert_eq!(encoded(name), Some(fault(b'S', ProtocolErrorKind::ClientEncoding)), "{}", name);
+    }
+}
+
+/// An event trigger of the login may notify a channel it listens to before the server is ready.
+fn notification_of_the_login() {
+    let notification = message(b'A', b"\0\0\x30\x39news\0hello\0");
+    let start =
+        [authentication(0, &[]), message(b'K', &CANCEL_KEY), notification, message(b'Z', b"I")];
+    let (events, end) = receive(&mut connect(Options::new("app")), &start.concat());
+    assert_eq!(end, None);
+    assert_eq!(outlines(&events), ["news: hello", "ready Idle"]);
+}
+
+/// The server refuses the login, says why, and ends the session.
+fn refused_logins() {
+    let refusal = diagnostic(b'E', "FATAL", "28P01", "password authentication failed for user \"user\"");
+    let before = [Vec::new(), sasl(WITHOUT_BINDING), [authentication(0, &[]), message(b'K', &CANCEL_KEY)].concat()];
+    for (options, start) in [Options::new("user"), user_options(), Options::new("user")].into_iter().zip(before) {
+        let mut connection = connect(options);
+        let (events, fault) = receive(&mut connection, &[start, refusal.clone()].concat());
+        let [Event::Error(error)] = &events[..] else { panic!("{:?}", events) };
+        assert_eq!(Some(error.code), SqlState::new("28P01"));
+        assert_eq!(fault, Some(ConnectionError::Closed));
+        assert_eq!(connection.receive(b"more"), Err(ConnectionError::Closed));
+        assert_eq!(connection.next_event(), Err(ConnectionError::Closed));
+        assert_eq!(connection.sync(), Err(SendError::Ended(ConnectionError::Closed)));
+        assert_eq!(connection.cancel_request(), None);
+        assert!(connection.take_output().is_empty());
+    }
+}
+
+/// A request would be read as a part of the login.
+fn requests_before_ready() {
+    let mut connection = connect(Options::new("app"));
+    connection.take_output();
+    for step in [Vec::new(), authentication(0, &[]), message(b'K', &CANCEL_KEY)] {
+        assert_eq!(receive(&mut connection, &step).1, None);
+        assert_eq!(connection.simple_query("SELECT 1"), Err(SendError::NotReady));
+        assert_eq!(connection.sync(), Err(SendError::NotReady));
+        assert_eq!(connection.flush(), Err(SendError::NotReady));
+        assert_eq!(connection.terminate(), Err(SendError::NotReady));
+        assert_eq!(connection.pending(), 0);
+        assert!(connection.take_output().is_empty());
+    }
+    receive(&mut connection, &message(b'Z', b"I"));
+    assert_eq!(connection.sync(), Ok(()));
+    assert_eq!(drain(&mut connection), (Vec::new(), None));
+}
+
+fn lawful_traits() {
+    assert!(lawful::holds_laws(&TlsAnswer::Accepted, &TlsAnswer::Accepted, &TlsAnswer::Refused));
+    let (server_error, extra) = (TlsAnswerError::ServerError, TlsAnswerError::ExtraBytes);
+    assert!(lawful::holds_laws(&server_error, &server_error, &extra));
+    let reserved = |name: &str| OptionsError::ReservedParameter { name: String::from(name) };
+    assert!(lawful::holds_laws(&reserved("a"), &reserved("a"), &reserved("b")));
+    let iterations = |count| AuthenticationError::Iterations { count };
+    assert!(lawful::holds_laws(&iterations(1), &iterations(1), &iterations(2)));
+    let (zero_byte, too_long) = (MessageError::ZeroByte, MessageError::TooLong);
+    assert!(lawful::holds_laws(&zero_byte, &zero_byte, &too_long));
+    let messages = [
+        (format!("{}", reserved("user")), "parameter user is reserved"),
+        (format!("{}", iterations(7)), "server asks for 7 iterations, outside the bounds"),
+        (format!("{}", OptionsError::Message(too_long)), "message too long"),
+        (format!("{}", OptionsError::ChannelBindingWithoutPassword), "channel binding without a password"),
+        (format!("{}", OptionsError::Iterations), "bounds of the iterations take no count"),
+        (
+            format!("{}", AuthenticationError::UnboundChannel),
+            "server asks for a login that is not bound to the channel",
+        ),
+        (format!("{}", ConnectionError::Closed), "session ended"),
+    ];
+    for (message, expected) in messages {
+        assert_eq!(message, expected);
+    }
+}

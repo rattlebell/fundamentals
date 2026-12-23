@@ -1,0 +1,218 @@
+//! The recorded sessions, step by step: the connection sends the bytes the client sent, and makes the same
+//! events of the answers however they are cut.
+
+use rattlebell__postgres::{
+    Connection, ConnectionError, DataType, Event, Format, Options, SendError, Value,
+};
+
+use super::recorded::{LOGIN_18, SESSION_16};
+use super::{authentication, bytes_of, connect, open_connection, outlines, receive, IDLE};
+use crate::splits::same_however_cut;
+
+/// What the client sent, and what the server answered.
+type Step = (Vec<u8>, Vec<u8>);
+
+type Request = fn(&mut Connection) -> Result<(), SendError>;
+
+pub fn run() {
+    let session = SESSION_16.map(step_of);
+    let (login, queries) = session.split_at(LOGIN_18.len());
+    recorded_queries(recorded_login(login), queries);
+    recorded_login(&LOGIN_18.map(step_of));
+    settings_however_cut(login);
+    answers_however_cut(queries);
+}
+
+fn step_of((sent, received): (&str, &str)) -> Step {
+    (bytes_of(sent), bytes_of(received))
+}
+
+/// The requests of the recorded session behind its login, and the events each brings.
+fn requests() -> [(Request, &'static [&'static str]); 11] {
+    [
+        (
+            |connection| {
+                let sql = "SELECT 1 AS one, NULL AS nothing; SELECT '\u{e4}' AS umlaut WHERE false";
+                connection.simple_query(sql)
+            },
+            &[
+                "columns one 23 Text, nothing 25 Text",
+                "row 1, NULL",
+                "SELECT 1",
+                "columns umlaut 25 Text",
+                "SELECT 0",
+                "ready Idle",
+            ],
+        ),
+        (
+            prepared_statement,
+            &[
+                "ParseComplete",
+                "types 23",
+                "columns n 23, digits 25",
+                "BindComplete",
+                "columns n 23 Binary, digits 25 Binary",
+                "row \0\0\0\u{1}, 1",
+                "row \0\0\0\u{2}, 2",
+                "PortalSuspended",
+                "row \0\0\0\u{3}, 3",
+                "SELECT 1",
+                "CloseComplete",
+                "CloseComplete",
+                "ready Idle",
+            ],
+        ),
+        (
+            pipeline,
+            &[
+                "ParseComplete",
+                "ERROR: division by zero (SQLSTATE 22012)",
+                "Skipped",
+                "Skipped",
+                "Skipped",
+                "Skipped",
+                "ready Idle",
+                "ParseComplete",
+                "BindComplete",
+                "row 2",
+                "SELECT 1",
+                "ready Idle",
+            ],
+        ),
+        (
+            |connection| {
+                connection.parse("", "", &[])?;
+                connection.bind("", "", &[], &[])?;
+                connection.describe_portal("")?;
+                connection.execute("", 0)?;
+                connection.sync()
+            },
+            &["ParseComplete", "BindComplete", "NoData", "EmptyQuery", "ready Idle"],
+        ),
+        (|connection| connection.simple_query("BEGIN"), &["BEGIN", "ready Open"]),
+        (
+            |connection| connection.simple_query("SELECT * FROM missing"),
+            &["ERROR: relation \"missing\" does not exist (SQLSTATE 42P01)", "ready Failed"],
+        ),
+        (|connection| connection.simple_query("ROLLBACK"), &["ROLLBACK", "ready Idle"]),
+        (
+            |connection| connection.simple_query("LISTEN news; NOTIFY news, 'hello'"),
+            &["LISTEN", "NOTIFY", "news: hello", "ready Idle"],
+        ),
+        (
+            |connection| connection.simple_query("DO $$ BEGIN RAISE NOTICE 'seven: %', 7; END $$"),
+            &["NOTICE: seven: 7 (SQLSTATE 00000)", "DO", "ready Idle"],
+        ),
+        (|connection| connection.simple_query(""), &["EmptyQuery", "ready Idle"]),
+        (|connection| connection.terminate(), &[]),
+    ]
+}
+
+fn prepared_statement(connection: &mut Connection) -> Result<(), SendError> {
+    let sql = "SELECT n, n::text AS digits FROM generate_series(1, $1) AS n";
+    connection.parse("series", sql, &[DataType::INT4])?;
+    connection.describe_statement("series")?;
+    connection.bind("cursor", "series", &[Value::Int4(3).encode(Format::Binary)], &[Format::Binary])?;
+    connection.describe_portal("cursor")?;
+    connection.execute("cursor", 2)?;
+    connection.execute("cursor", 0)?;
+    connection.close_portal("cursor")?;
+    connection.close_statement("series")?;
+    connection.sync()
+}
+
+/// Three statements, the first of which fails when its parameter is bound, with a `sync` behind the
+/// second and the third.
+fn pipeline(connection: &mut Connection) -> Result<(), SendError> {
+    for divisor in ["0", "2", "3"] {
+        connection.parse("", "SELECT 6 / $1", &[DataType::INT4])?;
+        connection.bind("", "", &[Value::from(divisor).encode(Format::Text)], &[])?;
+        connection.execute("", 0)?;
+        if divisor != "0" {
+            connection.sync()?;
+        }
+    }
+    Ok(())
+}
+
+/// The connection in the place of the recorded client, up to its first `Ready`.
+fn recorded_login(steps: &[Step]) -> Connection {
+    let options = Options::new("app")
+        .with_password(b"pencil")
+        .with_database("postgres")
+        .with_parameter("application_name", "fundamentals");
+    let mut connection = connect(options);
+    let mut events = Vec::new();
+    for (sent, received) in steps {
+        assert!(events.is_empty() && connection.cancel_request().is_none());
+        assert_eq!(&connection.take_output(), sent);
+        let (step_events, fault) = receive(&mut connection, received);
+        assert_eq!(fault, None);
+        events = step_events;
+    }
+    assert_eq!(events.pop(), Some(IDLE));
+    assert!(events.iter().all(|event| matches!(event, Event::ParameterStatus { .. })));
+    assert!(connection.cancel_request().is_some() && connection.take_output().is_empty());
+    connection
+}
+
+fn recorded_queries(connection: Connection, steps: &[Step]) {
+    let mut connection = connection;
+    for ((sent, received), (request, expected)) in steps.iter().zip(requests()) {
+        assert_eq!(request(&mut connection), Ok(()));
+        assert_eq!(&connection.take_output(), sent);
+        // The last step ends the session, and the server answers nothing.
+        if received.is_empty() {
+            assert_eq!(connection.next_event(), Err(ConnectionError::Closed));
+            continue;
+        }
+        let (events, fault) = receive(&mut connection, received);
+        assert_eq!(fault, None);
+        assert_eq!(outlines(&events), expected);
+        assert_eq!(connection.pending(), 0);
+    }
+}
+
+/// What the server says behind the proof of SCRAM, to a connection that needs none.
+fn settings_however_cut(login: &[Step]) {
+    let taken = authentication(0, &[]);
+    let received = &login[login.len() - 1].1;
+    let start = received.windows(taken.len()).position(|bytes| bytes == taken).unwrap_or(0);
+    let events = same_however_cut(&received[start..], |parts| events_of(connect(Options::new("app")), parts));
+    let style =
+        Event::ParameterStatus { name: String::from("DateStyle"), value: String::from("ISO, MDY") };
+    assert!(events.contains(&style));
+    assert_eq!((events.len(), events.last()), (15, Some(&IDLE)));
+}
+
+/// Every request at once, and every answer behind it. A cut answer gives the events up to the cut.
+fn answers_however_cut(steps: &[Step]) {
+    let received: Vec<u8> = steps.iter().flat_map(|(_, received)| received.iter().copied()).collect();
+    // All but the last, which ends the session.
+    let requests = &requests()[..steps.len() - 1];
+    let requested = || {
+        let mut connection = open_connection();
+        for (request, _) in requests {
+            assert_eq!(request(&mut connection), Ok(()));
+        }
+        connection
+    };
+    let events = same_however_cut(&received, |parts| events_of(requested(), parts));
+    let expected: Vec<&str> = requests.iter().flat_map(|(_, expected)| expected.iter().copied()).collect();
+    assert_eq!(outlines(&events), expected);
+    for cut in 0..received.len() {
+        let before = events_of(requested(), &[&received[..cut]]);
+        assert!(before.len() < events.len() && events.starts_with(&before), "cut at {}", cut);
+    }
+}
+
+fn events_of(connection: Connection, parts: &[&[u8]]) -> Vec<Event> {
+    let mut connection = connection;
+    let mut events = Vec::new();
+    for part in parts {
+        let (more, fault) = receive(&mut connection, part);
+        assert_eq!(fault, None);
+        events.extend(more);
+    }
+    events
+}

@@ -1,0 +1,260 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::bytes::Reader;
+use crate::decode_error::DecodeErrorKind;
+use crate::scalar::read_utf8;
+
+/// The most digits before the point, as the server holds them.
+const MAX_INTEGER_DIGITS: usize = 131_072;
+/// The most digits after the point.
+const MAX_SCALE: usize = 16_383;
+/// How many decimal digits one digit of base 10,000 holds.
+const GROUP_LENGTH: usize = 4;
+
+// The sign of the binary form, which also names the values that are no number.
+const POSITIVE: u16 = 0x0000;
+const NEGATIVE: u16 = 0x4000;
+const NAN: u16 = 0xc000;
+const INFINITY: u16 = 0xd000;
+const NEGATIVE_INFINITY: u16 = 0xf000;
+
+/// A `numeric`: a decimal of up to 131,072 digits before the point and 16,383 after it, exactly as
+/// the server holds it, or `NaN`, or an infinity.
+///
+/// `parse` and `Display` are the text form of the server. The count of digits after the point, the
+/// scale, is part of the value, so `1.10` and `1.1` differ here, while the server compares them as
+/// equal. That is why there is no `Ord`: compute with a decimal type of your choice.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Numeric {
+    kind: Kind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Kind {
+    NaN,
+    Infinity,
+    NegativeInfinity,
+    Finite(Decimal),
+}
+
+/// A decimal in one form for each value and scale: no group of zeros stands first or last, and zero
+/// has no group, no weight, and no sign. The binary form counts the groups, the weight, and the scale
+/// in 16 bits, which the limits above hold.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Decimal {
+    is_negative: bool,
+    /// The digits of base 10,000, the greatest first.
+    groups: Vec<u16>,
+    /// The power of 10,000 of the first group.
+    weight: i32,
+    /// The count of decimal digits after the point.
+    scale: usize,
+}
+
+/// Why a text is no `Numeric`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NumericError {
+    /// The text is not digits with a minus sign or none before them, and with a point and more digits
+    /// after them or none. There is no plus sign and no exponent.
+    InvalidSyntax,
+    /// There are more than 131,072 digits before the point or 16,383 after it.
+    OutOfRange,
+}
+
+impl fmt::Display for NumericError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NumericError::InvalidSyntax => write!(f, "no decimal number"),
+            NumericError::OutOfRange => write!(f, "more digits than a numeric holds"),
+        }
+    }
+}
+
+impl Numeric {
+    /// `NaN`, which equals itself here as in the server.
+    pub const NAN: Numeric = Numeric { kind: Kind::NaN };
+    /// `Infinity`, which PostgreSQL knows since version 14.
+    pub const INFINITY: Numeric = Numeric { kind: Kind::Infinity };
+    /// `-Infinity`, which PostgreSQL knows since version 14.
+    pub const NEGATIVE_INFINITY: Numeric = Numeric { kind: Kind::NegativeInfinity };
+
+    /// Reads the text form of the server, such as `-12.50`, `NaN`, or `Infinity`.
+    pub fn parse(text: &str) -> Result<Numeric, NumericError> {
+        match text {
+            "NaN" => return Ok(Numeric::NAN),
+            "Infinity" => return Ok(Numeric::INFINITY),
+            "-Infinity" => return Ok(Numeric::NEGATIVE_INFINITY),
+            _ => {}
+        }
+        let unsigned = text.strip_prefix('-');
+        let (integer, fraction) = match unsigned.unwrap_or(text).split_once('.') {
+            Some((_, "")) => return Err(NumericError::InvalidSyntax),
+            Some((integer, fraction)) => (integer.as_bytes(), fraction.as_bytes()),
+            None => (unsigned.unwrap_or(text).as_bytes(), &b""[..]),
+        };
+        if integer.is_empty() || !integer.iter().chain(fraction).all(|byte| byte.is_ascii_digit()) {
+            return Err(NumericError::InvalidSyntax);
+        }
+        let zeros = integer.iter().take_while(|&&digit| digit == b'0').count();
+        let integer = &integer[zeros..];
+        if integer.len() > MAX_INTEGER_DIGITS || fraction.len() > MAX_SCALE {
+            return Err(NumericError::OutOfRange);
+        }
+
+        // The groups count from the point, so the first one of the integer may be short, and the last
+        // one of the fraction is filled with zeros.
+        let (short, whole) = integer.split_at(integer.len() % GROUP_LENGTH);
+        let mut groups = Vec::new();
+        if !short.is_empty() {
+            groups.push(group_of(short));
+        }
+        groups.extend(whole.chunks(GROUP_LENGTH).map(group_of));
+        let weight = groups.len() as i32 - 1;
+        for digits in fraction.chunks(GROUP_LENGTH) {
+            let missing = GROUP_LENGTH - digits.len();
+            groups.push(group_of(digits) * 10_u16.pow(missing as u32));
+        }
+        let decimal = Decimal { is_negative: unsigned.is_some(), groups, weight, scale: fraction.len() };
+        Ok(Numeric { kind: Kind::Finite(decimal.in_one_form()) })
+    }
+
+    pub(crate) fn from_text(bytes: &[u8]) -> Result<Numeric, DecodeErrorKind> {
+        Numeric::parse(read_utf8(bytes)?).map_err(|error| match error {
+            NumericError::InvalidSyntax => DecodeErrorKind::Malformed,
+            NumericError::OutOfRange => DecodeErrorKind::OutOfRange,
+        })
+    }
+
+    pub(crate) fn from_binary(bytes: &[u8]) -> Result<Numeric, DecodeErrorKind> {
+        let mut reader = Reader::new(bytes);
+        let malformed = DecodeErrorKind::Malformed;
+        let count = reader.u16().ok_or(malformed)?;
+        let weight = reader.i16().ok_or(malformed)?;
+        let sign = reader.u16().ok_or(malformed)?;
+        let scale = reader.u16().ok_or(malformed)? as usize;
+        let mut groups = Vec::new();
+        for _ in 0..count {
+            let group = reader.u16().filter(|&group| group < 10_000).ok_or(malformed)?;
+            groups.push(group);
+        }
+        reader.finish().ok_or(malformed)?;
+
+        let is_negative = match sign {
+            POSITIVE => false,
+            NEGATIVE => true,
+            // The server sends no group here, and a scale without a meaning.
+            NAN if count == 0 => return Ok(Numeric::NAN),
+            INFINITY if count == 0 => return Ok(Numeric::INFINITY),
+            NEGATIVE_INFINITY if count == 0 => return Ok(Numeric::NEGATIVE_INFINITY),
+            _ => return Err(malformed),
+        };
+        if scale > MAX_SCALE {
+            return Err(DecodeErrorKind::OutOfRange);
+        }
+        let decimal = Decimal { is_negative, groups, weight: weight as i32, scale }.in_one_form();
+        if decimal.has_digits_beyond_scale() {
+            return Err(malformed);
+        }
+        Ok(Numeric { kind: Kind::Finite(decimal) })
+    }
+
+    pub(crate) fn to_binary(&self) -> Vec<u8> {
+        let special = |sign: u16| (0, sign, 0, &[][..]);
+        let (weight, sign, scale, groups) = match &self.kind {
+            Kind::NaN => special(NAN),
+            Kind::Infinity => special(INFINITY),
+            Kind::NegativeInfinity => special(NEGATIVE_INFINITY),
+            Kind::Finite(decimal) => {
+                let sign = if decimal.is_negative { NEGATIVE } else { POSITIVE };
+                (decimal.weight as i16, sign, decimal.scale as u16, &decimal.groups[..])
+            }
+        };
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(groups.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&weight.to_be_bytes());
+        bytes.extend_from_slice(&sign.to_be_bytes());
+        bytes.extend_from_slice(&scale.to_be_bytes());
+        for group in groups {
+            bytes.extend_from_slice(&group.to_be_bytes());
+        }
+        bytes
+    }
+}
+
+impl Decimal {
+    /// The same value and scale without a group of zeros first or last, and without a sign or a weight
+    /// for zero.
+    fn in_one_form(mut self) -> Decimal {
+        while self.groups.last() == Some(&0) {
+            self.groups.pop();
+        }
+        let zeros = self.groups.iter().take_while(|&&group| group == 0).count();
+        self.groups.drain(..zeros);
+        self.weight -= zeros as i32;
+        if self.groups.is_empty() {
+            self.weight = 0;
+            self.is_negative = false;
+        }
+        self
+    }
+
+    /// Whether a digit that is not 0 stands behind the last place the scale names.
+    fn has_digits_beyond_scale(&self) -> bool {
+        let Some(&last) = self.groups.last() else { return false };
+        let last_power = self.weight - (self.groups.len() as i32 - 1);
+        let places = if last_power < 0 { last_power.unsigned_abs() as usize * GROUP_LENGTH } else { 0 };
+        match places.saturating_sub(self.scale) {
+            0 => false,
+            hidden @ 1..=3 => last % 10_u16.pow(hidden as u32) != 0,
+            _ => true,
+        }
+    }
+
+    /// The group at a power of 10,000.
+    fn group(&self, power: i32) -> u16 {
+        let index = usize::try_from(self.weight - power).ok();
+        index.and_then(|index| self.groups.get(index)).copied().unwrap_or(0)
+    }
+
+    fn to_text(&self) -> String {
+        let mut text = String::new();
+        if self.is_negative {
+            text.push('-');
+        }
+        let first_power = self.weight.max(0);
+        text.push_str(&format!("{}", self.group(first_power)));
+        for power in (0..first_power).rev() {
+            text.push_str(&format!("{:04}", self.group(power)));
+        }
+        if self.scale > 0 {
+            text.push('.');
+            let end = text.len() + self.scale;
+            let mut power = -1;
+            while text.len() < end {
+                text.push_str(&format!("{:04}", self.group(power)));
+                power -= 1;
+            }
+            text.truncate(end);
+        }
+        text
+    }
+}
+
+impl fmt::Display for Numeric {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            Kind::NaN => write!(f, "NaN"),
+            Kind::Infinity => write!(f, "Infinity"),
+            Kind::NegativeInfinity => write!(f, "-Infinity"),
+            Kind::Finite(decimal) => write!(f, "{}", decimal.to_text()),
+        }
+    }
+}
+
+/// The number that up to four ASCII digits write.
+fn group_of(digits: &[u8]) -> u16 {
+    digits.iter().fold(0, |group, digit| group * 10 + (digit - b'0') as u16)
+}

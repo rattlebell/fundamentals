@@ -1,0 +1,110 @@
+#![dialect(Rust)]
+
+use std::collections::VecDeque;
+
+use crate::event::Event;
+
+/// A request whose closing event has not come.
+pub(crate) enum Request {
+    Parse,
+    Bind,
+    Close,
+    DescribeStatement {
+        /// Whether the types of the parameters came, which the columns follow.
+        has_types: bool,
+    },
+    DescribePortal,
+    Execute,
+    Query {
+        /// Whether the columns of the statement that runs came, which its rows follow.
+        has_columns: bool,
+    },
+    Sync,
+}
+
+/// The requests without a closing event, in the order the server answers them. It is the one judge of
+/// which event may come next, which request it closes, and what an error skips.
+pub(crate) struct Pipeline {
+    requests: VecDeque<Request>,
+    /// Whether the server passes over each request up to the next `Sync`, since one of the extended
+    /// protocol failed.
+    is_skipping: bool,
+}
+
+impl Pipeline {
+    pub(crate) fn new() -> Pipeline {
+        Pipeline { requests: VecDeque::new(), is_skipping: false }
+    }
+
+    pub(crate) fn push(&mut self, request: Request) {
+        self.requests.push_back(request);
+    }
+
+    /// How many requests have no closing event yet.
+    pub(crate) fn len(&self) -> usize {
+        self.requests.len()
+    }
+
+    /// Takes the oldest request if the server passes over it, which it does without an answer, and gives
+    /// the event that closes it.
+    pub(crate) fn take_skipped(&mut self) -> Option<Event> {
+        match self.requests.front()? {
+            Request::Sync => {
+                self.is_skipping = false;
+                None
+            }
+            _ if self.is_skipping => {
+                self.requests.pop_front();
+                Some(Event::Skipped)
+            }
+            _ => None,
+        }
+    }
+
+    /// Takes an answer of the server and gives it as the caller sees it, or `None` if the oldest request
+    /// can't get it. Every request the server passes over has been taken before.
+    pub(crate) fn take_answer(&mut self, mut answer: Event) -> Option<Event> {
+        let is_closed = match (self.requests.front_mut()?, &mut answer) {
+            // The server goes on behind these two by itself, and `Ready` follows.
+            (Request::Query { .. } | Request::Sync, Event::Error(_)) => false,
+            (_, Event::Error(_)) => {
+                self.is_skipping = true;
+                true
+            }
+            (Request::Parse, Event::ParseComplete)
+            | (Request::Bind, Event::BindComplete)
+            | (Request::Close, Event::CloseComplete)
+            | (Request::DescribePortal, Event::Columns(_) | Event::NoData)
+            | (Request::DescribeStatement { has_types: true }, Event::NoData)
+            | (Request::Execute, Event::Complete(_) | Event::EmptyQuery | Event::PortalSuspended)
+            | (Request::Query { .. } | Request::Sync, Event::Ready(_)) => true,
+            (Request::Execute, Event::Row(_))
+            | (Request::Query { has_columns: true }, Event::Row(_))
+            | (Request::Query { .. }, Event::EmptyQuery) => false,
+            (Request::DescribeStatement { has_types }, Event::ParameterTypes(_)) if !*has_types => {
+                *has_types = true;
+                false
+            }
+            (Request::DescribeStatement { has_types: true }, Event::Columns(columns)) => {
+                // The server says text here for lack of a choice, which `bind` makes later.
+                for column in columns {
+                    column.format = None;
+                }
+                true
+            }
+            (Request::Query { has_columns }, Event::Columns(_)) => {
+                *has_columns = true;
+                false
+            }
+            (Request::Query { has_columns }, Event::Complete(_)) => {
+                *has_columns = false;
+                false
+            }
+            _ => return None,
+        };
+        if is_closed {
+            self.requests.pop_front();
+        }
+        Some(answer)
+    }
+}

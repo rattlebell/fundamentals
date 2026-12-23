@@ -1,0 +1,200 @@
+#![dialect(Rust)]
+
+//! The bytes of each message of the client.
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::backend::CancelKey;
+use crate::bytes::{push_nullable_bytes, LENGTH_BYTES};
+use crate::data_type::{DataType, Format, Parameter};
+
+/// Protocol 3.0.
+const PROTOCOL_VERSION: i32 = 3 << 16;
+/// The number that stands for a cancel request in the place of a version.
+const CANCEL_REQUEST: i32 = 80_877_102;
+/// The most bytes of a startup message behind its length, as the server takes them.
+const MAX_STARTUP_LENGTH: usize = 10_000;
+
+/// Which of the two kinds of name a message is about, by the byte that says so.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum Target {
+    Statement = b'S',
+    Portal = b'P',
+}
+
+/// Why a message can't be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MessageError {
+    /// A name, a statement, or another text holds a zero byte, which would end it early.
+    ZeroByte,
+    /// The message is longer than the protocol can say, or a startup message than a server takes.
+    TooLong,
+    /// There are more than 65535 parameters, types, or formats.
+    TooManyValues,
+}
+
+impl fmt::Display for MessageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MessageError::ZeroByte => write!(f, "text with a zero byte"),
+            MessageError::TooLong => write!(f, "message too long"),
+            MessageError::TooManyValues => write!(f, "more than 65535 values"),
+        }
+    }
+}
+
+/// The first message, with each setting of the session as a name and a value.
+pub(crate) fn startup(settings: &[(&str, &str)]) -> Result<Vec<u8>, MessageError> {
+    let mut body = PROTOCOL_VERSION.to_be_bytes().to_vec();
+    for (name, value) in settings {
+        push_text(&mut body, name.as_bytes())?;
+        push_text(&mut body, value.as_bytes())?;
+    }
+    body.push(0);
+    if body.len() > MAX_STARTUP_LENGTH {
+        return Err(MessageError::TooLong);
+    }
+    Ok(with_length(Vec::new(), &body))
+}
+
+/// The answer to a request for the password in clear text.
+pub(crate) fn password(password: &[u8]) -> Result<Vec<u8>, MessageError> {
+    let mut body = Vec::new();
+    push_text(&mut body, password)?;
+    finish(b'p', &body)
+}
+
+/// The first message of a SASL exchange. Both texts are far below the greatest length.
+pub(crate) fn sasl_initial_response(mechanism: &str, response: &str) -> Vec<u8> {
+    let mut body = mechanism.as_bytes().to_vec();
+    body.push(0);
+    push_nullable_bytes(&mut body, Some(response.as_bytes()));
+    with_length(vec![b'p'], &body)
+}
+
+/// A later message of a SASL exchange, which is far below the greatest length.
+pub(crate) fn sasl_response(response: &str) -> Vec<u8> {
+    with_length(vec![b'p'], response.as_bytes())
+}
+
+pub(crate) fn query(sql: &str) -> Result<Vec<u8>, MessageError> {
+    let mut body = Vec::new();
+    push_text(&mut body, sql.as_bytes())?;
+    finish(b'Q', &body)
+}
+
+pub(crate) fn parse(statement: &str, sql: &str, types: &[DataType]) -> Result<Vec<u8>, MessageError> {
+    let mut body = Vec::new();
+    push_text(&mut body, statement.as_bytes())?;
+    push_text(&mut body, sql.as_bytes())?;
+    push_count(&mut body, types.len())?;
+    for data_type in types {
+        body.extend_from_slice(&data_type.oid().to_be_bytes());
+    }
+    finish(b'P', &body)
+}
+
+pub(crate) fn bind(
+    portal: &str,
+    statement: &str,
+    parameters: &[Parameter],
+    result_formats: &[Format],
+) -> Result<Vec<u8>, MessageError> {
+    let mut body = Vec::new();
+    push_text(&mut body, portal.as_bytes())?;
+    push_text(&mut body, statement.as_bytes())?;
+    push_formats(&mut body, parameters.iter().map(|parameter| parameter.format))?;
+    push_count(&mut body, parameters.len())?;
+    for parameter in parameters {
+        push_nullable_bytes(&mut body, parameter.bytes.as_deref());
+    }
+    push_formats(&mut body, result_formats.iter().copied())?;
+    finish(b'B', &body)
+}
+
+pub(crate) fn describe(target: Target, name: &str) -> Result<Vec<u8>, MessageError> {
+    let mut body = vec![target as u8];
+    push_text(&mut body, name.as_bytes())?;
+    finish(b'D', &body)
+}
+
+/// Asks for at most `max_rows` rows, or for all of them if that is 0.
+pub(crate) fn execute(portal: &str, max_rows: u32) -> Result<Vec<u8>, MessageError> {
+    let mut body = Vec::new();
+    push_text(&mut body, portal.as_bytes())?;
+    let max_rows = i32::try_from(max_rows).unwrap_or(i32::MAX);
+    body.extend_from_slice(&max_rows.to_be_bytes());
+    finish(b'E', &body)
+}
+
+pub(crate) fn close(target: Target, name: &str) -> Result<Vec<u8>, MessageError> {
+    let mut body = vec![target as u8];
+    push_text(&mut body, name.as_bytes())?;
+    finish(b'C', &body)
+}
+
+pub(crate) fn flush() -> Vec<u8> {
+    with_length(vec![b'H'], &[])
+}
+
+pub(crate) fn sync() -> Vec<u8> {
+    with_length(vec![b'S'], &[])
+}
+
+pub(crate) fn terminate() -> Vec<u8> {
+    with_length(vec![b'X'], &[])
+}
+
+/// The one message of a connection that asks the server to cancel what the session of `key` runs.
+pub(crate) fn cancel_request(key: &CancelKey) -> Vec<u8> {
+    let mut body = CANCEL_REQUEST.to_be_bytes().to_vec();
+    body.extend_from_slice(&key.0);
+    with_length(Vec::new(), &body)
+}
+
+/// Writes a text and the zero byte that ends it.
+fn push_text(body: &mut Vec<u8>, text: &[u8]) -> Result<(), MessageError> {
+    // The text may be a password, so the scan reads every byte and looks at the result once at the end.
+    let has_zero_byte = text.iter().fold(false, |found, &byte| found | (byte == 0));
+    if has_zero_byte {
+        return Err(MessageError::ZeroByte);
+    }
+    body.extend_from_slice(text);
+    body.push(0);
+    Ok(())
+}
+
+fn push_count(body: &mut Vec<u8>, count: usize) -> Result<(), MessageError> {
+    let count = u16::try_from(count).map_err(|_| MessageError::TooManyValues)?;
+    body.extend_from_slice(&count.to_be_bytes());
+    Ok(())
+}
+
+fn push_formats(
+    body: &mut Vec<u8>,
+    formats: impl ExactSizeIterator<Item = Format>,
+) -> Result<(), MessageError> {
+    push_count(body, formats.len())?;
+    for format in formats {
+        body.extend_from_slice(&(format as u16).to_be_bytes());
+    }
+    Ok(())
+}
+
+/// The message with the tag `tag`, unless its length is beyond an `i32`.
+fn finish(tag: u8, body: &[u8]) -> Result<Vec<u8>, MessageError> {
+    match i32::try_from(body.len() + LENGTH_BYTES) {
+        Ok(_) => Ok(with_length(vec![tag], body)),
+        Err(_) => Err(MessageError::TooLong),
+    }
+}
+
+/// `start`, the length of what follows it, and `body`, which is short enough for an `i32`.
+fn with_length(start: Vec<u8>, body: &[u8]) -> Vec<u8> {
+    let mut message = start;
+    message.extend_from_slice(&((body.len() + LENGTH_BYTES) as i32).to_be_bytes());
+    message.extend_from_slice(body);
+    message
+}

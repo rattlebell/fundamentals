@@ -1,0 +1,316 @@
+//! What a hostile server gets: messages out of their place, lengths and counts that lie, bodies cut at every
+//! byte, and streams changed at random. Each fault ends the connection for good, and none panics.
+
+use rattlebell__postgres::{
+    Connection, ConnectionError, Event, Options, ProtocolError, ProtocolErrorKind, SendError,
+};
+use rattlebell__rand::Xoshiro256StarStar;
+
+use super::{authentication, connect, diagnostic, fault, message, open_connection, receive, CANCEL_KEY};
+use crate::lawful;
+
+/// The tags of every message the package reads, without those of a `COPY`.
+const KNOWN_TAGS: &[u8] = b"RKSZ123tTnDCIsENA";
+/// The tags of the messages that start a `COPY`: into the server, out of it, and both.
+const COPY_TAGS: &[u8] = b"GHW";
+
+pub fn run() {
+    lengths();
+    messages_out_of_place();
+    bodies_cut();
+    lying_counts();
+    values_out_of_range();
+    streams_changed_at_random();
+    logins_changed_at_random();
+    errors();
+}
+
+/// The reason `connection` ends for at `bytes`, or `None` if it goes on. An end is one for good: every later
+/// call answers the reason, and nothing is left to send.
+fn end_at(connection: &mut Connection, bytes: &[u8]) -> Option<ConnectionError> {
+    let (_, end) = receive(connection, bytes);
+    if let Some(error) = end {
+        assert!(connection.take_output().is_empty());
+        assert_eq!((connection.pending(), connection.cancel_request()), (0, None));
+        assert_eq!(connection.receive(b"Z\0\0\0\x05I"), Err(error));
+        assert_eq!(connection.next_event(), Err(error));
+        assert_eq!(connection.simple_query("SELECT 1"), Err(SendError::Ended(error)));
+        assert_eq!(connection.sync(), Err(SendError::Ended(error)));
+        assert_eq!(connection.flush(), Err(SendError::Ended(error)));
+        assert_eq!(connection.terminate(), Err(SendError::Ended(error)));
+        assert!(connection.take_output().is_empty());
+    }
+    end
+}
+
+/// A length is judged as soon as it is there, before the body arrives.
+fn lengths() {
+    let limited = |limit: usize| connect(Options::new("app").with_max_message_length(limit));
+    let header = |length: i32| [&b"N"[..], &length.to_be_bytes()].concat();
+    let end = |limit: usize, length: i32| end_at(&mut limited(limit), &header(length));
+    let invalid = Some(fault(b'N', ProtocolErrorKind::InvalidLength));
+    let too_long = Some(fault(b'N', ProtocolErrorKind::TooLong));
+    for length in [0, 1, 2, 3, -1, i32::MIN] {
+        assert_eq!(end(32, length), invalid);
+    }
+    assert_eq!([31, 32, 33, i32::MAX].map(|length| end(32, length)), [None, None, too_long, too_long]);
+    let sixteen_mebibytes = 16 * 1024 * 1024;
+    let default = |length: i32| end_at(&mut connect(Options::new("app")), &header(length));
+    assert_eq!([sixteen_mebibytes, sixteen_mebibytes + 1].map(default), [None, too_long]);
+    // Without a limit, a length is still no memory.
+    assert_eq!(end(usize::MAX, i32::MAX), None);
+
+    // The limit counts the length itself, and a message of that size is read.
+    let mut connection = limited(32);
+    let notice = diagnostic(b'N', "INFO", "00000", "a note");
+    assert_eq!(notice.len(), 1 + 32);
+    let (events, end) = receive(&mut connection, &notice);
+    assert!(matches!(events[..], [Event::Notice(_)]) && end.is_none());
+    let longer = diagnostic(b'N', "INFO", "00000", "a note.");
+    assert_eq!(end_at(&mut connection, &longer), too_long);
+}
+
+/// A whole message of `tag` with the least it may hold.
+fn least(tag: u8) -> Vec<u8> {
+    match tag {
+        b'R' => authentication(0, &[]),
+        b'K' => message(tag, &CANCEL_KEY),
+        b'S' => message(tag, b"TimeZone\0UTC\0"),
+        b'Z' => message(tag, b"I"),
+        b't' | b'T' | b'D' => message(tag, &[0, 0]),
+        b'C' => message(tag, b"BEGIN\0"),
+        b'E' => diagnostic(tag, "ERROR", "22012", "division by zero"),
+        b'N' => diagnostic(tag, "NOTICE", "00000", "a note"),
+        b'A' => message(tag, b"\0\0\0\x01news\0\0"),
+        _ => message(tag, b""),
+    }
+}
+
+/// The states of a connection, each with the tags of the messages that have a place in it.
+fn states() -> [(fn() -> Connection, &'static [u8]); 13] {
+    [
+        (|| connect(Options::new("app")), &b"REN"[..]),
+        (|| after(connect(Options::new("app")), b"R"), b"KSZENA"),
+        (|| after(connect(Options::new("app")), b"RK"), b"SZENA"),
+        (open_connection, b"SNA"),
+        (|| requesting(|connection| connection.parse("", "", &[])), b"1ESNA"),
+        (|| requesting(|connection| connection.bind("", "", &[], &[])), b"2ESNA"),
+        (|| requesting(|connection| connection.close_portal("")), b"3ESNA"),
+        (|| requesting(|connection| connection.describe_portal("")), b"TnESNA"),
+        (|| requesting(|connection| connection.describe_statement("")), b"tESNA"),
+        (|| after(requesting(|connection| connection.describe_statement("")), b"t"), b"TnESNA"),
+        (|| requesting(|connection| connection.execute("", 0)), b"DCIsESNA"),
+        (|| requesting(|connection| connection.simple_query("")), b"TCIZESNA"),
+        (|| requesting(|connection| connection.sync()), b"ZESNA"),
+    ]
+}
+
+fn requesting(request: fn(&mut Connection) -> Result<(), SendError>) -> Connection {
+    let mut connection = open_connection();
+    assert_eq!(request(&mut connection), Ok(()));
+    connection
+}
+
+/// `connection` once it took the messages of `tags`.
+fn after(connection: Connection, tags: &[u8]) -> Connection {
+    let mut connection = connection;
+    for tag in tags {
+        assert_eq!(receive(&mut connection, &least(*tag)).1, None);
+    }
+    connection
+}
+
+fn messages_out_of_place() {
+    for (connection_in_state, allowed) in states() {
+        let is_starting = connection_in_state().sync() == Err(SendError::NotReady);
+        for tag in 0..=u8::MAX {
+            let expected = if allowed.contains(&tag) {
+                // An error before the first `Ready` ends the session.
+                (is_starting && tag == b'E').then_some(ConnectionError::Closed)
+            } else if COPY_TAGS.contains(&tag) {
+                Some(fault(tag, ProtocolErrorKind::Copy))
+            } else if KNOWN_TAGS.contains(&tag) {
+                Some(fault(tag, ProtocolErrorKind::Unexpected))
+            } else {
+                Some(fault(tag, ProtocolErrorKind::Unknown))
+            };
+            let end = end_at(&mut connection_in_state(), &least(tag));
+            assert_eq!(end, expected, "{}", tag.escape_ascii());
+        }
+    }
+    // Rows follow their columns, and end with the statement that gives them.
+    let querying = || requesting(|connection| connection.simple_query(""));
+    let unexpected = Some(fault(b'D', ProtocolErrorKind::Unexpected));
+    assert_eq!(end_at(&mut after(querying(), b"T"), &least(b'D')), None);
+    assert_eq!(end_at(&mut after(querying(), b"TDC"), &least(b'D')), unexpected);
+}
+
+/// The bytes of every message whose body says something, with all that it may hold.
+fn full_bodies() -> [(u8, &'static [u8]); 12] {
+    [
+        (b'R', b"\0\0\0\x0aSCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0"),
+        (b'R', b"\0\0\0\0"),
+        (b'K', &CANCEL_KEY),
+        (b'S', b"TimeZone\0UTC\0"),
+        (b'Z', b"T"),
+        (b't', b"\0\x02\0\0\0\x17\0\0\0\x19"),
+        (b'T', b"\0\x01n\0\0\0\x40\x01\0\x02\0\0\0\x17\0\x04\xff\xff\xff\xff\0\x01"),
+        (b'D', b"\0\x03\0\0\0\x01a\xff\xff\xff\xff\0\0\0\0"),
+        (b'C', b"SELECT 1\0"),
+        (b'E', b"SERROR\0VERROR\0C22012\0Mdivision by zero\0P7\0\0"),
+        (b'N', b"SNOTICE\0VNOTICE\0C00000\0Ma note\0\0"),
+        (b'A', b"\0\0\0\x01news\0hello\0"),
+    ]
+}
+
+/// The length of the message is right each time, and its body ends early or goes on.
+fn bodies_cut() {
+    for (tag, body) in full_bodies() {
+        let malformed = Some(fault(tag, ProtocolErrorKind::Malformed));
+        for cut in 0..body.len() {
+            let end = end_at(&mut open_connection(), &message(tag, &body[..cut]));
+            assert_eq!(end, malformed, "{} cut at {}", tag.escape_ascii(), cut);
+        }
+        let longer = [body, &[0]].concat();
+        assert_eq!(end_at(&mut open_connection(), &message(tag, &longer)), malformed);
+    }
+    for tag in b"123nIs" {
+        let malformed = Some(fault(*tag, ProtocolErrorKind::Malformed));
+        assert_eq!(end_at(&mut open_connection(), &message(*tag, &[0])), malformed);
+    }
+}
+
+/// A count or a length inside a message says more than the message holds.
+fn lying_counts() {
+    let bodies: [(u8, &[u8]); 6] = [
+        (b't', b"\xff\xff\0\0\0\x17"),
+        (b'T', b"\xff\xffn\0\0\0\x40\x01\0\x02\0\0\0\x17\0\x04\xff\xff\xff\xff\0\0"),
+        (b'D', b"\xff\xff\xff\xff\xff\xff"),
+        (b'D', b"\0\x01\x7f\xff\xff\xffa"),
+        (b'D', b"\0\x01\xff\xff\xff\xfe"),
+        (b'D', b"\0\x01\x80\0\0\0"),
+    ];
+    for (tag, body) in bodies {
+        let malformed = Some(fault(tag, ProtocolErrorKind::Malformed));
+        assert_eq!(end_at(&mut open_connection(), &message(tag, body)), malformed);
+    }
+}
+
+/// Bodies of the right length that say what their kind does not allow.
+fn values_out_of_range() {
+    let bodies: [(u8, &[u8]); 6] = [
+        (b'Z', b"X"),
+        (b'T', b"\0\x01n\0\0\0\x40\x01\0\x02\0\0\0\x17\0\x04\xff\xff\xff\xff\0\x02"),
+        // No severity the package knows, no SQLSTATE, a broken one, and no message.
+        (b'E', b"SFEHLER\0C22012\0Ma\0\0"),
+        (b'E', b"SERROR\0Ma\0\0"),
+        (b'E', b"SERROR\0C2201\0Ma\0\0"),
+        (b'E', b"SERROR\0C22012\0\0"),
+    ];
+    for (tag, body) in bodies {
+        let malformed = Some(fault(tag, ProtocolErrorKind::Malformed));
+        assert_eq!(end_at(&mut open_connection(), &message(tag, body)), malformed);
+    }
+}
+
+/// An index below `end`, which is not 0.
+fn below(generator: &mut Xoshiro256StarStar, end: usize) -> usize {
+    generator.in_range(0, end as u64).unwrap_or(0) as usize
+}
+
+/// `bytes` with up to three of them changed, taken out, or doubled.
+fn changed(generator: &mut Xoshiro256StarStar, bytes: Vec<u8>) -> Vec<u8> {
+    let mut bytes = bytes;
+    for _ in 0..below(generator, 4) {
+        let index = below(generator, bytes.len());
+        match below(generator, 4) {
+            0 => bytes[index] = generator.next_u32() as u8,
+            1 => bytes[index] ^= 1 << below(generator, 8),
+            2 => {
+                bytes.remove(index);
+            }
+            _ => bytes.insert(index, bytes[index]),
+        }
+    }
+    bytes
+}
+
+/// Gives `bytes` in parts of a few bytes, until one of them ends the connection.
+fn feed(generator: &mut Xoshiro256StarStar, connection: &mut Connection, bytes: &[u8]) {
+    for part in bytes.chunks(1 + below(generator, 40)) {
+        if end_at(connection, part).is_some() {
+            return;
+        }
+    }
+}
+
+/// Messages in any order and with a few bytes changed, in every state: each is read or ends the
+/// connection.
+fn streams_changed_at_random() {
+    let mut generator = Xoshiro256StarStar::from_seed(763);
+    let bodies = full_bodies();
+    let mut ended = 0;
+    let states = states();
+    for round in 0..20_000 {
+        let mut stream = Vec::new();
+        for _ in 0..1 + below(&mut generator, 6) {
+            let is_full = below(&mut generator, 2) == 0;
+            let (tag, body) = bodies[below(&mut generator, bodies.len())];
+            let known = KNOWN_TAGS[below(&mut generator, KNOWN_TAGS.len())];
+            stream.extend(if is_full { message(tag, body) } else { least(known) });
+        }
+        let stream = changed(&mut generator, stream);
+        let mut connection = states[round % states.len()].0();
+        feed(&mut generator, &mut connection, &stream);
+        ended += usize::from(connection.receive(&[]).is_err());
+    }
+    // Both ways are taken often, or the streams would test one alone.
+    assert!((2_000..19_000).contains(&ended), "{} of 20000 ended", ended);
+}
+
+/// The exchange of SCRAM with a few bytes of the server changed.
+fn logins_changed_at_random() {
+    let mut generator = Xoshiro256StarStar::from_seed(7677);
+    for _ in 0..5_000 {
+        let options =
+            Options::new("user").with_password(b"pencil").with_min_iterations(1).with_max_iterations(9);
+        let messages = [
+            authentication(10, b"SCRAM-SHA-256\0\0"),
+            authentication(11, b"r=rOprNGfwEbeRWgbNEkqO+more,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=1"),
+            authentication(12, b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="),
+            authentication(0, &[]),
+        ];
+        let stream = changed(&mut generator, messages.concat());
+        let mut connection = connect(options);
+        connection.take_output();
+        feed(&mut generator, &mut connection, &stream);
+        // No change makes the wrong signature a right one, so no login succeeds.
+        assert!(connection.sync().is_err());
+    }
+}
+
+fn errors() {
+    let tagged = |tag: u8| ProtocolError { tag, kind: ProtocolErrorKind::Unknown };
+    assert!(lawful::holds_laws(&tagged(b'a'), &tagged(b'a'), &tagged(b'b')));
+    let (invalid, too_long) = (ProtocolErrorKind::InvalidLength, ProtocolErrorKind::TooLong);
+    assert!(lawful::holds_laws(&invalid, &invalid, &too_long));
+    let closed = ConnectionError::Closed;
+    assert!(lawful::holds_laws(&closed, &closed, &fault(b'a', ProtocolErrorKind::Unknown)));
+
+    let texts = [
+        (closed, "session ended"),
+        (fault(b'Z', ProtocolErrorKind::InvalidLength), "message 'Z' of the server: invalid length"),
+        (fault(b'D', ProtocolErrorKind::TooLong), "message 'D' of the server: longer than the limit"),
+        (fault(0, ProtocolErrorKind::Unknown), "message '\\x00' of the server: unknown"),
+        (fault(b'1', ProtocolErrorKind::Unexpected), "message '1' of the server: unexpected"),
+        (fault(b'T', ProtocolErrorKind::Malformed), "message 'T' of the server: malformed"),
+        (fault(b'G', ProtocolErrorKind::Copy), "message 'G' of the server: COPY is not supported"),
+        (
+            fault(b'S', ProtocolErrorKind::ClientEncoding),
+            "message 'S' of the server: client_encoding is no longer UTF8",
+        ),
+    ];
+    for (error, text) in texts {
+        assert_eq!(error.to_string(), text);
+    }
+}

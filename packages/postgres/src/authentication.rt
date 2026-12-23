@@ -1,0 +1,126 @@
+#![dialect(Rust)]
+
+use std::ops::RangeInclusive;
+
+use crate::backend::AuthenticationRequest;
+use crate::error::{AuthenticationError, ConnectionError, ProtocolError, ProtocolErrorKind};
+use crate::frontend;
+use crate::options::{Options, OptionsError};
+use crate::scram::{ClientFirst, ExpectedSignature};
+
+/// How far the login is. Each step uses the state up, so none is taken twice.
+///
+/// It holds the password or what is derived from it, so it has no `Debug`, no comparison, and no `Hash`.
+pub(crate) enum Authentication {
+    /// The server has not said what it asks for.
+    Waiting(Credentials),
+    /// The client named itself and its nonce by SCRAM.
+    FirstSent { client: ClientFirst, iterations: RangeInclusive<u32> },
+    /// The client gave its proof.
+    FinalSent(ExpectedSignature),
+    /// The password was sent in clear text, or the server proved that it knows it.
+    AwaitingOk,
+}
+
+/// What the client may answer the server with.
+pub(crate) struct Credentials {
+    options: Options,
+    nonce: [u8; 15],
+    /// The message that holds the password in clear text, if there is one and that is allowed.
+    clear_text: Option<Vec<u8>>,
+}
+
+/// What a message of the server leads to.
+pub(crate) enum Step {
+    /// The next state, and the bytes to send, which may be none.
+    Next(Authentication, Vec<u8>),
+    /// The server took the login.
+    Done,
+}
+
+impl Authentication {
+    /// The state at the start, if the password of `options` fits a message.
+    pub(crate) fn new(options: Options, nonce: [u8; 15]) -> Result<Authentication, OptionsError> {
+        let clear_text = match &options.password {
+            None => None,
+            Some(password) => {
+                let message = frontend::password(password).map_err(OptionsError::Message)?;
+                options.is_clear_text_password_allowed.then_some(message)
+            }
+        };
+        Ok(Authentication::Waiting(Credentials { options, nonce, clear_text }))
+    }
+
+    /// Takes what the server asks for or says.
+    pub(crate) fn step(self, request: AuthenticationRequest) -> Result<Step, ConnectionError> {
+        let step = match (self, request) {
+            (Authentication::Waiting(credentials), AuthenticationRequest::Ok) => credentials.accept_trust(),
+            (Authentication::Waiting(credentials), AuthenticationRequest::ClearTextPassword) => {
+                credentials.send_clear_text()
+            }
+            (
+                Authentication::Waiting(credentials),
+                AuthenticationRequest::Sasl { has_scram, has_scram_plus },
+            ) => credentials.start_scram(has_scram, has_scram_plus),
+            (Authentication::Waiting(_), AuthenticationRequest::Other(code)) => {
+                Err(AuthenticationError::UnsupportedMethod { code })
+            }
+            (Authentication::FirstSent { client, iterations }, AuthenticationRequest::SaslContinue(message)) => {
+                client.answer(&message, iterations).map(|(response, expected)| {
+                    Step::Next(Authentication::FinalSent(expected), frontend::sasl_response(&response))
+                })
+            }
+            (Authentication::FinalSent(expected), AuthenticationRequest::SaslFinal(message)) => {
+                expected.check(&message).map(|()| Step::Next(Authentication::AwaitingOk, Vec::new()))
+            }
+            (Authentication::AwaitingOk, AuthenticationRequest::Ok) => Ok(Step::Done),
+            // The server breaks off the exchange before its proof.
+            (
+                Authentication::FirstSent { .. } | Authentication::FinalSent(_),
+                AuthenticationRequest::Ok,
+            ) => Err(AuthenticationError::UnprovenServer),
+            _ => {
+                let kind = ProtocolErrorKind::Unexpected;
+                return Err(ConnectionError::Protocol(ProtocolError { tag: b'R', kind }));
+            }
+        };
+        step.map_err(ConnectionError::Authentication)
+    }
+}
+
+impl Credentials {
+    /// Takes that the server asks for nothing, which only a client without a password does.
+    fn accept_trust(self) -> Result<Step, AuthenticationError> {
+        match self.options.password {
+            None => Ok(Step::Done),
+            Some(_) => Err(AuthenticationError::UnprovenServer),
+        }
+    }
+
+    fn send_clear_text(self) -> Result<Step, AuthenticationError> {
+        if self.options.channel_binding.is_some() {
+            return Err(AuthenticationError::UnboundChannel);
+        }
+        if self.options.password.is_none() {
+            return Err(AuthenticationError::MissingPassword);
+        }
+        let message = self.clear_text.ok_or(AuthenticationError::ClearTextPassword)?;
+        Ok(Step::Next(Authentication::AwaitingOk, message))
+    }
+
+    /// Starts SCRAM, bound to the channel if there is data for that. An offer without the mechanism that
+    /// binds is refused then, since whoever stands between the two sides could have taken it out.
+    fn start_scram(self, has_scram: bool, has_scram_plus: bool) -> Result<Step, AuthenticationError> {
+        let iterations = self.options.iterations();
+        let Options { user, password, channel_binding, .. } = self.options;
+        match channel_binding {
+            Some(_) if !has_scram_plus => return Err(AuthenticationError::UnboundChannel),
+            None if !has_scram => return Err(AuthenticationError::UnsupportedMechanism),
+            _ => {}
+        }
+        let password = password.ok_or(AuthenticationError::MissingPassword)?;
+        let client = ClientFirst::new(&user, password, self.nonce, channel_binding);
+        let message = frontend::sasl_initial_response(client.mechanism(), &client.message());
+        Ok(Step::Next(Authentication::FirstSent { client, iterations }, message))
+    }
+}

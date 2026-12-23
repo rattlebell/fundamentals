@@ -1,0 +1,197 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::ops::RangeInclusive;
+
+use crate::frontend::{self, MessageError};
+
+/// The fewest iterations of PBKDF2 that RFC 7677 lets a server ask for.
+const DEFAULT_MIN_ITERATIONS: u32 = 4096;
+const DEFAULT_MAX_ITERATIONS: u32 = 1_000_000;
+const DEFAULT_MAX_MESSAGE_LENGTH: usize = 16 * 1024 * 1024;
+/// The bytes of the longest hash a certificate is signed over, SHA-512.
+const MAX_CHANNEL_BINDING_LENGTH: usize = 64;
+
+/// The settings the package sends itself, since its reading of text rests on them, and those that change
+/// who the session is or what it speaks, in lower case.
+const RESERVED_PARAMETERS: [&str; 5] = ["user", "database", "replication", "client_encoding", "datestyle"];
+
+/// What a connection starts with: who it is, how it proves that, and the limits of what it receives.
+///
+/// It holds the password, so it has no `Debug`, no comparison, and no `Hash`.
+#[derive(Clone)]
+pub struct Options {
+    pub(crate) user: String,
+    database: Option<String>,
+    parameters: Vec<(String, String)>,
+    pub(crate) password: Option<Vec<u8>>,
+    pub(crate) is_clear_text_password_allowed: bool,
+    pub(crate) channel_binding: Option<Vec<u8>>,
+    pub(crate) max_message_length: usize,
+    min_iterations: u32,
+    max_iterations: u32,
+}
+
+/// Why no connection can start with some `Options`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OptionsError {
+    /// The package sets this parameter itself, or a method of `Options` does, or it asks for a protocol
+    /// the package does not speak.
+    ReservedParameter {
+        /// The name as it was given.
+        name: String,
+    },
+    /// A parameter has no name.
+    EmptyParameterName,
+    /// The data of the channel binding is empty or longer than 64 bytes, so it is no hash of a
+    /// certificate.
+    ChannelBinding,
+    /// There is data of a channel binding and no password. Only SCRAM binds a login to its channel, and
+    /// that proves a password.
+    ChannelBindingWithoutPassword,
+    /// The bounds of the iterations take no count: the least is above the greatest, or the greatest is 0.
+    Iterations,
+    /// The user, the database, the password, or a parameter does not fit into its message.
+    Message(MessageError),
+}
+
+impl fmt::Display for OptionsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OptionsError::ReservedParameter { name } => write!(f, "parameter {} is reserved", name),
+            OptionsError::EmptyParameterName => write!(f, "parameter without a name"),
+            OptionsError::ChannelBinding => write!(f, "channel binding data is no hash of a certificate"),
+            OptionsError::ChannelBindingWithoutPassword => write!(f, "channel binding without a password"),
+            OptionsError::Iterations => write!(f, "bounds of the iterations take no count"),
+            OptionsError::Message(error) => write!(f, "{}", error),
+        }
+    }
+}
+
+impl Options {
+    /// A connection as `user`, to the database of that name, without a password.
+    pub fn new(user: &str) -> Options {
+        Options {
+            user: user.to_string(),
+            database: None,
+            parameters: Vec::new(),
+            password: None,
+            is_clear_text_password_allowed: false,
+            channel_binding: None,
+            max_message_length: DEFAULT_MAX_MESSAGE_LENGTH,
+            min_iterations: DEFAULT_MIN_ITERATIONS,
+            max_iterations: DEFAULT_MAX_ITERATIONS,
+        }
+    }
+
+    /// These options with `database` as the database of the session.
+    pub fn with_database(self, database: &str) -> Options {
+        let mut options = self;
+        options.database = Some(database.to_string());
+        options
+    }
+
+    /// These options with `password`, taken byte for byte.
+    ///
+    /// The server prepares a password by SASLprep (RFC 4013) before it stores it. That leaves ASCII and
+    /// most other text as it is; if it changes yours, such as a non-breaking space, prepare it before.
+    ///
+    /// With a password set, a server that takes the login without a proof that it knows the password is
+    /// `AuthenticationError::UnprovenServer`. For a server that trusts you or checks your certificate, set
+    /// none.
+    pub fn with_password(self, password: &[u8]) -> Options {
+        let mut options = self;
+        options.password = Some(password.to_vec());
+        options
+    }
+
+    /// These options with the parameter `name` set to `value` for the session, such as
+    /// `application_name`. A later call with the same name adds to the first, and the server takes the last.
+    pub fn with_parameter(self, name: &str, value: &str) -> Options {
+        let mut options = self;
+        options.parameters.push((name.to_string(), value.to_string()));
+        options
+    }
+
+    /// These options with the data of `tls-server-end-point` (RFC 5929) of the TLS connection below: the
+    /// hash of the certificate of the server. With it, the login fails if someone stands between the two
+    /// ends of that connection, also with a certificate you trust.
+    ///
+    /// Such a login passes by SCRAM-SHA-256-PLUS alone, so it needs a password, and a server or a pooler
+    /// that does not offer that mechanism is `AuthenticationError::UnboundChannel`. Pass no data for one.
+    ///
+    /// The hash is the one of the signature of the certificate, or SHA-256 for MD5 and SHA-1.
+    pub fn with_channel_binding(self, data: &[u8]) -> Options {
+        let mut options = self;
+        options.channel_binding = Some(data.to_vec());
+        options
+    }
+
+    /// These options with leave to send the password in clear text if the server asks for that. Whoever
+    /// answers then learns the password, so allow it only within TLS whose certificate you checked. It has
+    /// no effect beside the data of a channel binding, to which clear text can't be bound.
+    pub fn with_clear_text_password_allowed(self) -> Options {
+        let mut options = self;
+        options.is_clear_text_password_allowed = true;
+        options
+    }
+
+    /// These options with `length` as the most bytes a message of the server may have, with the 4 bytes
+    /// of its length. A row is one message. 16 MiB unless set.
+    pub fn with_max_message_length(self, length: usize) -> Options {
+        let mut options = self;
+        options.max_message_length = length;
+        options
+    }
+
+    /// These options with `iterations` as the fewest a server may ask for in SCRAM. Fewer make it cheap
+    /// for a false server to try passwords against the proof. 4096 unless set.
+    pub fn with_min_iterations(self, iterations: u32) -> Options {
+        let mut options = self;
+        options.min_iterations = iterations;
+        options
+    }
+
+    /// These options with `iterations` as the most a server may ask for in SCRAM, which bounds the work
+    /// of a login. 1,000,000 unless set.
+    pub fn with_max_iterations(self, iterations: u32) -> Options {
+        let mut options = self;
+        options.max_iterations = iterations;
+        options
+    }
+
+    pub(crate) fn iterations(&self) -> RangeInclusive<u32> {
+        self.min_iterations..=self.max_iterations
+    }
+
+    /// The first message of the connection, once all that it holds is checked.
+    pub(crate) fn startup(&self) -> Result<Vec<u8>, OptionsError> {
+        for (name, _) in &self.parameters {
+            let lower = name.to_ascii_lowercase();
+            if name.is_empty() {
+                return Err(OptionsError::EmptyParameterName);
+            }
+            if RESERVED_PARAMETERS.contains(&lower.as_str()) || lower.starts_with("_pq_.") {
+                return Err(OptionsError::ReservedParameter { name: name.clone() });
+            }
+        }
+        if self.channel_binding.as_ref().is_some_and(|data| {
+            data.is_empty() || data.len() > MAX_CHANNEL_BINDING_LENGTH
+        }) {
+            return Err(OptionsError::ChannelBinding);
+        }
+        if self.channel_binding.is_some() && self.password.is_none() {
+            return Err(OptionsError::ChannelBindingWithoutPassword);
+        }
+        if self.min_iterations > self.max_iterations || self.max_iterations == 0 {
+            return Err(OptionsError::Iterations);
+        }
+        let mut settings = vec![("user", self.user.as_str())];
+        settings.extend(self.database.iter().map(|database| ("database", database.as_str())));
+        settings.push(("client_encoding", "UTF8"));
+        settings.push(("DateStyle", "ISO"));
+        settings.extend(self.parameters.iter().map(|(name, value)| (name.as_str(), value.as_str())));
+        frontend::startup(&settings).map_err(OptionsError::Message)
+    }
+}

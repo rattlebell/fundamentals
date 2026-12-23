@@ -1,0 +1,702 @@
+//! The text and the binary form of each type. The table holds what PostgreSQL 16 and 18 answered alike
+//! to `SELECT value` in either format.
+
+use rattlebell__datetime::{parse_rfc3339, DateTime, FieldError};
+use rattlebell__postgres::{
+    Array, ArrayError, DataType, Date, DateError, DecodeError, DecodeErrorKind, Dimension, Format, Numeric,
+    NumericError, Parameter, Timestamptz, Value,
+};
+
+use super::bytes_of;
+use crate::lawful;
+
+/// An array of seven dimensions, one more than the server takes.
+const SEVEN_DEEP: &str = "{{{{{{{1}}}}}}}";
+
+/// Each type with a value as the server writes it in text and, in hexadecimal, in binary.
+const FORMS: [(DataType, &str, &str); 88] = [
+    (DataType::BOOL, "t", "01"),
+    (DataType::BOOL, "f", "00"),
+    (DataType::INT2, "0", "0000"),
+    (DataType::INT2, "-1", "ffff"),
+    (DataType::INT2, "32767", "7fff"),
+    (DataType::INT2, "-32768", "8000"),
+    (DataType::INT4, "0", "00000000"),
+    (DataType::INT4, "-1", "ffffffff"),
+    (DataType::INT4, "2147483647", "7fffffff"),
+    (DataType::INT4, "-2147483648", "80000000"),
+    (DataType::INT8, "0", "0000000000000000"),
+    (DataType::INT8, "-1", "ffffffffffffffff"),
+    (DataType::INT8, "9223372036854775807", "7fffffffffffffff"),
+    (DataType::INT8, "-9223372036854775808", "8000000000000000"),
+    (DataType::FLOAT4, "0", "00000000"),
+    (DataType::FLOAT4, "-0", "80000000"),
+    (DataType::FLOAT4, "1.5", "3fc00000"),
+    (DataType::FLOAT4, "0.1", "3dcccccd"),
+    (DataType::FLOAT4, "Infinity", "7f800000"),
+    (DataType::FLOAT4, "-Infinity", "ff800000"),
+    (DataType::FLOAT8, "0", "0000000000000000"),
+    (DataType::FLOAT8, "-0", "8000000000000000"),
+    (DataType::FLOAT8, "1.5", "3ff8000000000000"),
+    (DataType::FLOAT8, "0.1", "3fb999999999999a"),
+    (DataType::FLOAT8, "Infinity", "7ff0000000000000"),
+    (DataType::FLOAT8, "-Infinity", "fff0000000000000"),
+    (DataType::TEXT, "", ""),
+    (DataType::TEXT, "gr\u{fc}n", "6772c3bc6e"),
+    (DataType::BYTEA, "\\x", ""),
+    (DataType::BYTEA, "\\x00ff10", "00ff10"),
+    (DataType::UUID, "00112233-4455-6677-8899-aabbccddeeff", "00112233445566778899aabbccddeeff"),
+    (DataType::JSON, "{\"a\": [1, 1e999]}", "7b2261223a205b312c2031653939395d7d"),
+    (DataType::JSONB, "{\"a\": [1, null]}", "017b2261223a205b312c206e756c6c5d7d"),
+    (DataType::DATE, "2000-01-01", "00000000"),
+    (DataType::DATE, "1999-12-31", "ffffffff"),
+    (DataType::DATE, "1970-01-01", "ffffd533"),
+    (DataType::DATE, "2024-02-29", "00002279"),
+    (DataType::DATE, "0001-01-01", "fff4dbf9"),
+    (DataType::DATE, "0001-12-31 BC", "fff4dbf8"),
+    (DataType::DATE, "0044-03-15 BC", "fff49d7b"),
+    (DataType::DATE, "4714-11-24 BC", "ffda97a7"),
+    (DataType::DATE, "9999-12-31", "002c95d3"),
+    (DataType::DATE, "10000-01-01", "002c95d4"),
+    (DataType::DATE, "5874897-12-31", "7fda970c"),
+    (DataType::DATE, "infinity", "7fffffff"),
+    (DataType::DATE, "-infinity", "80000000"),
+    (DataType::TIMESTAMPTZ, "2000-01-01 00:00:00+00", "0000000000000000"),
+    (DataType::TIMESTAMPTZ, "1999-12-31 23:59:59.999999+00", "ffffffffffffffff"),
+    (DataType::TIMESTAMPTZ, "1970-01-01 00:00:00+00", "fffca2fec4c82000"),
+    (DataType::TIMESTAMPTZ, "2024-02-29 12:34:56.789+00", "0002b58341728608"),
+    (DataType::TIMESTAMPTZ, "0001-01-01 00:00:00+00", "ff1fe2ffc59c6000"),
+    (DataType::TIMESTAMPTZ, "0001-12-31 23:59:59+00 BC", "ff1fe2ffc58d1dc0"),
+    (DataType::TIMESTAMPTZ, "4714-11-24 00:00:00+00 BC", "fd0f7cc1411fa000"),
+    (DataType::TIMESTAMPTZ, "9999-12-31 23:59:59.999999+00", "0380e70b913b7fff"),
+    (DataType::TIMESTAMPTZ, "10000-01-01 00:00:00+00", "0380e70b913b8000"),
+    (DataType::TIMESTAMPTZ, "294276-12-31 23:59:59.999999+00", "7fffff5bb3b29fff"),
+    (DataType::TIMESTAMPTZ, "infinity", "7fffffffffffffff"),
+    (DataType::TIMESTAMPTZ, "-infinity", "8000000000000000"),
+    (DataType::NUMERIC, "0", "0000000000000000"),
+    (DataType::NUMERIC, "0.00", "0000000000000002"),
+    (DataType::NUMERIC, "1", "00010000000000000001"),
+    (DataType::NUMERIC, "-1", "00010000400000000001"),
+    (DataType::NUMERIC, "10000", "00010001000000000001"),
+    (DataType::NUMERIC, "100000000", "00010002000000000001"),
+    (DataType::NUMERIC, "0.0001", "0001ffff000000040001"),
+    (DataType::NUMERIC, "0.00001", "0001fffe0000000503e8"),
+    (DataType::NUMERIC, "1.10", "0002000000000002000103e8"),
+    (DataType::NUMERIC, "1.1", "0002000000000001000103e8"),
+    (DataType::NUMERIC, "12345.678900", "0003000100000006000109291a85"),
+    (DataType::NUMERIC, "-0.5", "0001ffff400000011388"),
+    (DataType::NUMERIC, "9999.9999", "0002000000000004270f270f"),
+    (
+        DataType::NUMERIC,
+        "1234567890123456789012345678901234567890.123456789",
+        "000d00090000000904d2162e23340d801ed204d2162e23340d801ed204d2162e2328",
+    ),
+    (DataType::NUMERIC, "100000000000000000000", "00010005000000000001"),
+    (DataType::NUMERIC, "0.00000000000000000001", "0001fffb000000140001"),
+    (DataType::NUMERIC, "0.12345", "0002ffff0000000504d21388"),
+    (DataType::NUMERIC, "NaN", "00000000c0000000"),
+    (DataType::NUMERIC, "Infinity", "00000000d0000000"),
+    (DataType::NUMERIC, "-Infinity", "00000000f0000000"),
+    (DataType::INT4_ARRAY, "{}", "000000000000000000000017"),
+    (
+        DataType::INT4_ARRAY,
+        "{\"1\",\"2\",\"3\"}",
+        "0000000100000000000000170000000300000001000000040000000100000004000000020000000400000003",
+    ),
+    (
+        DataType::INT4_ARRAY,
+        "{\"1\",NULL,\"3\"}",
+        "00000001000000010000001700000003000000010000000400000001ffffffff0000000400000003",
+    ),
+    (
+        DataType::INT4_ARRAY,
+        "{{\"1\",\"2\"},{\"3\",\"4\"}}",
+        "000000020000000000000017000000020000000100000002000000010000000400000001000000040000000200000004000000030000000400000004",
+    ),
+    (
+        DataType::INT4_ARRAY,
+        "[0:2]={\"7\",\"8\",\"9\"}",
+        "0000000100000000000000170000000300000000000000040000000700000004000000080000000400000009",
+    ),
+    (
+        DataType::INT4_ARRAY,
+        "[2:3][-1:0]={{\"1\",\"2\"},{\"3\",\"4\"}}",
+        "000000020000000000000017000000020000000200000002ffffffff0000000400000001000000040000000200000004000000030000000400000004",
+    ),
+    (
+        DataType::BYTEA_ARRAY,
+        "{\"\\\\x00ff\",NULL}",
+        "00000001000000010000001100000002000000010000000200ffffffffff",
+    ),
+    (
+        DataType::NUMERIC_ARRAY,
+        "{\"1.10\",\"NaN\"}",
+        "0000000100000000000006a400000002000000010000000c0002000000000002000103e80000000800000000c0000000",
+    ),
+    (
+        DataType::JSONB_ARRAY,
+        "{\"{\\\"a\\\": \\\"b\\\"}\"}",
+        "000000010000000000000eda00000001000000010000000b017b2261223a202262227d",
+    ),
+    (DataType::BOOL_ARRAY, "{\"t\",\"f\"}", "000000010000000000000010000000020000000100000001010000000100"),
+];
+
+/// Forms the server writes that `encode` writes in another way, each with the binary form it stands for.
+const OTHER_TEXTS: [(DataType, &str, &str); 17] = [
+    (DataType::FLOAT4, "3.4028235e+38", "7f7fffff"),
+    (DataType::FLOAT4, "1e-45", "00000001"),
+    (DataType::FLOAT8, "1.7976931348623157e+308", "7fefffffffffffff"),
+    (DataType::FLOAT8, "5e-324", "0000000000000001"),
+    (DataType::FLOAT8, "1e+300", "7e37e43c8800759c"),
+    (DataType::BYTEA, "a\\\\b\\000\\377", "615c6200ff"),
+    (DataType::TIMESTAMPTZ, "2024-02-29 18:04:56.5+05:30", "0002b583416e1d20"),
+    (DataType::TIMESTAMPTZ, "1900-01-01 05:21:10+05:21:10", "fff4c9ee7c0b8000"),
+    (DataType::TIMESTAMPTZ, "0044-03-15 17:53:28+05:53:28 BC", "ff1af9e8fb46d000"),
+    (DataType::TIMESTAMPTZ, "2024-02-29 07:34:56.5-05", "0002b583416e1d20"),
+    (DataType::TIMESTAMPTZ, "1799-12-31 19:03:58-04:56:02", "ffe993dcf8170000"),
+    // The first instant, in a zone where it falls on the day before the first day.
+    (DataType::TIMESTAMPTZ, "4714-11-23 19:03:58-04:56:02 BC", "fd0f7cc1411fa000"),
+    (
+        DataType::INT4_ARRAY,
+        "[2:3][-1:0]={{1,2},{3,4}}",
+        "000000020000000000000017000000020000000200000002ffffffff0000000400000001000000040000000200000004000000030000000400000004",
+    ),
+    (
+        DataType::TEXT_ARRAY,
+        "{a,\"\",\"NULL\",NULL,\"a,b\",\"{x}\",\"q\\\"q\",\"b\\\\s\",\" s \",\u{fc},\"null\"}",
+        "0000000100000001000000190000000b00000001000000016100000000000000044e554c4cffffffff00000003612c62000000037b787d0000000371227100000003625c730000000320732000000002c3bc000000046e756c6c",
+    ),
+    (
+        DataType::TIMESTAMPTZ_ARRAY,
+        "{\"2024-02-29 12:34:56.789+00\"}",
+        "0000000100000000000004a00000000100000001000000080002b58341728608",
+    ),
+    (
+        DataType::FLOAT8_ARRAY,
+        "{1.5,-Infinity}",
+        "0000000100000000000002bd0000000200000001000000083ff800000000000000000008fff0000000000000",
+    ),
+    (DataType::NUMERIC, "Infinity", "00000000d0000020"),
+];
+
+pub fn run() {
+    forms_of_the_server();
+    other_forms_of_the_server();
+    not_a_number();
+    text_types();
+    null_values();
+    wrong_lengths();
+    broken_texts();
+    broken_numerics();
+    numeric_limits();
+    dates();
+    timestamps();
+    arrays();
+    broken_arrays();
+    conversions();
+    errors_and_traits();
+}
+
+fn from_text(data_type: DataType, text: &str) -> Result<Value, DecodeErrorKind> {
+    Value::decode(data_type, Format::Text, Some(text.as_bytes())).map_err(|error| error.kind)
+}
+
+fn from_binary(data_type: DataType, digits: &str) -> Result<Value, DecodeErrorKind> {
+    Value::decode(data_type, Format::Binary, Some(&bytes_of(digits))).map_err(|error| error.kind)
+}
+
+fn numeric(text: &str) -> Numeric {
+    match Numeric::parse(text) {
+        Ok(value) => value,
+        Err(error) => panic!("{} is no numeric: {}", text, error),
+    }
+}
+
+fn date(year: i32, month: u8, day: u8) -> Date {
+    Date::new(year, month, day).unwrap()
+}
+
+fn instant(text: &str) -> DateTime {
+    match parse_rfc3339(text) {
+        Ok(value) => value,
+        Err(error) => panic!("{} is no instant: {}", text, error),
+    }
+}
+
+/// Both forms read as one value, which is written in both as the server writes it.
+fn forms_of_the_server() {
+    for (data_type, text, binary) in FORMS {
+        let value = from_text(data_type, text);
+        assert_eq!(value, from_binary(data_type, binary), "{}", text);
+        let Ok(value) = value else { panic!("{} is not read", text) };
+        assert_eq!(value.data_type(), data_type, "{}", text);
+        let written = Parameter { format: Format::Text, bytes: Some(text.as_bytes().to_vec()) };
+        assert_eq!(value.encode(Format::Text), written, "{}", text);
+        let written = Parameter { format: Format::Binary, bytes: Some(bytes_of(binary)) };
+        assert_eq!(value.encode(Format::Binary), written, "{}", text);
+    }
+}
+
+fn other_forms_of_the_server() {
+    for (data_type, text, binary) in OTHER_TEXTS {
+        let value = from_text(data_type, text);
+        assert!(value.is_ok(), "{}", text);
+        assert_eq!(value, from_binary(data_type, binary), "{}", text);
+        // What is written in its place reads as the same value.
+        let Ok(value) = value else { panic!("{} is not read", text) };
+        let written = value.encode(Format::Text);
+        let again = Value::decode(data_type, written.format, written.bytes.as_deref());
+        assert_eq!(again, Ok(value), "{}", text);
+    }
+}
+
+/// NaN is not equal to itself as a float, and is as a numeric.
+fn not_a_number() {
+    let float4 = [from_text(DataType::FLOAT4, "NaN"), from_binary(DataType::FLOAT4, "7fc00000")];
+    assert!(float4.iter().all(|value| matches!(value, Ok(Value::Float4(value)) if value.is_nan())));
+    let float8 = [from_text(DataType::FLOAT8, "NaN"), from_binary(DataType::FLOAT8, "7ff8000000000000")];
+    assert!(float8.iter().all(|value| matches!(value, Ok(Value::Float8(value)) if value.is_nan())));
+    assert_eq!(Value::Float8(f64::NAN).encode(Format::Text).bytes, Some(b"NaN".to_vec()));
+    assert_eq!(Value::Float4(f32::NAN).encode(Format::Text).bytes, Some(b"NaN".to_vec()));
+    assert_eq!(numeric("NaN"), Numeric::NAN);
+}
+
+fn text_types() {
+    let types = [DataType::TEXT, DataType::VARCHAR, DataType::BPCHAR, DataType::NAME, DataType::UNKNOWN];
+    for data_type in types {
+        for format in [Format::Text, Format::Binary] {
+            let value = Value::decode(data_type, format, Some("\u{fc}ber".as_bytes()));
+            assert_eq!(value, Ok(Value::from("\u{fc}ber")));
+        }
+    }
+    let names = from_text(DataType::NAME_ARRAY, "{a,b}");
+    let expected = Array::new(DataType::NAME, vec![Value::from("a"), Value::from("b")]);
+    assert_eq!(names, expected.clone().map(Value::Array).map_err(|_| DecodeErrorKind::Malformed));
+    assert_eq!(expected.map(|array| Value::Array(array).data_type()), Ok(DataType::NAME_ARRAY));
+}
+
+fn null_values() {
+    for data_type in [DataType::INT4, DataType::INT4_ARRAY, DataType::from_oid(600)] {
+        for format in [Format::Text, Format::Binary] {
+            assert_eq!(Value::decode(data_type, format, None), Ok(Value::Null));
+            assert_eq!(Value::Null.encode(format), Parameter { format, bytes: None });
+        }
+    }
+    assert_eq!(Value::Null.data_type(), DataType::UNSPECIFIED);
+}
+
+/// A binary value of a fixed length is taken at that length alone.
+fn wrong_lengths() {
+    let lengths = [
+        (DataType::BOOL, 1),
+        (DataType::INT2, 2),
+        (DataType::INT4, 4),
+        (DataType::INT8, 8),
+        (DataType::FLOAT4, 4),
+        (DataType::FLOAT8, 8),
+        (DataType::UUID, 16),
+        (DataType::DATE, 4),
+        (DataType::TIMESTAMPTZ, 8),
+    ];
+    for (data_type, length) in lengths {
+        for given in 0..20 {
+            let value = Value::decode(data_type, Format::Binary, Some(&vec![0; given]));
+            assert_eq!(value.is_ok(), given == length, "{} bytes", given);
+        }
+    }
+    assert_eq!(from_binary(DataType::BOOL, "02"), Err(DecodeErrorKind::Malformed));
+    assert_eq!(from_binary(DataType::JSONB, ""), Err(DecodeErrorKind::Malformed));
+    assert_eq!(from_binary(DataType::JSONB, "027b7d"), Err(DecodeErrorKind::Malformed));
+}
+
+fn broken_texts() {
+    use DecodeErrorKind::{InvalidUtf8, Malformed, OutOfRange, UnsupportedType};
+    let broken = [
+        (DataType::BOOL, "", Malformed),
+        (DataType::BOOL, "true", Malformed),
+        (DataType::INT2, "", Malformed),
+        (DataType::INT2, "-", Malformed),
+        (DataType::INT2, "+1", Malformed),
+        (DataType::INT2, " 1", Malformed),
+        (DataType::INT2, "1.0", Malformed),
+        (DataType::INT2, "--1", Malformed),
+        (DataType::INT2, "32768", OutOfRange),
+        (DataType::INT4, "-2147483649", OutOfRange),
+        (DataType::INT8, "9223372036854775808", OutOfRange),
+        (DataType::FLOAT8, "", Malformed),
+        (DataType::FLOAT8, "inf", Malformed),
+        (DataType::FLOAT8, "nan", Malformed),
+        (DataType::FLOAT8, "+1", Malformed),
+        (DataType::FLOAT8, ".5", Malformed),
+        (DataType::FLOAT8, "5.", Malformed),
+        (DataType::FLOAT8, "1e", Malformed),
+        (DataType::FLOAT8, "1e5e5", Malformed),
+        (DataType::FLOAT8, "0x10", Malformed),
+        (DataType::FLOAT8, "1e999", OutOfRange),
+        (DataType::FLOAT8, "1.79769313486232e+308", OutOfRange),
+        (DataType::FLOAT4, "1e39", OutOfRange),
+        (DataType::FLOAT4, "3.403e+38", OutOfRange),
+        (DataType::BYTEA, "\\x0", Malformed),
+        (DataType::BYTEA, "\\x0g", Malformed),
+        (DataType::BYTEA, "\\", Malformed),
+        (DataType::BYTEA, "\\12", Malformed),
+        (DataType::BYTEA, "\\400", Malformed),
+        (DataType::BYTEA, "\\089", Malformed),
+        (DataType::UUID, "00112233445566778899aabbccddeeff", Malformed),
+        (DataType::UUID, "00112233-4455-6677-8899-aabbccddeef", Malformed),
+        (DataType::UUID, "00112233-4455-6677-8899-aabbccddeegg", Malformed),
+        (DataType::UUID, "0011223344-55-6677-8899-aabbccddeeff", Malformed),
+        (DataType::UUID, "00112233-4455-6677-8899-aabbccd-eeff", Malformed),
+        (DataType::NUMERIC, "", Malformed),
+        (DataType::NUMERIC, "1e5", Malformed),
+        (DataType::from_oid(600), "(1,2)", UnsupportedType),
+        (DataType::from_oid(1017), "{\"(1,2)\"}", UnsupportedType),
+        (DataType::UNSPECIFIED, "1", UnsupportedType),
+    ];
+    for (data_type, text, kind) in broken {
+        let expected = DecodeError { data_type, format: Format::Text, kind };
+        let value = Value::decode(data_type, Format::Text, Some(text.as_bytes()));
+        assert_eq!(value, Err(expected), "{}", text);
+    }
+    let not_utf8 = [DataType::TEXT, DataType::JSON, DataType::JSONB, DataType::INT4, DataType::DATE];
+    for data_type in not_utf8 {
+        let value = Value::decode(data_type, Format::Text, Some(b"\xc3"));
+        assert_eq!(value.map_err(|error| error.kind), Err(InvalidUtf8));
+    }
+    assert_eq!(from_binary(DataType::TEXT, "c328"), Err(InvalidUtf8));
+    assert_eq!(from_binary(DataType::JSONB, "01c328"), Err(InvalidUtf8));
+}
+
+fn broken_numerics() {
+    let broken = ["", "-", "+1", ".5", "5.", "1.2.3", "1,5", " 1", "1 ", "--1", "-NaN", "nan", "1e5", "0x1"];
+    for text in broken {
+        assert_eq!(Numeric::parse(text), Err(NumericError::InvalidSyntax), "{}", text);
+    }
+    let broken = [
+        // Cut in the header, in a group, and with a group too few or too many.
+        "",
+        "00010000",
+        "00010000000000",
+        "0001000000000000",
+        "000100000000000000",
+        "00010000000000000001ff",
+        "000000000000000000",
+        // A group beyond base 10,000, an unknown sign, and a NaN with a group.
+        "00010000000000002710",
+        "00010000800000000001",
+        "00010000c00000000001",
+        // A digit behind the last place that the scale names.
+        "0001ffff000000030001",
+        "0001ffff000000000001",
+        "00020000000000000001000a",
+    ];
+    for digits in broken {
+        assert_eq!(from_binary(DataType::NUMERIC, digits), Err(DecodeErrorKind::Malformed), "{}", digits);
+    }
+    assert_eq!(from_binary(DataType::NUMERIC, "0000000000004000"), Err(DecodeErrorKind::OutOfRange));
+
+    // Forms no server sends but that name a number are read as the one form.
+    let with_zeros = from_binary(DataType::NUMERIC, "0003000100000000000000010000");
+    assert_eq!(with_zeros, from_text(DataType::NUMERIC, "1"));
+    assert_eq!(from_binary(DataType::NUMERIC, "0000000040000000"), from_text(DataType::NUMERIC, "0"));
+    assert_eq!(numeric("-0"), numeric("0"));
+    assert_eq!(numeric("007"), numeric("7"));
+    assert_eq!(format!("{}", numeric("-0.00")), "0.00");
+}
+
+fn numeric_limits() {
+    let whole = "9".repeat(131_072);
+    let fraction = "9".repeat(16_383);
+    let greatest = format!("-{}.{}", whole, fraction);
+    let value = numeric(&greatest);
+    assert_eq!(format!("{}", value), greatest);
+    let binary = Value::from(value.clone()).encode(Format::Binary);
+    assert_eq!(Value::decode(DataType::NUMERIC, Format::Binary, binary.bytes.as_deref()), Ok(Value::from(value)));
+    assert_eq!(Numeric::parse(&format!("1{}", whole)), Err(NumericError::OutOfRange));
+    assert_eq!(Numeric::parse(&format!("0.0{}", fraction)), Err(NumericError::OutOfRange));
+    // Zeros in front count for nothing.
+    assert_eq!(numeric(&"0".repeat(200_000)), numeric("0"));
+
+    // The greatest weight of the 16 bits is the greatest of a value, and the least lies behind each scale.
+    let great = from_binary(DataType::NUMERIC, "00017fff000000000001");
+    assert_eq!(great, from_text(DataType::NUMERIC, &format!("1{}", "0".repeat(131_068))));
+    assert_eq!(from_binary(DataType::NUMERIC, "00018000000000000001"), Err(DecodeErrorKind::Malformed));
+}
+
+fn dates() {
+    use DecodeErrorKind::{Malformed, OutOfRange};
+    assert_eq!(date(0, 12, 31).to_string(), "0001-12-31 BC");
+    assert_eq!(date(-4713, 11, 24).to_string(), "4714-11-24 BC");
+    assert_eq!(Date::new(-4713, 11, 23), Err(DateError::OutOfRange));
+    assert_eq!(date(5_874_897, 12, 31).year_month_day(), Some((5_874_897, 12, 31)));
+    assert_eq!(Date::new(5_874_898, 1, 1), Err(DateError::OutOfRange));
+    assert_eq!(Date::new(i32::MAX, 1, 1), Err(DateError::OutOfRange));
+    assert_eq!(Date::new(i32::MIN, 1, 1), Err(DateError::OutOfRange));
+    let no_day = FieldError::Day { day: 29, last_day: 28 };
+    assert_eq!(Date::new(2023, 2, 29), Err(DateError::Field(no_day)));
+    assert_eq!(Date::new(2023, 13, 1), Err(DateError::Field(FieldError::Month { month: 13 })));
+    assert_eq!(Date::INFINITY.year_month_day(), None);
+    assert_eq!(Date::NEGATIVE_INFINITY.year_month_day(), None);
+
+    let noon = instant("2024-02-29T12:00:00Z");
+    assert_eq!(Date::from(noon), date(2024, 2, 29));
+    assert_eq!(Date::from(instant("1969-12-31T23:59:59.5Z")), date(1969, 12, 31));
+    assert_eq!(date(2024, 2, 29).to_datetime(), Some(instant("2024-02-29T00:00:00Z")));
+    assert_eq!(Date::from(DateTime::MIN).to_datetime(), Some(DateTime::MIN));
+    assert_eq!(Date::from(DateTime::MAX), date(9999, 12, 31));
+    assert_eq!(date(10_000, 1, 1).to_datetime(), None);
+    assert_eq!(date(-1, 1, 1).to_datetime(), None);
+    assert_eq!(Date::INFINITY.to_datetime(), None);
+
+    let broken = [
+        ("", Malformed),
+        ("2024", Malformed),
+        ("2024-02", Malformed),
+        ("2024-2-29", Malformed),
+        ("2024-02-29-01", Malformed),
+        ("024-02-29", Malformed),
+        ("-024-02-29", Malformed),
+        ("0000-01-01", Malformed),
+        ("2024-02-29 AD", Malformed),
+        ("2024-02-29 00:00:00", Malformed),
+        ("29.02.2024", Malformed),
+        ("02-29-2024", Malformed),
+        ("02/29/2024", Malformed),
+        ("Infinity", Malformed),
+        ("2023-02-29", OutOfRange),
+        ("2023-13-01", OutOfRange),
+        ("5874898-01-01", OutOfRange),
+        ("99999999999-01-01", OutOfRange),
+        ("4714-11-23 BC", OutOfRange),
+        ("2147483647-01-01 BC", OutOfRange),
+    ];
+    for (text, kind) in broken {
+        assert_eq!(from_text(DataType::DATE, text), Err(kind), "{}", text);
+    }
+    // The first day of the binary form past each end, and the last before each infinity.
+    for digits in ["7fda970d", "7ffffffe", "ffda97a6", "80000001"] {
+        assert_eq!(from_binary(DataType::DATE, digits), Err(OutOfRange), "{}", digits);
+    }
+}
+
+fn timestamps() {
+    use DecodeErrorKind::{Malformed, OutOfRange};
+    let exact = instant("2024-02-29T12:34:56.789012Z");
+    assert_eq!(Timestamptz::from(exact).to_datetime(), Some(exact));
+    let finer = instant("1969-12-31T23:59:59.123456789Z");
+    assert_eq!(Timestamptz::from(finer).to_datetime(), Some(instant("1969-12-31T23:59:59.123456Z")));
+    assert_eq!(Timestamptz::from(DateTime::MIN).to_string(), "0001-01-01 00:00:00+00 BC");
+    assert_eq!(Timestamptz::from(DateTime::MIN).to_datetime(), Some(DateTime::MIN));
+    assert_eq!(Timestamptz::from(DateTime::MAX).to_string(), "9999-12-31 23:59:59.999999+00");
+    for text in ["10000-01-01 00:00:00+00", "0002-12-31 23:59:59+00 BC", "infinity", "-infinity"] {
+        match from_text(DataType::TIMESTAMPTZ, text) {
+            Ok(Value::Timestamptz(value)) => assert_eq!(value.to_datetime(), None, "{}", text),
+            other => panic!("{} reads as {:?}", text, other),
+        }
+    }
+
+    let broken = [
+        ("", Malformed),
+        ("2024-02-29", Malformed),
+        ("2024-02-29T12:00:00+00", Malformed),
+        ("2024-02-29 12:00:00", Malformed),
+        ("2024-02-29 12:00:00 UTC", Malformed),
+        ("2024-02-29 12:00:00Z", Malformed),
+        ("2024-02-29 12:00+00", Malformed),
+        ("2024-02-29 12+00", Malformed),
+        ("2024-02-29 24:00:00+00", Malformed),
+        ("2024-02-29 12:60:00+00", Malformed),
+        ("2024-02-29 12:00:60+00", Malformed),
+        ("2024-02-29 12:00:00.+00", Malformed),
+        ("2024-02-29 12:00:00.1234567+00", Malformed),
+        ("2024-02-29 12:00:00.12a+00", Malformed),
+        ("2024-02-29 12:00:00+", Malformed),
+        ("2024-02-29 12:00:00+0", Malformed),
+        ("2024-02-29 12:00:00+24", Malformed),
+        ("2024-02-29 12:00:00+00:00:00:00", Malformed),
+        ("2024-02-29 12:00:00+00:", Malformed),
+        ("2024-02-29 12:00:00+00 AD", Malformed),
+        ("29/02/2024 12:00:00 CET", Malformed),
+        ("2023-02-29 12:00:00+00", OutOfRange),
+        ("294277-01-01 00:00:00+00", OutOfRange),
+        ("294276-12-31 23:59:59.999999-00:00:01", OutOfRange),
+        ("4714-11-23 23:59:59.999999+00 BC", OutOfRange),
+        ("2147483647-12-31 23:59:59.999999-23", OutOfRange),
+        ("2147483647-01-01 00:00:00+23 BC", OutOfRange),
+    ];
+    for (text, kind) in broken {
+        assert_eq!(from_text(DataType::TIMESTAMPTZ, text), Err(kind), "{}", text);
+    }
+    for digits in ["7fffff5bb3b2a000", "7ffffffffffffffe", "fd0f7cc1411f9fff", "8000000000000001"] {
+        assert_eq!(from_binary(DataType::TIMESTAMPTZ, digits), Err(OutOfRange), "{}", digits);
+    }
+}
+
+fn int4s(values: &[i32]) -> Vec<Value> {
+    values.iter().map(|&value| Value::Int4(value)).collect()
+}
+
+fn arrays() {
+    let matrix = vec![Dimension { length: 2, lower_bound: 1 }, Dimension { length: 3, lower_bound: 1 }];
+    let array = Array::with_dimensions(DataType::INT4, matrix.clone(), int4s(&[1, 2, 3, 4, 5, 6])).unwrap();
+    assert_eq!(array.element_type(), DataType::INT4);
+    assert_eq!(array.dimensions(), &matrix[..]);
+    assert_eq!(array.elements(), &int4s(&[1, 2, 3, 4, 5, 6])[..]);
+    let text = Value::Array(array.clone()).encode(Format::Text).bytes;
+    assert_eq!(text, Some(b"{{\"1\",\"2\",\"3\"},{\"4\",\"5\",\"6\"}}".to_vec()));
+    assert_eq!(array.into_elements().len(), 6);
+
+    // Three dimensions come back as they went, in either format.
+    let cube = [2, 1, 3].map(|length| Dimension { length, lower_bound: -5 });
+    let cube = Array::with_dimensions(DataType::INT4, cube.to_vec(), int4s(&[1, 2, 3, 4, 5, 6])).unwrap();
+    let cube = Value::Array(cube);
+    for format in [Format::Text, Format::Binary] {
+        let written = cube.encode(format);
+        assert_eq!(Value::decode(DataType::INT4_ARRAY, format, written.bytes.as_deref()), Ok(cube.clone()));
+    }
+
+    // An array without an element has one form, whatever its dimensions.
+    let empty = Array::new(DataType::TEXT, Vec::new());
+    assert_eq!(empty.as_ref().map(|array| array.dimensions().len()), Ok(0));
+    let flat = vec![Dimension { length: 3, lower_bound: 1 }, Dimension { length: 0, lower_bound: 1 }];
+    assert_eq!(Array::with_dimensions(DataType::TEXT, flat, Vec::new()), empty);
+    assert_eq!(from_binary(DataType::TEXT_ARRAY, "0000000100000000000000190000000000000001"), from_text(DataType::TEXT_ARRAY, "{}"));
+
+    let refused = |dimensions: &[(i32, i32)], count: usize| {
+        let dimensions = dimensions.iter().map(|&(length, lower_bound)| Dimension { length, lower_bound }).collect();
+        Array::with_dimensions(DataType::INT4, dimensions, vec![Value::Null; count]).err()
+    };
+    assert_eq!(refused(&[(1, 1); 6], 1), None);
+    assert_eq!(refused(&[(1, 1); 7], 1), Some(ArrayError::TooManyDimensions));
+    assert_eq!(refused(&[], 1), Some(ArrayError::Shape));
+    assert_eq!(refused(&[(2, 1)], 1), Some(ArrayError::Shape));
+    assert_eq!(refused(&[(-1, 1), (-1, 1)], 1), Some(ArrayError::Shape));
+    assert_eq!(refused(&[(i32::MAX, 0); 6], 1), Some(ArrayError::Shape));
+    assert_eq!(refused(&[(1, i32::MAX - 1)], 1), None);
+    assert_eq!(refused(&[(1, i32::MAX)], 1), Some(ArrayError::Shape));
+
+    let foreign = Array::new(DataType::INT4, vec![Value::Null, Value::Int8(1)]);
+    assert_eq!(foreign, Err(ArrayError::Element(1)));
+    let nested = Array::new(DataType::INT4, vec![cube]);
+    assert_eq!(nested, Err(ArrayError::Element(0)));
+    let point = DataType::from_oid(600);
+    assert_eq!(Array::new(point, Vec::new()), Err(ArrayError::ElementType(point)));
+    assert_eq!(Array::new(DataType::INT4_ARRAY, Vec::new()), Err(ArrayError::ElementType(DataType::INT4_ARRAY)));
+}
+
+fn broken_arrays() {
+    use DecodeErrorKind::{InvalidUtf8, Malformed, OutOfRange};
+    let broken = [
+        "", "{", "}", "{}}", "{}{}", "{ }", "1", "{1", "{1,", "{1,}", "{,1}", "{1}x", "{1}{2}", "{1}}", "{{1}", "{{1},2}",
+        "{1,{2}}", "{{1,2},{3}}", "{{1},{2,3}}", "{{1},{}}", "{{}}", "{{1}{2}}", "{\"1", "{\"1\"2}", "{\"1\\", "{1\\2}",
+        "{1\"2\"}", "{{{1},{2}},{{3}}}", "[1:2]", "[1:2]=", "[1:2]={1}", "[1:1]={{1}}", "[1:0]={}", "[1]={1}", "[1:1={1}",
+        "1:1]={1}", "[]={1}", "[a:1]={1}", "[2:1]={1}", "[-2147483648:2147483647]={1}", "[1:1][1:1]={1}",
+        "[2147483647:2147483647]={1}", "[+1:+1]={1}", "{null}", SEVEN_DEEP,
+    ];
+    for text in broken {
+        assert_eq!(from_text(DataType::INT4_ARRAY, text), Err(Malformed), "{}", text);
+    }
+    assert_eq!(from_text(DataType::INT4_ARRAY, "{1,2147483648}"), Err(OutOfRange));
+    assert!(from_text(DataType::INT4_ARRAY, "{{{{{{1}}}}}}").is_ok());
+
+    let whole = "00000001000000010000001700000003000000010000000400000001ffffffff0000000400000003";
+    let bytes = bytes_of(whole);
+    for length in 0..bytes.len() {
+        let value = Value::decode(DataType::INT4_ARRAY, Format::Binary, Some(&bytes[..length]));
+        assert_eq!(value.map_err(|error| error.kind), Err(Malformed), "{} bytes", length);
+    }
+    let broken = [
+        // More dimensions than six, less than none, an unknown flag, and another element type.
+        "000000070000000000000017",
+        "ffffffff0000000000000017",
+        "000000000000000200000017",
+        "000000000000000000000014",
+        // Bytes left over, a length below 0, and more elements than there are bytes.
+        "00000000000000000000001700",
+        "000000010000000000000017ffffffff00000001",
+        "0000000100000000000000177fffffff00000000",
+        "0000000200000000000000177fffffff000000007fffffff00000000",
+        "000000010000000000000017000000010000000100000002000000",
+        // An element with a length below that of NULL, and one that goes past the end.
+        "0000000100000000000000170000000100000001fffffffe",
+        "0000000100000000000000170000000100000001000000050000000000",
+    ];
+    for digits in broken {
+        assert!(from_binary(DataType::INT4_ARRAY, digits).is_err(), "{}", digits);
+    }
+    let value = Value::decode(DataType::TEXT_ARRAY, Format::Text, Some(b"{\"\xff\"}"));
+    assert_eq!(value.map_err(|error| error.kind), Err(InvalidUtf8));
+}
+
+fn conversions() {
+    let array = Array::new(DataType::INT4, int4s(&[1])).unwrap();
+    let noon = instant("2024-02-29T12:00:00Z");
+    let conversions = [
+        (Value::from(true), Value::Bool(true)),
+        (Value::from(1i16), Value::Int2(1)),
+        (Value::from(1i32), Value::Int4(1)),
+        (Value::from(1i64), Value::Int8(1)),
+        (Value::from(1.5f32), Value::Float4(1.5)),
+        (Value::from(1.5f64), Value::Float8(1.5)),
+        (Value::from(String::from("a")), Value::Text(String::from("a"))),
+        (Value::from(&b"a"[..]), Value::Bytea(vec![b'a'])),
+        (Value::from(vec![b'a']), Value::Bytea(vec![b'a'])),
+        (Value::from(noon), Value::Timestamptz(Timestamptz::from(noon))),
+        (Value::from(Date::from(noon)), Value::Date(date(2024, 2, 29))),
+        (Value::from(Numeric::NAN), Value::Numeric(Numeric::NAN)),
+        (Value::from(array.clone()), Value::Array(array)),
+        (Value::from(Some(1i32)), Value::Int4(1)),
+        (Value::from(None::<i32>), Value::Null),
+    ];
+    for (converted, expected) in conversions {
+        assert_eq!(converted, expected);
+    }
+}
+
+fn errors_and_traits() {
+    assert_eq!(DataType::INT4.oid(), 23);
+    assert_eq!(DataType::from_oid(23), DataType::INT4);
+    assert_eq!(DataType::INT4.array(), Some(DataType::INT4_ARRAY));
+    assert_eq!(DataType::INT4_ARRAY.element(), Some(DataType::INT4));
+    assert_eq!(DataType::INT4_ARRAY.array(), None);
+    assert_eq!(DataType::UNKNOWN.array(), None);
+    assert_eq!(DataType::INT4.element(), None);
+
+    let error = |format, kind| DecodeError { data_type: DataType::INT4, format, kind };
+    let messages = [
+        (error(Format::Text, DecodeErrorKind::Malformed), "text value of the type with the OID 23: malformed"),
+        (error(Format::Binary, DecodeErrorKind::OutOfRange), "binary value of the type with the OID 23: out of range"),
+    ];
+    for (error, message) in messages {
+        assert_eq!(format!("{}", error), message);
+    }
+    assert_eq!(format!("{}", ArrayError::TooManyDimensions), "more than 6 dimensions");
+    assert_eq!(format!("{}", ArrayError::Element(3)), "element 3 is not of the element type");
+    assert_eq!(format!("{}", DateError::Field(FieldError::Month { month: 13 })), "month 13 is not 1 to 12");
+
+    let malformed = || error(Format::Text, DecodeErrorKind::Malformed);
+    assert!(lawful::holds_laws(&malformed(), &malformed(), &error(Format::Text, DecodeErrorKind::OutOfRange)));
+    let (malformed, out_of_range) = (DecodeErrorKind::Malformed, DecodeErrorKind::OutOfRange);
+    assert!(lawful::holds_laws(&malformed, &malformed, &out_of_range));
+    assert!(lawful::holds_laws(&DataType::BOOL, &DataType::from_oid(16), &DataType::BYTEA));
+    assert!(lawful::holds_laws(&Format::Text, &Format::Text, &Format::Binary));
+    let parameter = |value: i32| Value::from(value).encode(Format::Binary);
+    assert!(lawful::holds_laws(&parameter(1), &parameter(1), &parameter(2)));
+    assert!(lawful::holds_laws(&date(2024, 2, 29), &date(2024, 2, 29), &date(2024, 3, 1)));
+    assert!(lawful::holds_laws(&Date::NEGATIVE_INFINITY, &Date::NEGATIVE_INFINITY, &date(-4713, 11, 24)));
+    assert!(lawful::is_less(&date(5_874_897, 12, 31), &Date::INFINITY));
+    let (first, last) = (Timestamptz::from(DateTime::MIN), Timestamptz::from(DateTime::MAX));
+    assert!(lawful::holds_laws(&first, &Timestamptz::from(DateTime::MIN), &last));
+    assert!(lawful::is_less(&Timestamptz::NEGATIVE_INFINITY, &first));
+    assert!(lawful::is_less(&last, &Timestamptz::INFINITY));
+    let field = || DateError::Field(FieldError::Month { month: 13 });
+    assert!(lawful::holds_laws(&field(), &field(), &DateError::OutOfRange));
+    let element = ArrayError::Element(1);
+    assert!(lawful::holds_laws(&element, &ArrayError::Element(1), &ArrayError::Element(2)));
+    let dimension = |length| Dimension { length, lower_bound: 1 };
+    assert!(lawful::holds_laws(&dimension(1), &dimension(1), &dimension(2)));
+    let (syntax, range) = (NumericError::InvalidSyntax, NumericError::OutOfRange);
+    assert!(lawful::holds_laws(&syntax, &syntax, &range));
+    assert!(lawful::holds_equality_laws(&numeric("1.10"), &numeric("01.10")));
+    assert!(numeric("1.10") != numeric("1.1"));
+}

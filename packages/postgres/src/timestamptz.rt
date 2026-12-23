@@ -1,0 +1,156 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__datetime::DateTime;
+
+use crate::date::{
+    day_text, read_day, split_era, two_digits, EPOCH_IN_UNIX_DAYS, FIRST_DAY, SECONDS_PER_DAY,
+};
+use crate::decode_error::DecodeErrorKind;
+use crate::scalar::{is_digits, read_array, read_utf8};
+
+/// The instant the server counts from, 2000-01-01T00:00:00Z, in seconds from 1970-01-01.
+const EPOCH_IN_UNIX_SECONDS: i64 = EPOCH_IN_UNIX_DAYS as i64 * SECONDS_PER_DAY;
+const MICROSECONDS_PER_SECOND: i64 = 1_000_000;
+const MICROSECONDS_PER_DAY: i64 = SECONDS_PER_DAY * MICROSECONDS_PER_SECOND;
+const NANOSECONDS_PER_MICROSECOND: u32 = 1000;
+/// How many digits after the second the server writes at most.
+const FRACTION_DIGITS: usize = 6;
+
+/// The first instant of the server, 4714-11-24T00:00:00Z BC.
+const FIRST: i64 = FIRST_DAY * MICROSECONDS_PER_DAY;
+/// The first instant after the last one, 294277-01-01T00:00:00Z.
+const END: i64 = 9_223_371_331_200_000_000;
+
+/// A `timestamptz`: an instant to the microsecond from 4714-11-24 BC to 294276-12-31 in UTC, or one of
+/// the infinities, which stand before and after every instant.
+///
+/// The type holds no time zone, as on the server, which writes the text in the zone of the session.
+/// `Display` is that text in UTC, such as `2024-02-29 12:30:00.5+00`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Timestamptz {
+    /// The microseconds from 2000-01-01T00:00:00Z, where the ends of the type stand for the infinities.
+    microseconds: i64,
+}
+
+impl Timestamptz {
+    /// `-infinity`, before every instant.
+    pub const NEGATIVE_INFINITY: Timestamptz = Timestamptz { microseconds: i64::MIN };
+    /// `infinity`, after every instant.
+    pub const INFINITY: Timestamptz = Timestamptz { microseconds: i64::MAX };
+
+    /// The instant, or `None` for an infinity and for a year `DateTime` does not hold, before 0 or after
+    /// 9999.
+    pub fn to_datetime(self) -> Option<DateTime> {
+        let seconds = self.microseconds.div_euclid(MICROSECONDS_PER_SECOND);
+        let microsecond = self.microseconds.rem_euclid(MICROSECONDS_PER_SECOND) as u32;
+        DateTime::from_unix(seconds + EPOCH_IN_UNIX_SECONDS, microsecond * NANOSECONDS_PER_MICROSECOND).ok()
+    }
+
+    fn from_microseconds(microseconds: i64) -> Result<Timestamptz, DecodeErrorKind> {
+        if (FIRST..END).contains(&microseconds) {
+            Ok(Timestamptz { microseconds })
+        } else {
+            Err(DecodeErrorKind::OutOfRange)
+        }
+    }
+
+    pub(crate) fn from_binary(bytes: &[u8]) -> Result<Timestamptz, DecodeErrorKind> {
+        match i64::from_be_bytes(read_array(bytes)?) {
+            i64::MIN => Ok(Timestamptz::NEGATIVE_INFINITY),
+            i64::MAX => Ok(Timestamptz::INFINITY),
+            microseconds => Timestamptz::from_microseconds(microseconds),
+        }
+    }
+
+    pub(crate) fn to_binary(self) -> [u8; 8] {
+        self.microseconds.to_be_bytes()
+    }
+
+    /// Reads the text of the `DateStyle` `ISO`: the date, the time with up to six digits after the
+    /// second, the offset of the time zone, and ` BC` before the year 1.
+    pub(crate) fn from_text(bytes: &[u8]) -> Result<Timestamptz, DecodeErrorKind> {
+        let text = match read_utf8(bytes)? {
+            "-infinity" => return Ok(Timestamptz::NEGATIVE_INFINITY),
+            "infinity" => return Ok(Timestamptz::INFINITY),
+            text => text,
+        };
+        let malformed = DecodeErrorKind::Malformed;
+        let (text, is_before_christ) = split_era(text);
+        let (day, time) = text.split_once(' ').ok_or(malformed)?;
+        let (time, offset) = time.split_at(time.find(['+', '-']).ok_or(malformed)?);
+        let (clock, microseconds) = match time.split_once('.') {
+            Some((clock, fraction)) => (clock, read_fraction(fraction).ok_or(malformed)?),
+            None => (time, 0),
+        };
+        if clock.len() != "HH:MM:SS".len() {
+            return Err(malformed);
+        }
+        let clock = read_clock(clock).ok_or(malformed)?;
+        // The offset is how far the zone stands before UTC.
+        let offset = match offset.split_at(1) {
+            ("+", east) => read_clock(east).ok_or(malformed)?,
+            (_, west) => -read_clock(west).ok_or(malformed)?,
+        };
+
+        // No year of an `i32` takes the seconds near the end of an `i64`.
+        let seconds = read_day(day, is_before_christ)? * SECONDS_PER_DAY + clock - offset;
+        let microseconds =
+            seconds.checked_mul(MICROSECONDS_PER_SECOND).and_then(|whole| whole.checked_add(microseconds));
+        Timestamptz::from_microseconds(microseconds.ok_or(DecodeErrorKind::OutOfRange)?)
+    }
+}
+
+/// The instant to the microsecond. What is left of its nanoseconds is dropped.
+impl From<DateTime> for Timestamptz {
+    fn from(datetime: DateTime) -> Timestamptz {
+        let seconds = datetime.unix_seconds() - EPOCH_IN_UNIX_SECONDS;
+        let microsecond = (datetime.nanosecond() / NANOSECONDS_PER_MICROSECOND) as i64;
+        // The years 0 to 9999 of a `DateTime` stand far within the range.
+        Timestamptz { microseconds: seconds * MICROSECONDS_PER_SECOND + microsecond }
+    }
+}
+
+impl fmt::Display for Timestamptz {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let microseconds = match *self {
+            Timestamptz::NEGATIVE_INFINITY => return write!(f, "-infinity"),
+            Timestamptz::INFINITY => return write!(f, "infinity"),
+            Timestamptz { microseconds } => microseconds,
+        };
+        let (day, era) = day_text(microseconds.div_euclid(MICROSECONDS_PER_DAY) as i32);
+        let time = microseconds.rem_euclid(MICROSECONDS_PER_DAY);
+        let second = time / MICROSECONDS_PER_SECOND;
+        write!(f, "{} {:02}:{:02}:{:02}", day, second / 3600, second / 60 % 60, second % 60)?;
+        let microsecond = time % MICROSECONDS_PER_SECOND;
+        if microsecond != 0 {
+            write!(f, ".{}", format!("{:06}", microsecond).trim_end_matches('0'))?;
+        }
+        write!(f, "+00{}", era)
+    }
+}
+
+/// The microseconds of the one to six digits after a second.
+fn read_fraction(digits: &str) -> Option<i64> {
+    let missing = FRACTION_DIGITS.checked_sub(digits.len())?;
+    if digits.is_empty() || !is_digits(digits) {
+        return None;
+    }
+    let fraction: i64 = digits.parse().ok()?;
+    Some(fraction * 10_i64.pow(missing as u32))
+}
+
+/// The seconds of `HH`, `HH:MM`, or `HH:MM:SS`.
+fn read_clock(text: &str) -> Option<i64> {
+    let mut seconds = 0;
+    let mut unit = 3600;
+    for field in text.split(':') {
+        let limit = if unit == 3600 { 24 } else { 60 };
+        let value = two_digits(field).filter(|&value| unit > 0 && value < limit)?;
+        seconds += value as i64 * unit;
+        unit /= 60;
+    }
+    Some(seconds)
+}

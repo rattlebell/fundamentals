@@ -1,0 +1,225 @@
+#![dialect(Rust)]
+
+use rattlebell__datetime::DateTime;
+
+use crate::array::Array;
+use crate::data_type::{DataType, Format, Parameter};
+use crate::date::Date;
+use crate::decode_error::{DecodeError, DecodeErrorKind};
+use crate::numeric::Numeric;
+use crate::scalar::{
+    bytea_text, float_text, jsonb_binary, read_array, read_bool_binary, read_bool_text, read_bytea_text,
+    read_float_text, read_integer_text, read_jsonb_binary, read_utf8, read_uuid_text, uuid_text,
+};
+use crate::timestamptz::Timestamptz;
+
+/// A value of one of the common types of the server.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    /// NULL, of whatever type.
+    Null,
+    /// A `bool`.
+    Bool(bool),
+    /// An `int2`.
+    Int2(i16),
+    /// An `int4`.
+    Int4(i32),
+    /// An `int8`.
+    Int8(i64),
+    /// A `float4`.
+    Float4(f32),
+    /// A `float8`.
+    Float8(f64),
+    /// A `text`, `varchar`, `bpchar`, or `name`. The server takes no zero byte in one.
+    Text(String),
+    /// A `bytea`.
+    Bytea(Vec<u8>),
+    /// A `uuid`.
+    Uuid([u8; 16]),
+    /// The text of a `json`. The server checks it, not this package.
+    Json(String),
+    /// The text of a `jsonb`. The server checks it, not this package.
+    Jsonb(String),
+    /// A `timestamptz`.
+    Timestamptz(Timestamptz),
+    /// A `date`.
+    Date(Date),
+    /// A `numeric`.
+    Numeric(Numeric),
+    /// An array of one of the types above.
+    Array(Array),
+}
+
+impl Value {
+    /// Reads the bytes of a value of `data_type`, `None` for NULL, as `Row` answers them.
+    ///
+    /// The type and the format come from a `Column` or from what the caller asked for in
+    /// `Connection::bind`. A NULL is `Value::Null` for each type, also for one the package does not read.
+    pub fn decode(data_type: DataType, format: Format, bytes: Option<&[u8]>) -> Result<Value, DecodeError> {
+        let value = match (data_type.element(), bytes) {
+            (None, _) | (_, None) => Value::read_scalar(data_type, format, bytes),
+            (Some(element_type), Some(bytes)) => match format {
+                Format::Text => Array::from_text(element_type, bytes).map(Value::Array),
+                Format::Binary => Array::from_binary(element_type, bytes).map(Value::Array),
+            },
+        };
+        value.map_err(|kind| DecodeError { data_type, format, kind })
+    }
+
+    /// Reads a value of a type that is no array, such as an element of one.
+    pub(crate) fn read_scalar(
+        data_type: DataType,
+        format: Format,
+        bytes: Option<&[u8]>,
+    ) -> Result<Value, DecodeErrorKind> {
+        let Some(bytes) = bytes else { return Ok(Value::Null) };
+        let value = match (data_type.read_as(), format) {
+            (DataType::BOOL, Format::Text) => Value::Bool(read_bool_text(bytes)?),
+            (DataType::BOOL, Format::Binary) => Value::Bool(read_bool_binary(bytes)?),
+            (DataType::INT2, Format::Text) => Value::Int2(read_integer_text(bytes)?),
+            (DataType::INT2, Format::Binary) => Value::Int2(i16::from_be_bytes(read_array(bytes)?)),
+            (DataType::INT4, Format::Text) => Value::Int4(read_integer_text(bytes)?),
+            (DataType::INT4, Format::Binary) => Value::Int4(i32::from_be_bytes(read_array(bytes)?)),
+            (DataType::INT8, Format::Text) => Value::Int8(read_integer_text(bytes)?),
+            (DataType::INT8, Format::Binary) => Value::Int8(i64::from_be_bytes(read_array(bytes)?)),
+            (DataType::FLOAT4, Format::Text) => Value::Float4(read_float_text(bytes)?),
+            (DataType::FLOAT4, Format::Binary) => Value::Float4(f32::from_be_bytes(read_array(bytes)?)),
+            (DataType::FLOAT8, Format::Text) => Value::Float8(read_float_text(bytes)?),
+            (DataType::FLOAT8, Format::Binary) => Value::Float8(f64::from_be_bytes(read_array(bytes)?)),
+            (DataType::TEXT, _) => Value::Text(read_utf8(bytes)?.to_string()),
+            (DataType::BYTEA, Format::Text) => Value::Bytea(read_bytea_text(bytes)?),
+            (DataType::BYTEA, Format::Binary) => Value::Bytea(bytes.to_vec()),
+            (DataType::UUID, Format::Text) => Value::Uuid(read_uuid_text(bytes)?),
+            (DataType::UUID, Format::Binary) => Value::Uuid(read_array(bytes)?),
+            (DataType::JSON, _) => Value::Json(read_utf8(bytes)?.to_string()),
+            (DataType::JSONB, Format::Text) => Value::Jsonb(read_utf8(bytes)?.to_string()),
+            (DataType::JSONB, Format::Binary) => Value::Jsonb(read_jsonb_binary(bytes)?.to_string()),
+            (DataType::TIMESTAMPTZ, Format::Text) => Value::Timestamptz(Timestamptz::from_text(bytes)?),
+            (DataType::TIMESTAMPTZ, Format::Binary) => Value::Timestamptz(Timestamptz::from_binary(bytes)?),
+            (DataType::DATE, Format::Text) => Value::Date(Date::from_text(bytes)?),
+            (DataType::DATE, Format::Binary) => Value::Date(Date::from_binary(bytes)?),
+            (DataType::NUMERIC, Format::Text) => Value::Numeric(Numeric::from_text(bytes)?),
+            (DataType::NUMERIC, Format::Binary) => Value::Numeric(Numeric::from_binary(bytes)?),
+            _ => return Err(DecodeErrorKind::UnsupportedType),
+        };
+        Ok(value)
+    }
+
+    /// The value as a parameter for `Connection::bind`, in the form of `data_type`.
+    ///
+    /// Give `data_type` to `Connection::parse` for the parameter, or make sure that the server infers it.
+    /// It reads binary bytes as the type it holds the parameter for, and an `Int4` for an `int8` is an
+    /// error then. In text it takes each form its type can read.
+    pub fn encode(&self, format: Format) -> Parameter {
+        let bytes = match format {
+            Format::Text => self.to_text().map(String::into_bytes),
+            Format::Binary => self.to_binary(),
+        };
+        Parameter { format, bytes }
+    }
+
+    /// The type of the value: `UNSPECIFIED` for NULL, which fits each type, and `TEXT` for a `Text`.
+    pub fn data_type(&self) -> DataType {
+        match self {
+            Value::Null => DataType::UNSPECIFIED,
+            Value::Bool(_) => DataType::BOOL,
+            Value::Int2(_) => DataType::INT2,
+            Value::Int4(_) => DataType::INT4,
+            Value::Int8(_) => DataType::INT8,
+            Value::Float4(_) => DataType::FLOAT4,
+            Value::Float8(_) => DataType::FLOAT8,
+            Value::Text(_) => DataType::TEXT,
+            Value::Bytea(_) => DataType::BYTEA,
+            Value::Uuid(_) => DataType::UUID,
+            Value::Json(_) => DataType::JSON,
+            Value::Jsonb(_) => DataType::JSONB,
+            Value::Timestamptz(_) => DataType::TIMESTAMPTZ,
+            Value::Date(_) => DataType::DATE,
+            Value::Numeric(_) => DataType::NUMERIC,
+            // An `Array` holds only an element type that has an array type.
+            Value::Array(array) => array.element_type().array().unwrap_or(DataType::UNSPECIFIED),
+        }
+    }
+
+    /// The text form, or `None` for NULL.
+    pub(crate) fn to_text(&self) -> Option<String> {
+        let text = match self {
+            Value::Null => return None,
+            Value::Bool(value) => String::from(if *value { "t" } else { "f" }),
+            Value::Int2(value) => value.to_string(),
+            Value::Int4(value) => value.to_string(),
+            Value::Int8(value) => value.to_string(),
+            Value::Float4(value) => float_text(*value as f64, value.to_string()),
+            Value::Float8(value) => float_text(*value, value.to_string()),
+            Value::Text(value) | Value::Json(value) | Value::Jsonb(value) => value.clone(),
+            Value::Bytea(value) => bytea_text(value),
+            Value::Uuid(value) => uuid_text(value),
+            Value::Timestamptz(value) => value.to_string(),
+            Value::Date(value) => value.to_string(),
+            Value::Numeric(value) => value.to_string(),
+            Value::Array(value) => value.to_text(),
+        };
+        Some(text)
+    }
+
+    /// The binary form, or `None` for NULL.
+    pub(crate) fn to_binary(&self) -> Option<Vec<u8>> {
+        let bytes = match self {
+            Value::Null => return None,
+            Value::Bool(value) => vec![*value as u8],
+            Value::Int2(value) => value.to_be_bytes().to_vec(),
+            Value::Int4(value) => value.to_be_bytes().to_vec(),
+            Value::Int8(value) => value.to_be_bytes().to_vec(),
+            Value::Float4(value) => value.to_be_bytes().to_vec(),
+            Value::Float8(value) => value.to_be_bytes().to_vec(),
+            Value::Text(value) | Value::Json(value) => value.as_bytes().to_vec(),
+            Value::Bytea(value) => value.clone(),
+            Value::Uuid(value) => value.to_vec(),
+            Value::Jsonb(value) => jsonb_binary(value),
+            Value::Timestamptz(value) => value.to_binary().to_vec(),
+            Value::Date(value) => value.to_binary().to_vec(),
+            Value::Numeric(value) => value.to_binary(),
+            Value::Array(value) => value.to_binary(),
+        };
+        Some(bytes)
+    }
+}
+
+/// The values a type of the language or of this package stands for without a question. JSON has none,
+/// since a `String` is a `text`.
+macro_rules! from_plain {
+    ($($plain:ty => $variant:ident),* $(,)?) => {
+        $(
+            impl From<$plain> for Value {
+                fn from(value: $plain) -> Value {
+                    Value::$variant(value.into())
+                }
+            }
+        )*
+    };
+}
+
+from_plain! {
+    bool => Bool,
+    i16 => Int2,
+    i32 => Int4,
+    i64 => Int8,
+    f32 => Float4,
+    f64 => Float8,
+    &str => Text,
+    String => Text,
+    &[u8] => Bytea,
+    Vec<u8> => Bytea,
+    DateTime => Timestamptz,
+    Timestamptz => Timestamptz,
+    Date => Date,
+    Numeric => Numeric,
+    Array => Array,
+}
+
+/// `None` is NULL.
+impl<T: Into<Value>> From<Option<T>> for Value {
+    fn from(value: Option<T>) -> Value {
+        value.map_or(Value::Null, Into::into)
+    }
+}

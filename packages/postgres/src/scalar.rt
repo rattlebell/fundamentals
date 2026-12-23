@@ -1,0 +1,146 @@
+#![dialect(Rust)]
+
+//! The two forms of the types whose value is a type of the language.
+
+use std::str::FromStr;
+
+use rattlebell__hex as hex;
+
+use crate::decode_error::DecodeErrorKind;
+
+/// The version the binary form of `jsonb` starts with, the only one there is.
+const JSONB_VERSION: u8 = 1;
+
+/// The indexes of the hyphens in the text of a `uuid`.
+const UUID_HYPHENS: [usize; 4] = [8, 13, 18, 23];
+
+/// The bytes of a binary value whose type has a fixed length.
+pub(crate) fn read_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], DecodeErrorKind> {
+    <[u8; N]>::try_from(bytes).map_err(|_| DecodeErrorKind::Malformed)
+}
+
+pub(crate) fn read_utf8(bytes: &[u8]) -> Result<&str, DecodeErrorKind> {
+    std::str::from_utf8(bytes).map_err(|_| DecodeErrorKind::InvalidUtf8)
+}
+
+/// Whether `text` holds decimal digits alone. An empty one does.
+pub(crate) fn is_digits(text: &str) -> bool {
+    text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+pub(crate) fn read_bool_text(bytes: &[u8]) -> Result<bool, DecodeErrorKind> {
+    match bytes {
+        b"t" => Ok(true),
+        b"f" => Ok(false),
+        _ => Err(DecodeErrorKind::Malformed),
+    }
+}
+
+pub(crate) fn read_bool_binary(bytes: &[u8]) -> Result<bool, DecodeErrorKind> {
+    match bytes {
+        [1] => Ok(true),
+        [0] => Ok(false),
+        _ => Err(DecodeErrorKind::Malformed),
+    }
+}
+
+/// An integer in decimal digits, with a minus sign or none.
+pub(crate) fn read_integer_text<T: FromStr>(bytes: &[u8]) -> Result<T, DecodeErrorKind> {
+    let text = read_utf8(bytes)?;
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.is_empty() || !is_digits(digits) {
+        return Err(DecodeErrorKind::Malformed);
+    }
+    text.parse().map_err(|_| DecodeErrorKind::OutOfRange)
+}
+
+/// A float as the server writes it: `NaN`, `Infinity`, `-Infinity`, or a decimal with an exponent or
+/// none. `parse` takes more, such as `inf` and `+1`, so the form is checked first.
+pub(crate) fn read_float_text<T: FromStr + Copy + Into<f64>>(bytes: &[u8]) -> Result<T, DecodeErrorKind> {
+    let text = read_utf8(bytes)?;
+    let decimal = text.strip_prefix('-').unwrap_or(text).as_bytes();
+    let is_decimal = matches!((decimal.first(), decimal.last()), (Some(b'0'..=b'9'), Some(b'0'..=b'9')))
+        && decimal.iter().all(|byte| matches!(byte, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'));
+    if !is_decimal && !matches!(text, "NaN" | "Infinity" | "-Infinity") {
+        return Err(DecodeErrorKind::Malformed);
+    }
+    let value: T = text.parse().map_err(|_| DecodeErrorKind::Malformed)?;
+    // `parse` answers an infinity for a number beyond the range.
+    let is_infinite = Into::<f64>::into(value).is_infinite();
+    if is_decimal && is_infinite {
+        return Err(DecodeErrorKind::OutOfRange);
+    }
+    Ok(value)
+}
+
+/// The text of a float as the server names its special values. The language writes `inf`.
+pub(crate) fn float_text(value: f64, decimal: String) -> String {
+    if value.is_infinite() {
+        let name = if value > 0.0 { "Infinity" } else { "-Infinity" };
+        return name.to_string();
+    }
+    decimal
+}
+
+/// The text of a `bytea` in either form of `bytea_output`: `hex`, which starts with `\x`, or `escape`,
+/// where a backslash stands before another one or before three octal digits.
+pub(crate) fn read_bytea_text(bytes: &[u8]) -> Result<Vec<u8>, DecodeErrorKind> {
+    if let Some(digits) = bytes.strip_prefix(b"\\x") {
+        return hex::decode(read_utf8(digits)?).map_err(|_| DecodeErrorKind::Malformed);
+    }
+    let mut value = Vec::new();
+    let mut rest = bytes;
+    loop {
+        rest = match rest {
+            [] => return Ok(value),
+            [b'\\', b'\\', rest @ ..] => {
+                value.push(b'\\');
+                rest
+            }
+            [b'\\', high @ b'0'..=b'3', middle @ b'0'..=b'7', low @ b'0'..=b'7', rest @ ..] => {
+                value.push((high - b'0') * 64 + (middle - b'0') * 8 + (low - b'0'));
+                rest
+            }
+            [b'\\', ..] => return Err(DecodeErrorKind::Malformed),
+            [byte, rest @ ..] => {
+                value.push(*byte);
+                rest
+            }
+        };
+    }
+}
+
+pub(crate) fn bytea_text(value: &[u8]) -> String {
+    format!("\\x{}", hex::encode(value))
+}
+
+/// The text of a `uuid` in the one form the server writes: 32 digits in groups of 8, 4, 4, 4, and 12.
+pub(crate) fn read_uuid_text(bytes: &[u8]) -> Result<[u8; 16], DecodeErrorKind> {
+    if bytes.len() != 36 || UUID_HYPHENS.iter().any(|&index| bytes[index] != b'-') {
+        return Err(DecodeErrorKind::Malformed);
+    }
+    let digits = read_utf8(bytes)?.replace('-', "");
+    let value = hex::decode(&digits).map_err(|_| DecodeErrorKind::Malformed)?;
+    read_array(&value)
+}
+
+pub(crate) fn uuid_text(value: &[u8; 16]) -> String {
+    let mut text = hex::encode(value);
+    for index in UUID_HYPHENS {
+        text.insert(index, '-');
+    }
+    text
+}
+
+pub(crate) fn read_jsonb_binary(bytes: &[u8]) -> Result<&str, DecodeErrorKind> {
+    match bytes {
+        [JSONB_VERSION, text @ ..] => read_utf8(text),
+        _ => Err(DecodeErrorKind::Malformed),
+    }
+}
+
+pub(crate) fn jsonb_binary(text: &str) -> Vec<u8> {
+    let mut bytes = vec![JSONB_VERSION];
+    bytes.extend_from_slice(text.as_bytes());
+    bytes
+}
