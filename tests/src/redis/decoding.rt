@@ -1,9 +1,11 @@
 //! The frames a decoder reads and the faults it refuses, by the RESP3 specification and the page
 //! "Redis serialization protocol specification". Offsets were counted from the bytes.
 
-use rattlebell__redis::{Decoder, Double, Frame, Limits, ProtocolError, ProtocolErrorKind, Reply, ServerError};
+use rattlebell__redis::{Decoder, Double, Frame, Limits, ProtocolError, ProtocolErrorKind, Reply};
 
+use super::{bulk, server_error, simple};
 use crate::lawful;
+use crate::splits::same_however_cut;
 
 pub fn run() {
     each_type();
@@ -20,23 +22,15 @@ pub fn run() {
     lawful_traits();
 }
 
-fn bulk(text: &str) -> Reply {
-    Reply::Bulk(text.as_bytes().to_vec())
-}
-
-fn simple(text: &str) -> Reply {
-    Reply::Simple(text.as_bytes().to_vec())
-}
-
 fn push(kind: &str, data: Vec<Reply>) -> Frame {
     Frame::Push { kind: kind.as_bytes().to_vec(), data }
 }
 
-/// Every frame of `bytes` under `limits`, received in parts of `size` bytes, up to the first fault.
-fn frames_in_parts(bytes: &[u8], limits: Limits, size: usize) -> (Vec<Frame>, Option<ProtocolError>) {
+/// Every frame of the bytes received as `parts` under `limits`, up to the first fault.
+fn frames_in_parts(parts: &[&[u8]], limits: Limits) -> (Vec<Frame>, Option<ProtocolError>) {
     let mut decoder = Decoder::new(limits);
     let mut frames = Vec::new();
-    for part in bytes.chunks(size) {
+    for part in parts {
         assert_eq!(decoder.receive(part), Ok(()));
         loop {
             match decoder.next_frame() {
@@ -53,38 +47,13 @@ fn frames_in_parts(bytes: &[u8], limits: Limits, size: usize) -> (Vec<Frame>, Op
     (frames, None)
 }
 
-/// The frames of `bytes`, which are the same whether they arrive at once, one by one, or cut in two
-/// at any byte.
+/// The frames of `bytes` and their fault, which are the same however the bytes are cut.
 fn frames(bytes: &[u8], limits: Limits) -> (Vec<Frame>, Option<ProtocolError>) {
-    let whole = frames_in_parts(bytes, limits, bytes.len().max(1));
-    for size in [1, 2, 3, 7] {
-        assert_eq!(frames_in_parts(bytes, limits, size), whole);
-    }
-    let mut cut = 1;
-    while cut < bytes.len() {
-        let mut decoder = Decoder::new(limits);
-        let mut found = Vec::new();
-        let mut fault = None;
-        for part in [&bytes[..cut], &bytes[cut..]] {
-            if fault.is_none() {
-                assert_eq!(decoder.receive(part), Ok(()));
-            }
-            while fault.is_none() {
-                match decoder.next_frame() {
-                    Ok(Some(frame)) => found.push(frame),
-                    Ok(None) => break,
-                    Err(error) => fault = Some(error),
-                }
-            }
-        }
-        assert_eq!((found, fault), whole);
-        cut += 1;
-    }
-    whole
+    same_however_cut(bytes, |parts| frames_in_parts(parts, limits))
 }
 
 /// The one reply that `bytes` are.
-fn reply(bytes: &[u8]) -> Reply {
+pub fn reply(bytes: &[u8]) -> Reply {
     match frames(bytes, Limits::default()) {
         (mut found, None) if found.len() == 1 => match found.pop() {
             Some(Frame::Reply(reply)) => reply,
@@ -149,9 +118,7 @@ fn doubles() {
 }
 
 fn errors() {
-    let error = |code: &str, message: &str| {
-        Reply::Error(ServerError { code: String::from(code), message: String::from(message) })
-    };
+    let error = |code: &str, message: &str| Reply::Error(server_error(code, message));
     assert_eq!(reply(b"-ERR this is the error description\r\n"), error("ERR", "this is the error description"));
     assert_eq!(reply(b"!21\r\nSYNTAX invalid syntax\r\n"), error("SYNTAX", "invalid syntax"));
     assert_eq!(reply(b"-MOVED 3999 127.0.0.1:6381\r\n"), error("MOVED", "3999 127.0.0.1:6381"));
@@ -385,13 +352,19 @@ fn limits() {
     let (three, none) = frames(b"$6\r\nsixsix\r\n$6\r\nsixsix\r\n$6\r\nsixsix\r\n", frame);
     assert_eq!((three.len(), none), (3, None));
 
+    // No buffer holds these strings, so they are refused also where the limit would take them.
+    let greatest = Limits::default().with_max_frame_bytes(usize::MAX);
+    assert_eq!(fault_under(greatest, b"$18446744073709551614\r\n"), (FrameLimit, 0));
+    assert_eq!(fault_under(greatest, b"$18446744073709551615\r\n"), (FrameLimit, 0));
+    assert_eq!(fault_under(greatest, b"+OK\r\n$1\r\na\r\n$18446744073709551614\r\n"), (FrameLimit, 12));
+
     assert_eq!(fault(b"*1048577\r\n"), (ElementLimit, 0));
     assert_eq!(fault(b"$67108864\r\n"), (FrameLimit, 0));
 }
 
 fn lawful_traits() {
-    assert!(lawful::is_same(&Frame::Reply(bulk("a")), &Frame::Reply(bulk("a"))));
-    assert!(lawful::hashes_alike(&push("a", Vec::new()), &push("a", Vec::new())));
+    let frame = push("a", Vec::new());
+    assert!(lawful::holds_equality(&frame, &frame.clone(), &Frame::Reply(bulk("a"))));
 
     let limits = Limits::default();
     assert!(lawful::holds_laws(&limits.with_max_depth(1), &limits.with_max_depth(1), &limits));

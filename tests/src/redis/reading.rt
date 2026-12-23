@@ -1,12 +1,14 @@
 //! The readers of structured replies, over the bytes Redis and Valkey send under RESP2 and RESP3.
 
 use rattlebell__redis::commands::{
-    read_claimed, read_entries, read_pending_entries, read_popped, read_popped_member, read_scan_page,
-    read_scored_members, read_streams, Claimed, PendingEntry, Popped, PoppedMember, ScanPage, ScoredMember,
-    StreamBatch, StreamEntry, StreamId,
+    read_claimed, read_entries, read_field_page, read_name_page, read_pending_entries, read_popped,
+    read_popped_member, read_scored_members, read_scored_page, read_streams, Claimed, PendingEntry, Popped,
+    PoppedMember, ScanPage, ScoredMember, StreamBatch, StreamEntry, StreamId,
 };
-use rattlebell__redis::{Decoder, Double, Frame, Limits, Reply, ReplyError, ServerError};
+use rattlebell__redis::{Double, Reply, ReplyError};
 
+use super::decoding::reply;
+use super::{id, server_error, unexpected};
 use crate::lawful;
 
 /// What Redis 7.0 answers to a command on a key of another type.
@@ -25,29 +27,6 @@ pub fn run() {
     lawful_traits();
 }
 
-/// The one reply that `bytes` hold.
-fn reply(bytes: &[u8]) -> Reply {
-    let mut decoder = Decoder::new(Limits::default());
-    assert_eq!(decoder.receive(bytes), Ok(()));
-    let Ok(Some(Frame::Reply(reply))) = decoder.next_frame() else {
-        panic!("the bytes hold no reply");
-    };
-    assert_eq!(decoder.next_frame(), Ok(None));
-    reply
-}
-
-fn unexpected(expected: &'static str) -> ReplyError {
-    ReplyError::Unexpected { expected }
-}
-
-fn bulk(text: &str) -> Reply {
-    Reply::Bulk(text.as_bytes().to_vec())
-}
-
-fn id(milliseconds: u64, sequence: u64) -> StreamId {
-    StreamId { milliseconds, sequence }
-}
-
 fn scored(member: &str, score: f64) -> ScoredMember {
     ScoredMember { member: member.as_bytes().to_vec(), score: Double::new(score) }
 }
@@ -63,20 +42,30 @@ fn both_entries() -> Vec<StreamEntry> {
 }
 
 fn scan_pages() {
-    let page = read_scan_page(reply(b"*2\r\n$1\r\n0\r\n*2\r\n$1\r\na\r\n$3\r\n1.5\r\n"));
-    assert_eq!(page, Ok(ScanPage { cursor: 0, items: vec![bulk("a"), bulk("1.5")] }));
-    let Ok(page) = page else { panic!("the page was just read") };
-    assert_eq!(read_scored_members(Reply::Array(page.items)), Ok(vec![scored("a", 1.5)]));
+    // ZSCAN and HSCAN answer the same flat array of strings under both protocols.
+    let sent = b"*2\r\n$1\r\n0\r\n*2\r\n$1\r\na\r\n$3\r\n1.5\r\n";
+    let names = vec![b"a".to_vec(), b"1.5".to_vec()];
+    assert_eq!(read_name_page(reply(sent)), Ok(ScanPage { cursor: 0, items: names }));
+    let fields = vec![(b"a".to_vec(), b"1.5".to_vec())];
+    assert_eq!(read_field_page(reply(sent)), Ok(ScanPage { cursor: 0, items: fields }));
+    assert_eq!(read_scored_page(reply(sent)), Ok(ScanPage { cursor: 0, items: vec![scored("a", 1.5)] }));
 
-    let greatest = read_scan_page(reply(b"*2\r\n$20\r\n18446744073709551615\r\n*0\r\n"));
+    let greatest = read_name_page(reply(b"*2\r\n$20\r\n18446744073709551615\r\n*0\r\n"));
     assert_eq!(greatest, Ok(ScanPage { cursor: u64::MAX, items: Vec::new() }));
 
     let number = Err(unexpected("an unsigned number"));
-    assert_eq!(read_scan_page(reply(b"*2\r\n$2\r\n-1\r\n*0\r\n")), number);
-    assert_eq!(read_scan_page(reply(b"*2\r\n:-1\r\n*0\r\n")), number);
-    assert_eq!(read_scan_page(reply(b"*2\r\n$1\r\n0\r\n$1\r\na\r\n")), Err(unexpected("an array")));
-    assert_eq!(read_scan_page(reply(b"*1\r\n$1\r\n0\r\n")), Err(unexpected("a cursor and a page")));
-    assert_eq!(read_scan_page(reply(b"+OK\r\n")), Err(unexpected("a cursor and a page")));
+    assert_eq!(read_name_page(reply(b"*2\r\n$2\r\n-1\r\n*0\r\n")), number);
+    assert_eq!(read_name_page(reply(b"*2\r\n:-1\r\n*0\r\n")), number);
+    assert_eq!(read_name_page(reply(b"*2\r\n$1\r\n0\r\n$1\r\na\r\n")), Err(unexpected("an array")));
+    assert_eq!(read_name_page(reply(b"*1\r\n$1\r\n0\r\n")), Err(unexpected("a cursor and a page")));
+    assert_eq!(read_name_page(reply(b"+OK\r\n")), Err(unexpected("a cursor and a page")));
+
+    assert_eq!(read_name_page(reply(b"*2\r\n$1\r\n0\r\n*1\r\n:1\r\n")), Err(unexpected("a string")));
+    let one = b"*2\r\n$1\r\n0\r\n*1\r\n$1\r\na\r\n";
+    assert_eq!(read_field_page(reply(one)), Err(unexpected("pairs")));
+    assert_eq!(read_scored_page(reply(one)), Err(unexpected("pairs")));
+    let no_score = reply(b"*2\r\n$1\r\n0\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n");
+    assert_eq!(read_scored_page(no_score), Err(unexpected("a score")));
 }
 
 fn popped() {
@@ -124,13 +113,16 @@ fn entries() {
         *2\r\n$3\r\n2-0\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n";
     assert_eq!(read_entries(reply(sent)), Ok(both_entries()));
     assert_eq!(read_entries(reply(b"*0\r\n")), Ok(Vec::new()));
+    // XRANGE with COUNT 0 answers null for a stream that exists.
+    assert_eq!(read_entries(reply(b"*-1\r\n")), Ok(Vec::new()));
+    assert_eq!(read_entries(reply(b"_\r\n")), Ok(Vec::new()));
 
     assert_eq!(read_entries(reply(b"*1\r\n$1\r\na\r\n")), Err(unexpected("an entry of a stream")));
     let no_id = reply(b"*1\r\n*2\r\n$1\r\na\r\n*0\r\n");
     assert_eq!(read_entries(no_id), Err(unexpected("the id of an entry")));
     let uneven = reply(b"*1\r\n*2\r\n$3\r\n1-1\r\n*1\r\n$1\r\nf\r\n");
     assert_eq!(read_entries(uneven), Err(unexpected("pairs")));
-    assert_eq!(read_entries(reply(b"$-1\r\n")), Err(unexpected("an array")));
+    assert_eq!(read_entries(reply(b"$1\r\na\r\n")), Err(unexpected("an array")));
 }
 
 fn batches() {
@@ -156,6 +148,7 @@ fn batches() {
     assert_eq!(read_streams(reply(sent)), pending);
 
     assert_eq!(read_streams(reply(b"%1\r\n$1\r\nf\r\n$1\r\nv\r\n")), Err(unexpected("an array")));
+    assert_eq!(read_streams(reply(b"*1\r\n*2\r\n$1\r\ns\r\n*-1\r\n")), Err(unexpected("an array")));
     assert_eq!(read_streams(reply(b":1\r\n")), Err(unexpected("pairs")));
 }
 
@@ -173,6 +166,7 @@ fn claimed() {
     let parts = Err(unexpected("an id, entries, and deleted ids"));
     assert_eq!(read_claimed(reply(b"*1\r\n$3\r\n0-0\r\n")), parts);
     assert_eq!(read_claimed(reply(b"*4\r\n$3\r\n0-0\r\n*0\r\n*0\r\n*0\r\n")), parts);
+    assert_eq!(read_claimed(reply(b"*2\r\n$3\r\n0-0\r\n*-1\r\n")), Err(unexpected("an array")));
     let page = reply(b"*2\r\n$1\r\n0\r\n*0\r\n");
     assert_eq!(read_claimed(page), Err(unexpected("the id of an entry")));
 }
@@ -192,11 +186,11 @@ fn pending_entries() {
 
 /// Each reader gives an error of the server as it is, at the top and inside the reply.
 fn server_errors() {
-    let error = ReplyError::Server(ServerError {
-        code: String::from("WRONGTYPE"),
-        message: String::from("Operation against a key holding the wrong kind of value"),
-    });
-    assert_eq!(read_scan_page(reply(WRONG_TYPE)), Err(error.clone()));
+    let error =
+        ReplyError::Server(server_error("WRONGTYPE", "Operation against a key holding the wrong kind of value"));
+    assert_eq!(read_name_page(reply(WRONG_TYPE)), Err(error.clone()));
+    assert_eq!(read_field_page(reply(WRONG_TYPE)), Err(error.clone()));
+    assert_eq!(read_scored_page(reply(WRONG_TYPE)), Err(error.clone()));
     assert_eq!(read_popped(reply(WRONG_TYPE)), Err(error.clone()));
     assert_eq!(read_popped_member(reply(WRONG_TYPE)), Err(error.clone()));
     assert_eq!(read_scored_members(reply(WRONG_TYPE)), Err(error.clone()));
@@ -220,16 +214,13 @@ fn lawful_traits() {
     assert!(lawful::holds_laws(&claimed(id(1, 0)), &claimed(id(1, 0)), &claimed(id(2, 0))));
     let pending = |deliveries| PendingEntry { id: id(1, 0), consumer: Vec::new(), idle_milliseconds: 0, deliveries };
     assert!(lawful::holds_laws(&pending(1), &pending(1), &pending(2)));
+    let names = |cursor| ScanPage { cursor, items: vec![b"a".to_vec()] };
+    assert!(lawful::holds_laws(&names(1), &names(1), &names(2)));
 
-    // The types with a double or a reply have an equality and a hash, and no order.
-    assert!(lawful::is_same(&scored("a", 1.5), &scored("a", 1.5)));
-    assert!(lawful::hashes_alike(&scored("a", 1.5), &scored("a", 1.5)));
+    // The types with a double have an equality and a hash, and no order.
+    assert!(lawful::holds_equality(&scored("a", 1.5), &scored("a", 1.5), &scored("a", 2.0)));
     let member = |score| PoppedMember { key: b"k".to_vec(), member: scored("a", score) };
-    assert!(lawful::is_same(&member(1.5), &member(1.5)));
-    assert!(!lawful::is_same(&member(1.5), &member(2.0)));
-    assert!(lawful::hashes_alike(&member(1.5), &member(1.5)));
-    let page = |cursor| ScanPage { cursor, items: vec![bulk("a")] };
-    assert!(lawful::is_same(&page(1), &page(1)));
-    assert!(!lawful::is_same(&page(1), &page(2)));
-    assert!(lawful::hashes_alike(&page(1), &page(1)));
+    assert!(lawful::holds_equality(&member(1.5), &member(1.5), &member(2.0)));
+    let page = |cursor| ScanPage { cursor, items: vec![scored("a", 1.5)] };
+    assert!(lawful::holds_equality(&page(1), &page(1), &page(2)));
 }

@@ -228,30 +228,26 @@ impl Decoder {
             return Err(fault(ProtocolErrorKind::FrameLimit, offset));
         }
         let line = &self.buffer[start + 1..end];
-        let (reply, kind) = match element_type {
-            Type::Simple => (Some(Reply::Simple(line.to_vec())), ProtocolErrorKind::InvalidLine),
-            Type::Error => (Some(Reply::Error(ServerError::from_text(line))), ProtocolErrorKind::InvalidLine),
-            Type::Integer => (parse_integer(line).map(Reply::Integer), ProtocolErrorKind::InvalidInteger),
-            Type::Null => (line.is_empty().then_some(Reply::Null), ProtocolErrorKind::InvalidNull),
-            Type::Boolean => (parse_boolean(line).map(Reply::Boolean), ProtocolErrorKind::InvalidBoolean),
-            Type::Double => (parse_double(line).map(Reply::Double), ProtocolErrorKind::InvalidDouble),
-            Type::BigNumber => (parse_big_number(line).map(Reply::BigNumber), ProtocolErrorKind::InvalidBigNumber),
-            Type::Text(Text::Bulk) | Type::Aggregate(Aggregate::Array) if line == b"-1" => {
-                (Some(Reply::Null), ProtocolErrorKind::InvalidLength)
-            }
+        let parse_length = || parse_unsigned(line).ok_or(fault(ProtocolErrorKind::InvalidLength, offset));
+        let reply = match element_type {
+            Type::Simple => Ok(Reply::Simple(line.to_vec())),
+            Type::Error => Ok(Reply::Error(ServerError::from_text(line))),
+            Type::Integer => parse_integer(line).map(Reply::Integer).ok_or(ProtocolErrorKind::InvalidInteger),
+            Type::Null => line.is_empty().then_some(Reply::Null).ok_or(ProtocolErrorKind::InvalidNull),
+            Type::Boolean => parse_boolean(line).map(Reply::Boolean).ok_or(ProtocolErrorKind::InvalidBoolean),
+            Type::Double => parse_double(line).map(Reply::Double).ok_or(ProtocolErrorKind::InvalidDouble),
+            Type::BigNumber => parse_big_number(line).map(Reply::BigNumber).ok_or(ProtocolErrorKind::InvalidBigNumber),
+            Type::Text(Text::Bulk) | Type::Aggregate(Aggregate::Array) if line == b"-1" => Ok(Reply::Null),
             Type::Text(kind) => {
-                let length = parse_unsigned(line);
+                let length = parse_length()?;
                 return self.announce(kind, length, offset);
             }
             Type::Aggregate(kind) => {
-                let count = parse_unsigned(line);
+                let count = parse_length()?;
                 return self.open(kind, count, offset);
             }
         };
-        match reply {
-            Some(reply) => Ok(Element::Whole(reply)),
-            None => Err(fault(kind, offset)),
-        }
+        reply.map(Element::Whole).map_err(|kind| fault(kind, offset))
     }
 
     /// The index of the CR that ends the line of the element at `next`, or `None` until its CRLF has
@@ -279,12 +275,12 @@ impl Decoder {
     }
 
     /// Starts the string whose header, at `offset`, holds `length`, if the frame may grow by it.
-    fn announce(&mut self, kind: Text, length: Option<u64>, offset: u64) -> Result<Element, ProtocolError> {
-        let Some(length) = length else {
-            return Err(fault(ProtocolErrorKind::InvalidLength, offset));
-        };
+    fn announce(&mut self, kind: Text, length: u64, offset: u64) -> Result<Element, ProtocolError> {
         let frame_bytes = self.frame_bytes().saturating_add(length).saturating_add(2);
-        if frame_bytes > self.limits.max_frame_bytes() as u64 {
+        // A buffer holds at most `isize::MAX` bytes. `next` and the string are each within that, so the
+        // index of its end cannot overflow.
+        let most = self.limits.max_frame_bytes().min(isize::MAX as usize);
+        if frame_bytes > most as u64 {
             return Err(fault(ProtocolErrorKind::FrameLimit, offset));
         }
         let announced = Announced { kind, length: length as usize, offset };
@@ -318,10 +314,7 @@ impl Decoder {
     }
 
     /// Opens the aggregate whose header, at `offset`, holds `count`, if the limits allow it.
-    fn open(&mut self, kind: Aggregate, count: Option<u64>, offset: u64) -> Result<Element, ProtocolError> {
-        let Some(count) = count else {
-            return Err(fault(ProtocolErrorKind::InvalidLength, offset));
-        };
+    fn open(&mut self, kind: Aggregate, count: u64, offset: u64) -> Result<Element, ProtocolError> {
         if matches!(kind, Aggregate::Push) && !self.open.is_empty() {
             return Err(fault(ProtocolErrorKind::NestedPush, offset));
         }

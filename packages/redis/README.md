@@ -73,9 +73,9 @@ The loop of a program is always this: send, write `take_output`, read, `receive`
   `next_frame() -> Result<Option<Frame>, ProtocolError>`. `Frame` is a `Reply` or a `Push { kind, data }`.
 - `Limits`: `with_max_depth`, `with_max_elements`, `with_max_line_bytes`, `with_max_frame_bytes`, and a getter for each.
 - The errors, each with `Display`: `ServerError { code, message }`, with a code such as `WRONGTYPE`, `MOVED`, or
-  `NOSCRIPT`; `ProtocolError { kind, offset }` with a `ProtocolErrorKind`; `ConnectionError`, a protocol error or a
-  refused handshake; `SendError`, a request that was not sent; and `ReplyError`, a reply that is an error or has another
-  form than its reader expects.
+  `NOSCRIPT`; `ProtocolError { kind, offset }` with a `ProtocolErrorKind`; `ConnectionError`, a protocol error, a
+  refused handshake, or `TransactionOpen(error)`, a transaction the server did not end; `SendError`, a request that was
+  not sent; and `ReplyError`, a reply that is an error or has another form than its reader expects.
 
 ### The builders of `commands`
 
@@ -116,9 +116,11 @@ Each struct has `default()` for no option and a method per option.
 
 ### The readers of `commands`
 
-Each takes the reply of its commands under either protocol: `read_scan_page`, `read_popped` for `blpop` and `brpop`,
-`read_popped_member` for `bzpopmin` and `bzpopmax`, `read_scored_members`, `read_entries` for `xrange`, `read_streams`
-for `xread` and `xreadgroup`, `read_claimed` for `xautoclaim`, and `read_pending_entries` for `xpending_range`.
+Each takes the reply of its commands under either protocol: `read_name_page` for `scan` and `sscan`, `read_field_page`
+for `hscan`, and `read_scored_page` for `zscan`, each a `ScanPage { cursor, items }`; `read_popped` for `blpop` and
+`brpop`, `read_popped_member` for `bzpopmin` and `bzpopmax`, `read_scored_members`, `read_entries` for `xrange`,
+`read_streams` for `xread` and `xreadgroup`, `read_claimed` for `xautoclaim`, and `read_pending_entries` for
+`xpending_range`.
 
 ## Limits
 
@@ -137,6 +139,9 @@ before you read more, and `pending` tells how many requests are open.
 - **A fault ends the connection.** After bytes that are not the protocol, a reply no request waits for, or a refused
   handshake, every later call answers the same `ConnectionError`. The requests without an event may or may not have
   run.
+- **A transaction left open ends the connection.** A server before Redis 6.0.6 may refuse `EXEC` without ending the
+  transaction, as with `BUSY`, and would only queue what follows. So after the `Executed` event every call answers
+  `ConnectionError::TransactionOpen` with the error of `EXEC`.
 - **RESP2 and RESP3 need no setting to be read.** Under RESP2 no `HELLO` is sent, so it reaches servers before Redis 6.
   Attributes of RESP3 are read and dropped. Its streamed strings and aggregates are refused, since no server sends them.
 - **Requests wait for the handshake.** What you send before the server took the password and the database is written
@@ -164,7 +169,8 @@ The types derive the lawful `Eq`, `Ord`, and `Hash`, but for these:
   `Hash`.
 - `Double` is an `f64` held by its bits, so its equality is that of the bits, with one NaN that equals itself, and
   `0.0` and `-0.0` differ. An order of bits is no order of numbers, so `Double` has no `Ord`, and neither has a type
-  that holds one: `Reply`, `Frame`, `Event`, `Execution`, `ScanPage`, `ScoredMember`, and `PoppedMember`.
+  that holds one: `Reply`, `Frame`, `Event`, `Execution`, `ScoredMember`, `PoppedMember`, and
+  `ScanPage<ScoredMember>`. A `ScanPage` of names or of fields has an order.
 - `ScoreBound` holds an `f64`, for which the compiler takes no lawful derive, so it has none of them.
 - `Decoder` has no comparison and no `Hash`: two decoders at the same place of a stream can hold it in different
   buffers.
