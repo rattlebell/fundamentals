@@ -7,10 +7,11 @@ use std::cmp::Ordering;
 
 use rattlebell__json::Number;
 
+use crate::by_name::ByName;
 use crate::error::RenderErrorKind;
 use crate::meter::Meter;
 use crate::tree::{Comparison, Expression, ExpressionKind, Step, StepKind};
-use crate::value::{Record, Value, ValueKind};
+use crate::value::{Value, ValueKind};
 
 /// A fault of a render and its offset in the template that is being rendered.
 pub struct Fault {
@@ -34,23 +35,16 @@ impl Fault {
 /// The names an expression can use.
 #[derive(Clone, Copy)]
 pub struct Scope<'a> {
-    pub names: Names<'a>,
+    /// The names outside every loop: the values of the caller, or the arguments of a component.
+    pub names: &'a ByName<&'a str, &'a Value>,
     /// The innermost open loop.
     pub binding: Option<&'a Binding<'a>>,
 }
 
-/// The names outside every loop.
-#[derive(Clone, Copy)]
-pub enum Names<'a> {
-    /// The values of the caller.
-    Values(&'a Record),
-    /// The arguments of a component, sorted by name.
-    Arguments(&'a [(&'a str, &'a Value)]),
-}
-
 /// The names of one pass of a loop, and the loop around it.
 pub struct Binding<'a> {
-    pub key: Option<(&'a str, &'a Value)>,
+    /// The index or the name of the field, when the loop asks for it.
+    pub key: Option<(&'a str, Value)>,
     pub item: (&'a str, &'a Value),
     pub outside: Option<&'a Binding<'a>>,
 }
@@ -62,19 +56,13 @@ impl<'a> Scope<'a> {
             if pass.item.0 == name {
                 return Some(pass.item.1);
             }
-            match pass.key {
-                Some((key, value)) if key == name => return Some(value),
+            match &pass.key {
+                Some((key, value)) if *key == name => return Some(value),
                 _ => {}
             }
             binding = pass.outside;
         }
-        match self.names {
-            Names::Values(values) => values.get(name),
-            Names::Arguments(arguments) => {
-                let index = arguments.binary_search_by(|argument| argument.0.cmp(name)).ok()?;
-                Some(arguments[index].1)
-            }
-        }
+        self.names.get(name).copied()
     }
 }
 
@@ -118,21 +106,15 @@ pub fn evaluate<'a>(expression: &'a Expression, scope: Scope<'a>, meter: &mut Me
             }
             last
         }
-        ExpressionKind::And(operands) => {
+        ExpressionKind::And(operands) | ExpressionKind::Or(operands) => {
+            // The truth of one operand that settles the whole: true for an `or`, false for an `and`.
+            let settling = matches!(expression.kind, ExpressionKind::Or(_));
             for operand in operands {
-                if !is_true(evaluate_nested(operand, scope, meter)?) {
-                    return Ok(boolean(false));
+                if is_true(evaluate_nested(operand, scope, meter)?) == settling {
+                    return Ok(boolean(settling));
                 }
             }
-            Ok(boolean(true))
-        }
-        ExpressionKind::Or(operands) => {
-            for operand in operands {
-                if is_true(evaluate_nested(operand, scope, meter)?) {
-                    return Ok(boolean(true));
-                }
-            }
-            Ok(boolean(false))
+            Ok(boolean(!settling))
         }
     }
 }
@@ -228,12 +210,23 @@ fn holds(comparison: Comparison, left: &Value, right: &Value) -> Option<bool> {
     }
 }
 
-/// The order of two numbers by value: two integers exactly, any other pair as `f64`. A number is
-/// finite, so there is always one.
+/// The order of two numbers by value, exactly. A number is finite, so there is always one.
 fn compare(left: Number, right: Number) -> Option<Ordering> {
     match (integer(left), integer(right)) {
         (Some(left), Some(right)) => Some(left.cmp(&right)),
-        _ => left.as_f64().partial_cmp(&right.as_f64()),
+        (Some(integer), None) => compare_with_float(integer, right.as_f64()),
+        (None, Some(integer)) => compare_with_float(integer, left.as_f64()).map(Ordering::reverse),
+        (None, None) => left.as_f64().partial_cmp(&right.as_f64()),
+    }
+}
+
+/// The order of an `integer` of a `Number` and a finite `float`. The nearest float of the integer lies
+/// on the same side of `float` as the integer does, unless it is `float`; then `float` is an integer
+/// too, of at most 2^64, which an `i128` holds exactly.
+fn compare_with_float(integer: i128, float: f64) -> Option<Ordering> {
+    match (integer as f64).partial_cmp(&float)? {
+        Ordering::Equal => Some(integer.cmp(&(float as i128))),
+        order => Some(order),
     }
 }
 

@@ -1,11 +1,14 @@
 #![dialect(Rust)]
 
-//! The text of a value at its place of the HTML: character references, URLs, and JSON.
+//! The text of a render: static text as it is, and a value as its place of the HTML asks for, with
+//! character references, as a URL, or as JSON.
+
+use std::borrow::Cow;
 
 use rattlebell__url::{percent_encode, EncodeSet};
 
 use crate::error::RenderErrorKind;
-use crate::markup::{Place, TextPlace};
+use crate::markup::{Place, StaticText, TextPlace};
 use crate::meter::Meter;
 use crate::scheme;
 use crate::value::Value;
@@ -13,49 +16,125 @@ use crate::value::Value;
 /// What stands in place of a URL whose scheme is not safe: a link that leads nowhere.
 const UNSAFE_URL: &str = "about:invalid#unsafe-url";
 
-/// Writes `value` as `place` asks for.
-pub fn write(value: &Value, place: Place, meter: &mut Meter) -> Result<(), RenderErrorKind> {
-    if let Place::Json = place {
-        return write_json(value, meter);
-    }
-    let digits;
-    let text = match value {
-        Value::Null => "",
-        Value::Bool(true) => "true",
-        Value::Bool(false) => "false",
-        Value::Number(number) => {
-            digits = number.to_string();
-            digits.as_str()
+/// The characters that HTML could read as markup or as the end of a quoted attribute.
+const HTML_ESCAPES: [(char, &str); 5] =
+    [('&', "&amp;"), ('<', "&lt;"), ('>', "&gt;"), ('"', "&quot;"), ('\'', "&#39;")];
+
+/// The characters of JSON that could end the `script` around it or, the last two, a line in the
+/// JavaScript of an old browser.
+const JSON_ESCAPES: [(char, &str); 5] = [
+    ('<', concat!("\\", "u003c")),
+    ('>', concat!("\\", "u003e")),
+    ('&', concat!("\\", "u0026")),
+    ('\u{2028}', concat!("\\", "u2028")),
+    ('\u{2029}', concat!("\\", "u2029")),
+];
+
+/// What the text so far ends in that a browser would read together with the start of a value after it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Seam {
+    /// Nothing: a value stands for itself.
+    Closed,
+    /// A static `&`, or one and then letters, digits, and `#` alone, which could go on as a character
+    /// reference.
+    OpenReference,
+    /// A start tag after which a browser drops one line feed.
+    DroppedLineFeed,
+}
+
+impl Seam {
+    /// The seam once the static `text`, which has these `traits`, is written after this one. It reads
+    /// back from the end of `text` alone, so it costs no more than the write.
+    fn after(self, text: &str, traits: StaticText) -> Seam {
+        if traits.drops_line_feed {
+            return Seam::DroppedLineFeed;
         }
-        Value::Text(text) => text.as_str(),
-        Value::Html(html) if matches!(place, Place::Text(TextPlace::Elements)) => return meter.write(html.as_str()),
-        Value::Html(_) | Value::List(_) | Value::Record(_) => {
-            return Err(RenderErrorKind::NotWritable { found: value.kind() });
+        match text.bytes().rev().find(|byte| !byte.is_ascii_alphanumeric() && *byte != b'#') {
+            Some(b'&') => Seam::OpenReference,
+            None if self == Seam::OpenReference => Seam::OpenReference,
+            _ => Seam::Closed,
         }
-    };
-    match place {
-        Place::Url if !scheme::is_safe(text) => meter.write(UNSAFE_URL),
-        Place::UrlPart => meter.write(&percent_encode(text.as_bytes(), EncodeSet::Unreserved)),
-        _ => write_escaped(text, meter),
     }
 }
 
-/// Writes `text` with a character reference for each character that HTML could read as markup or as
-/// the end of a quoted attribute.
-fn write_escaped(text: &str, meter: &mut Meter) -> Result<(), RenderErrorKind> {
+/// Writes the static `text`, which has these `traits`, as it is.
+pub fn write_static(
+    text: &str,
+    traits: StaticText,
+    seam: &mut Seam,
+    meter: &mut Meter,
+) -> Result<(), RenderErrorKind> {
+    *seam = seam.after(text, traits);
+    meter.write(text)
+}
+
+/// Writes `value` as `place` asks for.
+pub fn write_value(value: &Value, place: Place, seam: &mut Seam, meter: &mut Meter) -> Result<(), RenderErrorKind> {
+    match place {
+        Place::Text(TextPlace::Elements) => match value {
+            Value::Html(html) => {
+                if !html.as_str().is_empty() {
+                    *seam = Seam::Closed;
+                }
+                meter.write(html.as_str())
+            }
+            _ => write_text(&text_of(value)?, seam, meter),
+        },
+        Place::Text(TextPlace::Plain) => write_text(&text_of(value)?, seam, meter),
+        Place::Url => {
+            let url = text_of(value)?;
+            write_text(if scheme::is_safe(&url) { &url } else { UNSAFE_URL }, seam, meter)
+        }
+        Place::UrlPart => {
+            write_text(&percent_encode(text_of(value)?.as_bytes(), EncodeSet::Unreserved), seam, meter)
+        }
+        Place::Json => {
+            *seam = Seam::Closed;
+            write_json(value, meter)
+        }
+    }
+}
+
+/// The text of a `value` that is written as text.
+fn text_of(value: &Value) -> Result<Cow<'_, str>, RenderErrorKind> {
+    match value {
+        Value::Null => Ok(Cow::Borrowed("")),
+        Value::Bool(true) => Ok(Cow::Borrowed("true")),
+        Value::Bool(false) => Ok(Cow::Borrowed("false")),
+        Value::Number(number) => Ok(Cow::Owned(number.to_string())),
+        Value::Text(text) => Ok(Cow::Borrowed(text.as_str())),
+        Value::Html(_) | Value::List(_) | Value::Record(_) => Err(RenderErrorKind::NotWritable { found: value.kind() }),
+    }
+}
+
+/// Writes the `text` of a value with character references, and so that a browser reads its start apart
+/// from what stands before it. An empty text leaves the seam as it is.
+fn write_text(text: &str, seam: &mut Seam, meter: &mut Meter) -> Result<(), RenderErrorKind> {
+    let Some(first) = text.bytes().next() else {
+        return Ok(());
+    };
+    let before = *seam;
+    *seam = Seam::Closed;
+    match before {
+        Seam::OpenReference if first.is_ascii_alphanumeric() || matches!(first, b'#' | b';') => {
+            meter.write(&format!("&#{};", first))?;
+            return write_escaped(&text[1..], &HTML_ESCAPES, meter);
+        }
+        Seam::DroppedLineFeed if matches!(first, b'\n' | b'\r') => meter.write("\n")?,
+        Seam::Closed | Seam::OpenReference | Seam::DroppedLineFeed => {}
+    }
+    write_escaped(text, &HTML_ESCAPES, meter)
+}
+
+/// Writes `text` with the escape that stands beside a character in `escapes` in place of that character.
+fn write_escaped(text: &str, escapes: &[(char, &str)], meter: &mut Meter) -> Result<(), RenderErrorKind> {
     let mut run = 0;
-    for (index, byte) in text.bytes().enumerate() {
-        let reference = match byte {
-            b'&' => "&amp;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'"' => "&quot;",
-            b'\'' => "&#39;",
-            _ => continue,
-        };
-        meter.write(&text[run..index])?;
-        meter.write(reference)?;
-        run = index + 1;
+    for (index, character) in text.char_indices() {
+        if let Some((_, escape)) = escapes.iter().find(|entry| entry.0 == character) {
+            meter.write(&text[run..index])?;
+            meter.write(escape)?;
+            run = index + character.len_utf8();
+        }
     }
     meter.write(&text[run..])
 }
@@ -99,20 +178,7 @@ fn write_json(value: &Value, meter: &mut Meter) -> Result<(), RenderErrorKind> {
     }
 }
 
-/// Writes `text` as a string of JSON, with an escape for each character that could end the element
-/// or, in an old browser, the line.
+/// Writes `text` as a string of JSON.
 fn write_json_text(text: &str, meter: &mut Meter) -> Result<(), RenderErrorKind> {
-    let quoted = rattlebell__json::Value::from(text).to_string();
-    let mut run = 0;
-    for (index, character) in quoted.char_indices() {
-        let code = character as u32;
-        // U+2028 and U+2029 end a line in the JavaScript of an old browser.
-        if !matches!(character, '<' | '>' | '&') && !matches!(code, 0x2028 | 0x2029) {
-            continue;
-        }
-        meter.write(&quoted[run..index])?;
-        meter.write(&format!("\\u{:04x}", code))?;
-        run = index + character.len_utf8();
-    }
-    meter.write(&quoted[run..])
+    write_escaped(&rattlebell__json::Value::from(text).to_string(), &JSON_ESCAPES, meter)
 }

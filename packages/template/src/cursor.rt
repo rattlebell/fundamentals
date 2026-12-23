@@ -1,7 +1,9 @@
 #![dialect(Rust)]
 
-//! The reading position in the text of a template: the pieces it is cut into, and inside a `{{ }}` or
+//! The reading position in the text of a template: the chunks it is cut into, and inside a `{{ }}` or
 //! a `{% %}` the words, the symbols, and the literals.
+
+use rattlebell__json::Number;
 
 use crate::error::{Expected, ParseError, ParseErrorKind, Position};
 
@@ -12,9 +14,9 @@ pub struct Cursor<'a> {
     position: usize,
 }
 
-/// What a text is cut into. A comment is no piece: it is skipped.
-pub enum Piece {
-    /// Text up to the next piece, or the next comment.
+/// What a text is cut into. A comment is no chunk: it is skipped.
+pub enum Chunk {
+    /// Text up to the next chunk, or the next comment.
     Static,
     /// A `{{`.
     Value,
@@ -35,12 +37,12 @@ impl<'a> Cursor<'a> {
         self.position
     }
 
-    /// The text from the offset `start` to `end`, each the start or the end of a piece.
+    /// The text from the offset `start` to `end`, each the start or the end of a chunk.
     pub fn text_between(&self, start: usize, end: usize) -> &'a str {
         &self.text[start..end]
     }
 
-    /// The text from the offset `start`, the start of a piece or a literal, to the cursor at its end.
+    /// The text from the offset `start`, the start of a chunk or a literal, to the cursor at its end.
     pub fn text_since(&self, start: usize) -> &'a str {
         self.text_between(start, self.position)
     }
@@ -58,26 +60,27 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    /// Steps over the next piece, of a value and a tag over the opening alone, and answers it with its
+    /// Steps over the next chunk, of a value and a tag over the opening alone, and answers it with its
     /// offset.
-    pub fn read_piece(&mut self) -> Result<(usize, Piece), ParseError> {
+    pub fn read_chunk(&mut self) -> Result<(usize, Chunk), ParseError> {
         loop {
             let start = self.position;
-            let opened = match self.opening() {
-                Some(piece) => piece,
-                None if self.peek().is_none() => return Ok((start, Piece::End)),
+            match self.opening() {
+                Some(opening) => {
+                    self.position += 2;
+                    match opening {
+                        b'{' => return Ok((start, Chunk::Value)),
+                        b'%' => return Ok((start, Chunk::Tag)),
+                        _ => self.skip_comment()?,
+                    }
+                }
+                None if self.peek().is_none() => return Ok((start, Chunk::End)),
                 None => {
                     while self.peek().is_some() && self.opening().is_none() {
                         self.position += 1;
                     }
-                    return Ok((start, Piece::Static));
+                    return Ok((start, Chunk::Static));
                 }
-            };
-            self.position += 2;
-            match opened {
-                Opening::Value => return Ok((start, Piece::Value)),
-                Opening::Tag => return Ok((start, Piece::Tag)),
-                Opening::Comment => self.skip_comment()?,
             }
         }
     }
@@ -119,12 +122,12 @@ impl<'a> Cursor<'a> {
         follows
     }
 
-    /// Steps over `symbol`, which is due as `expected`, after whitespace.
-    pub fn read_symbol(&mut self, symbol: &str, expected: Expected) -> Result<(), ParseError> {
+    /// Steps over `symbol`, which is due after whitespace.
+    pub fn read_symbol(&mut self, symbol: &'static str) -> Result<(), ParseError> {
         if self.take_symbol(symbol) {
             Ok(())
         } else {
-            Err(self.expected(expected))
+            Err(self.expected(Expected::Token(symbol)))
         }
     }
 
@@ -158,20 +161,25 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    /// Reads the text or the number that starts at the cursor with a quote, a minus sign, or a digit,
-    /// by the grammar of JSON.
-    pub fn read_literal(&mut self) -> Result<rattlebell__json::Value, ParseError> {
+    /// Reads the text whose opening quote stands at the cursor, by the grammar of JSON.
+    pub fn read_text(&mut self) -> Result<String, ParseError> {
         let start = self.position;
-        if self.peek() == Some(b'"') {
-            self.skip_quoted()?;
-        } else {
-            while let Some(b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E') = self.peek() {
-                self.position += 1;
-            }
+        self.skip_quoted()?;
+        match rattlebell__json::parse(self.text_since(start)) {
+            Ok(rattlebell__json::Value::String(text)) => Ok(text),
+            _ => Err(self.fault(ParseErrorKind::InvalidLiteral, start)),
+        }
+    }
+
+    /// Reads the number at the cursor, by the grammar of JSON.
+    pub fn read_number(&mut self) -> Result<Number, ParseError> {
+        let start = self.position;
+        while let Some(b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E') = self.peek() {
+            self.position += 1;
         }
         match rattlebell__json::parse(self.text_since(start)) {
-            Ok(value) => Ok(value),
-            Err(_) => Err(self.fault(ParseErrorKind::InvalidLiteral, start)),
+            Ok(rattlebell__json::Value::Number(number)) => Ok(number),
+            _ => Err(self.fault(ParseErrorKind::InvalidLiteral, start)),
         }
     }
 
@@ -205,17 +213,13 @@ impl<'a> Cursor<'a> {
         Err(self.unexpected_end())
     }
 
-    /// The opening at the cursor, if one stands there.
-    fn opening(&self) -> Option<Opening> {
+    /// The byte after a `{` at the cursor when both open a value, a tag, or a comment: a `{`, a `%`, or
+    /// a `#`.
+    fn opening(&self) -> Option<u8> {
         if self.peek() != Some(b'{') {
             return None;
         }
-        match self.byte_at(self.position + 1) {
-            Some(b'{') => Some(Opening::Value),
-            Some(b'%') => Some(Opening::Tag),
-            Some(b'#') => Some(Opening::Comment),
-            _ => None,
-        }
+        self.byte_at(self.position + 1).filter(|byte| matches!(byte, b'{' | b'%' | b'#'))
     }
 
     /// The word at the cursor, empty where none starts.
@@ -238,13 +242,6 @@ impl<'a> Cursor<'a> {
     fn byte_at(&self, index: usize) -> Option<u8> {
         self.text.as_bytes().get(index).copied()
     }
-}
-
-/// What a `{` and the byte after it open.
-enum Opening {
-    Value,
-    Tag,
-    Comment,
 }
 
 /// Whether `byte` is whitespace between the words of a tag and between the blocks of a template with a
