@@ -1,0 +1,153 @@
+#![dialect(Rust)]
+
+//! `Calendar`, the readings of a clock that the fields of an expression name, and the search for the
+//! nearest one: the time of the day first, then the day, month by month.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__datetime::Weekday;
+use rattlebell__timezone::LocalDateTime;
+
+use crate::values::{Direction, Values};
+
+/// The hour, the minute, and the second of a reading.
+type Time = (u8, u8, u8);
+
+/// The sets of the six fields. A reading matches when its time and its month are in their sets and its
+/// day meets the two fields of the day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Calendar {
+    pub(crate) seconds: Values,
+    pub(crate) minutes: Values,
+    pub(crate) hours: Values,
+    pub(crate) days_of_month: Values,
+    pub(crate) months: Values,
+    /// The days of the week from Sunday, which is 0 alone.
+    pub(crate) days_of_week: Values,
+    /// Whether a day has to be in `days_of_month` and in `days_of_week`, or in one of them.
+    pub(crate) needs_both_days: bool,
+}
+
+impl Calendar {
+    /// The first reading in `direction` that matches, of those from `low`, which belongs to them, to
+    /// `high`, which does not. It is a whole second.
+    pub(crate) fn nearest(
+        &self,
+        low: LocalDateTime,
+        high: LocalDateTime,
+        direction: Direction,
+    ) -> Option<LocalDateTime> {
+        if low >= high {
+            return None;
+        }
+        // A bound with a fraction lies after its own whole second, so that second is below `high`, but not
+        // from `low` on.
+        let (start, is_start_included) = match direction {
+            Direction::Forward => (low, low.nanosecond() == 0),
+            Direction::Backward => (high, high.nanosecond() > 0),
+        };
+        let mut year = start.year();
+        let mut month = start.month();
+        let days = self.days_in(year, month);
+        if days.contains(start.day()) {
+            if let Some(time) = self.time_from(start, is_start_included, direction) {
+                return reading_within(low, high, (year, month, start.day()), time);
+            }
+        }
+        let first_month = (low.year(), low.month());
+        let last_month = (high.year(), high.month());
+        let mut day = days.beyond(start.day(), direction);
+        while day.is_none() {
+            match self.months.beyond(month, direction) {
+                Some(next) => month = next,
+                None => {
+                    year = direction.step(year)?;
+                    month = self.months.first(direction)?;
+                }
+            }
+            if (year, month) < first_month || (year, month) > last_month {
+                return None;
+            }
+            day = self.days_in(year, month).first(direction);
+        }
+        reading_within(low, high, (year, month, day?), self.first_time(direction)?)
+    }
+
+    /// The days of a month that match, none in a month that does not.
+    fn days_in(&self, year: u16, month: u8) -> Values {
+        let mut days = Values::empty();
+        if !self.months.contains(month) {
+            return days;
+        }
+        let mut day = 1;
+        // The month ends where its next day is no date.
+        while let Ok(midnight) = LocalDateTime::new(year, month, day, 0, 0, 0, 0) {
+            if self.matches_day(midnight) {
+                days.insert(day);
+            }
+            day += 1;
+        }
+        days
+    }
+
+    fn matches_day(&self, date: LocalDateTime) -> bool {
+        let is_day_of_month = self.days_of_month.contains(date.day());
+        let is_day_of_week = self.days_of_week.contains(days_from_sunday(date.weekday()));
+        if self.needs_both_days {
+            is_day_of_month && is_day_of_week
+        } else {
+            is_day_of_month || is_day_of_week
+        }
+    }
+
+    /// The nearest matching time of the day from that of `start` in `direction`, which may be that
+    /// time itself only when `is_start_included`.
+    fn time_from(&self, start: LocalDateTime, is_start_included: bool, direction: Direction) -> Option<Time> {
+        let (hour, minute, second) = (start.hour(), start.minute(), start.second());
+        if self.hours.contains(hour) {
+            if self.minutes.contains(minute) {
+                if is_start_included && self.seconds.contains(second) {
+                    return Some((hour, minute, second));
+                }
+                if let Some(second) = self.seconds.beyond(second, direction) {
+                    return Some((hour, minute, second));
+                }
+            }
+            if let Some(minute) = self.minutes.beyond(minute, direction) {
+                return Some((hour, minute, self.seconds.first(direction)?));
+            }
+        }
+        let hour = self.hours.beyond(hour, direction)?;
+        Some((hour, self.minutes.first(direction)?, self.seconds.first(direction)?))
+    }
+
+    /// The time of a matching day that a search in `direction` meets first.
+    fn first_time(&self, direction: Direction) -> Option<Time> {
+        Some((self.hours.first(direction)?, self.minutes.first(direction)?, self.seconds.first(direction)?))
+    }
+}
+
+/// The reading of a date of the calendar and a time, if it lies from `low` to before `high`.
+fn reading_within(low: LocalDateTime, high: LocalDateTime, date: (u16, u8, u8), time: Time) -> Option<LocalDateTime> {
+    let (year, month, day) = date;
+    let (hour, minute, second) = time;
+    let reading = LocalDateTime::new(year, month, day, hour, minute, second, 0).ok()?;
+    if low <= reading && reading < high {
+        Some(reading)
+    } else {
+        None
+    }
+}
+
+/// The number of a day of the week as cron counts them, from 0 for Sunday.
+fn days_from_sunday(weekday: Weekday) -> u8 {
+    match weekday {
+        Weekday::Sunday => 0,
+        Weekday::Monday => 1,
+        Weekday::Tuesday => 2,
+        Weekday::Wednesday => 3,
+        Weekday::Thursday => 4,
+        Weekday::Friday => 5,
+        Weekday::Saturday => 6,
+    }
+}
