@@ -1,0 +1,325 @@
+//! The checks of `rattlebell__tls_keys`.
+//!
+//! The known answers are the traces of RFC 8448, sections 3, 5, 6, and 7, which all have TLS_AES_128_GCM_SHA256, and
+//! for the other suites, key updates, and a long run of records those of python3 `cryptography`; each file of
+//! `tests/src/tls_keys/` names its source. Section 4 of the RFC is 0-RTT, which the package does not have.
+//!
+//! No check reaches the end of the sequence number, which stands behind 2^64 - 1 records, or a message too long for a
+//! cipher, which is over 64 GB. So `SequenceNumberEnded` and `MessageTooLong` are checked as values alone.
+
+mod other_suites;
+mod rfc8448_section3;
+mod rfc8448_section5;
+mod rfc8448_section6;
+mod rfc8448_section7;
+
+use rattlebell__aead::MessageTooLong;
+use rattlebell__hex::{decode, encode};
+use rattlebell__sha2::{Digest, Sha256};
+use rattlebell__tls_keys::{
+    ApplicationKeys, CipherSuite, FinishedMismatch, HandshakeKeys, OpenError, SealError, TrafficKeys, Transcript,
+    TranscriptHash,
+};
+
+use crate::lawful;
+use crate::patterns::{stepped_bytes, with_changed_bit};
+use crate::splits::same_however_cut;
+use crate::tags::wrong_tags;
+
+/// The length of the header of a record.
+const HEADER_LEN: usize = 5;
+
+/// The length of the type and the length in front of a handshake message.
+const MESSAGE_HEADER_LEN: usize = 4;
+
+/// One connection, all bytes in hexadecimal. A flight is one record, whose last message is the Finished.
+pub struct Trace {
+    /// The code of the suite.
+    pub suite: u16,
+    /// What came before `client_hello`, if the server asked for another one.
+    pub retry: Option<Retry>,
+    pub client_hello: &'static str,
+    pub server_hello: &'static str,
+    pub shared_secret: &'static str,
+    /// The transcript hash up to `server_hello`.
+    pub hello_hash: &'static str,
+    pub server_flight: Record,
+    /// The transcript hash up to the Finished of the server.
+    pub finished_hash: &'static str,
+    pub client_flight: Record,
+    /// The transcript hash up to the Finished of the client.
+    pub complete_hash: &'static str,
+    /// What follows the handshake, in order.
+    pub application: &'static [Event],
+}
+
+/// The first two messages of a connection with a HelloRetryRequest.
+pub struct Retry {
+    pub client_hello: &'static str,
+    pub hello_retry_request: &'static str,
+}
+
+pub enum Event {
+    Record(Record),
+    /// The side that sends changes to its next keys.
+    KeyUpdate(Side),
+}
+
+pub struct Record {
+    pub side: Side,
+    pub content_type: u8,
+    /// The content before the protection, without its type.
+    pub payload: &'static str,
+    /// The protected record with its header.
+    pub record: &'static str,
+}
+
+#[derive(Clone, Copy)]
+pub enum Side {
+    Client,
+    Server,
+}
+
+/// The keys of one direction at its two ends.
+struct Ends {
+    sender: TrafficKeys,
+    receiver: TrafficKeys,
+}
+
+impl Ends {
+    /// Checks that the sender protects the record to its bytes and that the receiver opens it again.
+    fn check_record(&mut self, record: &Record) {
+        let number = self.sender.sequence_number();
+        let mut plaintext = read(record.payload);
+        plaintext.push(record.content_type);
+        let bytes = read(record.record);
+        let (header, sealed) = bytes.split_at(HEADER_LEN);
+        assert_eq!(self.receiver.open(header, sealed), Ok(plaintext.clone()));
+        assert_eq!(self.sender.seal(header, &plaintext), Ok(sealed.to_vec()));
+        assert_eq!(self.sender.sequence_number(), number + 1);
+        assert_eq!(self.receiver.sequence_number(), number + 1);
+    }
+
+    /// Checks the record of a flight and its Finished, and adds its messages to the transcript.
+    fn check_flight(&mut self, record: &Record, transcript: &mut Transcript) {
+        self.check_record(record);
+        let messages = read(record.payload);
+        let finished_len = MESSAGE_HEADER_LEN + transcript.hash().as_bytes().len();
+        let (before, finished) = messages.split_at(messages.len() - finished_len);
+        transcript.add(before);
+        let hash = transcript.hash();
+        let content = &finished[MESSAGE_HEADER_LEN..];
+        assert_eq!(self.sender.finished(&hash), content);
+        assert_eq!(self.receiver.verify_finished(&hash, content), Ok(()));
+        transcript.add(finished);
+    }
+}
+
+pub fn run() {
+    check_trace(&rfc8448_section3::TRACE);
+    check_trace(&rfc8448_section5::TRACE);
+    check_trace(&rfc8448_section6::TRACE);
+    check_trace(&rfc8448_section7::TRACE);
+    check_trace(&other_suites::AES_256_GCM_SHA384);
+    check_trace(&other_suites::CHACHA20_POLY1305_SHA256);
+    for (code, digest) in other_suites::LONG_RUNS {
+        let suite = suite_of(code);
+        check_long_run(suite, digest);
+        check_refused_records(suite);
+        check_refused_finished(suite);
+        check_transcript(suite);
+    }
+    check_suites();
+    check_errors();
+}
+
+fn check_trace(trace: &Trace) {
+    let suite = suite_of(trace.suite);
+    let mut transcript = Transcript::new(suite);
+    if let Some(retry) = &trace.retry {
+        transcript.add(&read(retry.client_hello));
+        transcript.restart_with_message_hash();
+        transcript.add(&read(retry.hello_retry_request));
+    }
+    transcript.add(&read(trace.client_hello));
+    transcript.add(&read(trace.server_hello));
+    let hello_hash = transcript.hash();
+    assert_eq!(encode(hello_hash.as_bytes()), trace.hello_hash);
+
+    let shared_secret = read(trace.shared_secret);
+    let sender = HandshakeKeys::new(suite, &shared_secret, &hello_hash);
+    let receiver = HandshakeKeys::new(suite, &shared_secret, &hello_hash);
+    let mut client = Ends { sender: sender.client, receiver: receiver.client };
+    let mut server = Ends { sender: sender.server, receiver: receiver.server };
+    server.check_flight(&trace.server_flight, &mut transcript);
+    let finished_hash = transcript.hash();
+    assert_eq!(encode(finished_hash.as_bytes()), trace.finished_hash);
+    client.check_flight(&trace.client_flight, &mut transcript);
+    assert_eq!(encode(transcript.hash().as_bytes()), trace.complete_hash);
+
+    let sender: ApplicationKeys = sender.master.into_application_keys(&finished_hash);
+    let receiver = receiver.master.into_application_keys(&finished_hash);
+    let mut client = Ends { sender: sender.client, receiver: receiver.client };
+    let mut server = Ends { sender: sender.server, receiver: receiver.server };
+    for event in trace.application {
+        let side = match event {
+            Event::Record(record) => record.side,
+            Event::KeyUpdate(side) => *side,
+        };
+        let ends = match side {
+            Side::Client => &mut client,
+            Side::Server => &mut server,
+        };
+        match event {
+            Event::Record(record) => ends.check_record(record),
+            Event::KeyUpdate(_) => {
+                ends.sender.update();
+                ends.receiver.update();
+                assert_eq!(ends.sender.sequence_number(), 0);
+                assert_eq!(ends.receiver.sequence_number(), 0);
+            }
+        }
+    }
+}
+
+/// Checks 300 records in one epoch, past the first change of the second lowest byte of the sequence number, by the
+/// SHA-256 of them all.
+fn check_long_run(suite: CipherSuite, digest: &str) {
+    let mut sender = keys(suite).client;
+    let mut receiver = keys(suite).client;
+    let mut records = Sha256::new();
+    for number in 0..300_u16 {
+        let mut plaintext = number.to_be_bytes().to_vec();
+        plaintext.push(23);
+        let header = [23, 3, 3, 0, 19];
+        let sealed = sender.seal(&header, &plaintext).unwrap();
+        assert_eq!(receiver.open(&header, &sealed), Ok(plaintext));
+        records.update(&header);
+        records.update(&sealed);
+    }
+    assert_eq!(sender.sequence_number(), 300);
+    assert_eq!(encode(&records.finalize()), digest);
+}
+
+/// Checks the records `open` refuses, and that the sequence number stays, so the right record opens after them.
+fn check_refused_records(suite: CipherSuite) {
+    let mut ends = keys(suite);
+    let header = [23, 3, 3, 0, 24];
+    let first = ends.server.seal(&header, b"content1").unwrap();
+    let second = ends.server.seal(&header, b"content2").unwrap();
+    let of_client = ends.client.seal(&header, b"content1").unwrap();
+
+    let mut receiver = keys(suite).server;
+    for index in 0..header.len() {
+        assert_eq!(receiver.open(&with_changed_bit(&header, index), &first), Err(OpenError::NotAuthentic));
+    }
+    // The ciphertext has 8 bytes and the tag 16.
+    assert_eq!(first.len(), 24);
+    for index in 0..first.len() {
+        assert_eq!(receiver.open(&header, &with_changed_bit(&first, index)), Err(OpenError::NotAuthentic));
+        assert_eq!(receiver.open(&header, &first[..index]), Err(OpenError::NotAuthentic));
+    }
+    assert_eq!(receiver.open(&header, &second), Err(OpenError::NotAuthentic));
+    assert_eq!(receiver.open(&header, &of_client), Err(OpenError::NotAuthentic));
+    assert_eq!(receiver.sequence_number(), 0);
+
+    assert_eq!(receiver.open(&header, &first), Ok(b"content1".to_vec()));
+    assert_eq!(receiver.open(&header, &first), Err(OpenError::NotAuthentic));
+    assert_eq!(receiver.sequence_number(), 1);
+    assert_eq!(receiver.open(&header, &second), Ok(b"content2".to_vec()));
+
+    // A record of the epoch before does not open after an update.
+    receiver.update();
+    assert_eq!(receiver.open(&header, &first), Err(OpenError::NotAuthentic));
+}
+
+/// Checks that `verify_finished` refuses each wrong tag, and the Finished of the other side and of other messages.
+fn check_refused_finished(suite: CipherSuite) {
+    let ends = keys(suite);
+    let hash = hash_of(suite, b"hello and more");
+    let finished = ends.server.finished(&hash);
+    assert_eq!(finished.len(), hash.as_bytes().len());
+    assert_eq!(ends.server.verify_finished(&hash, &finished), Ok(()));
+
+    for wrong in wrong_tags(&finished) {
+        assert_eq!(ends.server.verify_finished(&hash, &wrong), Err(FinishedMismatch));
+    }
+    assert_eq!(ends.client.verify_finished(&hash, &finished), Err(FinishedMismatch));
+    assert_eq!(ends.server.verify_finished(&hash_of(suite, b"hello"), &finished), Err(FinishedMismatch));
+}
+
+/// Checks that the cuts between the messages change nothing, and the laws of the transcript and its hash.
+fn check_transcript(suite: CipherSuite) {
+    let hash = same_however_cut(b"a ClientHello and a ServerHello", |parts| {
+        let mut transcript = Transcript::new(suite);
+        for part in parts {
+            transcript.add(part);
+        }
+        transcript.hash()
+    });
+    let empty = Transcript::new(suite);
+    let empty_hash = empty.hash();
+    let (lesser, greater) = if hash < empty_hash { (&hash, &empty_hash) } else { (&empty_hash, &hash) };
+    assert!(lawful::holds_laws(lesser, &lesser.clone(), greater));
+
+    let mut other = empty.clone();
+    assert!(lawful::holds_equality_laws(&empty, &other));
+    other.add(b"a message");
+    assert!(!lawful::is_same(&empty, &other));
+    assert!(lawful::is_less(&empty, &other) != lawful::is_less(&other, &empty));
+}
+
+fn check_suites() {
+    let suites = [
+        (CipherSuite::Aes128GcmSha256, 0x1301, 23_726_566),
+        (CipherSuite::Aes256GcmSha384, 0x1302, 23_726_566),
+        (CipherSuite::ChaCha20Poly1305Sha256, 0x1303, u64::MAX),
+    ];
+    for (suite, code, max_records) in suites {
+        assert_eq!(suite.code(), code);
+        assert_eq!(CipherSuite::from_code(code), Some(suite));
+        assert_eq!(suite.max_records(), max_records);
+    }
+    // 2^24.5 lies between the limit of AES-GCM and the number after it: their squares lie around 2^49.
+    assert!(23_726_566_u64 * 23_726_566 < 1 << 49 && 23_726_567_u64 * 23_726_567 > 1 << 49);
+    // TLS_AES_128_CCM_SHA256 and TLS_AES_128_CCM_8_SHA256 are suites of TLS 1.3 the package does not have.
+    for code in [0, 0x1300, 0x1304, 0x1305, 0x0113, 0xffff] {
+        assert_eq!(CipherSuite::from_code(code), None);
+    }
+    let [(lesser, _, _), (greater, _, _), _] = suites;
+    assert!(lawful::holds_laws(&lesser, &lesser.clone(), &greater));
+}
+
+fn check_errors() {
+    let too_long = SealError::MessageTooLong(MessageTooLong { length: 5, limit: 4 });
+    assert_eq!(too_long.to_string(), "a plaintext of 5 bytes is longer than the limit of 4");
+    assert_eq!(SealError::SequenceNumberEnded.to_string(), "the sequence number of these keys is at its end");
+    assert!(lawful::holds_laws(&SealError::SequenceNumberEnded, &SealError::SequenceNumberEnded, &too_long));
+
+    assert_eq!(OpenError::SequenceNumberEnded.to_string(), "the sequence number of these keys is at its end");
+    assert_eq!(OpenError::NotAuthentic.to_string(), "the record is not authentic");
+    let ended = OpenError::SequenceNumberEnded;
+    assert!(lawful::holds_laws(&ended, &OpenError::SequenceNumberEnded, &OpenError::NotAuthentic));
+
+    assert_eq!(FinishedMismatch.to_string(), "the Finished does not match the handshake");
+    assert!(lawful::holds_laws_of_one_value(&FinishedMismatch));
+}
+
+fn suite_of(code: u16) -> CipherSuite {
+    CipherSuite::from_code(code).unwrap()
+}
+
+/// The keys of the handshake that `other_suites::LONG_RUNS` describes.
+fn keys(suite: CipherSuite) -> HandshakeKeys {
+    HandshakeKeys::new(suite, &stepped_bytes(3, 31, 32), &hash_of(suite, b"hello"))
+}
+
+fn hash_of(suite: CipherSuite, messages: &[u8]) -> TranscriptHash {
+    let mut transcript = Transcript::new(suite);
+    transcript.add(messages);
+    transcript.hash()
+}
+
+fn read(hexadecimal: &str) -> Vec<u8> {
+    decode(hexadecimal).unwrap()
+}
