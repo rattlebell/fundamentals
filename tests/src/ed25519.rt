@@ -1,0 +1,95 @@
+//! The checks of `rattlebell__ed25519`: the vectors of RFC 8032 and of Wycheproof, signatures made for what
+//! those lack, a change of each byte, and the edges of the encoding of a key.
+
+mod made;
+mod rfc8032;
+mod wycheproof;
+
+use rattlebell__ed25519::{InvalidSignature, KeyError, PublicKey};
+use rattlebell__hex::decode;
+
+use crate::lawful;
+use crate::vectors::check_rows;
+
+/// The answer to each `y` at an edge, once with the sign bit clear and once with it set: 0, 1, 2, p - 1, p,
+/// p + 1, and 2^255 - 1, with p = 2^255 - 19. The points with a `y` of 1 and of p - 1 have an `x` of 0.
+const KEY_EDGES: [(&str, Option<KeyError>); 14] = [
+    ("0000000000000000000000000000000000000000000000000000000000000000", None),
+    ("0000000000000000000000000000000000000000000000000000000000000080", None),
+    ("0100000000000000000000000000000000000000000000000000000000000000", None),
+    ("0100000000000000000000000000000000000000000000000000000000000080", Some(KeyError::NegativeZero)),
+    ("0200000000000000000000000000000000000000000000000000000000000000", Some(KeyError::NotOnCurve)),
+    ("0200000000000000000000000000000000000000000000000000000000000080", Some(KeyError::NotOnCurve)),
+    ("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", None),
+    ("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", Some(KeyError::NegativeZero)),
+    ("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", Some(KeyError::YNotReduced)),
+    ("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", Some(KeyError::YNotReduced)),
+    ("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", Some(KeyError::YNotReduced)),
+    ("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", Some(KeyError::YNotReduced)),
+    ("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", Some(KeyError::YNotReduced)),
+    ("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", Some(KeyError::YNotReduced)),
+];
+
+pub fn run() {
+    assert_eq!(check_signatures(&rfc8032::ROWS), 5);
+    assert_eq!(check_signatures(&wycheproof::ROWS), 210);
+    assert_eq!(check_signatures(&made::ROWS), 25);
+    check_changed_signature();
+    for (bytes, refusal) in KEY_EDGES {
+        assert_eq!(PublicKey::from_bytes(&key_bytes(&decode(bytes).unwrap())).err(), refusal, "{bytes}");
+    }
+    check_laws();
+}
+
+/// Checks rows of a key, a message, and a signature, whose keys are all points of the curve.
+fn check_signatures(parts: &[&str]) -> usize {
+    check_rows(parts, |[key, message, signature], is_valid| {
+        let key_bytes = key_bytes(key);
+        let key = PublicKey::from_bytes(&key_bytes).unwrap();
+        key.as_bytes() == &key_bytes && key.verify(message, signature).is_ok() == is_valid
+    })
+}
+
+/// Checks the last vector of RFC 8032, whose message has 64 bytes: with one bit changed in any byte of the
+/// key, the message, or the signature, or with a signature of another length, it is refused.
+fn check_changed_signature() {
+    let holds = |[key, message, signature]: &[Vec<u8>; 3]| {
+        PublicKey::from_bytes(&key_bytes(key)).is_ok_and(|key| key.verify(message, signature).is_ok())
+    };
+    let last = rfc8032::ROWS[0].lines().last().unwrap();
+    let count = check_rows(&[last], |fields, _| {
+        for field in 0..fields.len() {
+            for index in 0..fields[field].len() {
+                let mut changed = fields.clone();
+                changed[field][index] ^= 1 << (index % 8);
+                assert!(!holds(&changed), "byte {index} of field {field}");
+            }
+        }
+        let [key, message, signature] = fields;
+        let key = PublicKey::from_bytes(&key_bytes(key)).unwrap();
+        let longer = [&signature[..], &[0]].concat();
+        for other in [&[][..], &signature[..31], &signature[..32], &signature[..63], &longer] {
+            assert_eq!(key.verify(message, other), Err(InvalidSignature));
+        }
+        holds(fields)
+    });
+    assert_eq!(count, 1);
+}
+
+fn check_laws() {
+    // The lesser key is the greater number, as RFC 8032 reads it, so the order is that of the bytes.
+    let (mut lesser, mut greater) = ([0; 32], [0; 32]);
+    lesser[31] = 0x80;
+    greater[0] = 1;
+    let [lesser, lesser_again, greater] = [lesser, lesser, greater].map(|bytes| PublicKey::from_bytes(&bytes).unwrap());
+    assert!(lawful::holds_laws(&lesser, &lesser_again, &greater));
+    assert!(lawful::holds_laws(&KeyError::YNotReduced, &KeyError::YNotReduced, &KeyError::NegativeZero));
+    assert!(lawful::holds_laws_of_one_value(&InvalidSignature));
+
+    assert_eq!(InvalidSignature.to_string(), "the signature is not one of the message under the key");
+    assert_eq!(KeyError::NotOnCurve.to_string(), "the curve has no point with the coordinate y of the key");
+}
+
+fn key_bytes(bytes: &[u8]) -> [u8; 32] {
+    bytes.try_into().unwrap()
+}
