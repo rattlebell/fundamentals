@@ -1,10 +1,168 @@
 #![dialect(Rust)]
 
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::accept_key::accept_key;
+use crate::headers::{self, HeaderError};
+use crate::subprotocol::{self, SubprotocolError};
+
 /// The handshake a client asked for, as a server read it.
-pub struct ServerHandshake;
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ServerHandshake {
+    /// The value of `Sec-WebSocket-Key`, still in base64.
+    key: String,
+    subprotocols: Vec<String>,
+    origin: Option<String>,
+}
 
-/// The response of a server that accepts a handshake.
-pub struct Acceptance;
+/// The response of a server that accepts a handshake. The caller writes the status line,
+/// `HTTP/1.1 101 Switching Protocols`, before the headers.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Acceptance {
+    /// The header fields of the response, as names and values.
+    pub headers: Vec<(&'static str, String)>,
+    /// The subprotocol both sides speak from now on, or `None` when they have none in common.
+    pub subprotocol: Option<String>,
+}
 
-/// Why a server refuses a handshake.
-pub enum RequestError {}
+/// Why a server refuses a handshake. `status` and `headers` are the response to send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RequestError {
+    /// A header field is missing, repeated, or without a token it needs.
+    Header(HeaderError),
+    /// `Sec-WebSocket-Key` is not the base64 of 16 bytes.
+    InvalidKey,
+    /// `Sec-WebSocket-Version` is not 13, the version of RFC 6455.
+    UnsupportedVersion,
+    /// The list of `Sec-WebSocket-Protocol` is malformed.
+    Subprotocol(SubprotocolError),
+    /// `Origin` is none of those the server allows.
+    ForbiddenOrigin,
+}
+
+impl RequestError {
+    /// The status code of the response: 426 for the version, 403 for the origin, else 400.
+    pub fn status(&self) -> u16 {
+        match self {
+            RequestError::UnsupportedVersion => 426,
+            RequestError::ForbiddenOrigin => 403,
+            RequestError::Header(_) | RequestError::InvalidKey | RequestError::Subprotocol(_) => 400,
+        }
+    }
+
+    /// The header fields the response has to carry. Only the refusal of a version has any: the version the
+    /// server speaks, by RFC 6455, section 4.4, and the protocol to upgrade to, which a 426 has to name.
+    pub fn headers(&self) -> Vec<(&'static str, String)> {
+        match self {
+            RequestError::UnsupportedVersion => {
+                let mut fields = headers::upgrade_fields();
+                fields.push((headers::SEC_WEBSOCKET_VERSION, String::from(headers::VERSION)));
+                fields
+            }
+            RequestError::Header(_)
+            | RequestError::InvalidKey
+            | RequestError::Subprotocol(_)
+            | RequestError::ForbiddenOrigin => Vec::new(),
+        }
+    }
+}
+
+impl fmt::Display for RequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RequestError::Header(error) => write!(f, "{}", error),
+            RequestError::InvalidKey => write!(f, "key of the handshake is not the base64 of 16 bytes"),
+            RequestError::UnsupportedVersion => write!(f, "version of the protocol is not 13"),
+            RequestError::Subprotocol(error) => write!(f, "{}", error),
+            RequestError::ForbiddenOrigin => write!(f, "origin is not allowed"),
+        }
+    }
+}
+
+impl From<HeaderError> for RequestError {
+    fn from(error: HeaderError) -> RequestError {
+        RequestError::Header(error)
+    }
+}
+
+impl From<SubprotocolError> for RequestError {
+    fn from(error: SubprotocolError) -> RequestError {
+        RequestError::Subprotocol(error)
+    }
+}
+
+impl ServerHandshake {
+    /// Reads the header fields of a request, given as names and values, where a field that stands twice is
+    /// two pairs.
+    ///
+    /// The caller has checked that the request is a `GET` of HTTP/1.1 or later with a `Host`, and has limited
+    /// the size of its headers. The version is checked before the key, so that a client of another version
+    /// learns which one the server speaks. `Sec-WebSocket-Extensions` is not read, and a response without it
+    /// declines every extension.
+    pub fn read<N: AsRef<str>, V: AsRef<str>>(headers: &[(N, V)]) -> Result<ServerHandshake, RequestError> {
+        headers::require_token(headers, headers::UPGRADE, headers::WEBSOCKET)?;
+        headers::require_token(headers, headers::CONNECTION, headers::UPGRADE_TOKEN)?;
+        if headers::required(headers, headers::SEC_WEBSOCKET_VERSION)? != headers::VERSION {
+            return Err(RequestError::UnsupportedVersion);
+        }
+        let key = headers::required(headers, headers::SEC_WEBSOCKET_KEY)?;
+        if !is_key(key) {
+            return Err(RequestError::InvalidKey);
+        }
+        let offered = headers::elements(headers, headers::SEC_WEBSOCKET_PROTOCOL);
+        let subprotocols = subprotocol::read_offer(&offered)?;
+        let origin = headers::optional(headers, headers::ORIGIN)?.map(String::from);
+        Ok(ServerHandshake { key: String::from(key), subprotocols, origin })
+    }
+
+    /// The subprotocols the client offers, its favourite first.
+    pub fn subprotocols(&self) -> &[String] {
+        &self.subprotocols
+    }
+
+    /// The value of `Origin`: the origin of the page that opens the connection. Every browser sends it, and
+    /// another client may leave it out or make it up.
+    pub fn origin(&self) -> Option<&str> {
+        self.origin.as_deref()
+    }
+
+    /// Checks that `Origin` is one of `allowed`, each a whole origin such as `https://example.com`, or
+    /// `https://example.com:8443` for another port than that of the scheme.
+    ///
+    /// Call it on every server that knows its users by cookies. Any page may open a connection to any server,
+    /// and the browser sends the cookies of the user along, so without this check a foreign page speaks as
+    /// the user.
+    ///
+    /// Origins are compared whole, without regard to ASCII case. A request without `Origin` passes, since it
+    /// comes from no browser. The origin `null` never passes, even when `allowed` names it, since every page
+    /// can take it on, such as in a sandboxed frame.
+    pub fn check_origin(&self, allowed: &[&str]) -> Result<(), RequestError> {
+        let origin = match self.origin() {
+            Some(origin) => origin,
+            None => return Ok(()),
+        };
+        let is_allowed = allowed.iter().any(|allowed| origin.eq_ignore_ascii_case(allowed));
+        if origin.eq_ignore_ascii_case("null") || !is_allowed {
+            return Err(RequestError::ForbiddenOrigin);
+        }
+        Ok(())
+    }
+
+    /// The response that accepts the handshake, with the first subprotocol of the client that `supported`
+    /// holds. Without one in common the response names none, and the client decides whether it goes on.
+    pub fn accept(&self, supported: &[&str]) -> Acceptance {
+        let subprotocol = self.subprotocols.iter().find(|offered| supported.contains(&offered.as_str())).cloned();
+        let mut fields = headers::upgrade_fields();
+        fields.push((headers::SEC_WEBSOCKET_ACCEPT, accept_key(&self.key)));
+        if let Some(subprotocol) = &subprotocol {
+            fields.push((headers::SEC_WEBSOCKET_PROTOCOL, subprotocol.clone()));
+        }
+        Acceptance { headers: fields, subprotocol }
+    }
+}
+
+/// Whether `text` is the base64 of 16 bytes.
+fn is_key(text: &str) -> bool {
+    matches!(rattlebell__base64::decode(text), Ok(nonce) if nonce.len() == 16)
+}
