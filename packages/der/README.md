@@ -46,6 +46,12 @@ fn is_ecdsa_with_sha256(bytes: &[u8]) -> Result<bool, DerError> {
   - `read_sequence()`, and `read_context_constructed(number)` for `[number]`: the same for their tag.
     An EXPLICIT field holds one element, so read it and call `finish`.
   - `read_set()`: the same for a SET OF, whose elements it checks to be in ascending order.
+  - `read_optional_field(number, read) -> Result<Option<T>, E>`: what `read` makes of a `Reader` over
+    the contents of the field `[number]` in constructed form, or `Ok(None)` when the next element has
+    another tag or the reader is empty. It calls `finish` on the field itself. `read` is a method such
+    as `Reader::read_small_integer` or a closure, and `E` any error with `From<DerError>`.
+  - `read_octet_string_as_reader() -> Result<Reader<'a>, DerError>`: a `Reader` over the DER in the
+    contents of an OCTET STRING, one level deeper, such as the value of an extension of a certificate.
   - `read_boolean() -> bool`, `read_null()`, `read_octet_string() -> &'a [u8]`,
     `read_bit_string() -> BitString<'a>`, `read_object_identifier() -> ObjectIdentifier<'a>`, each in
     a `Result`.
@@ -53,6 +59,9 @@ fn is_ecdsa_with_sha256(bytes: &[u8]) -> Result<bool, DerError> {
     one byte 0x00. `read_small_integer() -> u64`. Both refuse a negative number.
   - A read that asks for one type answers `UnexpectedTag` for another tag, even when the contents of
     that element are bad.
+- `read_integer_pair(bytes) -> Result<(&[u8], &[u8]), DerError>`: the magnitudes of the two numbers of a
+  SEQUENCE of two INTEGERs that are not negative, which is the whole of `bytes`, such as an ECDSA
+  signature or an RSA public key.
 - `Element<'a> { tag, contents, encoding }`: `encoding` is the whole element with tag and length. To
   get the encoding of a SEQUENCE and its fields, copy the reader and call `read_element` on the copy.
 - `Tag { class, is_constructed, number }`: constants such as `Tag::UTC_TIME`, and
@@ -79,7 +88,8 @@ Every type has the lawful `Eq`, `Ord`, and `Hash`, and the errors and `Tag` have
 - Rules that need the ASN.1 type stay with you: a field equal to its DEFAULT has to be absent, a named
   BIT STRING ends in a set bit, the fields of a SET that is no SET OF stand in the order of their tags,
   and the elements of an IMPLICIT SET OF ascend.
-- A new `Reader` over the contents of an OCTET STRING counts its offsets and its depth from there.
+- A new `Reader` over the contents of an OCTET STRING counts its offsets and its depth from there. Open
+  the DER in one with `read_octet_string_as_reader`, which keeps both.
 - A tag number is at most `u32::MAX`, and a length below 2^64.
 - A subidentifier of an OBJECT IDENTIFIER over 128 bits is printed as its hexadecimal octets in
   brackets, such as `1.2.[ff...7f]`. A subidentifier is one arc, but the first one is the second arc

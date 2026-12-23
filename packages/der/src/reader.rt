@@ -133,17 +133,7 @@ impl<'a> Reader<'a> {
         if !tag.is_constructed {
             return Err(self.unexpected_tag(tag, &element));
         }
-        if self.levels_left == 0 {
-            return Err(self.error_at(DerErrorKind::TooDeep, self.position));
-        }
-        let nested = Reader {
-            bytes: element.contents,
-            position: 0,
-            base: self.base + self.contents_position(&element),
-            levels_left: self.levels_left - 1,
-        };
-        self.advance_past(&element);
-        Ok(nested)
+        self.open(&element)
     }
 
     /// A reader over the elements of a SEQUENCE or a SEQUENCE OF, one level deeper.
@@ -173,6 +163,29 @@ impl<'a> Reader<'a> {
     /// SET OF is not checked.
     pub fn read_context_constructed(&mut self, number: u32) -> Result<Reader<'a>, DerError> {
         self.read_constructed(Tag::context_constructed(number))
+    }
+
+    /// What `read` makes of the contents of the field `[number]` in constructed form, one level deeper,
+    /// or `Ok(None)` when the next element has another tag or the reader is empty.
+    ///
+    /// It is for an EXPLICIT field and for an IMPLICIT one of a constructed type. Bytes that `read`
+    /// leaves in the field are `DerErrorKind::TrailingBytes`. A malformed tag is an `Err`, and so is an
+    /// element that has the tag and is malformed or would open a level too deep. The position stays
+    /// where it was on an error of `read` too.
+    pub fn read_optional_field<T, E: From<DerError>>(
+        &mut self,
+        number: u32,
+        read: impl FnOnce(&mut Reader<'a>) -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
+        if self.peek_tag()? != Some(Tag::context_constructed(number)) {
+            return Ok(None);
+        }
+        let mut after = *self;
+        let mut field = after.read_context_constructed(number)?;
+        let value = read(&mut field)?;
+        field.finish()?;
+        *self = after;
+        Ok(Some(value))
     }
 
     /// The value of a BOOLEAN.
@@ -211,6 +224,15 @@ impl<'a> Reader<'a> {
     /// The bytes of an OCTET STRING.
     pub fn read_octet_string(&mut self) -> Result<&'a [u8], DerError> {
         self.read_value(Tag::OCTET_STRING, |contents| Ok(contents))
+    }
+
+    /// A reader over the DER in the contents of an OCTET STRING, such as the value of an extension of a
+    /// certificate, one level deeper. Its errors count from the start of the outermost input.
+    ///
+    /// The contents are not checked until the caller reads them: read every element and call `finish`.
+    pub fn read_octet_string_as_reader(&mut self) -> Result<Reader<'a>, DerError> {
+        let element = self.next_expected(Tag::OCTET_STRING)?;
+        self.open(&element)
     }
 
     /// What `value_of` makes of the contents of the next element, which has to have the tag `tag`. A
@@ -280,6 +302,22 @@ impl<'a> Reader<'a> {
             previous = element.encoding;
         }
         Ok(())
+    }
+
+    /// A reader over the contents of `element`, the element at the position, one level deeper, and moves
+    /// the position over it. `DerErrorKind::TooDeep` when no level is left.
+    fn open(&mut self, element: &Element<'a>) -> Result<Reader<'a>, DerError> {
+        if self.levels_left == 0 {
+            return Err(self.error_at(DerErrorKind::TooDeep, self.position));
+        }
+        let nested = Reader {
+            bytes: element.contents,
+            position: 0,
+            base: self.base + self.contents_position(element),
+            levels_left: self.levels_left - 1,
+        };
+        self.advance_past(element);
+        Ok(nested)
     }
 
     /// Moves the position over `element`, the element at the position.
