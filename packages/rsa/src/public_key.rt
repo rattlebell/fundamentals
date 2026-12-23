@@ -1,0 +1,167 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__modular::Modulus;
+use rattlebell__sha2::Digest;
+
+use crate::invalid_signature::InvalidSignature;
+use crate::pkcs1_v15::{self, Pkcs1Digest};
+use crate::pss;
+use crate::size_limits::SizeLimits;
+
+/// The longest exponent in bytes.
+const EXPONENT_LEN: usize = 8;
+
+/// An RSA public key whose modulus and exponent `new` checked.
+///
+/// It orders by the modulus as a number, then by the exponent.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PublicKey {
+    /// How many bits the modulus has. It stands first, so that the derived order is that of the numbers.
+    modulus_bits: usize,
+    /// The big-endian bytes of the modulus, without leading zeros.
+    modulus: Vec<u8>,
+    /// The big-endian bytes of the exponent.
+    exponent: [u8; EXPONENT_LEN],
+}
+
+/// Why a modulus and an exponent are no `PublicKey`: the first rule they break.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KeyError {
+    /// The count of bits of the modulus is outside the limits.
+    ModulusSize,
+    /// The modulus is even.
+    EvenModulus,
+    /// The exponent is below 3.
+    ExponentTooSmall,
+    /// The exponent has more than 64 bits.
+    ExponentTooLarge,
+    /// The exponent is even.
+    EvenExponent,
+}
+
+/// Names the modulus of a key for the residues of a check.
+struct Key;
+
+impl PublicKey {
+    /// The key of a modulus and an exponent, both big-endian with any count of leading zeros.
+    ///
+    /// The modulus is odd, with a count of bits within `limits`; the exponent is odd, at least 3, and
+    /// has at most 64 bits. Whether the modulus is the product of two primes is not checked, since
+    /// nobody can tell from the outside.
+    pub fn new(modulus: &[u8], exponent: &[u8], limits: SizeLimits) -> Result<PublicKey, KeyError> {
+        let modulus = without_leading_zeros(modulus);
+        let exponent = without_leading_zeros(exponent);
+        if exponent.len() > EXPONENT_LEN {
+            return Err(KeyError::ExponentTooLarge);
+        }
+        let mut padded = [0; EXPONENT_LEN];
+        padded[EXPONENT_LEN - exponent.len()..].copy_from_slice(exponent);
+
+        let key = PublicKey { modulus_bits: bit_length(modulus), modulus: modulus.to_vec(), exponent: padded };
+        if !key.is_within(limits) {
+            return Err(KeyError::ModulusSize);
+        }
+        if is_even(modulus) {
+            return Err(KeyError::EvenModulus);
+        }
+        if u64::from_be_bytes(padded) < 3 {
+            return Err(KeyError::ExponentTooSmall);
+        }
+        if is_even(exponent) {
+            return Err(KeyError::EvenExponent);
+        }
+        Ok(key)
+    }
+
+    /// Whether the count of bits of the modulus is within `limits`.
+    pub fn is_within(&self, limits: SizeLimits) -> bool {
+        limits.admit(self.modulus_bits)
+    }
+
+    /// `Ok(())` when `signature` is one of `message` by RSASSA-PKCS1-v1_5 with the hash function `D`
+    /// (RFC 8017, 8.2.2).
+    ///
+    /// It builds the one encoded message the RFC allows and compares it whole with what the signature
+    /// holds, so no other encoding passes, such as a DigestInfo without its NULL.
+    pub fn verify_pkcs1_v15<D: Pkcs1Digest>(&self, message: &[u8], signature: &[u8]) -> Result<(), InvalidSignature> {
+        let recovered = self.recover(signature)?;
+        let encoded = pkcs1_v15::encode::<D>(message, recovered.len()).ok_or(InvalidSignature)?;
+        if recovered == encoded {
+            Ok(())
+        } else {
+            Err(InvalidSignature)
+        }
+    }
+
+    /// `Ok(())` when `signature` is one of `message` by RSASSA-PSS with the hash function `D`, MGF1 over
+    /// the same `D`, and a salt of exactly `salt_length` bytes (RFC 8017, 8.1.2).
+    pub fn verify_pss<D: Digest>(
+        &self,
+        message: &[u8],
+        signature: &[u8],
+        salt_length: usize,
+    ) -> Result<(), InvalidSignature> {
+        let recovered = self.recover(signature)?;
+        if pss::is_encoding_of::<D>(message, &recovered, self.modulus_bits - 1, salt_length) {
+            Ok(())
+        } else {
+            Err(InvalidSignature)
+        }
+    }
+
+    /// The signature to the power of the exponent, as many bytes as the modulus has: the message
+    /// representative of RFC 8017, 5.2.2. Both schemes start with it, and it alone picks the count of
+    /// limbs by the size of the key.
+    fn recover(&self, signature: &[u8]) -> Result<Vec<u8>, InvalidSignature> {
+        match self.modulus_bits {
+            ..=2048 => self.recover_with_limbs::<32>(signature),
+            ..=3072 => self.recover_with_limbs::<48>(signature),
+            ..=4096 => self.recover_with_limbs::<64>(signature),
+            _ => self.recover_with_limbs::<128>(signature),
+        }
+    }
+
+    /// `recover` over residues of `N` limbs, which have to hold the modulus.
+    fn recover_with_limbs<const N: usize>(&self, signature: &[u8]) -> Result<Vec<u8>, InvalidSignature> {
+        if signature.len() != self.modulus.len() {
+            return Err(InvalidSignature);
+        }
+        let modulus = Modulus::<Key, N>::from_be_bytes(&self.modulus).map_err(|_| InvalidSignature)?;
+        let signature = modulus.residue(signature).map_err(|_| InvalidSignature)?;
+        let recovered = modulus.to_be_bytes(&modulus.power(&signature, &self.exponent));
+        Ok(recovered[recovered.len() - self.modulus.len()..].to_vec())
+    }
+}
+
+fn without_leading_zeros(bytes: &[u8]) -> &[u8] {
+    let start = bytes.iter().position(|&byte| byte != 0).unwrap_or(bytes.len());
+    &bytes[start..]
+}
+
+/// How many bits the number of `bytes` has, which start with no zero byte.
+fn bit_length(bytes: &[u8]) -> usize {
+    match bytes.first() {
+        Some(first) => 8 * bytes.len() - first.leading_zeros() as usize,
+        None => 0,
+    }
+}
+
+/// Whether the big-endian number of `bytes` is even; the empty one is 0.
+fn is_even(bytes: &[u8]) -> bool {
+    bytes.last().map_or(true, |last| last & 1 == 0)
+}
+
+impl fmt::Display for KeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            KeyError::ModulusSize => write!(f, "the size of the modulus is outside the limits"),
+            KeyError::EvenModulus => write!(f, "the modulus is even"),
+            KeyError::ExponentTooSmall => write!(f, "the exponent is below 3"),
+            KeyError::ExponentTooLarge => write!(f, "the exponent has more than 64 bits"),
+            KeyError::EvenExponent => write!(f, "the exponent is even"),
+        }
+    }
+}
