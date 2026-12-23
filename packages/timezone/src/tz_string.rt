@@ -6,7 +6,7 @@ use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use crate::cursor::Cursor;
-use crate::local_type::{is_designation, is_designation_byte, LocalTimeType};
+use crate::local_type::{is_designation_byte, Designation, LocalTimeType, UtcOffset};
 use crate::rule::{Rule, YearlyDate, YearlyRule, YearlyTime};
 use crate::zone::TimeZone;
 
@@ -17,10 +17,10 @@ const MAX_OFFSET_HOURS: u32 = 24;
 const MAX_TIME_HOURS: u32 = 167;
 
 /// The time on a date that names none: 02:00.
-const DEFAULT_TIME: i32 = 7200;
+const DEFAULT_TIME_SECONDS: i32 = 7200;
 
 /// How far daylight saving time with no offset of its own is ahead of standard time.
-const DEFAULT_ADVANCE: i32 = 3600;
+const DEFAULT_ADVANCE_SECONDS: i32 = 3600;
 
 /// Why a text is no TZ string: the first fault, with its place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -72,7 +72,9 @@ pub(crate) fn parse_rule(bytes: &[u8]) -> Result<Rule, TzStringError> {
 
     let name = parser.designation()?;
     let daylight_offset = match parser.cursor.peek() {
-        None | Some(b',') => standard_offset + DEFAULT_ADVANCE,
+        None | Some(b',') => {
+            offset_at(standard_offset.seconds() + DEFAULT_ADVANCE_SECONDS, parser.cursor.index())?
+        }
         Some(_) => parser.utc_offset()?,
     };
     let daylight = LocalTimeType::new(daylight_offset, true, name);
@@ -88,6 +90,15 @@ pub(crate) fn parse_rule(bytes: &[u8]) -> Result<Rule, TzStringError> {
         return Err(parser.unexpected());
     }
     Ok(Rule::yearly(YearlyRule { standard, daylight, start, end }))
+}
+
+/// The offset of `seconds`, which the text gives at `index`. The most hours of an offset keep it, and an
+/// hour more, within the bounds of `UtcOffset`, so no text comes to the error.
+fn offset_at(seconds: i32, index: usize) -> Result<UtcOffset, TzStringError> {
+    match UtcOffset::new(seconds) {
+        Some(utc_offset) => Ok(utc_offset),
+        None => Err(TzStringError { kind: TzStringErrorKind::NumberOutOfRange, index }),
+    }
 }
 
 struct Parser<'a> {
@@ -109,12 +120,12 @@ impl<'a> Parser<'a> {
     }
 
     /// Steps over `byte` when it is the next one, and answers whether it was.
-    fn step_over(&mut self, byte: u8) -> bool {
+    fn has_stepped_over(&mut self, byte: u8) -> bool {
         self.cursor.peek() == Some(byte) && self.cursor.take(1).is_some()
     }
 
     fn expect(&mut self, byte: u8) -> Result<(), TzStringError> {
-        if self.step_over(byte) {
+        if self.has_stepped_over(byte) {
             Ok(())
         } else {
             Err(self.unexpected())
@@ -122,8 +133,8 @@ impl<'a> Parser<'a> {
     }
 
     /// A designation: letters alone, or letters, digits, `+`, and `-` between `<` and `>`.
-    fn designation(&mut self) -> Result<&'a [u8], TzStringError> {
-        let is_quoted = self.step_over(b'<');
+    fn designation(&mut self) -> Result<Designation, TzStringError> {
+        let is_quoted = self.has_stepped_over(b'<');
         let first = self.cursor.index();
         let name = if is_quoted {
             let name = self.cursor.take_while(is_designation_byte);
@@ -135,30 +146,35 @@ impl<'a> Parser<'a> {
         if name.is_empty() && !is_quoted {
             return Err(self.unexpected());
         }
-        if !is_designation(name) {
-            return Err(TzStringError { kind: TzStringErrorKind::DesignationLength, index: first });
+        // The cursor took no other characters, so only the length can be wrong.
+        match Designation::new(name) {
+            Some(designation) => Ok(designation),
+            None => Err(TzStringError { kind: TzStringErrorKind::DesignationLength, index: first }),
         }
-        Ok(name)
     }
 
-    /// An offset, which counts west of Greenwich, as the seconds ahead of UTC. Its hours keep it, and an
-    /// hour more, within the bounds of `LocalTimeType`.
-    fn utc_offset(&mut self) -> Result<i32, TzStringError> {
-        Ok(-self.signed_time(MAX_OFFSET_HOURS)?)
+    /// An offset, which the text counts west of Greenwich.
+    fn utc_offset(&mut self) -> Result<UtcOffset, TzStringError> {
+        let first = self.cursor.index();
+        offset_at(-self.signed_time(MAX_OFFSET_HOURS)?, first)
     }
 
     /// A date, and the time after a slash or 02:00.
     fn yearly_time(&mut self) -> Result<YearlyTime, TzStringError> {
         let date = self.yearly_date()?;
-        let seconds = if self.step_over(b'/') { self.signed_time(MAX_TIME_HOURS)? } else { DEFAULT_TIME };
+        let seconds = if self.has_stepped_over(b'/') {
+            self.signed_time(MAX_TIME_HOURS)?
+        } else {
+            DEFAULT_TIME_SECONDS
+        };
         Ok(YearlyTime { date, seconds })
     }
 
     fn yearly_date(&mut self) -> Result<YearlyDate, TzStringError> {
-        if self.step_over(b'J') {
+        if self.has_stepped_over(b'J') {
             return Ok(YearlyDate::CommonDay(self.number(1, 365)? as u16));
         }
-        if self.step_over(b'M') {
+        if self.has_stepped_over(b'M') {
             let month = self.number(1, 12)? as u8;
             self.expect(b'.')?;
             let week = self.number(1, 5)? as u8;
@@ -171,14 +187,14 @@ impl<'a> Parser<'a> {
 
     /// The seconds of `hh[:mm[:ss]]` with an optional sign, which counts for all three.
     fn signed_time(&mut self, max_hours: u32) -> Result<i32, TzStringError> {
-        let is_negative = self.step_over(b'-');
+        let is_negative = self.has_stepped_over(b'-');
         if !is_negative {
-            self.step_over(b'+');
+            self.has_stepped_over(b'+');
         }
         let mut seconds = self.number(0, max_hours)? * 3600;
-        if self.step_over(b':') {
+        if self.has_stepped_over(b':') {
             seconds += self.number(0, 59)? * 60;
-            if self.step_over(b':') {
+            if self.has_stepped_over(b':') {
                 seconds += self.number(0, 59)?;
             }
         }

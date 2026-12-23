@@ -46,17 +46,13 @@ fn second(seconds: i64) -> DateTime {
 }
 
 /// The start, the end, and the designation of the period at a Unix second.
-fn period(zone: &TimeZone, seconds: i64) -> (Option<i64>, Option<i64>, String) {
+fn period(zone: &TimeZone, seconds: i64) -> (Option<i64>, Option<i64>, &str) {
     let period = zone.period_at(second(seconds));
     (
         period.start().map(|start| start.unix_seconds()),
         period.end().map(|end| end.unix_seconds()),
-        String::from(period.local_type().designation()),
+        period.local_type().designation(),
     )
-}
-
-fn named(start: Option<i64>, end: Option<i64>, designation: &str) -> (Option<i64>, Option<i64>, String) {
-    (start, end, String::from(designation))
 }
 
 fn plain_block() -> Block {
@@ -158,7 +154,7 @@ fn check_footer_faults() {
     for text in ["AAA1", "AAB0", "BBB0AAA0,0/0,J365/24"] {
         check_fault(&block.later_version(b'2', text), TzifErrorKind::FooterMismatch, text_at);
     }
-    assert!(TimeZone::from_tzif(&block.later_version(b'2', "AAA0BBB,J100,J200")).is_ok());
+    assert!(block.read(b'2', "AAA0BBB,J100,J200").is_ok());
 
     let mut longer = file.clone();
     longer.push(b'\n');
@@ -170,11 +166,6 @@ fn check_footer_faults() {
 }
 
 fn check_leap_second_faults() {
-    let read = |version: u8, leap_seconds: &[(i64, i32)]| {
-        let mut block = plain_block();
-        block.leap_seconds = leap_seconds.to_vec();
-        (block.leap_seconds_at(), TimeZone::from_tzif(&block.later_version(version, "AAA0")))
-    };
     let faults: [(u8, &[(i64, i32)], usize); 12] = [
         (b'4', &[(-1, 1)], 0),
         (b'2', &[(1000, 0)], 0),
@@ -190,9 +181,12 @@ fn check_leap_second_faults() {
         (b'4', &[(1000, 1), (2000, 2), (3000, 2), (4000, 2)], 2),
     ];
     for (version, table, record) in faults {
-        let (table_at, zone) = read(version, table);
-        let index = table_at + record * 12;
-        assert_eq!(zone, Err(TzifError { kind: TzifErrorKind::InvalidLeapSecond, index }));
+        let block = plain_block().with_leap_seconds(table);
+        let index = block.leap_seconds_at() + record * 12;
+        assert_eq!(
+            block.read(version, "AAA0"),
+            Err(TzifError { kind: TzifErrorKind::InvalidLeapSecond, index })
+        );
     }
     let taken: [(u8, &[(i64, i32)]); 6] = [
         (b'2', &[(0, 1), (1000, 2), (2000, 1), (3000, 0), (4000, -1)]),
@@ -203,14 +197,13 @@ fn check_leap_second_faults() {
         (b'4', &[(1000, 0), (2000, 0)]),
     ];
     for (version, table) in taken {
-        assert!(read(version, table).1.is_ok());
+        assert!(plain_block().with_leap_seconds(table).read(version, "AAA0").is_ok());
     }
 }
 
 /// Every file that ends early is refused at its end.
 fn check_cut_files() {
-    let mut with_leap_second = plain_block();
-    with_leap_second.leap_seconds = vec![(1000, 1)];
+    let with_leap_second = plain_block().with_leap_seconds(&[(1000, 1)]);
     let whole = [
         from_hex(files::BERLIN),
         with_leap_second.later_version(b'2', "AAA0"),
@@ -275,34 +268,31 @@ fn check_huge_counts() {
 
 fn check_versions() {
     let block = plain_block();
-    let zone = TimeZone::from_tzif(&block.later_version(b'2', "AAA0")).unwrap();
+    let zone = block.read(b'2', "AAA0").unwrap();
     for version in [b'3', b'4'] {
-        assert_eq!(TimeZone::from_tzif(&block.later_version(version, "AAA0")), Ok(zone.clone()));
+        assert_eq!(block.read(version, "AAA0"), Ok(zone.clone()));
     }
-    assert_eq!(period(&zone, 0), named(None, Some(100), "AAA"));
-    assert_eq!(period(&zone, 100), named(Some(100), Some(200), "BBB"));
-    assert_eq!(period(&zone, 299), named(Some(200), Some(300), "CCC"));
-    assert_eq!(period(&zone, 300), named(Some(300), None, "AAA"));
+    assert_eq!(period(&zone, 0), (None, Some(100), "AAA"));
+    assert_eq!(period(&zone, 100), (Some(100), Some(200), "BBB"));
+    assert_eq!(period(&zone, 299), (Some(200), Some(300), "CCC"));
+    assert_eq!(period(&zone, 300), (Some(300), None, "AAA"));
 
     // Without a TZ string nothing says what holds from the last transition on.
     let unspecified = TimeZone::from_tzif(&block.version_1()).unwrap();
-    assert_eq!(TimeZone::from_tzif(&block.later_version(b'2', "")), Ok(unspecified.clone()));
-    assert_eq!(period(&unspecified, 299), named(Some(200), Some(300), "CCC"));
-    assert_eq!(period(&unspecified, 300), named(Some(300), None, "-00"));
+    assert_eq!(block.read(b'2', ""), Ok(unspecified.clone()));
+    assert_eq!(period(&unspecified, 299), (Some(200), Some(300), "CCC"));
+    assert_eq!(period(&unspecified, 300), (Some(300), None, "-00"));
 
     // Without transitions the first type holds, or else what the TZ string says.
     let still = three_types(&[]);
     let first_type = TimeZone::from_tzif(&still.version_1()).unwrap();
-    assert_eq!(period(&first_type, 0), named(None, None, "AAA"));
-    assert_eq!(TimeZone::from_tzif(&still.later_version(b'2', "")), Ok(first_type));
+    assert_eq!(period(&first_type, 0), (None, None, "AAA"));
+    assert_eq!(still.read(b'2', ""), Ok(first_type));
     let tz_string = "CET-1CEST,M3.5.0,M10.5.0/3";
-    assert_eq!(
-        TimeZone::from_tzif(&still.later_version(b'2', tz_string)),
-        Ok(TimeZone::from_tz_string(tz_string).unwrap())
-    );
+    assert_eq!(still.read(b'2', tz_string), Ok(TimeZone::from_tz_string(tz_string).unwrap()));
 
     // The hours of version 3 in a file of version 2.
-    assert!(TimeZone::from_tzif(&block.later_version(b'2', "AAA0BBB,M3.4.4/26,M10.5.0/-1")).is_ok());
+    assert!(block.read(b'2', "AAA0BBB,M3.4.4/26,M10.5.0/-1").is_ok());
     // The first block of a later version is skipped, whatever its types say.
     let mut odd = plain_file();
     odd[44] = 0x80;
@@ -311,42 +301,59 @@ fn check_versions() {
 }
 
 fn check_leap_seconds() {
-    let read = |version: u8, transitions: &[(i64, u8)], table: &[(i64, i32)], tz_string: &str| {
-        let mut block = three_types(transitions);
-        block.leap_seconds = table.to_vec();
-        TimeZone::from_tzif(&block.later_version(version, tz_string)).unwrap()
-    };
     // A minute gets a 61st second at 1000: the second 1001 of UNIX leap time is the Unix second 1000.
-    let zone = read(b'2', &[(999, 1), (1001, 2), (5000, 0)], &[(1000, 1), (4000, 2)], "AAA0");
-    assert_eq!(period(&zone, 999), named(Some(999), Some(1000), "BBB"));
-    assert_eq!(period(&zone, 1000), named(Some(1000), Some(4998), "CCC"));
+    let zone = three_types(&[(999, 1), (1001, 2), (5000, 0)])
+        .with_leap_seconds(&[(1000, 1), (4000, 2)])
+        .read(b'2', "AAA0")
+        .unwrap();
+    assert_eq!(period(&zone, 999), (Some(999), Some(1000), "BBB"));
+    assert_eq!(period(&zone, 1000), (Some(1000), Some(4998), "CCC"));
     // A transition at the added second is seen from the next one, where a second transition replaces it.
-    let zone = read(b'2', &[(1000, 1), (5000, 0)], &[(1000, 1)], "AAA0");
-    assert_eq!(period(&zone, 1000), named(Some(1000), Some(4999), "BBB"));
-    let zone = read(b'2', &[(999, 1), (1000, 2), (1001, 0)], &[(1000, 1)], "AAA0");
-    assert_eq!(period(&zone, 999), named(Some(999), Some(1000), "BBB"));
-    assert_eq!(period(&zone, 1000), named(Some(1000), None, "AAA"));
-    let zone = read(b'2', &[(1000, 1), (1001, 0)], &[(1000, 1)], "AAA0");
-    assert_eq!(period(&zone, 1000), named(None, None, "AAA"));
+    let zone = three_types(&[(1000, 1), (5000, 0)])
+        .with_leap_seconds(&[(1000, 1)])
+        .read(b'2', "AAA0")
+        .unwrap();
+    assert_eq!(period(&zone, 1000), (Some(1000), Some(4999), "BBB"));
+    let zone = three_types(&[(999, 1), (1000, 2), (1001, 0)])
+        .with_leap_seconds(&[(1000, 1)])
+        .read(b'2', "AAA0")
+        .unwrap();
+    assert_eq!(period(&zone, 999), (Some(999), Some(1000), "BBB"));
+    assert_eq!(period(&zone, 1000), (Some(1000), None, "AAA"));
+    let zone = three_types(&[(1000, 1), (1001, 0)])
+        .with_leap_seconds(&[(1000, 1)])
+        .read(b'2', "AAA0")
+        .unwrap();
+    assert_eq!(period(&zone, 1000), (None, None, "AAA"));
     // A minute loses its last second: the second 1000 of UNIX leap time is the Unix second 1001.
-    let zone = read(b'2', &[(999, 1), (1000, 2)], &[(1000, -1)], "CCC2");
-    assert_eq!(period(&zone, 999), named(Some(999), Some(1001), "BBB"));
-    assert_eq!(period(&zone, 1001), named(Some(1001), None, "CCC"));
+    let zone = three_types(&[(999, 1), (1000, 2)])
+        .with_leap_seconds(&[(1000, -1)])
+        .read(b'2', "CCC2")
+        .unwrap();
+    assert_eq!(period(&zone, 999), (Some(999), Some(1001), "BBB"));
+    assert_eq!(period(&zone, 1001), (Some(1001), None, "CCC"));
     // A table that starts late has its first correction before it too, and one that expires goes on.
-    let zone = read(b'4', &[(500, 1), (1500, 2), (9000, 0)], &[(1000, 27), (2000, 27)], "AAA0");
-    assert_eq!(period(&zone, 473), named(Some(473), Some(1473), "BBB"));
-    assert_eq!(period(&zone, 1473), named(Some(1473), Some(8973), "CCC"));
+    let zone = three_types(&[(500, 1), (1500, 2), (9000, 0)])
+        .with_leap_seconds(&[(1000, 27), (2000, 27)])
+        .read(b'4', "AAA0")
+        .unwrap();
+    assert_eq!(period(&zone, 473), (Some(473), Some(1473), "BBB"));
+    assert_eq!(period(&zone, 1473), (Some(1473), Some(8973), "CCC"));
     // The ends of the times, where a correction leads out of them.
-    let ends = [(i64::MIN, 1), (i64::MIN + 1, 2)];
-    let zone = read(b'4', &ends, &[(1000, i32::MAX)], "CCC2");
-    assert_eq!(period(&zone, 0), named(None, None, "CCC"));
-    let zone = read(b'4', &[(0, 1), (i64::MAX, 2)], &[(1000, i32::MIN)], "CCC2");
-    assert_eq!(period(&zone, 1i64 << 31), named(Some(1 << 31), None, "BBB"));
+    let zone = three_types(&[(i64::MIN, 1), (i64::MIN + 1, 2)])
+        .with_leap_seconds(&[(1000, i32::MAX)])
+        .read(b'4', "CCC2")
+        .unwrap();
+    assert_eq!(period(&zone, 0), (None, None, "CCC"));
+    let zone = three_types(&[(0, 1), (i64::MAX, 2)])
+        .with_leap_seconds(&[(1000, i32::MIN)])
+        .read(b'4', "CCC2")
+        .unwrap();
+    assert_eq!(period(&zone, 1i64 << 31), (Some(1 << 31), None, "BBB"));
     // The occurrences of version 1 have four bytes.
-    let mut block = three_types(&[(999, 1), (5000, 0)]);
-    block.leap_seconds = vec![(1000, 1)];
+    let block = three_types(&[(999, 1), (5000, 0)]).with_leap_seconds(&[(1000, 1)]);
     let zone = TimeZone::from_tzif(&block.version_1()).unwrap();
-    assert_eq!(period(&zone, 999), named(Some(999), Some(4999), "BBB"));
+    assert_eq!(period(&zone, 999), (Some(999), Some(4999), "BBB"));
 }
 
 /// A designation of another form gives way to the offset in digits.
@@ -356,7 +363,7 @@ fn check_designations() {
         designations.push(0);
         let types = vec![(utc_offset, 0, 0)];
         let block = Block { transitions: Vec::new(), types, designations, leap_seconds: Vec::new() };
-        let zone = TimeZone::from_tzif(&block.later_version(b'2', "")).unwrap();
+        let zone = block.read(b'2', "").unwrap();
         String::from(zone.period_at(DateTime::UNIX_EPOCH).local_type().designation())
     };
     for name in ["AAA", "ABCDEF", "abc", "+05", "-0330", "A1+-z9", "-00"] {
@@ -382,8 +389,8 @@ fn check_designations() {
     let mut block = three_types(&[(100, 1), (200, 2)]);
     block.types = vec![(0, 0, 0), (0, 0, 1), (0, 0, 2)];
     block.designations = b"ABCDE\0".to_vec();
-    let zone = TimeZone::from_tzif(&block.later_version(b'2', "CDE0")).unwrap();
-    assert_eq!(period(&zone, 150), named(Some(100), Some(200), "BCDE"));
+    let zone = block.read(b'2', "CDE0").unwrap();
+    assert_eq!(period(&zone, 150), (Some(100), Some(200), "BCDE"));
 }
 
 /// The indicators have a count that must fit, and values no lookup asks.
@@ -401,23 +408,22 @@ fn check_indicators() {
 
 /// A transition to the local time that holds already bounds no period.
 fn check_transitions_without_a_change() {
-    let read = |block: &Block, tz_string: &str| {
-        TimeZone::from_tzif(&block.later_version(b'2', tz_string)).unwrap()
-    };
-    let zone = read(&three_types(&[(50, 0), (100, 1), (200, 1), (300, 2), (400, 2)]), "CCC2");
-    assert_eq!(period(&zone, 60), named(None, Some(100), "AAA"));
-    assert_eq!(period(&zone, 250), named(Some(100), Some(300), "BBB"));
+    let block = three_types(&[(50, 0), (100, 1), (200, 1), (300, 2), (400, 2)]);
+    let zone = block.read(b'2', "CCC2").unwrap();
+    assert_eq!(period(&zone, 60), (None, Some(100), "AAA"));
+    assert_eq!(period(&zone, 250), (Some(100), Some(300), "BBB"));
     for seconds in [300, 399, 400, 500] {
-        assert_eq!(period(&zone, seconds), named(Some(300), None, "CCC"));
+        assert_eq!(period(&zone, seconds), (Some(300), None, "CCC"));
     }
 
     // The rule decides from the last transition on and not before, though that one changes nothing.
     let new_year = at("2026-01-01T00:00:00Z").unix_seconds();
-    let zone = read(&three_types(&[(100, 2), (200, 0), (new_year, 0)]), "AAA0BBB,M3.5.0,M10.5.0");
+    let block = three_types(&[(100, 2), (200, 0), (new_year, 0)]);
+    let zone = block.read(b'2', "AAA0BBB,M3.5.0,M10.5.0").unwrap();
     let first_change = at("2026-03-29T02:00:00Z").unix_seconds();
     for text in ["1990-07-01T00:00:00Z", "2025-12-31T23:59:59Z", "2026-01-01T00:00:00Z"] {
         let seconds = at(text).unix_seconds();
-        assert_eq!(period(&zone, seconds), named(Some(200), Some(first_change), "AAA"));
+        assert_eq!(period(&zone, seconds), (Some(200), Some(first_change), "AAA"));
     }
     check_changes(
         &zone,
@@ -433,31 +439,28 @@ fn check_transitions_without_a_change() {
     block.designations = b"AAA\0BBB\0-00\0".to_vec();
     block.types[2] = (0, 0, 8);
     let zone = TimeZone::from_tzif(&block.version_1()).unwrap();
-    assert_eq!(period(&zone, 400), named(Some(200), None, "-00"));
+    assert_eq!(period(&zone, 400), (Some(200), None, "-00"));
 }
 
 fn check_transitions_outside_the_years() {
-    let read = |transitions: &[(i64, u8)], tz_string: &str| {
-        TimeZone::from_tzif(&three_types(transitions).later_version(b'2', tz_string))
-    };
     // One before the years sets what holds at their start, and one after them changes nothing.
-    let zone = read(&[(i64::MIN, 1), (0, 2), (i64::MAX, 0)], "AAA0").unwrap();
-    assert_eq!(period(&zone, FIRST_SECOND), named(None, Some(0), "BBB"));
-    assert_eq!(period(&zone, LAST_SECOND), named(Some(0), None, "CCC"));
-    let zone = read(&[(i64::MIN, 1), (i64::MAX, 0)], "").unwrap();
-    assert_eq!(period(&zone, 0), named(None, None, "BBB"));
-    let zone = read(&[(i64::MAX, 1)], "BBB-1").unwrap_err();
-    assert_eq!(zone.kind, TzifErrorKind::FooterMismatch);
-    let zone = read(&[(i64::MIN, 1), (i64::MIN + 1, 2)], "CCC2").unwrap();
-    assert_eq!(period(&zone, 0), named(None, None, "CCC"));
+    let zone = three_types(&[(i64::MIN, 1), (0, 2), (i64::MAX, 0)]).read(b'2', "AAA0").unwrap();
+    assert_eq!(period(&zone, FIRST_SECOND), (None, Some(0), "BBB"));
+    assert_eq!(period(&zone, LAST_SECOND), (Some(0), None, "CCC"));
+    let zone = three_types(&[(i64::MIN, 1), (i64::MAX, 0)]).read(b'2', "").unwrap();
+    assert_eq!(period(&zone, 0), (None, None, "BBB"));
+    let error = three_types(&[(i64::MAX, 1)]).read(b'2', "BBB-1").unwrap_err();
+    assert_eq!(error.kind, TzifErrorKind::FooterMismatch);
+    let zone = three_types(&[(i64::MIN, 1), (i64::MIN + 1, 2)]).read(b'2', "CCC2").unwrap();
+    assert_eq!(period(&zone, 0), (None, None, "CCC"));
     // The rule decides over all the years when the last transition lies before them.
-    let zone = read(&[(i64::MIN, 0)], "AAA0BBB,M3.5.0,M10.5.0").unwrap();
+    let zone = three_types(&[(i64::MIN, 0)]).read(b'2', "AAA0BBB,M3.5.0,M10.5.0").unwrap();
     assert_eq!(zone.to_local(at("0000-07-01T00:00:00Z")), Ok(reading("0000-07-01T01:00:00")));
 
     // The edges themselves.
-    let zone = read(&[(FIRST_SECOND - 1, 1), (LAST_SECOND + 1, 2)], "CCC2").unwrap();
-    assert_eq!(period(&zone, FIRST_SECOND), named(None, None, "BBB"));
-    let zone = read(&[(FIRST_SECOND, 1), (LAST_SECOND, 2)], "CCC2").unwrap();
-    assert_eq!(period(&zone, FIRST_SECOND), named(None, Some(LAST_SECOND), "BBB"));
-    assert_eq!(period(&zone, LAST_SECOND), named(Some(LAST_SECOND), None, "CCC"));
+    let zone = three_types(&[(FIRST_SECOND - 1, 1), (LAST_SECOND + 1, 2)]).read(b'2', "CCC2").unwrap();
+    assert_eq!(period(&zone, FIRST_SECOND), (None, None, "BBB"));
+    let zone = three_types(&[(FIRST_SECOND, 1), (LAST_SECOND, 2)]).read(b'2', "CCC2").unwrap();
+    assert_eq!(period(&zone, FIRST_SECOND), (None, Some(LAST_SECOND), "BBB"));
+    assert_eq!(period(&zone, LAST_SECOND), (Some(LAST_SECOND), None, "CCC"));
 }

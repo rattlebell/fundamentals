@@ -1,13 +1,14 @@
 #![dialect(Rust)]
 
 //! `Rule`, the local time of a zone where no transition of a file says it: which one holds at a
-//! second, the stretch of time around it, and whether two dates of the year ever change anything.
+//! second, the period around it, and whether two dates of the year ever change anything.
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use rattlebell__datetime::{DateTime, Weekday};
+use rattlebell__datetime::DateTime;
 
 use crate::local_type::LocalTimeType;
+use crate::period::Period;
 
 const SECONDS_PER_DAY: i64 = 86_400;
 
@@ -61,19 +62,11 @@ pub(crate) enum YearlyDate {
     WeekdayOfMonth { month: u8, week: u8, weekday: u8 },
 }
 
-/// The stretch of time in which a rule gives one local time, in Unix seconds from `start` to before
-/// `end`. A bound the rule does not have is that of `i64`.
-pub(crate) struct Stretch<'a> {
-    pub(crate) start: i64,
-    pub(crate) end: i64,
-    pub(crate) local_type: &'a LocalTimeType,
-}
-
-/// A change of a rule in one year, in Unix seconds.
+/// A change of a rule in one year: from `at`, in Unix seconds, `local_type` holds.
 #[derive(Clone, Copy)]
-struct YearlyChange {
+struct YearlyChange<'a> {
     at: i64,
-    to_daylight: bool,
+    local_type: &'a LocalTimeType,
 }
 
 impl Rule {
@@ -86,31 +79,24 @@ impl Rule {
         }
     }
 
-    /// The stretch around `second`, a count of Unix seconds.
-    pub(crate) fn stretch_at(&self, second: i64) -> Stretch<'_> {
+    /// The period around `second`, a count of Unix seconds that may lie outside the years 0000 to 9999.
+    /// A change outside them bounds no period.
+    pub(crate) fn period_at(&self, second: i64) -> Period<'_> {
         match self {
-            Rule::Fixed(local_type) => Stretch { start: i64::MIN, end: i64::MAX, local_type },
-            Rule::Yearly(yearly) => {
-                let (change, end) = yearly.change_before(second);
-                Stretch { start: change.at, end, local_type: yearly.local_type(change) }
-            }
+            Rule::Fixed(local_type) => Period { start: None, end: None, local_type },
+            Rule::Yearly(yearly) => yearly.period_at(second),
         }
-    }
-
-    /// The local time at `second`, a count of Unix seconds.
-    pub(crate) fn local_type_at(&self, second: i64) -> &LocalTimeType {
-        self.stretch_at(second).local_type
     }
 }
 
 impl YearlyRule {
-    /// The change whose local time holds at `second`, and the end of its stretch.
+    /// The period around `second`, as `Rule::period_at` answers it.
     ///
     /// Of the changes in the order of `changes_of`, year after year, the last one at or before the
     /// second holds, up to the earliest of those behind it in that order. A time of up to 167 hours can
     /// move a change into the next year, behind the first ones of that year: a start that comes before
     /// the end of the year before then goes on with daylight saving time, and that end is void.
-    fn change_before(&self, second: i64) -> (YearlyChange, i64) {
+    fn period_at(&self, second: i64) -> Period<'_> {
         let reduced = second.rem_euclid(SECONDS_PER_CYCLE);
         let year = year_of(reduced);
         // Within ten days of its own year each change lies, so the first one here is before the second,
@@ -127,17 +113,17 @@ impl YearlyRule {
                 }
             }
         }
-        holding.at = second.saturating_add(holding.at - reduced);
-        (holding, second.saturating_add(end - reduced))
+        let bound = |at: i64| DateTime::from_unix(second.saturating_add(at - reduced), 0).ok();
+        Period { start: bound(holding.at), end: bound(end), local_type: holding.local_type }
     }
 
     /// The two changes of `year` in the order of their instants, the start of daylight saving time
     /// first where both are one instant.
-    fn changes_of(&self, year: u16) -> [YearlyChange; 2] {
+    fn changes_of(&self, year: u16) -> [YearlyChange<'_>; 2] {
         let start = self.start.in_year(year) - self.standard.utc_offset() as i64;
         let end = self.end.in_year(year) - self.daylight.utc_offset() as i64;
-        let start = YearlyChange { at: start, to_daylight: true };
-        let end = YearlyChange { at: end, to_daylight: false };
+        let start = YearlyChange { at: start, local_type: &self.daylight };
+        let end = YearlyChange { at: end, local_type: &self.standard };
         if end.at < start.at {
             [end, start]
         } else {
@@ -145,27 +131,18 @@ impl YearlyRule {
         }
     }
 
-    fn local_type(&self, change: YearlyChange) -> &LocalTimeType {
-        if change.to_daylight {
-            &self.daylight
-        } else {
-            &self.standard
-        }
-    }
-
     /// The one local time that holds from every change of the cycle, or `None` when both do at some
     /// time. A rule with changes that change something answers after its first year or so.
     fn only_type(&self) -> Option<&LocalTimeType> {
-        let (first, _) = self.change_before(0);
+        let first = self.period_at(0).local_type;
         for year in FIRST_YEAR_OF_CYCLE..=LAST_YEAR_OF_CYCLE {
             for change in self.changes_of(year) {
-                let (holding, _) = self.change_before(change.at);
-                if holding.to_daylight != first.to_daylight {
+                if self.period_at(change.at).local_type != first {
                     return None;
                 }
             }
         }
-        Some(self.local_type(first))
+        Some(first)
     }
 }
 
@@ -191,7 +168,8 @@ impl YearlyDate {
             }
             YearlyDate::WeekdayOfMonth { month, week, weekday } => {
                 let first = first_of(year, month);
-                let days_to_weekday = (weekday + 7 - days_after_sunday(first.weekday())) % 7;
+                // `Weekday` counts from Monday, a TZ string from Sunday.
+                let days_to_weekday = (weekday + 6 - first.weekday() as u8) % 7;
                 let days = days_to_weekday as i64 + (week as i64 - 1) * 7;
                 let midnight = first.unix_seconds() + days * SECONDS_PER_DAY;
                 let next_month = if month == 12 { first_of(year + 1, 1) } else { first_of(year, month + 1) };
@@ -217,17 +195,4 @@ fn first_of(year: u16, month: u8) -> DateTime {
 fn year_of(reduced: i64) -> u16 {
     // The cycle lies in the years of `DateTime`. The fallback stands because no input may panic.
     DateTime::from_unix(reduced, 0).unwrap_or(DateTime::UNIX_EPOCH).year()
-}
-
-/// The number a TZ string gives a weekday.
-fn days_after_sunday(weekday: Weekday) -> u8 {
-    match weekday {
-        Weekday::Sunday => 0,
-        Weekday::Monday => 1,
-        Weekday::Tuesday => 2,
-        Weekday::Wednesday => 3,
-        Weekday::Thursday => 4,
-        Weekday::Friday => 5,
-        Weekday::Saturday => 6,
-    }
 }
