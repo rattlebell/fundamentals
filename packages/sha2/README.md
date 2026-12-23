@@ -38,9 +38,12 @@ assert_eq!(state.finalize(), digest);
   the others. A plain hash state is no secret, so it keeps the lawful traits (rule 2 of CONTRIBUTING); it derives no
   `Debug`, which would print the buffered message bytes into whatever logs it. The comparison of two states is not
   constant-time, so do not compare a state that took a secret.
-- `Engine<H: Compress<N>, const N: usize>`: a hash in progress, to build another hash function of FIPS 180-4 on. It cuts
-  the message into blocks of `N` bytes and pads its end as section 5.1 says. It has the traits of the four states, as
-  far as `H` has them.
+- `hash_functions!`: the way to add another hash function of FIPS 180-4, such as SHA-1. It writes a state such as the
+  four from its word, its initial hash value, the length of its digest, and a function with its rounds. The doc of the
+  macro names each argument and what a module holds after the call.
+- `Engine<H: Compress<N>, const N: usize>`: a hash in progress, which `hash_functions!` stands on. It cuts the message
+  into blocks of `N` bytes and pads its end as section 5.1 says. It has the traits of the four states, as far as `H` has
+  them.
   - `new(initial: H) -> Engine<H, N>`: a hash of the empty message, from the initial hash value. It is there for an `N`
     of 64 and of 128, the block lengths of the standard; an engine of another length does not build.
   - `update(&mut self, data: &[u8])`: takes the next part of the message.
