@@ -3,6 +3,9 @@
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use rattlebell__der::{DerError, Reader, Tag};
+use rattlebell__sha2::Digest;
+
+use crate::reads::read_sequence_element;
 
 /// A hash function of SHA-2 a signature is made with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -15,14 +18,32 @@ pub enum HashAlgorithm {
     Sha512,
 }
 
+/// `$value` with the type `$digest` standing for the hash function `$hash`, a `HashAlgorithm`.
+macro_rules! with_digest {
+    ($hash:expr, $digest:ident => $value:expr) => {
+        match $hash {
+            $crate::algorithm::HashAlgorithm::Sha256 => {
+                type $digest = rattlebell__sha2::Sha256;
+                $value
+            }
+            $crate::algorithm::HashAlgorithm::Sha384 => {
+                type $digest = rattlebell__sha2::Sha384;
+                $value
+            }
+            $crate::algorithm::HashAlgorithm::Sha512 => {
+                type $digest = rattlebell__sha2::Sha512;
+                $value
+            }
+        }
+    };
+}
+
+pub(crate) use with_digest;
+
 impl HashAlgorithm {
     /// The length of a digest in bytes, which is also the length of the salt a PSS signature of TLS 1.3 has.
     pub fn output_len(&self) -> usize {
-        match self {
-            HashAlgorithm::Sha256 => 32,
-            HashAlgorithm::Sha384 => 48,
-            HashAlgorithm::Sha512 => 64,
-        }
+        with_digest!(self, D => D::OUTPUT_LEN)
     }
 }
 
@@ -87,15 +108,14 @@ pub(crate) struct AlgorithmIdentifier<'a> {
 
 impl<'a> AlgorithmIdentifier<'a> {
     pub(crate) fn read(reader: &mut Reader<'a>) -> Result<AlgorithmIdentifier<'a>, DerError> {
-        let mut fields = reader.clone().read_sequence()?;
-        let encoding = reader.read_element()?.encoding;
+        let (element, mut fields) = read_sequence_element(reader)?;
         let algorithm = fields.read_object_identifier()?.as_bytes();
         let parameters = fields;
         if !fields.is_empty() {
             fields.read_element()?;
         }
         fields.finish()?;
-        Ok(AlgorithmIdentifier { encoding, algorithm, parameters })
+        Ok(AlgorithmIdentifier { encoding: element.encoding, algorithm, parameters })
     }
 
     /// Whether the parameters are NULL.
@@ -141,40 +161,22 @@ impl<'a> AlgorithmIdentifier<'a> {
 /// Reads the RSASSA-PSS-params of RFC 4055, 3.1, and answers `None` where they name another hash function
 /// than those of SHA-2 here, another one for MGF1 than for the message, or another trailer than 0xbc. An
 /// absent hash function is SHA-1.
+///
+/// DER leaves out a salt length of 20 and a trailer of 1, the defaults. Both are taken here on purpose when
+/// they are spelled out: certificates in use have them so, and nothing else in the parameters depends on it.
 fn read_pss_parameters(mut parameters: Reader<'_>) -> Result<Option<SignatureAlgorithm>, DerError> {
     let mut fields = parameters.read_sequence()?;
-    let mut hash = None;
-    if fields.peek_tag()? == Some(Tag::context_constructed(0)) {
-        let mut field = fields.read_context_constructed(0)?;
-        hash = AlgorithmIdentifier::read(&mut field)?.hash_algorithm();
-        field.finish()?;
-    }
-    let mut mask_hash = None;
-    if fields.peek_tag()? == Some(Tag::context_constructed(1)) {
-        let mut field = fields.read_context_constructed(1)?;
-        let mut mask = AlgorithmIdentifier::read(&mut field)?;
-        field.finish()?;
-        if mask.algorithm == MGF1 {
-            mask_hash = AlgorithmIdentifier::read(&mut mask.parameters)?.hash_algorithm();
-        }
-    }
-    let salt_length = read_number(&mut fields, 2)?.unwrap_or(20);
-    let trailer = read_number(&mut fields, 3)?.unwrap_or(1);
+    let hash = fields.read_optional_field(0, AlgorithmIdentifier::read)?.and_then(|hash| hash.hash_algorithm());
+    let mask_hash = match fields.read_optional_field(1, AlgorithmIdentifier::read)? {
+        Some(mut mask) if mask.algorithm == MGF1 => AlgorithmIdentifier::read(&mut mask.parameters)?.hash_algorithm(),
+        _ => None,
+    };
+    let salt_length = fields.read_optional_field(2, Reader::read_small_integer)?.unwrap_or(20);
+    let trailer = fields.read_optional_field(3, Reader::read_small_integer)?.unwrap_or(1);
     fields.finish()?;
 
     let Some(hash) = hash.filter(|_| hash == mask_hash && trailer == 1) else {
         return Ok(None);
     };
     Ok(usize::try_from(salt_length).ok().map(|salt_length| SignatureAlgorithm::RsaPss { hash, salt_length }))
-}
-
-/// Reads the INTEGER in the optional field `[number]`.
-fn read_number(fields: &mut Reader<'_>, number: u32) -> Result<Option<u64>, DerError> {
-    if fields.peek_tag()? != Some(Tag::context_constructed(number)) {
-        return Ok(None);
-    }
-    let mut field = fields.read_context_constructed(number)?;
-    let value = field.read_small_integer()?;
-    field.finish()?;
-    Ok(Some(value))
 }

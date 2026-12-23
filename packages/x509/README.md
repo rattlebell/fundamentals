@@ -81,8 +81,9 @@ assert_eq!((error.depth, error.kind), (0, ChainErrorKind::NameMismatch));
 
 - `CertificateError`: the rule the bytes break, with an offset where the DER is at fault.
   `ChainError`: the `depth` of the certificate at fault, 0 for the server, and its `ChainErrorKind`.
-  When several paths fail, it is the fault of the one that got furthest. `ServerNameError` and
-  `InvalidSignature` are the errors of the other functions. Each has `Display`.
+  When several paths fail, it is the fault of the one that got furthest, unless `max_signature_checks`
+  or `max_name_comparisons` ended the search. `ServerNameError` and `InvalidSignature` are the errors
+  of the other functions. Each has `Display`.
 - Every type has `Clone`, `Debug`, and the lawful `Eq`, `Ord`, and `Hash`.
 
 ## Limits
@@ -100,6 +101,7 @@ assert_eq!((error.depth, error.kind), (0, ChainErrorKind::NameMismatch));
     subjectAltName, an odd size of an RSA key, or a CA as a server.
   - A server without an extended key usage, a root with one, and a wildcard below a public suffix.
   - The serial number 0, which roots in use have.
+  - A salt length of 20 or a trailer of 1 that PSS parameters spell out, though DER leaves defaults out.
 - The extensions the package reads are subjectAltName, basicConstraints, keyUsage, extendedKeyUsage,
   and nameConstraints. Any other is ignored, whatever it holds, or refused when it is critical.
 - An extended key usage of a server, an intermediate, or an anchor has to list serverAuth.

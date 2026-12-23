@@ -3,7 +3,7 @@
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use rattlebell__datetime::DateTime;
-use rattlebell__der::{Limits, Reader, Tag};
+use rattlebell__der::{DerError, Limits, Reader};
 
 use crate::algorithm::{AlgorithmIdentifier, SignatureAlgorithm};
 use crate::certificate_error::CertificateError;
@@ -12,6 +12,7 @@ use crate::distinguished_name::DistinguishedName;
 use crate::extensions::Extensions;
 use crate::general_name::RFC822_NAME;
 use crate::public_key::PublicKey;
+use crate::reads::read_sequence_element;
 use crate::time::read_time;
 
 /// The version 3, as its number in the encoding.
@@ -56,11 +57,9 @@ impl Certificate {
     /// work and the memory grow with the length of `bytes`, which the caller bounds.
     pub fn from_der(bytes: &[u8]) -> Result<Certificate, CertificateError> {
         let mut input = Reader::new(bytes, Limits::default());
-        let whole = input.clone().read_element()?;
-        let mut certificate = input.read_sequence()?;
+        let (whole, mut certificate) = read_sequence_element(&mut input)?;
         input.finish()?;
-        let mut fields = certificate.clone().read_sequence()?;
-        let signed = certificate.read_element()?;
+        let (signed, mut fields) = read_sequence_element(&mut certificate)?;
         let outer_algorithm = AlgorithmIdentifier::read(&mut certificate)?;
         let signature = certificate.read_bit_string()?;
         certificate.finish()?;
@@ -73,14 +72,7 @@ impl Certificate {
         let signature_start = bytes.len() - signature.as_bytes().len();
 
         // An absent version is 1.
-        if fields.peek_tag()? != Some(Tag::context_constructed(0)) {
-            return Err(CertificateError::UnsupportedVersion);
-        }
-        let mut version = fields.read_context_constructed(0)?;
-        if version.read_small_integer()? != VERSION_3 {
-            return Err(CertificateError::UnsupportedVersion);
-        }
-        version.finish()?;
+        fields.read_optional_field(0, read_version_3)?.ok_or(CertificateError::UnsupportedVersion)?;
         check_serial_number(fields.read_unsigned_integer()?)?;
         if AlgorithmIdentifier::read(&mut fields)?.encoding != outer_algorithm.encoding {
             return Err(CertificateError::AlgorithmMismatch);
@@ -105,7 +97,7 @@ impl Certificate {
             fields.finish()?;
             let list = field.read_sequence()?;
             field.finish()?;
-            Extensions::read(list, signed_end)?
+            Extensions::read(list)?
         };
 
         Ok(Certificate {
@@ -162,10 +154,15 @@ impl Certificate {
     }
 }
 
+/// Reads the number of the version, which has to be `VERSION_3`.
+fn read_version_3(field: &mut Reader<'_>) -> Result<(), CertificateError> {
+    (field.read_small_integer()? == VERSION_3).then_some(()).ok_or(CertificateError::UnsupportedVersion)
+}
+
 /// Reads a Name and answers its encoding beside it.
-fn read_name(fields: &mut Reader<'_>) -> Result<(Vec<u8>, DistinguishedName), CertificateError> {
-    let name = DistinguishedName::read(&mut fields.clone())?;
-    Ok((fields.read_element()?.encoding.to_vec(), name))
+fn read_name(fields: &mut Reader<'_>) -> Result<(Vec<u8>, DistinguishedName), DerError> {
+    let (element, levels) = read_sequence_element(fields)?;
+    Ok((element.encoding.to_vec(), DistinguishedName::from_levels(levels)?))
 }
 
 /// Checks the magnitude of a serial number, which has one byte more in its encoding when its first bit is

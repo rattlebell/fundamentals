@@ -2,10 +2,11 @@
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use rattlebell__der::{Limits, Reader, Tag};
+use rattlebell__der::{DerError, Reader, Tag};
 
 use crate::certificate_error::{CertificateError, KnownExtension};
 use crate::constraints::{NameConstraints, SubjectName};
+use crate::reads::read_one_or_more;
 
 /// id-kp-serverAuth, 1.3.6.1.5.5.7.3.1.
 const SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
@@ -39,58 +40,60 @@ pub(crate) struct Extensions {
     pub(crate) has_unknown_critical: bool,
 }
 
+/// One Extension, with a value nobody has read yet.
+struct Extension<'a> {
+    /// The object identifier, without tag and length.
+    identifier: &'a [u8],
+    is_critical: bool,
+    value: Reader<'a>,
+}
+
+impl<'a> Extension<'a> {
+    fn read(list: &mut Reader<'a>) -> Result<Extension<'a>, CertificateError> {
+        let mut fields = list.read_sequence()?;
+        let identifier = fields.read_object_identifier()?.as_bytes();
+        let is_critical = read_flag(&mut fields)?;
+        let value = fields.read_octet_string_as_reader()?;
+        fields.finish()?;
+        Ok(Extension { identifier, is_critical, value })
+    }
+}
+
 impl Extensions {
-    /// Reads the Extensions in `list`, whose last byte is at `end` of the certificate (4.2).
+    /// Reads the Extensions in `list` (4.2).
     ///
     /// The sort that finds a repeated extension compares each identifier about as often as the count of
     /// them has bits; everything else reads each byte a fixed number of times.
-    pub(crate) fn read(mut list: Reader<'_>, end: usize) -> Result<Extensions, CertificateError> {
-        let mut extensions = Extensions::default();
-        let mut identifiers = Vec::new();
-        let mut parts = Vec::new();
-        loop {
-            let mut fields = list.clone().read_sequence()?;
-            let length = list.read_element()?.encoding.len();
-            let identifier = fields.read_object_identifier()?.as_bytes();
-            let is_critical = read_flag(&mut fields)?;
-            let value = fields.read_octet_string()?;
-            fields.finish()?;
-            identifiers.push(identifier);
-            parts.push((identifier, is_critical, value, length));
-            if list.is_empty() {
-                break;
-            }
-        }
+    pub(crate) fn read(mut list: Reader<'_>) -> Result<Extensions, CertificateError> {
+        let parts = read_one_or_more(&mut list, Extension::read)?;
+        let mut identifiers: Vec<&[u8]> = parts.iter().map(|extension| extension.identifier).collect();
         identifiers.sort();
         if identifiers.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err(CertificateError::RepeatedExtension);
         }
 
-        // The value is the last field of an extension, so it ends where the extension does.
-        let mut value_end = end - parts.iter().map(|(_, _, _, length)| length).sum::<usize>();
-        for (identifier, is_critical, value, length) in parts {
-            value_end += length;
-            let start = value_end - value.len();
-            extensions.read_one(identifier, is_critical, value).map_err(|error| error.moved_by(start))?;
+        let mut extensions = Extensions::default();
+        for extension in parts {
+            extensions.read_one(extension)?;
         }
         Ok(extensions)
     }
 
-    fn read_one(&mut self, identifier: &[u8], is_critical: bool, value: &[u8]) -> Result<(), CertificateError> {
-        let mut input = Reader::new(value, Limits::default());
+    fn read_one(&mut self, extension: Extension<'_>) -> Result<(), CertificateError> {
+        let mut value = extension.value;
         // The numbers below id-ce, 2.5.29.
-        match identifier {
-            [0x55, 0x1d, 15] => self.key_usage = Some(read_key_usage(&mut input)?),
-            [0x55, 0x1d, 17] => self.subject_alt_names = Some(read_subject_alt_names(&mut input)?),
-            [0x55, 0x1d, 19] => self.authority = read_basic_constraints(&mut input)?,
-            [0x55, 0x1d, 30] => self.name_constraints = Some(NameConstraints::read(&mut input)?),
-            [0x55, 0x1d, 37] => self.allows_server_auth = Some(read_extended_key_usage(&mut input)?),
+        match extension.identifier {
+            [0x55, 0x1d, 15] => self.key_usage = Some(read_key_usage(&mut value)?),
+            [0x55, 0x1d, 17] => self.subject_alt_names = Some(read_subject_alt_names(&mut value)?),
+            [0x55, 0x1d, 19] => self.authority = read_basic_constraints(&mut value)?,
+            [0x55, 0x1d, 30] => self.name_constraints = Some(NameConstraints::read(&mut value)?),
+            [0x55, 0x1d, 37] => self.allows_server_auth = Some(read_extended_key_usage(&mut value)?),
             _ => {
-                self.has_unknown_critical |= is_critical;
+                self.has_unknown_critical |= extension.is_critical;
                 return Ok(());
             }
         }
-        Ok(input.finish()?)
+        Ok(value.finish()?)
     }
 }
 
@@ -116,12 +119,7 @@ fn read_key_usage(value: &mut Reader<'_>) -> Result<KeyUsage, CertificateError> 
 }
 
 fn read_subject_alt_names(value: &mut Reader<'_>) -> Result<Vec<SubjectName>, CertificateError> {
-    let mut list = value.read_sequence()?;
-    let mut names = vec![SubjectName::read(&mut list)?];
-    while !list.is_empty() {
-        names.push(SubjectName::read(&mut list)?);
-    }
-    Ok(names)
+    read_one_or_more(&mut value.read_sequence()?, SubjectName::read)
 }
 
 /// Reads a BasicConstraints and answers `None` for a certificate that is no CA.
@@ -135,11 +133,7 @@ fn read_basic_constraints(value: &mut Reader<'_>) -> Result<Option<Authority>, C
 
 /// Reads an ExtKeyUsageSyntax and answers whether it lists serverAuth. anyExtendedKeyUsage alone does not
 /// count, which 4.2.1.12 leaves to the application.
-fn read_extended_key_usage(value: &mut Reader<'_>) -> Result<bool, CertificateError> {
-    let mut list = value.read_sequence()?;
-    let mut allows_server_auth = list.read_object_identifier()?.as_bytes() == SERVER_AUTH;
-    while !list.is_empty() {
-        allows_server_auth |= list.read_object_identifier()?.as_bytes() == SERVER_AUTH;
-    }
-    Ok(allows_server_auth)
+fn read_extended_key_usage(value: &mut Reader<'_>) -> Result<bool, DerError> {
+    let purposes = read_one_or_more(&mut value.read_sequence()?, Reader::read_object_identifier)?;
+    Ok(purposes.iter().any(|purpose| purpose.as_bytes() == SERVER_AUTH))
 }

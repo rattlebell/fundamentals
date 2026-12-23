@@ -3,37 +3,26 @@
 //! The name constraints of RFC 5280, 4.2.1.10, and the names of a certificate they apply to.
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::net::IpAddr;
 
-use rattlebell__der::{Reader, Tag};
+use rattlebell__der::Reader;
 
+use crate::address::{address_from_octets, Network};
 use crate::certificate_error::{CertificateError, KnownExtension};
 use crate::chain_error::ChainErrorKind;
-use crate::distinguished_name::DistinguishedName;
 use crate::dns_name::{DnsName, DnsPattern};
 use crate::general_name::GeneralName;
+use crate::reads::read_one_or_more;
 
-/// A name a certificate claims for its subject.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum SubjectName {
-    /// A dNSName, or `None` for one that names no host, such as `foo.*.example.com`.
-    Dns(Option<DnsPattern>),
-    /// The 4 bytes of an IPv4 address or the 16 of an IPv6 address.
-    Address(Vec<u8>),
-    Directory(DistinguishedName),
-    /// A name of a form the package does not compare, as the number of the form in GeneralName.
-    Other(u32),
-}
+/// A name a certificate claims for its subject. A dNSName is `None` when it names no host, such as
+/// `foo.*.example.com`.
+pub(crate) type SubjectName = GeneralName<Option<DnsPattern>, IpAddr>;
 
 impl SubjectName {
     /// Reads one name of a subjectAltName.
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<SubjectName, CertificateError> {
-        Ok(match GeneralName::read(reader, KnownExtension::SubjectAltName)? {
-            GeneralName::Dns(text) => SubjectName::Dns(DnsPattern::parse(text)),
-            GeneralName::Address(address) if matches!(address.len(), 4 | 16) => SubjectName::Address(address.to_vec()),
-            GeneralName::Address(_) => return Err(CertificateError::InvalidExtension(KnownExtension::SubjectAltName)),
-            GeneralName::Directory(name) => SubjectName::Directory(name),
-            GeneralName::Other(form) => SubjectName::Other(form),
-        })
+        let dns = |text: &str| Some(DnsPattern::parse(text));
+        GeneralName::read_with(reader, KnownExtension::SubjectAltName, dns, address_from_octets)
     }
 }
 
@@ -49,40 +38,18 @@ pub(crate) enum Relation {
     Undecidable,
 }
 
-/// The base of a GeneralSubtree.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum Subtree {
-    /// A host and every name below it, or `None` for every DNS name.
-    Dns(Option<DnsName>),
-    /// The addresses that agree with `network` in the bits `mask` sets. Both have the length of an address.
-    Address { network: Vec<u8>, mask: Vec<u8> },
-    Directory(DistinguishedName),
-    /// A subtree of a form the package does not compare, as the number of the form in GeneralName.
-    Other(u32),
-}
+/// The base of a GeneralSubtree. A dNSName stands for a host and every name below it, or for every DNS name
+/// when it is `None`.
+type Subtree = GeneralName<Option<DnsName>, Network>;
 
 impl Subtree {
     /// Reads a GeneralSubtree. `minimum` has to be 0, which DER leaves out, and `maximum` absent.
     fn read(reader: &mut Reader<'_>) -> Result<Subtree, CertificateError> {
-        let invalid = CertificateError::InvalidExtension(KnownExtension::NameConstraints);
+        let extension = KnownExtension::NameConstraints;
+        let dns = |text: &str| if text.is_empty() { Some(None) } else { DnsName::parse(text).ok().map(Some) };
         let mut fields = reader.read_sequence()?;
-        let base = GeneralName::read(&mut fields, KnownExtension::NameConstraints)?;
-        if !fields.is_empty() {
-            return Err(invalid);
-        }
-        Ok(match base {
-            GeneralName::Dns("") => Subtree::Dns(None),
-            GeneralName::Dns(text) => Subtree::Dns(Some(DnsName::parse(text).map_err(|_| invalid)?)),
-            GeneralName::Address(range) => {
-                let (network, mask) = range.split_at(range.len() / 2);
-                if !matches!(range.len(), 8 | 32) || !is_prefix_mask(mask) {
-                    return Err(invalid);
-                }
-                Subtree::Address { network: network.to_vec(), mask: mask.to_vec() }
-            }
-            GeneralName::Directory(name) => Subtree::Directory(name),
-            GeneralName::Other(form) => Subtree::Other(form),
-        })
+        let base = GeneralName::read_with(&mut fields, extension, dns, Network::from_octets)?;
+        fields.is_empty().then_some(base).ok_or(CertificateError::InvalidExtension(extension))
     }
 
     fn relation_of(&self, name: &SubjectName) -> Relation {
@@ -90,10 +57,7 @@ impl Subtree {
             (Subtree::Dns(None), SubjectName::Dns(_)) => true,
             (Subtree::Dns(Some(_)), SubjectName::Dns(None)) => return Relation::Undecidable,
             (Subtree::Dns(Some(base)), SubjectName::Dns(Some(pattern))) => pattern.is_within(base),
-            (Subtree::Address { network, mask }, SubjectName::Address(address)) => {
-                address.len() == mask.len()
-                    && address.iter().zip(network).zip(mask).all(|((byte, base), mask)| (byte ^ base) & mask == 0)
-            }
+            (Subtree::Address(network), SubjectName::Address(address)) => network.contains(address),
             (Subtree::Directory(base), SubjectName::Directory(name)) => return name.relation_to(base),
             (Subtree::Other(form), SubjectName::Other(other)) if form == other => return Relation::Undecidable,
             _ => return Relation::OtherForm,
@@ -108,14 +72,6 @@ impl Subtree {
             _ => 1,
         }
     }
-}
-
-/// Whether the set bits of `mask`, at most 16 bytes, all stand in front of the others, as in the CIDR of
-/// RFC 4632.
-fn is_prefix_mask(mask: &[u8]) -> bool {
-    let width = 8 * mask.len() as u32;
-    let bits = mask.iter().fold(0u128, |bits, &byte| bits << 8 | byte as u128);
-    bits.count_ones() + bits.trailing_zeros().min(width) == width
 }
 
 /// The comparisons of names a search may still make.
@@ -171,13 +127,6 @@ impl NameConstraints {
 
 /// Reads the optional field `[number]` of GeneralSubtrees, which holds at least one where it stands.
 fn read_subtrees(fields: &mut Reader<'_>, number: u32) -> Result<Vec<Subtree>, CertificateError> {
-    let mut subtrees = Vec::new();
-    if fields.peek_tag()? == Some(Tag::context_constructed(number)) {
-        let mut list = fields.read_context_constructed(number)?;
-        subtrees.push(Subtree::read(&mut list)?);
-        while !list.is_empty() {
-            subtrees.push(Subtree::read(&mut list)?);
-        }
-    }
-    Ok(subtrees)
+    let subtrees = fields.read_optional_field(number, |list| read_one_or_more(list, Subtree::read))?;
+    Ok(subtrees.unwrap_or_default())
 }

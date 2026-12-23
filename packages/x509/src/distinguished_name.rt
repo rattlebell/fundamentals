@@ -5,6 +5,7 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use rattlebell__der::{DerError, Element, Reader, TagClass};
 
 use crate::constraints::Relation;
+use crate::reads::read_one_or_more;
 
 /// emailAddress, 1.2.840.113549.1.9.1.
 const EMAIL_ADDRESS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01];
@@ -43,23 +44,16 @@ enum AttributeValue {
 }
 
 impl DistinguishedName {
-    /// Reads a Name (RFC 5280, 4.1.2.4). A level without an attribute is an `Err`.
+    /// Reads a Name (RFC 5280, 4.1.2.4).
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<DistinguishedName, DerError> {
-        let mut levels = reader.read_sequence()?;
+        DistinguishedName::from_levels(reader.read_sequence()?)
+    }
+
+    /// The Name whose SEQUENCE holds `levels`. A level without an attribute is an `Err`.
+    pub(crate) fn from_levels(mut levels: Reader<'_>) -> Result<DistinguishedName, DerError> {
         let mut relative_names = Vec::new();
         while !levels.is_empty() {
-            let mut set = levels.read_set()?;
-            let mut attributes = Vec::new();
-            loop {
-                let mut fields = set.read_sequence()?;
-                let kind = fields.read_object_identifier()?.as_bytes().to_vec();
-                let value = AttributeValue::new(&fields.read_element()?);
-                fields.finish()?;
-                attributes.push(Attribute { kind, value });
-                if set.is_empty() {
-                    break;
-                }
-            }
+            let mut attributes = read_one_or_more(&mut levels.read_set()?, Attribute::read)?;
             attributes.sort();
             relative_names.push(RelativeName { attributes });
         }
@@ -99,7 +93,11 @@ impl DistinguishedName {
 
 impl RelativeName {
     /// `Inside` when both levels have the same attributes, and `Undecidable` when they have the same types
-    /// and a text whose sameness is not known.
+    /// and differ in a text whose sameness is not known.
+    ///
+    /// Where a level has several attributes of one type, the order may pair two that are not each other's
+    /// counterpart. `Outside` holds all the same: every text whose sameness is not known then stands in a
+    /// pair of equal ones, and what is left differs for certain.
     fn relation_to(&self, other: &RelativeName) -> Relation {
         if self == other {
             return Relation::Inside;
@@ -112,11 +110,22 @@ impl RelativeName {
             if attribute.kind != other.kind {
                 return Relation::Outside;
             }
-            if attribute.value.is_other_text() || other.value.is_other_text() {
+            if attribute != other && (attribute.value.is_other_text() || other.value.is_other_text()) {
                 relation = Relation::Undecidable;
             }
         }
         relation
+    }
+}
+
+impl Attribute {
+    /// Reads an AttributeTypeAndValue.
+    fn read(set: &mut Reader<'_>) -> Result<Attribute, DerError> {
+        let mut fields = set.read_sequence()?;
+        let kind = fields.read_object_identifier()?.as_bytes().to_vec();
+        let value = AttributeValue::new(&fields.read_element()?);
+        fields.finish()?;
+        Ok(Attribute { kind, value })
     }
 }
 
@@ -133,7 +142,7 @@ impl AttributeValue {
         // The numbers of the string types (X.680, 41). UTF8String, NumericString, PrintableString,
         // IA5String, and VisibleString agree on what a byte of ASCII means.
         match element.tag.number {
-            12 | 18 | 19 | 22 | 26 if is_printable => AttributeValue::Ascii(prepared(element.contents)),
+            12 | 18 | 19 | 22 | 26 if is_printable => AttributeValue::Ascii(prepare_ascii_text(element.contents)),
             12 | 18..=22 | 25..=28 | 30 => AttributeValue::OtherText(element.encoding.to_vec()),
             _ => AttributeValue::Binary(element.encoding.to_vec()),
         }
@@ -142,7 +151,7 @@ impl AttributeValue {
 
 /// `text`, printable ASCII, with its letters in lower case, each run of spaces as one, and none at the ends:
 /// what the preparation of RFC 4518 leaves to compare of it.
-fn prepared(text: &[u8]) -> Vec<u8> {
+fn prepare_ascii_text(text: &[u8]) -> Vec<u8> {
     let mut prepared = Vec::new();
     for word in text.split(|&byte| byte == b' ').filter(|word| !word.is_empty()) {
         if !prepared.is_empty() {
