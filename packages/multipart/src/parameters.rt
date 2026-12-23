@@ -3,6 +3,9 @@
 //! The grammar `value; name=token; name="quoted"` that `Content-Type` and `Content-Disposition`
 //! share: the parameters of RFC 9110, section 5.6.6, and the quoted string as forms write it.
 
+/// The space and the tab, which may stand around a value and around `;`.
+const BLANKS: [char; 2] = [' ', '\t'];
+
 /// Whether `byte` is a token character of RFC 9110, section 5.6.2.
 pub(crate) fn is_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
@@ -12,14 +15,9 @@ pub(crate) fn is_token_byte(byte: u8) -> bool {
         )
 }
 
-/// Whether `byte` is an ASCII control character, the tab among them.
-pub(crate) fn is_control(byte: u8) -> bool {
-    byte < 0x20 || byte == 0x7f
-}
-
-/// Whether `byte` is a space or a tab, which may stand around a value and around `;`.
+/// Whether `byte` is one of `BLANKS`.
 pub(crate) fn is_blank(byte: u8) -> bool {
-    byte == b' ' || byte == b'\t'
+    BLANKS.contains(&char::from(byte))
 }
 
 /// The position of the first byte of `text` from `start` on that is outside the class `is_inside`, or
@@ -33,90 +31,97 @@ pub(crate) fn end_of(text: &str, start: usize, is_inside: fn(u8) -> bool) -> usi
     index
 }
 
-/// `text` without the spaces and tabs at its end.
+/// `text` without the `BLANKS` at its end. `trim_end` would drop other white space too.
 pub(crate) fn trim_blank_end(text: &str) -> &str {
-    let bytes = text.as_bytes();
-    let mut end = bytes.len();
-    while end > 0 && is_blank(bytes[end - 1]) {
-        end -= 1;
-    }
-    &text[..end]
+    text.trim_end_matches(BLANKS)
 }
 
-/// The position in a header value of the first byte that breaks the grammar.
-pub(crate) struct Malformed {
-    pub(crate) index: usize,
-}
-
-/// One parameter, its value without the quotes.
-pub(crate) struct Parameter<'a> {
-    pub(crate) name: &'a str,
-    pub(crate) value: String,
-    /// The position of the name in the header value.
-    pub(crate) index: usize,
-}
-
-/// The parameters of a header value, read one by one from `index` on.
+/// The parameters of a header value, which stand in `text` from `index` on.
 pub(crate) struct Parameters<'a> {
     text: &'a str,
     index: usize,
 }
 
-/// Splits a header value with no space or tab at its start into what stands before its first `;` and its
-/// parameters.
-pub(crate) fn split_value(text: &str) -> (&str, Parameters<'_>) {
-    let end = end_of(text, 0, |byte| byte != b';');
-    (trim_blank_end(&text[..end]), Parameters { text, index: end })
+/// Splits the header value that stands in `text` from `start` on, blanks before it aside, into what
+/// stands before its first `;` and its parameters. `start` is at most the length of `text` and on the
+/// border of a character.
+pub(crate) fn split_value(text: &str, start: usize) -> (&str, Parameters<'_>) {
+    let start = end_of(text, start, is_blank);
+    let end = end_of(text, start, |byte| byte != b';');
+    (trim_blank_end(&text[start..end]), Parameters { text, index: end })
 }
 
 impl<'a> Parameters<'a> {
-    /// The next parameter, or `None` at the end of the value. A `;` with nothing after it is skipped,
-    /// as RFC 9110 allows.
-    pub(crate) fn read_next(&mut self) -> Result<Option<Parameter<'a>>, Malformed> {
-        let text = self.text;
-        loop {
-            self.index = end_of(text, self.index, is_blank);
-            if self.index == text.len() {
-                return Ok(None);
-            }
-            self.expect(b';')?;
-            self.index = end_of(text, self.index, is_blank);
-            if self.index < text.len() && text.as_bytes()[self.index] != b';' {
+    /// Reads every parameter to the end of the text, and puts the value of each one that `wanted` names,
+    /// in any ASCII case, into the slot beside the name.
+    ///
+    /// The `Err` is a position in the text: of the first byte that breaks the grammar, of the opening
+    /// quote of a string with no end, or of the second parameter of a wanted name.
+    pub(crate) fn read_into(mut self, wanted: &mut [(&str, &mut Option<String>)]) -> Result<(), usize> {
+        while self.skip_to_name()? {
+            let start = self.index;
+            let name = self.read_token()?;
+            self.expect(b'=')?;
+            let value = self.read_value()?;
+            for (wanted_name, slot) in wanted.iter_mut() {
+                if !name.eq_ignore_ascii_case(wanted_name) {
+                    continue;
+                }
+                if slot.is_some() {
+                    return Err(start);
+                }
+                **slot = Some(value);
                 break;
             }
         }
-        let index = self.index;
-        let name = self.read_token()?;
-        self.expect(b'=')?;
-        let value = if self.index < text.len() && text.as_bytes()[self.index] == b'"' {
-            self.read_quoted()?
-        } else {
-            String::from(self.read_token()?)
-        };
-        Ok(Some(Parameter { name, value, index }))
+        Ok(())
     }
 
-    fn expect(&mut self, byte: u8) -> Result<(), Malformed> {
+    /// Skips to the name of the next parameter, and answers whether there is one. A `;` with nothing
+    /// after it is skipped, as RFC 9110 allows.
+    fn skip_to_name(&mut self) -> Result<bool, usize> {
+        loop {
+            self.index = end_of(self.text, self.index, is_blank);
+            if self.index == self.text.len() {
+                return Ok(false);
+            }
+            self.expect(b';')?;
+            self.index = end_of(self.text, self.index, is_blank);
+            if self.index < self.text.len() && self.text.as_bytes()[self.index] != b';' {
+                return Ok(true);
+            }
+        }
+    }
+
+    fn expect(&mut self, byte: u8) -> Result<(), usize> {
         if self.index == self.text.len() || self.text.as_bytes()[self.index] != byte {
-            return Err(Malformed { index: self.index });
+            return Err(self.index);
         }
         self.index += 1;
         Ok(())
     }
 
-    fn read_token(&mut self) -> Result<&'a str, Malformed> {
+    fn read_token(&mut self) -> Result<&'a str, usize> {
         let text = self.text;
         let start = self.index;
         self.index = end_of(text, start, is_token_byte);
         if self.index == start {
-            return Err(Malformed { index: start });
+            return Err(start);
         }
         Ok(&text[start..self.index])
     }
 
+    /// Reads a token or a quoted string, and gives it without the quotes.
+    fn read_value(&mut self) -> Result<String, usize> {
+        if self.index < self.text.len() && self.text.as_bytes()[self.index] == b'"' {
+            return self.read_quoted();
+        }
+        Ok(String::from(self.read_token()?))
+    }
+
     /// Reads the quoted string whose opening quote stands at `index`. A backslash escapes a quote and
     /// a backslash alone; before any other character it stays, since browsers write one as it is.
-    fn read_quoted(&mut self) -> Result<String, Malformed> {
+    fn read_quoted(&mut self) -> Result<String, usize> {
         let text = self.text;
         let bytes = text.as_bytes();
         let open = self.index;
@@ -131,8 +136,8 @@ impl<'a> Parameters<'a> {
                 self.index = index + 1;
                 return Ok(value);
             }
-            if is_control(byte) && byte != b'\t' {
-                return Err(Malformed { index });
+            if byte.is_ascii_control() && byte != b'\t' {
+                return Err(index);
             }
             if byte == b'\\' && index + 1 < bytes.len() && matches!(bytes[index + 1], b'"' | b'\\') {
                 value.push_str(&text[copied..index]);
@@ -141,7 +146,7 @@ impl<'a> Parameters<'a> {
             }
             index += 1;
         }
-        Err(Malformed { index: open })
+        Err(open)
     }
 }
 

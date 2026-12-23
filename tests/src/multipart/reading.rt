@@ -1,38 +1,9 @@
 use rattlebell__multipart::{Limits, Part, ReadError, ReadErrorKind};
 
-use super::{boundary_of, complete, field, file, read_byte_by_byte, read_every_way, Outcome, ReadPart};
-
-/// The first delimiter line of the bodies below.
-const OPEN: &str = "--boundary\r\n";
-
-/// The start of a form with one part named `a`, up to its data.
-const HEAD: &str = "--boundary\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n";
-
-/// The end of a form after the data of its last part.
-const TAIL: &str = "\r\n--boundary--\r\n";
-
-/// Data that comes near the delimiter `CRLF --boundary` and holds none.
-const NEAR_MISSES: [&str; 19] = [
-    "",
-    "x",
-    "\r",
-    "\n",
-    "\r\n",
-    "x\r",
-    "x\r\n",
-    "\r\n\r\n",
-    "\r\n--boundar",
-    "\r\n--boundarY",
-    "\r\n--boundar\r\n--boundar",
-    "\r\n-\r\n--\r\n--b",
-    "x\r\r\n--boundarz\r\r",
-    "\n--boundary",
-    "\r--boundary",
-    "x--boundary",
-    "x--boundary--\r\n",
-    "\r\n --boundary",
-    "-\r\n--boundar\r",
-];
+use super::{
+    boundary_of, complete, field, file, form, read, read_byte_by_byte, read_every_way, refused, typed, Outcome, HEAD,
+    NEAR_MISSES, OPEN, TAIL,
+};
 
 /// Header lines of a part that are taken, with the name and the file name they give.
 const TAKEN_LINES: [(&str, &str, Option<&str>); 17] = [
@@ -56,8 +27,10 @@ const TAKEN_LINES: [(&str, &str, Option<&str>); 17] = [
 ];
 
 /// Header lines of a part that are refused, with the kind of the fault and its place in them.
-const REFUSED_LINES: [(&str, ReadErrorKind, u64); 36] = [
+const REFUSED_LINES: [(&str, ReadErrorKind, u64); 37] = [
     (" X: a", ReadErrorKind::MalformedHeader, 0),
+    // The control character is met before the line has ended and its start is judged.
+    (" X: a\0", ReadErrorKind::MalformedHeader, 5),
     ("X: a\r\n b", ReadErrorKind::MalformedHeader, 6),
     ("X: a\r\n\tb", ReadErrorKind::MalformedHeader, 6),
     ("NoColon", ReadErrorKind::MalformedHeader, 7),
@@ -128,19 +101,9 @@ pub fn run() {
     check_texts();
 }
 
-/// What a reader gives under the default limits for a body with the boundary `boundary`.
-fn read(body: &str) -> Outcome {
-    read_every_way("boundary", Limits::default(), body.as_bytes())
-}
-
-/// The outcome of a form that is read to its end.
-fn form(parts: Vec<ReadPart>) -> Outcome {
-    Outcome { parts, error: None }
-}
-
-/// The outcome of a body that fails before its first part.
-fn refused(kind: ReadErrorKind, offset: u64) -> Outcome {
-    Outcome { parts: Vec::new(), error: Some(ReadError { kind, offset }) }
+/// What `read` gives for a text under the default limits.
+fn read_text(body: &str) -> Outcome {
+    read(Limits::default(), body.as_bytes())
 }
 
 /// The message of RFC 2046, section 5.1.1. It is a `multipart/mixed`, so each part here has the
@@ -156,11 +119,10 @@ fn check_rfc_2046() {
         "{}--simple boundary\r\nContent-Disposition: form-data; name=\"1\"\r\n\r\n{}\r\n--simple boundary\r\nContent-Disposition: form-data; name=\"2\"\r\nContent-type: text/plain; charset=us-ascii\r\n\r\n{}{}",
         preamble, first, second, epilogue
     );
-    let typed =
-        Part { name: String::from("2"), file_name: None, content_type: Some(String::from("text/plain; charset=us-ascii")) };
+    let explicit = typed("2", "text/plain; charset=us-ascii");
     assert_eq!(
         read_every_way("simple boundary", Limits::default(), body.as_bytes()),
-        form(vec![complete(field("1"), first.as_bytes()), complete(typed, second.as_bytes())])
+        form(vec![complete(field("1"), first.as_bytes()), complete(explicit, second.as_bytes())])
     );
 
     let as_printed = format!("{}--simple boundary\r\n\r\n{}{}", preamble, first, epilogue);
@@ -230,55 +192,55 @@ fn check_curl() {
 fn check_framing() {
     for data in NEAR_MISSES {
         let body = format!("{}{}{}", HEAD, data, TAIL);
-        assert_eq!(read(&body), form(vec![complete(field("a"), data.as_bytes())]), "{:?}", data);
+        assert_eq!(read_text(&body), form(vec![complete(field("a"), data.as_bytes())]), "{:?}", data);
     }
 
     // The line end of the blank line is that of the delimiter too.
-    assert_eq!(read(&format!("{}--boundary--", HEAD)), form(vec![complete(field("a"), b"")]));
+    assert_eq!(read_text(&format!("{}--boundary--", HEAD)), form(vec![complete(field("a"), b"")]));
     let twice = format!("{}{}x{}", HEAD, HEAD, TAIL);
-    assert_eq!(read(&twice), form(vec![complete(field("a"), b""), complete(field("a"), b"x")]));
+    assert_eq!(read_text(&twice), form(vec![complete(field("a"), b""), complete(field("a"), b"x")]));
 
     for empty in ["--boundary--", "--boundary--\r\n", "\r\n--boundary--", "--boundary--x\r\n--boundary\r\n"] {
-        assert_eq!(read(empty), form(Vec::new()), "{:?}", empty);
+        assert_eq!(read_text(empty), form(Vec::new()), "{:?}", empty);
     }
     for preamble in ["\r\n", "x\r\n", "x--boundary\r\n", "\r\n--boundar\r\n", "\r\r\n"] {
         let body = format!("{}{}x{}", preamble, HEAD, TAIL);
-        assert_eq!(read(&body), form(vec![complete(field("a"), b"x")]), "{:?}", preamble);
+        assert_eq!(read_text(&body), form(vec![complete(field("a"), b"x")]), "{:?}", preamble);
     }
     let padded = "--boundary \t\r\nContent-Disposition: form-data; name=a\r\n\r\nx\r\n--boundary-- \t\r\n";
-    assert_eq!(read(padded), form(vec![complete(field("a"), b"x")]));
+    assert_eq!(read_text(padded), form(vec![complete(field("a"), b"x")]));
 
     for (rest, offset) in REFUSED_DELIMITERS {
         let body = format!("--boundary{}", rest);
-        assert_eq!(read(&body), refused(ReadErrorKind::MalformedDelimiter, offset), "{:?}", rest);
+        assert_eq!(read_text(&body), refused(ReadErrorKind::MalformedDelimiter, offset), "{:?}", rest);
     }
     // In data, a line that starts with the delimiter ends the part and is then refused.
     let longer = format!("{}x\r\n--boundary2", HEAD);
     let error = ReadError { kind: ReadErrorKind::MalformedDelimiter, offset: longer.len() as u64 - 1 };
-    assert_eq!(read(&longer), Outcome { parts: vec![complete(field("a"), b"x")], error: Some(error) });
+    assert_eq!(read_text(&longer), Outcome { parts: vec![complete(field("a"), b"x")], error: Some(error) });
 }
 
 fn check_header_lines() {
     for (lines, name, file_name) in TAKEN_LINES {
         let body = format!("{}{}\r\n\r\nx{}", OPEN, lines, TAIL);
         let part = Part { name: String::from(name), file_name: file_name.map(String::from), content_type: None };
-        assert_eq!(read(&body), form(vec![complete(part, b"x")]), "{:?}", lines);
+        assert_eq!(read_text(&body), form(vec![complete(part, b"x")]), "{:?}", lines);
     }
     for (lines, kind, index) in REFUSED_LINES {
         let body = format!("{}{}\r\n\r\nx{}", OPEN, lines, TAIL);
-        assert_eq!(read(&body), refused(kind, OPEN.len() as u64 + index), "{:?}", lines);
+        assert_eq!(read_text(&body), refused(kind, OPEN.len() as u64 + index), "{:?}", lines);
     }
 
-    let typed = format!("{}Content-Disposition: form-data; name=a\r\ncontent-TYPE:\t a/b; c=\"d\" \r\n\r\n{}", OPEN, TAIL);
-    let part = Part { name: String::from("a"), file_name: None, content_type: Some(String::from("a/b; c=\"d\"")) };
-    assert_eq!(read(&typed), form(vec![complete(part, b"")]));
+    let body = format!("{}Content-Disposition: form-data; name=a\r\ncontent-TYPE:\t a/b; c=\"d\" \r\n\r\n{}", OPEN, TAIL);
+    assert_eq!(read_text(&body), form(vec![complete(typed("a", "a/b; c=\"d\""), b"")]));
 
-    let mut not_utf8 = format!("{}X: é", OPEN).into_bytes();
-    not_utf8.extend_from_slice(b"\xc3(\r\n\r\n");
-    assert_eq!(
-        read_every_way("boundary", Limits::default(), &not_utf8),
-        refused(ReadErrorKind::InvalidUtf8, OPEN.len() as u64 + 5)
-    );
+    // The second line has a bad name too, a fault that stands earlier and is judged later.
+    for (start, index) in [("X: é", 5), ("X : é", 6)] {
+        let mut not_utf8 = format!("{}{}", OPEN, start).into_bytes();
+        not_utf8.extend_from_slice(b"\xc3(\r\n\r\n");
+        let expected = refused(ReadErrorKind::InvalidUtf8, OPEN.len() as u64 + index);
+        assert_eq!(read(Limits::default(), &not_utf8), expected, "{:?}", start);
+    }
 }
 
 /// Every start of a form that lacks a byte of its closing delimiter is refused at its end.
@@ -287,9 +249,9 @@ fn check_unexpected_end() {
     let closed = body.len() - "\r\n".len();
     for length in 0..closed {
         let error = ReadError { kind: ReadErrorKind::UnexpectedEnd, offset: length as u64 };
-        assert_eq!(read(&body[..length]).error, Some(error));
+        assert_eq!(read_text(&body[..length]).error, Some(error));
     }
-    assert_eq!(read(&body[..closed]).error, None);
+    assert_eq!(read_text(&body[..closed]).error, None);
 }
 
 /// Two bodies pushed byte by byte, which would slow the test program visibly if a byte were scanned or moved

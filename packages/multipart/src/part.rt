@@ -2,9 +2,8 @@
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use crate::error::ReadErrorKind;
-use crate::parameters::{end_of, is_blank, is_control, is_token_byte, push_quoted, split_value, trim_blank_end};
-use crate::writer::WriteError;
+use crate::error::{ReadErrorKind, WriteError};
+use crate::parameters::{end_of, is_blank, is_token_byte, push_quoted, split_value, trim_blank_end};
 
 /// What the headers of a part say of it. A `Reader` gives one, and a `Writer` takes one.
 ///
@@ -47,7 +46,7 @@ impl Part {
 }
 
 fn first_control(text: &str) -> Option<usize> {
-    text.as_bytes().iter().position(|&byte| is_control(byte))
+    text.as_bytes().iter().position(|byte| byte.is_ascii_control())
 }
 
 /// Holds a content type to visible ASCII and inner spaces: a reader drops a space at either end.
@@ -71,26 +70,17 @@ pub(crate) struct LineFault {
     pub(crate) index: usize,
 }
 
-/// The two names a `Content-Disposition` gives.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct Disposition {
-    name: String,
-    file_name: Option<String>,
-}
-
 /// The headers of a part read so far, line by line.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Headers {
-    disposition: Option<Disposition>,
+    /// What the `Content-Disposition` says of the part, without the content type.
+    part: Option<Part>,
+    /// The value of the `Content-Type`, which may come before the `Content-Disposition`.
     content_type: Option<String>,
     has_encoding: bool,
 }
 
 impl Headers {
-    pub(crate) fn new() -> Headers {
-        Headers { disposition: None, content_type: None, has_encoding: false }
-    }
-
     /// Takes one line without its line end. A header that says nothing of the part is skipped, as RFC
     /// 7578, section 4.8 asks, once its line is well formed.
     pub(crate) fn take_line(&mut self, line: &[u8]) -> Result<(), LineFault> {
@@ -106,8 +96,8 @@ impl Headers {
         let start = end_of(text, colon + 1, is_blank);
         let value = trim_blank_end(&text[start..]);
         if name.eq_ignore_ascii_case("content-disposition") {
-            refuse_repeated(self.disposition.is_some())?;
-            self.disposition = Some(read_disposition(value, start)?);
+            refuse_repeated(self.part.is_some())?;
+            self.part = Some(read_disposition(text, start)?);
         } else if name.eq_ignore_ascii_case("content-type") {
             refuse_repeated(self.content_type.is_some())?;
             self.content_type = Some(String::from(value));
@@ -124,11 +114,7 @@ impl Headers {
     /// The part these headers describe, or `None` without a `Content-Disposition`.
     pub(crate) fn into_part(self) -> Option<Part> {
         let content_type = self.content_type;
-        self.disposition.map(|disposition| Part {
-            name: disposition.name,
-            file_name: disposition.file_name,
-            content_type,
-        })
+        self.part.map(|part| Part { content_type, ..part })
     }
 }
 
@@ -144,30 +130,19 @@ fn is_identity_encoding(value: &str) -> bool {
     value.eq_ignore_ascii_case("7bit") || value.eq_ignore_ascii_case("8bit") || value.eq_ignore_ascii_case("binary")
 }
 
-/// Reads the `value` of a `Content-Disposition`, which stands at `start` of its line.
-fn read_disposition(value: &str, start: usize) -> Result<Disposition, LineFault> {
-    let malformed = |index: usize| LineFault { kind: ReadErrorKind::MalformedDisposition, index: start + index };
-    let (kind, mut parameters) = split_value(value);
+/// Reads the part that the `Content-Disposition` line `text` describes, without a content type. The value
+/// of the header starts at `start`.
+fn read_disposition(text: &str, start: usize) -> Result<Part, LineFault> {
+    let malformed = |index: usize| LineFault { kind: ReadErrorKind::MalformedDisposition, index };
+    let (kind, parameters) = split_value(text, start);
     if !kind.eq_ignore_ascii_case("form-data") {
-        return Err(malformed(0));
+        return Err(malformed(start));
     }
     let mut name = None;
     let mut file_name = None;
-    while let Some(parameter) = parameters.read_next().map_err(|fault| malformed(fault.index))? {
-        let slot = if parameter.name.eq_ignore_ascii_case("name") {
-            &mut name
-        } else if parameter.name.eq_ignore_ascii_case("filename") {
-            &mut file_name
-        } else {
-            continue;
-        };
-        if slot.is_some() {
-            return Err(malformed(parameter.index));
-        }
-        *slot = Some(parameter.value);
-    }
+    parameters.read_into(&mut [("name", &mut name), ("filename", &mut file_name)]).map_err(malformed)?;
     match name {
-        Some(name) => Ok(Disposition { name, file_name }),
+        Some(name) => Ok(Part { name, file_name, content_type: None }),
         None => Err(LineFault { kind: ReadErrorKind::MissingName, index: 0 }),
     }
 }

@@ -74,10 +74,11 @@ Every type has the lawful `Eq`, `Ord`, and `Hash`, and every error has `Display`
 - `Part`: `name: String`, `file_name: Option<String>`, `content_type: Option<String>`.
 - `Limits`, each with its default: `max_parts` 1000, `max_header_bytes` 8 KiB per part, `max_part_bytes` 8 MiB,
   `max_body_bytes` 32 MiB for every byte pushed.
-- `ReadError { kind: ReadErrorKind, offset: u64 }`: the first fault and its place in the whole body. The kinds are
-  `UnexpectedEnd`, `MalformedDelimiter`, `MalformedHeader`, `InvalidUtf8`, `RepeatedHeader`, `MissingDisposition`,
-  `MalformedDisposition`, `MissingName`, `UnsupportedTransferEncoding`, `TooManyParts`, `HeadersTooLarge`,
-  `PartTooLarge`, and `BodyTooLarge`.
+- `ReadError { kind: ReadErrorKind, offset: u64 }`: the first fault the reader meets and its place in the whole body,
+  the same however the body was cut. Within one header line, a control character or a passed limit comes before the
+  other faults of the line. The kinds are `UnexpectedEnd`, `MalformedDelimiter`, `MalformedHeader`, `InvalidUtf8`,
+  `RepeatedHeader`, `MissingDisposition`, `MalformedDisposition`, `MissingName`, `UnsupportedTransferEncoding`,
+  `TooManyParts`, `HeadersTooLarge`, `PartTooLarge`, and `BodyTooLarge`.
 - `Writer`, whose methods append to a buffer the caller sends and clears as it likes:
   - `Writer::new(&boundary)`.
   - `start_part(&mut self, part: &Part, out: &mut Vec<u8>) -> Result<(), WriteError>`.
@@ -98,8 +99,9 @@ Every type has the lawful `Eq`, `Ord`, and `Hash`, and every error has `Display`
 - A reader holds the bytes pushed and not yet read, one header line, and the start of a possible delimiter, never the
   data of a part. So take the events of each piece before you push the next. Its work is linear in the body, also when
   each byte comes alone.
-- The bytes up to a limit are given, then comes the `Err`. The bytes before the first delimiter and after the closing
-  one are dropped, and count toward `max_body_bytes`.
+- The bytes up to a limit are given, then comes the `Err`. Only the last bytes before `max_body_bytes` are not given
+  when they may start a delimiter, since the reader cannot know what they are. The bytes before the first delimiter and
+  after the closing one are dropped, and count toward `max_body_bytes`.
 - A part has to have a `Content-Disposition: form-data` with a `name`. Refused are a second one of a header or a
   parameter this package reads, a folded header line, a control character in a header, and headers that are not UTF-8.
   Other headers and parameters are skipped, `filename*` among them, which RFC 7578 forbids to send.
