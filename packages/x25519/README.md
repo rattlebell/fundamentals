@@ -49,8 +49,9 @@ assert_eq!(exchange([1; 32], [0; 32]).err(), Some(LowOrderPoint));
   public keys, as RFC 7748 advises.
 - An exchange alone does not tell who the peer is. A protocol has to check that, as TLS does with a
   certificate.
-- The top bit of a public key is ignored and a number at or above the prime is taken modulo it, as RFC
-  7748 says, so a few points have more than one encoding. Do not use a public key as a unique name.
+- The top bit of a public key is ignored, as RFC 7748 says, so every point has at least two encodings,
+  which are different `PublicKey` values with the same shared secret. A number at or above the prime is
+  taken modulo it, which gives the points below 19 two more. Do not use a public key as a unique name.
 - The ladder is written to take the same steps for every private key: no branch and no index depends
   on it. Rattle proves nothing about timing, and no build can promise what the compiled code does
   about it, so this is no proof against a timing side channel. The code was not audited.
