@@ -1,1 +1,537 @@
-pub fn run() {}
+//! `SpanContext`, `TraceState`, and `Sampler`. The headers follow W3C Trace Context, Recommendation of
+//! 23 November 2021 (level 1), with its examples and the cases of its conformance suite, each named by
+//! its test there. The thresholds of the sampler follow "Sampling threshold value `th`" and
+//! "ProbabilitySampler" of the OpenTelemetry specification.
+
+use rattlebell__tracing::{
+    InvalidRatio, Sampler, SpanContext, SpanId, TraceId, TraceState, TraceStateError, TraceparentError,
+};
+
+use super::{context, span_id, trace_id};
+use crate::lawful;
+
+/// The `traceparent` of the conformance suite.
+const SUITE: &str = "00-12345678901234567890123456789012-1234567890123456-01";
+
+pub fn run() {
+    contexts();
+    traceparent_examples();
+    traceparent_versions();
+    traceparent_faults();
+    traceparent_flags();
+    traceparent_cut();
+    tracestate_examples();
+    tracestate_lists();
+    tracestate_faults();
+    tracestate_repeated_keys();
+    tracestate_key_lengths();
+    tracestate_limits();
+    tracestate_cut();
+    tracestate_changes();
+    ratios();
+    thresholds();
+    higher_ratios_sample_more();
+    error_texts();
+    lawful_traits();
+}
+
+fn contexts() {
+    let own = context();
+    assert_eq!((own.trace_id(), own.span_id()), (trace_id(), span_id()));
+    assert!(own.is_sampled() && !own.is_remote() && own.state().is_empty());
+    assert!(!own.clone().with_sampled(false).is_sampled());
+    let state = TraceState::parse("rojo=1").unwrap();
+    assert_eq!(own.clone().with_state(state.clone()).state(), &state);
+
+    // What this program writes, the next one reads as the context of another program.
+    let read = SpanContext::from_traceparent(&own.traceparent()).unwrap();
+    assert_eq!((read.trace_id(), read.span_id(), read.is_sampled()), (trace_id(), span_id(), true));
+    assert!(read.is_remote() && read.state().is_empty());
+}
+
+/// "Examples of HTTP traceparent Headers".
+fn traceparent_examples() {
+    let parent_id = SpanId::from_bytes(0x00f067aa0ba902b7u64.to_be_bytes()).unwrap();
+    let examples = [
+        ("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", true),
+        ("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00", false),
+    ];
+    for (text, sampled) in examples {
+        let read = SpanContext::from_traceparent(text).unwrap();
+        assert_eq!((read.trace_id(), read.span_id(), read.is_sampled()), (trace_id(), parent_id, sampled));
+        assert_eq!(read.traceparent(), text);
+        assert_eq!(SpanContext::new(trace_id(), parent_id, sampled).traceparent(), text);
+    }
+}
+
+/// `test_traceparent_version_*`, at 55, 56, and 57 bytes.
+fn traceparent_versions() {
+    let rest = &SUITE[2..];
+    let read = |text: &str| SpanContext::from_traceparent(text).map(|context| context.traceparent());
+
+    assert_eq!(read(SUITE), Ok(String::from(SUITE)));
+    for (after, length) in [(".", 56), ("-", 56), ("-0", 57), ("-what-the-future-will-be-like", 84)] {
+        assert_eq!(read(&format!("00{}{}", rest, after)), Err(TraceparentError::Length { length }));
+    }
+
+    // A higher version is read by the fields of version 00, and written as version 00.
+    for version in ["01", "cc", "fe"] {
+        for after in ["", "-", "-0", "-what-the-future-will-be-like", "-\u{e9}"] {
+            assert_eq!(read(&format!("{}{}{}", version, rest, after)), Ok(String::from(SUITE)));
+        }
+        for (after, byte) in [(".", b'.'), (".what-the-future-will-be-like", b'.'), ("0", b'0'), ("\u{e9}", 0xc3)] {
+            assert_eq!(
+                read(&format!("{}{}{}", version, rest, after)),
+                Err(TraceparentError::UnexpectedByte { index: 55, byte })
+            );
+        }
+    }
+
+    for after in ["", "-", "."] {
+        assert_eq!(read(&format!("ff{}{}", rest, after)), Err(TraceparentError::ForbiddenVersion));
+    }
+}
+
+/// Each `test_traceparent_*` that expects a new trace, with the fault it shows.
+fn traceparent_faults() {
+    let unexpected = |index: usize, byte: u8| TraceparentError::UnexpectedByte { index, byte };
+    let short = TraceparentError::Length { length: 54 };
+    let cases = [
+        ("", TraceparentError::Length { length: 0 }),
+        // version_illegal_characters, version_too_long, version_too_short
+        (".0-12345678901234567890123456789012-1234567890123456-01", unexpected(0, b'.')),
+        ("0.-12345678901234567890123456789012-1234567890123456-01", unexpected(1, b'.')),
+        ("000-12345678901234567890123456789012-1234567890123456-01", unexpected(2, b'0')),
+        ("0000-12345678901234567890123456789012-1234567890123456-01", unexpected(2, b'0')),
+        ("0-12345678901234567890123456789012-1234567890123456-01", short),
+        // trace_id_all_zero, trace_id_illegal_characters, trace_id_too_long, trace_id_too_short
+        ("00-00000000000000000000000000000000-1234567890123456-01", TraceparentError::ZeroTraceId),
+        ("00-.2345678901234567890123456789012-1234567890123456-01", unexpected(3, b'.')),
+        ("00-1234567890123456789012345678901.-1234567890123456-01", unexpected(34, b'.')),
+        ("00-123456789012345678901234567890123-1234567890123456-01", unexpected(35, b'3')),
+        ("00-1234567890123456789012345678901-1234567890123456-01", short),
+        // parent_id_all_zero, parent_id_illegal_characters, parent_id_too_long, parent_id_too_short
+        ("00-12345678901234567890123456789012-0000000000000000-01", TraceparentError::ZeroParentId),
+        ("00-12345678901234567890123456789012-.234567890123456-01", unexpected(36, b'.')),
+        ("00-12345678901234567890123456789012-123456789012345.-01", unexpected(51, b'.')),
+        ("00-12345678901234567890123456789012-12345678901234567-01", unexpected(52, b'7')),
+        ("00-12345678901234567890123456789012-123456789012345-01", short),
+        // trace_flags_illegal_characters, trace_flags_too_long, trace_flags_too_short
+        ("00-12345678901234567890123456789012-1234567890123456-.0", unexpected(53, b'.')),
+        ("00-12345678901234567890123456789012-1234567890123456-0.", unexpected(54, b'.')),
+        ("00-12345678901234567890123456789012-1234567890123456-001", TraceparentError::Length { length: 56 }),
+        ("00-12345678901234567890123456789012-1234567890123456-1", short),
+        // Beyond the suite: upper case, a sign a parser of numbers would take, a missing `-`, and a
+        // character of two bytes.
+        ("0A-12345678901234567890123456789012-1234567890123456-01", unexpected(1, b'A')),
+        ("00-1234567890123456789012345678901A-1234567890123456-01", unexpected(34, b'A')),
+        ("00-12345678901234567890123456789012-A234567890123456-01", unexpected(36, b'A')),
+        ("00-12345678901234567890123456789012-1234567890123456-0A", unexpected(54, b'A')),
+        ("00-12345678901234567890123456789012-1234567890123456-+1", unexpected(53, b'+')),
+        ("00012345678901234567890123456789012-1234567890123456-01", unexpected(2, b'0')),
+        ("00-12345678901234567890123456789012-1234567890123456001", unexpected(52, b'0')),
+        ("00-\u{e9}345678901234567890123456789012-1234567890123456-01", unexpected(3, 0xc3)),
+        ("00-12345678901234567890123456789012-1234567890123456-0\u{e9}", unexpected(54, 0xc3)),
+        // The first fault counts.
+        ("ff-00000000000000000000000000000000-0000000000000000-01", TraceparentError::ForbiddenVersion),
+        ("00-00000000000000000000000000000000-0000000000000000-01", TraceparentError::ZeroTraceId),
+    ];
+    for (text, error) in cases {
+        assert_eq!(SpanContext::from_traceparent(text), Err(error), "{}", text);
+    }
+
+    // ows_handling: the suite sends white space around the value, which the server takes off before the
+    // package reads it.
+    assert_eq!(SpanContext::from_traceparent(&format!(" {}", SUITE)), Err(unexpected(0, b' ')));
+    assert_eq!(SpanContext::from_traceparent(&format!("\t{}", SUITE)), Err(unexpected(0, b'\t')));
+    let trailing = format!("{} ", SUITE);
+    assert_eq!(SpanContext::from_traceparent(&trailing), Err(TraceparentError::Length { length: 56 }));
+    assert!(SpanContext::from_traceparent(trailing.trim()).is_ok());
+}
+
+/// Bit 0 alone counts, and every other flag is written as zero.
+fn traceparent_flags() {
+    let head = &SUITE[..53];
+    let table = [("00", false), ("01", true), ("02", false), ("03", true), ("08", false), ("fe", false), ("ff", true)];
+    for (flags, sampled) in table {
+        let read = SpanContext::from_traceparent(&format!("{}{}", head, flags)).unwrap();
+        assert_eq!(read.is_sampled(), sampled);
+        assert_eq!(read.traceparent(), format!("{}{}", head, if sampled { "01" } else { "00" }));
+    }
+}
+
+fn traceparent_cut() {
+    let long = format!("cc{}-what-the-future-will-be-like", &SUITE[2..]);
+    for length in 0..=long.len() {
+        let read = SpanContext::from_traceparent(&long[..length]).map(|context| context.traceparent());
+        if length < 55 {
+            assert_eq!(read, Err(TraceparentError::Length { length }));
+            assert_eq!(SpanContext::from_traceparent(&SUITE[..length]), Err(TraceparentError::Length { length }));
+        } else {
+            assert_eq!(read, Ok(String::from(SUITE)));
+        }
+    }
+}
+
+/// The examples of the Recommendation, with the way of the header through Congo, Rojo, and Congo.
+fn tracestate_examples() {
+    for text in [
+        "congo=t61rcWkgMzE",
+        "rojo=00f067aa0ba902b7",
+        "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE",
+        "congo=ucfJifl5GOE,rojo=00f067aa0ba902b7",
+        "vendorname1=opaqueValue1,vendorname2=opaqueValue2",
+        "congo=congosSecondPosition,rojo=rojosFirstPosition",
+    ] {
+        assert_eq!(TraceState::parse(text).unwrap().to_string(), text);
+    }
+    assert_eq!(
+        TraceState::parse("congo=congosFirstPosition,rojo=rojosFirstPosition,congo=congosSecondPosition"),
+        Err(TraceStateError::RepeatedKey { index: 50 })
+    );
+
+    let mut state = TraceState::parse("congo=t61rcWkgMzE").unwrap();
+    state.insert("rojo", "00f067aa0ba902b7").unwrap();
+    assert_eq!(state.to_string(), "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE");
+    state.insert("congo", "ucfJifl5GOE").unwrap();
+    assert_eq!(state.to_string(), "congo=ucfJifl5GOE,rojo=00f067aa0ba902b7");
+}
+
+/// What the suite expects to be passed on, by its text without white space and empty members.
+fn tracestate_lists() {
+    let cases = [
+        // tracestate_included_traceparent_included, multiple_headers_different_keys (joined by commas)
+        ("foo=1,bar=2", "foo=1,bar=2"),
+        ("foo=1,bar=2,rojo=1,congo=2,baz=3", "foo=1,bar=2,rojo=1,congo=2,baz=3"),
+        // tracestate_empty_header
+        ("", ""),
+        ("foo=1,", "foo=1"),
+        (",foo=1", "foo=1"),
+        ("foo=1,,bar=2", "foo=1,bar=2"),
+        (" \t,\t ", ""),
+        // tracestate_ows_handling
+        ("foo=1 \t , \t bar=2, \t baz=3", "foo=1,bar=2,baz=3"),
+        ("foo=1\t \t,\t \tbar=2,\t \tbaz=3", "foo=1,bar=2,baz=3"),
+        (" foo=1", "foo=1"),
+        ("\tfoo=1", "foo=1"),
+        ("foo=1 ", "foo=1"),
+        ("foo=1\t", "foo=1"),
+        ("\t foo=1 \t", "foo=1"),
+        // A tenant may start with a digit.
+        ("1foo@bar=1", "1foo@bar=1"),
+    ];
+    for (text, written) in cases {
+        let state = TraceState::parse(text).unwrap();
+        assert_eq!(state.to_string(), written);
+        assert_eq!(state.is_empty(), written.is_empty());
+        assert_eq!(TraceState::parse(written), Ok(state));
+    }
+
+    let state = TraceState::parse("foo=1,bar=2").unwrap();
+    assert_eq!((state.len(), state.get("foo"), state.get("bar")), (2, Some("1"), Some("2")));
+    assert_eq!(state.get("baz"), None);
+
+    // tracestate_all_allowed_characters
+    let key = "abcdefghijklmnopqrstuvwxyz0123456789_-*/";
+    let mut value = String::new();
+    for character in ' '..='~' {
+        if character != ',' && character != '=' {
+            value.push(character);
+        }
+    }
+    for key in [String::from(key), format!("{}@a-z0-9_-*/", key)] {
+        let state = TraceState::parse(&format!("{}={}", key, value)).unwrap();
+        assert_eq!(state.get(&key), Some(value.as_str()));
+    }
+}
+
+fn tracestate_faults() {
+    let key = |index: usize| TraceStateError::Key { index };
+    let value = |index: usize| TraceStateError::Value { index };
+    let cases = [
+        // tracestate_key_illegal_characters
+        ("foo =1", key(0)),
+        ("FOO=1", key(0)),
+        ("foo.bar=1", key(0)),
+        // tracestate_key_illegal_vendor_format
+        ("@foo=1,bar=2", key(0)),
+        // The suite passes these three on, by the wider grammar of the draft of level 2. The grammar of
+        // the Recommendation, which the package follows, allows one `@` with a name on each side.
+        ("foo@=1,bar=2", key(0)),
+        ("foo@@bar=1,bar=2", key(0)),
+        ("foo@bar@baz=1,bar=2", key(0)),
+        // tracestate_value_illegal_characters
+        ("foo=bar=baz", value(4)),
+        ("foo=,bar=3", value(4)),
+        // Beyond the suite.
+        ("foo", key(0)),
+        ("=1", key(0)),
+        ("1foo=1", key(0)),
+        ("_foo=1", key(0)),
+        ("foo@1bar=1", key(0)),
+        ("f\u{e9}=1", key(0)),
+        ("foo=1,bar", key(6)),
+        (" foo=1 , =2", key(9)),
+        ("foo=1, \tbar=", value(12)),
+        ("foo= ", value(4)),
+        ("foo=a\tb", value(4)),
+        ("foo=a\nb", value(4)),
+        ("foo=a\u{7f}", value(4)),
+        ("foo=\u{e9}", value(4)),
+        // The first fault counts, and in a member the key before the value.
+        ("foo=1,BAR=,foo=1", key(6)),
+    ];
+    for (text, error) in cases {
+        assert_eq!(TraceState::parse(text), Err(error), "{}", text);
+    }
+}
+
+/// `test_tracestate_duplicated_keys`. Here the package departs from the suite, which wants the header
+/// passed on with both entries or with one: the Recommendation allows one entry per key, so the package
+/// refuses the header.
+fn tracestate_repeated_keys() {
+    for (text, index) in [("foo=1,foo=1", 6), ("foo=1,foo=2", 6), ("foo=1,bar=2, \tfoo=3", 14)] {
+        assert_eq!(TraceState::parse(text), Err(TraceStateError::RepeatedKey { index }));
+    }
+    // A key of a tenant is another key than its parts.
+    assert_eq!(TraceState::parse("foo=1,foo@bar=1,bar=1").unwrap().len(), 3);
+}
+
+/// `test_tracestate_key_length_limit`, and the length of a value.
+fn tracestate_key_lengths() {
+    let accepts = |member: String| {
+        let read = TraceState::parse(&format!("foo=1,{}", member));
+        if read.is_ok() {
+            assert_eq!(read.unwrap().len(), 2);
+            return true;
+        }
+        assert_eq!(read, Err(TraceStateError::Key { index: 6 }));
+        false
+    };
+    assert!(accepts(format!("{}=1", "z".repeat(256))));
+    assert!(!accepts(format!("{}=1", "z".repeat(257))));
+    assert!(accepts(format!("{}@{}=1", "t".repeat(241), "v".repeat(14))));
+    // The suite passes these two on, by the wider grammar of the draft of level 2.
+    assert!(!accepts(format!("{}@v=1", "t".repeat(242))));
+    assert!(!accepts(format!("t@{}=1", "v".repeat(15))));
+
+    let longest = "v".repeat(256);
+    let state = TraceState::parse(&format!("foo={}", longest)).unwrap();
+    assert_eq!(state.get("foo"), Some(longest.as_str()));
+    assert_eq!(TraceState::parse(&format!("foo={}v", longest)), Err(TraceStateError::Value { index: 4 }));
+}
+
+/// `test_tracestate_member_count_limit`, and the length of the text.
+fn tracestate_limits() {
+    let list = |count: usize| {
+        let mut members = Vec::new();
+        for number in 1..=count {
+            members.push(format!("bar{:02}={:02}", number, number));
+        }
+        members.join(",")
+    };
+    let full = TraceState::parse(&list(32)).unwrap();
+    assert_eq!((full.len(), full.get("bar01"), full.get("bar32")), (32, Some("01"), Some("32")));
+    assert_eq!(TraceState::parse(&list(33)), Err(TraceStateError::TooManyMembers));
+    // An empty member counts.
+    assert_eq!(TraceState::parse(&format!("foo=1{}", ",".repeat(31))).unwrap().len(), 1);
+    assert_eq!(TraceState::parse(&format!("foo=1{}", ",".repeat(32))), Err(TraceStateError::TooManyMembers));
+
+    assert_eq!(TraceState::parse_with("foo=1", 5).unwrap().len(), 1);
+    assert_eq!(TraceState::parse_with("foo=1", 4), Err(TraceStateError::TooLong { length: 5 }));
+    assert!(TraceState::parse_with("", 0).unwrap().is_empty());
+
+    // The longest list the grammar allows is the default limit.
+    let mut members = Vec::new();
+    for number in 0..32 {
+        members.push(format!("{}{:02}={}", "k".repeat(254), number, "v".repeat(256)));
+    }
+    let longest = members.join(",");
+    assert_eq!(longest.len(), 16_447);
+    let state = TraceState::parse(&longest).unwrap();
+    assert_eq!((state.len(), state.to_string()), (32, longest.clone()));
+    let too_long = format!("{} ", longest);
+    assert_eq!(TraceState::parse(&too_long), Err(TraceStateError::TooLong { length: 16_448 }));
+    assert_eq!(TraceState::parse_with(&too_long, 16_448), Ok(state));
+}
+
+fn tracestate_cut() {
+    let text = "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE";
+    for length in 0..=text.len() {
+        let expected = match length {
+            0 => Ok(0),
+            1..=4 => Err(TraceStateError::Key { index: 0 }),
+            5 => Err(TraceStateError::Value { index: 5 }),
+            6..=22 => Ok(1),
+            23..=27 => Err(TraceStateError::Key { index: 22 }),
+            28 => Err(TraceStateError::Value { index: 28 }),
+            _ => Ok(2),
+        };
+        assert_eq!(TraceState::parse(&text[..length]).map(|state| state.len()), expected);
+    }
+}
+
+fn tracestate_changes() {
+    let mut state = TraceState::parse("foo=1,bar=2,baz=3").unwrap();
+    state.insert("new", "4").unwrap();
+    assert_eq!(state.to_string(), "new=4,foo=1,bar=2,baz=3");
+    state.insert("bar", "5").unwrap();
+    assert_eq!(state.to_string(), "bar=5,new=4,foo=1,baz=3");
+    assert_eq!(state.remove("new"), Some(String::from("4")));
+    assert_eq!(state.remove("new"), None);
+    assert_eq!(state.to_string(), "bar=5,foo=1,baz=3");
+
+    // A refused entry changes nothing, also where its key is present.
+    let before = state.clone();
+    for key in ["", "FOO", "foo ", "foo,x", "foo=x", "foo@", "@foo"] {
+        assert_eq!(state.insert(key, "1"), Err(TraceStateError::Key { index: 0 }));
+    }
+    let too_long = "v".repeat(257);
+    for value in ["", "1 ", "1,x=2", "1=2", "\t1", "\u{e9}", too_long.as_str()] {
+        assert_eq!(state.insert("foo", value), Err(TraceStateError::Value { index: 0 }));
+    }
+    assert_eq!(state, before);
+
+    let mut full = TraceState::default();
+    for number in 0..32 {
+        full.insert(&format!("key{}", number), "1").unwrap();
+    }
+    // A present key takes no new place, so nothing is dropped.
+    full.insert("key0", "2").unwrap();
+    assert_eq!((full.len(), full.get("key1")), (32, Some("1")));
+    full.insert("new", "3").unwrap();
+    assert_eq!((full.len(), full.get("key1"), full.get("key2")), (32, None, Some("1")));
+    assert!(full.to_string().starts_with("new=3,key0=2,key31=1,"));
+    assert_eq!(TraceState::parse(&full.to_string()), Ok(full));
+}
+
+/// A trace id with the given randomness in its last 7 bytes, and `head` in the 9 bytes before.
+fn id_of(head: u128, randomness: u64) -> TraceId {
+    TraceId::from_bytes((head << 56 | u128::from(randomness)).to_be_bytes()).unwrap()
+}
+
+fn ratios() {
+    assert_eq!(Sampler::from_ratio(0.0), Ok(Sampler::NEVER));
+    assert_eq!(Sampler::from_ratio(-0.0), Ok(Sampler::NEVER));
+    assert_eq!(Sampler::from_ratio(1.0), Ok(Sampler::ALWAYS));
+    let refused = [
+        f64::NAN,
+        -f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.1,
+        -f64::MIN_POSITIVE,
+        1.0 + f64::EPSILON,
+        1.1,
+        100.0,
+    ];
+    for ratio in refused {
+        assert_eq!(Sampler::from_ratio(ratio), Err(InvalidRatio));
+    }
+
+    // The least ratio of the specification, 2^-56, records one randomness, and a lesser one, which
+    // rounds to the threshold 2^56, none.
+    let least = 1.0 / (1u64 << 56) as f64;
+    assert!(Sampler::from_ratio(least).unwrap() != Sampler::NEVER);
+    assert_eq!(Sampler::from_ratio(least / 4.0), Ok(Sampler::NEVER));
+    assert_eq!(Sampler::from_ratio(f64::MIN_POSITIVE), Ok(Sampler::NEVER));
+}
+
+fn thresholds() {
+    let least = 1.0 / (1u64 << 56) as f64;
+    let table = [
+        // The example `th:c` of the specification: 75% rejected.
+        (0.25, 0xc0000000000000),
+        (0.5, 0x80000000000000),
+        (0.75, 0x40000000000000),
+        // 2^56 * 0.99, rounded.
+        (0.01, 0xfd70a3d70a3d71),
+        (least, 0xffffffffffffff),
+        (3.0 * least, 0xfffffffffffffd),
+        // The greatest ratio below 1, 1 - 2^-53.
+        (1.0 - f64::EPSILON / 2.0, 0x8),
+    ];
+    for (ratio, threshold) in table {
+        let sampler = Sampler::from_ratio(ratio).unwrap();
+        // The bytes before the last 7 change nothing.
+        for head in [1, 0xffffffffffffffffff] {
+            assert!(sampler.samples(&id_of(head, threshold)));
+            assert!(!sampler.samples(&id_of(head, threshold - 1)));
+            assert!(sampler.samples(&id_of(head, 0xffffffffffffff)));
+            assert!(!sampler.samples(&id_of(head, 0)));
+        }
+    }
+
+    // The randomness of the example `rv:6e6d1a75832a2f` is sampled from 56.9% on.
+    let example = id_of(1, 0x6e6d1a75832a2f);
+    assert!(Sampler::from_ratio(0.569).unwrap().samples(&example));
+    assert!(!Sampler::from_ratio(0.568).unwrap().samples(&example));
+
+    assert!(Sampler::ALWAYS.samples(&id_of(1, 0)));
+    assert!(!Sampler::NEVER.samples(&id_of(1, 0xffffffffffffff)));
+}
+
+/// "MUST also sample all traces that any sampler with a lower sampling probability would sample".
+fn higher_ratios_sample_more() {
+    let mut ids = Vec::new();
+    for step in 0..100u64 {
+        ids.push(id_of(1, step * 0x28f5c28f5c28f));
+    }
+    let mut lower = Sampler::NEVER;
+    for step in 0..=1000 {
+        let sampler = Sampler::from_ratio(f64::from(step) / 1000.0).unwrap();
+        assert!(sampler <= lower);
+        for id in &ids {
+            assert!(sampler.samples(id) || !lower.samples(id));
+        }
+        lower = sampler;
+    }
+    assert_eq!(lower, Sampler::ALWAYS);
+}
+
+fn error_texts() {
+    let traceparent = [
+        (TraceparentError::Length { length: 54 }, "a traceparent of 54 bytes in place of 55"),
+        (
+            TraceparentError::UnexpectedByte { index: 3, byte: b'.' },
+            "byte 0x2e at index 3 does not fit a traceparent",
+        ),
+        (TraceparentError::ForbiddenVersion, "the version of the traceparent is ff"),
+        (TraceparentError::ZeroTraceId, "the trace id of the traceparent is zero"),
+        (TraceparentError::ZeroParentId, "the parent id of the traceparent is zero"),
+    ];
+    for (error, text) in traceparent {
+        assert_eq!(error.to_string(), text);
+    }
+    let tracestate = [
+        (TraceStateError::TooLong { length: 600 }, "a tracestate of 600 bytes is longer than the limit"),
+        (TraceStateError::TooManyMembers, "a tracestate of more than 32 members"),
+        (TraceStateError::Key { index: 6 }, "no key of a tracestate at index 6"),
+        (TraceStateError::Value { index: 4 }, "no value of a tracestate at index 4"),
+        (TraceStateError::RepeatedKey { index: 6 }, "the key at index 6 stands in the tracestate twice"),
+    ];
+    for (error, text) in tracestate {
+        assert_eq!(error.to_string(), text);
+    }
+    assert_eq!(InvalidRatio.to_string(), "a ratio of traces lies between 0 and 1");
+}
+
+fn lawful_traits() {
+    assert!(lawful::holds_laws(&context().with_sampled(false), &context().with_sampled(false), &context()));
+    assert!(lawful::holds_laws(
+        &TraceparentError::Length { length: 1 },
+        &TraceparentError::Length { length: 1 },
+        &TraceparentError::ForbiddenVersion
+    ));
+    let state = TraceState::parse("foo=1").unwrap();
+    assert!(lawful::holds_laws(&state, &TraceState::parse(" foo=1").unwrap(), &TraceState::parse("foo=2").unwrap()));
+    assert!(lawful::holds_laws(
+        &TraceStateError::Key { index: 1 },
+        &TraceStateError::Key { index: 1 },
+        &TraceStateError::Key { index: 2 }
+    ));
+    assert!(lawful::holds_laws(&Sampler::ALWAYS, &Sampler::from_ratio(1.0).unwrap(), &Sampler::NEVER));
+    assert!(lawful::is_same(&InvalidRatio, &InvalidRatio));
+    assert!(!lawful::is_less(&InvalidRatio, &InvalidRatio));
+    assert!(lawful::hashes_alike(&InvalidRatio, &InvalidRatio));
+}

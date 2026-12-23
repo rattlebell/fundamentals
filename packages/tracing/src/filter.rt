@@ -1,25 +1,57 @@
 #![dialect(Rust)]
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use crate::level::Level;
+use crate::list::members;
+
+const DEFAULT_MAX_DIRECTIVES: usize = 128;
+
+/// The level of a directive that writes nothing. It is none of `Level`, since no record has it.
+const OFF: &str = "off";
 
 /// Which log records to write, by their target and their level, such as `info,http=debug`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Filter {
+    /// The least level written where no directive covers the target, or `None` to write nothing.
     default: Option<Level>,
+    /// Each target with its least level, the longest first and those of one length in order, so the
+    /// first that covers a target decides, and the order in the text leaves no trace.
     directives: Vec<(String, Option<Level>)>,
 }
 
 /// Why a text is no filter. Every index counts bytes of the text from 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FilterError {
-    /// A level is none of the names.
+    /// A level is neither one of the six names nor `off`. A word without a `=` counts as a level.
     UnknownLevel {
         /// Where the level starts.
         index: usize,
     },
+    /// Nothing stands between two commas, or the text is empty.
+    EmptyDirective {
+        /// Where the directive is missing.
+        index: usize,
+    },
+    /// Nothing stands before the `=`.
+    EmptyTarget {
+        /// Where the target is missing.
+        index: usize,
+    },
+    /// A target holds white space, a control character, or a `=`.
+    InvalidTarget {
+        /// Where the target starts.
+        index: usize,
+    },
+    /// A target has two directives, or two levels stand without a target.
+    Repeated {
+        /// Where the second directive starts.
+        index: usize,
+    },
+    /// The text has more directives than the limit, the empty ones counted.
+    TooManyDirectives,
 }
 
 impl Filter {
@@ -28,26 +60,100 @@ impl Filter {
         Filter { default: Some(level), directives: Vec::new() }
     }
 
-    /// The filter of a text.
+    /// The filter of a text of at most 128 directives, separated by commas, with spaces around each
+    /// allowed.
+    ///
+    /// A directive is `target=level`, or a level alone for every target no other directive covers. The
+    /// level is one of the six names or `off`, in any case, and lets a record of it or above pass. A
+    /// target covers itself and every target below it, split at `::` or `.`: `http` covers
+    /// `http::server` and not `http_client`. The longest that covers a target decides, whatever the order
+    /// of the text. Without a level alone, a target that no directive covers is off.
     pub fn parse(text: &str) -> Result<Filter, FilterError> {
-        Filter::parse_with(text, 128)
+        Filter::parse_with(text, DEFAULT_MAX_DIRECTIVES)
     }
 
-    /// The filter of a text of at most `max_directives` directives.
-    pub fn parse_with(_text: &str, _max_directives: usize) -> Result<Filter, FilterError> {
-        Err(FilterError::UnknownLevel { index: 0 })
+    /// The filter of a text, as `parse` reads it, of at most `max_directives` directives.
+    pub fn parse_with(text: &str, max_directives: usize) -> Result<Filter, FilterError> {
+        let members = members(text, &[' '], max_directives).ok_or(FilterError::TooManyDirectives)?;
+        let mut default = None;
+        let mut directives = Vec::new();
+        // A level alone stands as `None` among the targets.
+        let mut seen = BTreeSet::new();
+        for (index, member) in members {
+            if member.is_empty() {
+                return Err(FilterError::EmptyDirective { index });
+            }
+            let (target, least) = match member.rsplit_once('=') {
+                None => (None, least_level(member, index)?),
+                Some((target, level)) => {
+                    check_target(target, index)?;
+                    (Some(target), least_level(level, index + target.len() + 1)?)
+                }
+            };
+            if !seen.insert(target) {
+                return Err(FilterError::Repeated { index });
+            }
+            match target {
+                None => default = least,
+                Some(target) => directives.push((String::from(target), least)),
+            }
+        }
+        directives.sort_by(|(left, _), (right, _)| {
+            right.len().cmp(&left.len()).then_with(|| left.cmp(right))
+        });
+        Ok(Filter { default, directives })
     }
 
     /// Whether to write a record of `target` at `level`.
-    pub fn enabled(&self, _target: &str, _level: Level) -> bool {
-        self.directives.is_empty() && self.default.is_some()
+    pub fn enabled(&self, target: &str, level: Level) -> bool {
+        let least = self
+            .directives
+            .iter()
+            .find(|(covering, _)| covers(covering, target))
+            .map_or(self.default, |(_, least)| *least);
+        least.is_some_and(|least| level >= least)
     }
+}
+
+/// The least level that `name` lets pass, `None` for `off`. It starts at `index`.
+fn least_level(name: &str, index: usize) -> Result<Option<Level>, FilterError> {
+    if name.eq_ignore_ascii_case(OFF) {
+        return Ok(None);
+    }
+    Level::parse(name).map(Some).ok_or(FilterError::UnknownLevel { index })
+}
+
+/// Refuses a `target` no program should have. It starts at `index`.
+fn check_target(target: &str, index: usize) -> Result<(), FilterError> {
+    if target.is_empty() {
+        return Err(FilterError::EmptyTarget { index });
+    }
+    if target.chars().any(|character| character.is_whitespace() || character.is_control() || character == '=') {
+        return Err(FilterError::InvalidTarget { index });
+    }
+    Ok(())
+}
+
+/// Whether `target` is `covering` or lies below it.
+fn covers(covering: &str, target: &str) -> bool {
+    target
+        .strip_prefix(covering)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::") || rest.starts_with('.'))
 }
 
 impl fmt::Display for FilterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FilterError::UnknownLevel { index } => write!(f, "no level at index {}", index),
+            FilterError::EmptyDirective { index } => write!(f, "an empty directive at index {}", index),
+            FilterError::EmptyTarget { index } => write!(f, "an empty target at index {}", index),
+            FilterError::InvalidTarget { index } => {
+                write!(f, "the target at index {} holds white space, a control character, or a =", index)
+            }
+            FilterError::Repeated { index } => {
+                write!(f, "the directive at index {} repeats an earlier one", index)
+            }
+            FilterError::TooManyDirectives => write!(f, "more directives than the limit"),
         }
     }
 }

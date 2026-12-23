@@ -1,1 +1,209 @@
-pub fn run() {}
+//! The filter: its grammar, which target a directive covers, and each fault with its index. No standard
+//! names a filter, so the expected values come from the rules on `Filter::parse`.
+
+use rattlebell__tracing::{Filter, FilterError, Level};
+
+use crate::lawful;
+
+const LEVELS: [Level; 6] = [Level::Trace, Level::Debug, Level::Info, Level::Warn, Level::Error, Level::Fatal];
+
+pub fn run() {
+    levels();
+    covered_targets();
+    longest_target();
+    equal_filters();
+    faults();
+    invalid_targets();
+    directive_limit();
+    error_texts();
+    lawful_traits();
+}
+
+/// The least level `filter` writes for `target`, or `None` when it writes nothing.
+fn least(filter: &Filter, target: &str) -> Option<Level> {
+    let least = LEVELS.into_iter().find(|&level| filter.enabled(target, level));
+    for level in LEVELS {
+        assert_eq!(filter.enabled(target, level), least.is_some_and(|least| level >= least));
+    }
+    least
+}
+
+fn levels() {
+    for level in LEVELS {
+        let name = level.name();
+        for text in [String::from(name), name.to_ascii_lowercase(), format!("  {} ", name)] {
+            assert_eq!(Filter::parse(&text), Ok(Filter::at(level)));
+        }
+        assert_eq!(least(&Filter::at(level), "http"), Some(level));
+        assert_eq!(least(&Filter::at(level), ""), Some(level));
+        let filter = Filter::parse(&format!("http={}", name)).unwrap();
+        assert_eq!((least(&filter, "http"), least(&filter, "sql")), (Some(level), None));
+    }
+    assert_eq!(Filter::parse("iNfO"), Ok(Filter::at(Level::Info)));
+
+    for off in ["off", "OFF", "oFf"] {
+        assert_eq!(least(&Filter::parse(off).unwrap(), "http"), None);
+        let filter = Filter::parse(&format!("info,http={}", off)).unwrap();
+        assert_eq!((least(&filter, "http"), least(&filter, "sql")), (None, Some(Level::Info)));
+    }
+}
+
+fn covered_targets() {
+    let filter = Filter::parse("http=info").unwrap();
+    for target in ["http", "http::server", "http.server", "http::server::h2", "http.server.h2", "http::", "http."] {
+        assert_eq!(least(&filter, target), Some(Level::Info), "{}", target);
+    }
+    for target in ["", "htt", "http_client", "https", "http:server", "http-server", "HTTP", "my::http", " http"] {
+        assert_eq!(least(&filter, target), None, "{}", target);
+    }
+
+    // The two signs of a level below stand for themselves: neither covers the other.
+    let filter = Filter::parse("http::server=info").unwrap();
+    assert_eq!(least(&filter, "http::server.h2"), Some(Level::Info));
+    assert_eq!((least(&filter, "http"), least(&filter, "http.server")), (None, None));
+
+    // A target may hold any other character, and be named as a level is.
+    let filter = Filter::parse("caf\u{e9}=info, info=warn, a-b/c:d=error").unwrap();
+    assert_eq!(least(&filter, "caf\u{e9}::x"), Some(Level::Info));
+    assert_eq!(least(&filter, "caf\u{e9}\u{e9}"), None);
+    assert_eq!(least(&filter, "info"), Some(Level::Warn));
+    assert_eq!(least(&filter, "a-b/c:d"), Some(Level::Error));
+}
+
+fn longest_target() {
+    for text in [
+        "info,http=off,http::server=debug,http::server::h2=error,sql=trace",
+        "http::server::h2=error,http::server=debug,sql=trace,http=off,info",
+        "http::server=debug, sql=trace, info, http::server::h2=error, http=off",
+    ] {
+        let filter = Filter::parse(text).unwrap();
+        assert_eq!(least(&filter, "http"), None);
+        assert_eq!(least(&filter, "http::client"), None);
+        assert_eq!(least(&filter, "http::server"), Some(Level::Debug));
+        assert_eq!(least(&filter, "http::server::h1"), Some(Level::Debug));
+        assert_eq!(least(&filter, "http::server::h2::frame"), Some(Level::Error));
+        assert_eq!(least(&filter, "http::server_push"), None);
+        assert_eq!(least(&filter, "sql"), Some(Level::Trace));
+        assert_eq!(least(&filter, "json"), Some(Level::Info));
+    }
+}
+
+fn equal_filters() {
+    let filter = Filter::parse("info,http=debug,sql=warn,json=off").unwrap();
+    for text in ["json=OFF,sql=Warn,http=DEBUG,INFO", " sql=warn , info,json=off  ,http=debug"] {
+        let other = Filter::parse(text).unwrap();
+        assert_eq!(other, filter);
+        assert!(lawful::hashes_alike(&other, &filter));
+    }
+    assert!(Filter::parse("info,http=debug,sql=warn").unwrap() != filter);
+    // `off` alone says what no level alone says.
+    assert_eq!(Filter::parse("off,http=info"), Filter::parse("http=info"));
+}
+
+fn faults() {
+    let level = |index: usize| FilterError::UnknownLevel { index };
+    let directive = |index: usize| FilterError::EmptyDirective { index };
+    let empty = |index: usize| FilterError::EmptyTarget { index };
+    let invalid = |index: usize| FilterError::InvalidTarget { index };
+    let repeated = |index: usize| FilterError::Repeated { index };
+    let cases = [
+        // A word alone that is no level is no target.
+        ("inof", level(0)),
+        ("http", level(0)),
+        ("info, http", level(6)),
+        ("info debug", level(0)),
+        ("\tinfo", level(0)),
+        ("http=", level(5)),
+        ("http=loud", level(5)),
+        ("http= info", level(5)),
+        ("info,  http=9", level(12)),
+        ("caf\u{e9}=loud", level(6)),
+        ("", directive(0)),
+        ("   ", directive(3)),
+        (",info", directive(0)),
+        ("info,", directive(5)),
+        ("info,,http=debug", directive(5)),
+        ("=info", empty(0)),
+        ("info, =debug", empty(6)),
+        ("=", empty(0)),
+        ("http =info", invalid(0)),
+        ("info, my http=debug", invalid(6)),
+        ("http=info=debug", invalid(0)),
+        ("==info", invalid(0)),
+        ("http=info,http=debug", repeated(10)),
+        ("http=info, http=info", repeated(11)),
+        ("info,debug", repeated(5)),
+        ("off,http=info,off", repeated(14)),
+        // The first fault counts, and in a directive the target before the level.
+        ("http=loud,http=info,", level(5)),
+        ("my http=loud", invalid(0)),
+        ("http=info,http=loud", level(15)),
+    ];
+    for (text, error) in cases {
+        assert_eq!(Filter::parse(text), Err(error), "{}", text);
+    }
+}
+
+fn invalid_targets() {
+    // Tab, line feed, escape, DEL, a control character of C1, the no-break space, and the line separator.
+    for code in [0x09, 0x0a, 0x1b, 0x7f, 0x9b, 0xa0, 0x2028] {
+        let character = char::from_u32(code).unwrap();
+        for target in [format!("{}http", character), format!("ht{}tp", character), format!("http{}", character)] {
+            assert_eq!(
+                Filter::parse(&format!("info,{}=debug", target)),
+                Err(FilterError::InvalidTarget { index: 5 })
+            );
+        }
+    }
+}
+
+fn directive_limit() {
+    let text = |count: usize| {
+        let mut directives = Vec::new();
+        for number in 0..count {
+            directives.push(format!("target{}=info", number));
+        }
+        directives.join(",")
+    };
+    let full = Filter::parse(&text(128)).unwrap();
+    assert_eq!((least(&full, "target127"), least(&full, "target128")), (Some(Level::Info), None));
+    assert_eq!(Filter::parse(&text(129)), Err(FilterError::TooManyDirectives));
+    assert!(Filter::parse_with(&text(129), 129).is_ok());
+
+    assert!(Filter::parse_with("info,http=debug", 2).is_ok());
+    assert_eq!(Filter::parse_with("info,http=debug", 1), Err(FilterError::TooManyDirectives));
+    assert_eq!(Filter::parse_with("info", 0), Err(FilterError::TooManyDirectives));
+    // An empty directive counts, and the limit comes before every other fault.
+    assert_eq!(Filter::parse_with("loud,,", 2), Err(FilterError::TooManyDirectives));
+}
+
+fn error_texts() {
+    let table = [
+        (FilterError::UnknownLevel { index: 5 }, "no level at index 5"),
+        (FilterError::EmptyDirective { index: 5 }, "an empty directive at index 5"),
+        (FilterError::EmptyTarget { index: 5 }, "an empty target at index 5"),
+        (
+            FilterError::InvalidTarget { index: 5 },
+            "the target at index 5 holds white space, a control character, or a =",
+        ),
+        (FilterError::Repeated { index: 5 }, "the directive at index 5 repeats an earlier one"),
+        (FilterError::TooManyDirectives, "more directives than the limit"),
+    ];
+    for (error, text) in table {
+        assert_eq!(error.to_string(), text);
+    }
+}
+
+fn lawful_traits() {
+    let filter = Filter::parse("info,http=debug").unwrap();
+    assert!(lawful::holds_laws(
+        &filter,
+        &Filter::parse("http=debug,info").unwrap(),
+        &Filter::parse("warn,http=debug").unwrap()
+    ));
+    assert!(lawful::holds_laws(
+        &FilterError::UnknownLevel { index: 1 },
+        &FilterError::UnknownLevel { index: 1 },
+        &FilterError::TooManyDirectives
+    ));
+}
