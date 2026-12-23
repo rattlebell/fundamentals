@@ -1,0 +1,358 @@
+//! The rows of both protocols into values, by `query` and by `execute`, over the bytes MySQL and MariaDB
+//! send. Those no server sends are written by hand.
+
+use rattlebell__mysql::{Column, Connection, ConnectionError, Event, ProtocolError, Value};
+
+use super::values::{date, date_time, decimal, time};
+use super::{column, described, drain, executing, outcome, packets, querying};
+
+const ROW: ConnectionError = ConnectionError::Protocol(ProtocolError::Malformed { part: "row" });
+
+/// The row 1 of the table of `kinds`, as both servers send it to a query.
+const TEXT_ROW: &[u8] = b"\x011\x04-128\x03255\x06-32768\x08-8388608\x14-9223372036854775808\
+    \x1418446744073709551615\x031.5\x05-2.25\x10-1234567890.1250\x06gr\xc3\xbc\xc3\x9f\x02\xc3\xa9\
+    \x02\0\xff\x02\xfe\x01\x10{\"a\": [1, null]}\n2024-02-29\x11-838:59:58.000001\
+    \x1a2024-02-29 13:14:15.123456\x132001-02-03 04:05:06\x042024\x02\x01\x01\x01y\x03p,q";
+
+/// The same row, as both servers send it to an execute.
+const BINARY_ROW: &[u8] = b"\0\0\0\0\0\x01\0\0\0\x80\xff\0\x80\0\0\x80\xff\0\0\0\0\0\0\0\x80\
+    \xff\xff\xff\xff\xff\xff\xff\xff\0\0\xc0?\0\0\0\0\0\0\x02\xc0\x10-1234567890.1250\
+    \x06gr\xc3\xbc\xc3\x9f\x02\xc3\xa9\x02\0\xff\x02\xfe\x01\x10{\"a\": [1, null]}\x04\xe8\x07\x02\x1d\
+    \x0c\x01\"\0\0\0\x16;:\x01\0\0\0\x0b\xe8\x07\x02\x1d\r\x0e\x0f@\xe2\x01\0\x07\xd1\x07\x02\x03\x04\x05\x06\
+    \xe8\x07\x02\x01\x01\x01y\x03p,q";
+
+pub fn run() {
+    every_kind();
+    captured();
+    names();
+    texts();
+    binaries();
+    bitmaps();
+}
+
+#[derive(Clone, Copy)]
+enum Protocol {
+    Text,
+    Binary,
+}
+
+impl Protocol {
+    /// A connection that waits for a result whose rows are of this protocol.
+    fn connection(self) -> Connection {
+        match self {
+            Protocol::Text => querying(),
+            Protocol::Binary => executing(),
+        }
+    }
+}
+
+/// The start of a result: the count of `definitions`, and them.
+fn start(definitions: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut payloads = vec![vec![definitions.len() as u8]];
+    payloads.extend_from_slice(definitions);
+    payloads
+}
+
+/// The values of the row `payload` below `definitions`, or the error that ends the connection.
+fn read(protocol: Protocol, definitions: &[Vec<u8>], payload: &[u8]) -> Result<Vec<Value>, ConnectionError> {
+    let mut connection = protocol.connection();
+    let mut payloads = start(definitions);
+    payloads.push(payload.to_vec());
+    assert_eq!(connection.receive(&packets(1, &payloads)), Ok(()));
+    let (events, error) = drain(&mut connection);
+    match (events.as_slice(), error) {
+        ([Event::Columns(columns), Event::Row(row)], None) if columns.len() == definitions.len() => Ok(row.clone()),
+        ([Event::Columns(columns)], Some(error)) if columns.len() == definitions.len() => Err(error),
+        (events, error) => panic!("no row: {:?} {:?}", events, error),
+    }
+}
+
+/// A column of a table with one of each kind, by its name, type code, collation, and flags, and its value
+/// in the row 1.
+type Kind = (&'static str, u8, u16, u16, Value);
+
+fn kinds() -> Vec<Kind> {
+    let day = date(2024, 2, 29);
+    vec![
+        ("id", 3, 63, 0x4223, Value::UInt(1)),
+        ("ti", 1, 63, 0, Value::Int(-128)),
+        ("tu", 1, 63, 0x20, Value::UInt(255)),
+        ("si", 2, 63, 0, Value::Int(-32_768)),
+        ("mi", 9, 63, 0, Value::Int(-8_388_608)),
+        ("bi", 8, 63, 0, Value::Int(i64::MIN)),
+        ("bu", 8, 63, 0x20, Value::UInt(u64::MAX)),
+        ("f", 4, 63, 0, Value::Double(1.5)),
+        ("d", 5, 63, 0, Value::Double(-2.25)),
+        ("dc", 246, 63, 0, Value::Decimal(decimal("-1234567890.1250"))),
+        ("vc", 253, 45, 0, Value::from("grüß")),
+        ("la", 253, 45, 0, Value::from("é")),
+        ("vb", 253, 63, 0x80, Value::Bytes(vec![0, 255])),
+        ("bl", 252, 63, 0x90, Value::Bytes(vec![254, 1])),
+        ("js", 245, 63, 0x90, Value::Json(String::from("{\"a\": [1, null]}"))),
+        ("da", 10, 63, 0x80, Value::Date(day)),
+        ("ti6", 11, 63, 0x80, Value::Time(time(true, 838, 59, 58, 1))),
+        ("dt", 12, 63, 0x80, Value::DateTime(date_time(day, 13, 14, 15, 123_456))),
+        ("ts", 7, 63, 0x80, Value::DateTime(date_time(date(2001, 2, 3), 4, 5, 6, 0))),
+        ("y", 13, 63, 0x60, Value::UInt(2024)),
+        ("b", 16, 63, 0x20, Value::Bytes(vec![1, 1])),
+        ("e", 254, 45, 0x100, Value::from("y")),
+        ("s", 254, 45, 0x800, Value::from("p,q")),
+    ]
+}
+
+/// `kinds` as MariaDB describes them: another collation of utf8mb4, and JSON as a text.
+fn kinds_of_mariadb() -> Vec<Kind> {
+    let mut kinds = kinds();
+    for (name, type_code, collation, _, value) in &mut kinds {
+        if *name == "js" {
+            (*type_code, *collation, *value) = (252, 224, Value::from("{\"a\": [1, null]}"));
+        } else if *collation == 45 {
+            *collation = 224;
+        }
+    }
+    kinds
+}
+
+fn definitions(kinds: &[Kind]) -> Vec<Vec<u8>> {
+    kinds.iter().map(|(name, code, collation, flags, _)| column(name, *code, *collation, *flags)).collect()
+}
+
+fn values(kinds: &[Kind]) -> Vec<Value> {
+    kinds.iter().map(|(_, _, _, _, value)| value.clone()).collect()
+}
+
+/// Each kind of column in both protocols: its limits in one row, and a `NULL` in the other.
+fn every_kind() {
+    let text_nulls = [b"\x012".as_slice(), &[0xfb; 22]].concat();
+    let binary_nulls = b"\0\xf8\xff\xff\x01\x02\0\0\0".to_vec();
+    let rows = [
+        (Protocol::Text, TEXT_ROW.to_vec(), text_nulls),
+        (Protocol::Binary, BINARY_ROW.to_vec(), binary_nulls),
+    ];
+    for kinds in [kinds(), kinds_of_mariadb()] {
+        let columns: Vec<Column> =
+            kinds.iter().map(|(name, code, collation, flags, _)| described(name, *code, *collation, *flags)).collect();
+        let mut nulls = vec![Value::Null; 23];
+        nulls[0] = Value::UInt(2);
+        for (protocol, full, empty) in &rows {
+            let mut payloads = start(&definitions(&kinds));
+            payloads.extend([full.clone(), empty.clone()]);
+            let events = vec![Event::Columns(columns.clone()), Event::Row(values(&kinds)), Event::Row(nulls.clone())];
+            assert_eq!(outcome(|| protocol.connection(), &packets(1, &payloads)), (events, None));
+        }
+    }
+
+    let definitions = definitions(&kinds());
+    for (protocol, full, empty) in &rows {
+        for row in [full, empty] {
+            for length in 0..row.len() {
+                assert_eq!(read(*protocol, &definitions, &row[..length]), Err(ROW), "cut at {}", length);
+            }
+            assert_eq!(read(*protocol, &definitions, &[row.as_slice(), b"\0"].concat()), Err(ROW));
+        }
+    }
+}
+
+/// More rows the servers sent: expressions, zero dates, a text of latin1, and every kind of parameter.
+fn captured() {
+    let day = date(2024, 2, 29);
+    let midnight = date_time(date(2024, 1, 2), 0, 0, 0, 0);
+    let expressions = [
+        ("a", 12, 63, 0x80, Value::DateTime(midnight)),
+        ("b", 11, 63, 0x80, Value::Time(time(false, 10, 11, 12, 0))),
+        ("c", 11, 63, 0x80, Value::Time(time(false, 0, 0, 0, 0))),
+        ("d", 8, 63, 0x81, Value::Int(1)),
+        ("e", 246, 63, 0x80, Value::Decimal(decimal("0.3333"))),
+        ("f", 5, 63, 0x81, Value::Double(3.141593)),
+        ("g", 5, 63, 0x81, Value::Double(1e300)),
+        ("h", 6, 63, 0x80, Value::Null),
+        ("i", 253, 255, 1, Value::from("")),
+        ("j", 8, 63, 0x81, Value::Int(1)),
+    ];
+    let zero_dates = [
+        ("z", 10, 63, 0x80, Value::Date(date(0, 0, 0))),
+        ("y", 10, 63, 0x80, Value::Date(date(2024, 0, 0))),
+    ];
+    let latin1 = [
+        ("la", 253, 8, 0, Value::Bytes(vec![0xe9])),
+        ("vc", 253, 8, 0, Value::Bytes(b"gr\xfc\xdf".to_vec())),
+    ];
+    let parameters = [
+        ("a", 253, 255, 0, Value::from("grü")),
+        ("b", 253, 63, 0x80, Value::Bytes(vec![0, 255])),
+        ("c", 246, 63, 0x80, Value::Decimal(decimal("1.2500"))),
+        ("d", 10, 255, 0, Value::Date(day)),
+        ("e", 12, 255, 0, Value::DateTime(date_time(day, 13, 14, 15, 123_456))),
+        ("f", 11, 255, 0, Value::Time(time(true, 838, 59, 58, 1))),
+        ("g", 253, 255, 0, Value::Null),
+        ("h", 5, 63, 0x80, Value::Double(1.5)),
+        ("i", 5, 63, 0x80, Value::Double(-2.25)),
+        ("j", 8, 63, 0xa0, Value::UInt(u64::MAX)),
+    ];
+    let cases: [(Protocol, &[Kind], &[u8]); 4] = [
+        (
+            Protocol::Text,
+            &expressions,
+            b"\x132024-01-02 00:00:00\x0810:11:12\x0800:00:00\x011\x060.3333\x083.141593\x051e300\xfb\0\x011",
+        ),
+        (Protocol::Text, &zero_dates, b"\n0000-00-00\n2024-00-00"),
+        (Protocol::Text, &latin1, b"\x01\xe9\x04gr\xfc\xdf"),
+        (
+            Protocol::Binary,
+            &parameters,
+            b"\0\0\x01\x04gr\xc3\xbc\x02\0\xff\x061.2500\x04\xe8\x07\x02\x1d\x0b\xe8\x07\x02\x1d\r\x0e\x0f@\xe2\x01\0\
+                \x0c\x01\"\0\0\0\x16;:\x01\0\0\0\0\0\0\0\0\0\xf8?\0\0\0\0\0\0\x02\xc0\xff\xff\xff\xff\xff\xff\xff\xff",
+        ),
+    ];
+    for (protocol, kinds, payload) in cases {
+        assert_eq!(read(protocol, &definitions(kinds), payload), Ok(values(kinds)));
+    }
+}
+
+/// The parts of a definition that differ from one another, one of them no UTF-8, and behind them bytes a
+/// later server may add.
+fn names() {
+    let definition = b"\x03def\x01s\x01t\x02ot\x01\xff\x02on\x0e\x3f\0\x01\x02\x03\x04\x05\x21\0\x1f\0\0\x09\x09";
+    let expected = Column {
+        name: String::from("\u{fffd}"),
+        original_name: String::from("on"),
+        table: String::from("t"),
+        original_table: String::from("ot"),
+        schema: String::from("s"),
+        type_code: 5,
+        collation: 63,
+        length: 0x0403_0201,
+        decimals: 31,
+        is_unsigned: true,
+        is_nullable: false,
+    };
+    let bytes = packets(1, &start(&[definition.to_vec()]));
+    assert_eq!(outcome(querying, &bytes), (vec![Event::Columns(vec![expected])], None));
+}
+
+/// The text of one value by the type code, the collation, and the flags of its column, and what it gives,
+/// where `None` is a fault.
+fn texts() {
+    let day = date(2024, 2, 29);
+    let bytes = |bytes: &[u8]| Some(Value::Bytes(bytes.to_vec()));
+    let span = |is_negative, hours, minutes, seconds, microseconds| {
+        Some(Value::Time(time(is_negative, hours, minutes, seconds, microseconds)))
+    };
+    let cases: Vec<(u8, u16, u16, &[u8], Option<Value>)> = vec![
+        (3, 63, 0x60, b"00042", Some(Value::UInt(42))),
+        (8, 63, 0x20, b"18446744073709551616", None),
+        (8, 63, 0x20, b"-1", None),
+        (8, 63, 0, b"9223372036854775808", None),
+        (8, 63, 0, b"", None),
+        (8, 63, 0, b"1.5", None),
+        // The `f32` nearest to 0.1 is another number than the `f64` nearest to it.
+        (4, 63, 0, b"0.1", Some(Value::Double(f64::from(0.1f32)))),
+        (5, 63, 0, b"0.1", Some(Value::Double(0.1))),
+        (4, 63, 0, b"3.40282e38", Some(Value::Double(f64::from(3.40282e38f32)))),
+        (4, 63, 0, b"1e39", None),
+        (5, 63, 0, b"1e39", Some(Value::Double(1e39))),
+        (5, 63, 0, b"1.7976931348623157e308", Some(Value::Double(f64::MAX))),
+        (5, 63, 0, b"1e400", None),
+        (5, 63, 0, b"nan", None),
+        (5, 63, 0, b"inf", None),
+        (5, 63, 0, b"-infinity", None),
+        (5, 63, 0, b"", None),
+        (246, 63, 0, b"-0.50", Some(Value::Decimal(decimal("-0.50")))),
+        (0, 63, 0, b"7", Some(Value::Decimal(decimal("7")))),
+        (246, 63, 0, b"1e5", None),
+        (246, 63, 0, b"\xff", None),
+        (253, 45, 0, b"\xff", bytes(b"\xff")),
+        (245, 63, 0, b"\xff", bytes(b"\xff")),
+        (253, 63, 0, b"a", bytes(b"a")),
+        (15, 45, 0, b"a", Some(Value::from("a"))),
+        (247, 45, 0, b"a", Some(Value::from("a"))),
+        (248, 45, 0, b"a", Some(Value::from("a"))),
+        // `GEOMETRY`, `VECTOR`, and a code no server has.
+        (255, 45, 0, b"a", bytes(b"a")),
+        (242, 63, 0, b"a", bytes(b"a")),
+        (200, 45, 0, b"a", bytes(b"a")),
+        (11, 63, 0, b"-00:00:00", span(false, 0, 0, 0, 0)),
+        (11, 63, 0, b"-00:00:00.5", span(true, 0, 0, 0, 500_000)),
+        (11, 63, 0, b"838:59:59.000000", span(false, 838, 59, 59, 0)),
+        (11, 63, 0, b"01:02:03.0123", span(false, 1, 2, 3, 12_300)),
+        (11, 63, 0, b"839:00:00", None),
+        (11, 63, 0, b"1:02:03", None),
+        (11, 63, 0, b"0001:02:03", None),
+        (11, 63, 0, b"01:02:03.", None),
+        (11, 63, 0, b"01:02:03.1234567", None),
+        (11, 63, 0, b"01:02:03:04", None),
+        (11, 63, 0, b"01:02", None),
+        (11, 63, 0, b"--1:02:03", None),
+        (10, 63, 0, b"2024-2-29", None),
+        (10, 63, 0, b"2024-13-01", None),
+        (10, 63, 0, b"2024-02-29 00:00:00", None),
+        (7, 63, 0, b"2024-02-29 13:14:15.1", Some(Value::DateTime(date_time(day, 13, 14, 15, 100_000)))),
+        (12, 63, 0, b"2024-02-29T13:14:15", None),
+        (12, 63, 0, b"2024-02-29 24:00:00", None),
+        (12, 63, 0, b"2024-02-29", None),
+    ];
+    for (code, collation, flags, text, expected) in cases {
+        let payload = [&[text.len() as u8], text].concat();
+        let expected = expected.map(|value| vec![value]).ok_or(ROW);
+        let row = read(Protocol::Text, &[column("c", code, collation, flags)], &payload);
+        assert_eq!(row, expected, "type {}: {:?}", code, text);
+    }
+}
+
+/// The same for the binary form of one value.
+fn binaries() {
+    let zero = date(0, 0, 0);
+    let day = date(2024, 2, 29);
+    let cases: Vec<(u8, u16, &[u8], Option<Value>)> = vec![
+        (1, 0, b"\xff", Some(Value::Int(-1))),
+        (1, 0x20, b"\xff", Some(Value::UInt(255))),
+        (2, 0x20, b"\0\x80", Some(Value::UInt(32_768))),
+        (3, 0x20, b"\xff\xff\xff\xff", Some(Value::UInt(4_294_967_295))),
+        (3, 0, b"\xff\xff\xff\x7f", Some(Value::Int(2_147_483_647))),
+        (3, 0, b"\0\0\0\x80", Some(Value::Int(-2_147_483_648))),
+        (8, 0, b"\xff\xff\xff\xff\xff\xff\xff\x7f", Some(Value::Int(i64::MAX))),
+        (4, 0, b"\xcd\xcc\xcc\x3d", Some(Value::Double(f64::from(0.1f32)))),
+        // An infinity and a NaN.
+        (4, 0, b"\0\0\x80\x7f", None),
+        (5, 0, b"\0\0\0\0\0\0\xf8\x7f", None),
+        (10, 0, b"\0", Some(Value::Date(zero))),
+        (10, 0, b"\x05\xe8\x07\x02\x1d\0", None),
+        (10, 0, b"\x04\x10\x27\x01\x01", None),
+        (10, 0, b"\x04\xe8\x07\x0d\x01", None),
+        (12, 0, b"\0", Some(Value::DateTime(date_time(zero, 0, 0, 0, 0)))),
+        (12, 0, b"\x04\xe8\x07\x02\x1d", Some(Value::DateTime(date_time(day, 0, 0, 0, 0)))),
+        (12, 0, b"\x07\xe8\x07\x02\x1d\x18\0\0", None),
+        (12, 0, b"\x0b\xe8\x07\x02\x1d\r\x0e\x0f\x40\x42\x0f\0", None),
+        (12, 0, b"\xff", None),
+        (11, 0, b"\0", Some(Value::Time(time(false, 0, 0, 0, 0)))),
+        (11, 0, b"\x08\x01\0\0\0\0\0\0\0", Some(Value::Time(time(false, 0, 0, 0, 0)))),
+        (11, 0, b"\x08\x01\x22\0\0\0\x16\x3b\x3a", Some(Value::Time(time(true, 838, 59, 58, 0)))),
+        // 839 hours, and days and hours far beyond every span.
+        (11, 0, b"\x08\0\x22\0\0\0\x17\0\0", None),
+        (11, 0, b"\x08\x01\xff\xff\xff\xff\xff\xff\xff", None),
+        (11, 0, b"\x0c\0\xff\xff\xff\xff\x17\x3b\x3b\x3f\x42\x0f\0", None),
+        (246, 0, b"\x03\x31\x65\x35", None),
+        (200, 0, b"\x01a", Some(Value::Bytes(b"a".to_vec()))),
+        // The mark of a `NULL` in the text protocol, and a length beyond every memory.
+        (254, 0, b"\xfb", None),
+        (252, 0, b"\xfe\xff\xff\xff\xff\xff\xff\xff\xff", None),
+    ];
+    for (code, flags, bytes, expected) in cases {
+        let payload = [b"\0\0", bytes].concat();
+        let expected = expected.map(|value| vec![value]).ok_or(ROW);
+        let row = read(Protocol::Binary, &[column("c", code, 63, flags)], &payload);
+        assert_eq!(row, expected, "type {}: {:?}", code, bytes);
+    }
+}
+
+/// The start of a binary row: its header, and the bitmap, which grows at the seventh column.
+fn bitmaps() {
+    let integers = |count| vec![column("c", 1, 63, 0); count];
+    let nulls = |count| Ok(vec![Value::Null; count]);
+    assert_eq!(read(Protocol::Binary, &integers(1), b"\0\x04"), nulls(1));
+    assert_eq!(read(Protocol::Binary, &integers(1), b"\x01\x04"), Err(ROW));
+    assert_eq!(read(Protocol::Binary, &integers(6), b"\0\xfc"), nulls(6));
+    assert_eq!(read(Protocol::Binary, &integers(7), b"\0\xfc"), Err(ROW));
+    assert_eq!(read(Protocol::Binary, &integers(7), b"\0\xfc\x01"), nulls(7));
+    assert_eq!(read(Protocol::Binary, &integers(7), b"\0\xfc\0\x07").map(|row| row[6].clone()), Ok(Value::Int(7)));
+}

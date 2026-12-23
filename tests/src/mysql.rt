@@ -2,10 +2,15 @@
 //! makes and reads, the login, and what a connection makes of a server's bytes. The bytes come from the
 //! manual, from MySQL 8.4, and from MariaDB 11.4.
 
+mod commands;
+mod faults;
 mod login;
+mod rows;
 mod values;
 
-use rattlebell__mysql::{Connection, ConnectionError, Event, NulByte, Options, SendError};
+use rattlebell__mysql::{
+    Column, Completion, Connection, ConnectionError, Event, NulByte, Options, SendError, Statement,
+};
 
 use crate::splits::{self, answers_however_cut};
 
@@ -17,6 +22,9 @@ pub const GREETING: &[u8] = b"\n8.4.13\0\x19\0\0\0lU&19^T\x11\0\
 pub fn run() {
     values::run();
     login::run();
+    rows::run();
+    commands::run();
+    faults::run();
 }
 
 /// The options a maker gave, whose texts hold no NUL here.
@@ -45,9 +53,23 @@ pub fn drain(connection: &mut Connection) -> (Vec<Event>, Option<ConnectionError
 pub fn holds_failure(connection: &mut Connection, error: &ConnectionError) {
     assert_eq!(connection.receive(b"\x01\0\0\0\0"), Err(error.clone()));
     assert_eq!(connection.next_event(), Err(error.clone()));
-    assert_eq!(connection.tls_established(), Err(SendError::Failed(error.clone())));
+    let refused = Err(SendError::Failed(error.clone()));
+    assert_eq!(connection.tls_established(), refused);
+    assert_eq!(every_command(connection), [(); 5].map(|_| refused.clone()));
     assert_eq!(connection.take_output(), Vec::new());
     assert!(!connection.is_idle());
+}
+
+/// What `connection` answers to each command, where the statement is one of a connection like it.
+pub fn every_command(connection: &mut Connection) -> [Result<(), SendError>; 5] {
+    let (_, statement) = prepared(0);
+    [
+        connection.query("select 1"),
+        connection.prepare("select 1"),
+        connection.execute(&statement, &[]),
+        connection.close_statement(&statement),
+        connection.ping(),
+    ]
 }
 
 /// What `bytes` come to on the connection `build` gives, however they are cut: every event, and the
@@ -70,12 +92,77 @@ pub fn over_tls(options: &Options, greeting: &[u8]) -> Connection {
 
 /// A connection after a whole login over TLS, with its events read and its output taken.
 pub fn connected() -> Connection {
-    let mut connection = over_tls(&taken(Options::new("app")), GREETING);
+    connected_to(&taken(Options::new("app")), GREETING)
+}
+
+/// The same with `options`, to a server that greets with `greeting`.
+pub fn connected_to(options: &Options, greeting: &[u8]) -> Connection {
+    let mut connection = over_tls(options, greeting);
     assert_eq!(connection.receive(&packet(3, &ok(0, 0, 2, 0, ""))), Ok(()));
     assert!(matches!(drain(&mut connection), (events, None) if events.len() == 1));
     assert!(connection.is_idle());
     assert_eq!(connection.take_output(), Vec::new());
     connection
+}
+
+/// `connection` once it took a command and its output was taken, so the answer is due.
+pub fn awaiting(connection: Connection, send: impl Fn(&mut Connection) -> Result<(), SendError>) -> Connection {
+    let mut connection = connection;
+    assert_eq!(send(&mut connection), Ok(()));
+    connection.take_output();
+    connection
+}
+
+pub fn querying() -> Connection {
+    awaiting(connected(), |connection| connection.query("select 1"))
+}
+
+pub fn preparing() -> Connection {
+    awaiting(connected(), |connection| connection.prepare("select ?"))
+}
+
+pub fn pinging() -> Connection {
+    awaiting(connected(), Connection::ping)
+}
+
+pub fn executing() -> Connection {
+    let (connection, statement) = prepared(0);
+    awaiting(connection, |connection| connection.execute(&statement, &[]))
+}
+
+/// A connection and the statement it prepared, which has the number 1 and takes `parameter_count`
+/// parameters.
+pub fn prepared(parameter_count: u8) -> (Connection, Statement) {
+    let mut connection = connected();
+    let statement = prepare(&mut connection, parameter_count);
+    (connection, statement)
+}
+
+/// The statement `connection` gets by a prepare, as `prepared` describes it.
+pub fn prepare(connection: &mut Connection, parameter_count: u8) -> Statement {
+    assert_eq!(connection.prepare("select ?"), Ok(()));
+    connection.take_output();
+    let mut answer = vec![vec![0, 1, 0, 0, 0, 0, 0, parameter_count, 0, 0, 0, 0]];
+    answer.extend((0..parameter_count).map(|_| column("?", 8, 63, 0x80)));
+    assert_eq!(connection.receive(&packets(1, &answer)), Ok(()));
+    match drain(connection) {
+        (events, None) => match events.as_slice() {
+            [Event::Prepared(statement)] => statement.clone(),
+            _ => panic!("no statement: {:?}", events),
+        },
+        (_, Some(error)) => panic!("no statement: {}", error),
+    }
+}
+
+/// `payloads` as packets of the server, whose numbers go on from `first`.
+pub fn packets(first: u8, payloads: &[Vec<u8>]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut number = first;
+    for payload in payloads {
+        bytes.extend_from_slice(&packet(number, payload));
+        number = number.wrapping_add(1);
+    }
+    bytes
 }
 
 /// `payload` as the packet number `sequence`.
@@ -97,6 +184,35 @@ pub fn ok(affected_rows: u8, last_insert_id: u8, status: u16, warnings: u16, inf
         payload.extend_from_slice(info.as_bytes());
     }
     payload
+}
+
+/// The payload of the OK that ends the rows of a result.
+pub fn rows_end(status: u16) -> Vec<u8> {
+    let mut payload = ok(0, 0, status, 0, "");
+    payload[0] = 0xfe;
+    payload
+}
+
+/// The end of a result that changed nothing.
+pub fn completion(has_more_results: bool) -> Completion {
+    Completion { affected_rows: 0, last_insert_id: 0, warnings: 0, info: String::new(), has_more_results }
+}
+
+/// What `column` defines with the same arguments.
+pub fn described(name: &str, type_code: u8, collation: u16, flags: u16) -> Column {
+    Column {
+        name: String::from(name),
+        original_name: String::from(name),
+        table: String::from("t"),
+        original_table: String::from("t"),
+        schema: String::from("app"),
+        type_code,
+        collation,
+        length: 255,
+        decimals: 0,
+        is_unsigned: flags & 0x20 != 0,
+        is_nullable: flags & 1 == 0,
+    }
 }
 
 /// The payload of the definition of the column `name` of the table `app.t`, as MySQL sends it.

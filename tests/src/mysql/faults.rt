@@ -1,0 +1,236 @@
+//! What ends a connection within a command, each error as text, and the lawful traits of the types the
+//! other checks do not name.
+
+use rattlebell__mysql::{
+    Connection, ConnectionError, Event, Limits, NulByte, Options, ProtocolError, SendError, ServerError,
+    TransactionState,
+};
+
+use super::{
+    awaiting, column, completion, connected_to, described, executing, ok, outcome, packet, packets, pinging,
+    prepared, preparing, querying, rows_end, taken, GREETING,
+};
+use crate::lawful;
+
+const UNEXPECTED: ProtocolError = ProtocolError::UnexpectedPacket;
+
+pub fn run() {
+    first_packets();
+    packets_cut_short();
+    announced_columns();
+    columns_together();
+    numbers();
+    errors_unasked();
+    texts();
+    lawful_traits();
+}
+
+fn malformed(part: &'static str) -> ProtocolError {
+    ProtocolError::Malformed { part }
+}
+
+/// Checks that `payloads` come to `events` and then to `error` on the connection `build` gives, also with
+/// an answer behind them that would be taken without the fault.
+fn check_fault(build: impl Fn() -> Connection, payloads: &[Vec<u8>], events: &[Event], error: ProtocolError) {
+    let expected = (events.to_vec(), Some(ConnectionError::Protocol(error)));
+    assert_eq!(outcome(&build, &packets(1, payloads)), expected);
+    let more = [payloads, &[ok(0, 0, 2, 0, "")]].concat();
+    assert_eq!(outcome(build, &packets(1, &more)), expected);
+}
+
+fn first_packets() {
+    let count = || malformed("column count");
+    let results = [
+        (b"".to_vec(), count()),
+        (b"\xfb/etc/passwd".to_vec(), ProtocolError::LocalInfile),
+        (b"\xfb".to_vec(), ProtocolError::LocalInfile),
+        // 0 in the longer forms, since the short one is the header of an OK.
+        (b"\xfc\0\0".to_vec(), count()),
+        (b"\xfd\0\0\0".to_vec(), count()),
+        (b"\xfe\0\0\0\0\0\0\0\0".to_vec(), count()),
+        (b"\x01\0".to_vec(), count()),
+        (b"\xfc\x01".to_vec(), count()),
+        // The end of rows that never started.
+        (rows_end(2), count()),
+    ];
+    for (payload, error) in results {
+        for build in [querying, executing] {
+            check_fault(build, &[payload.clone()], &[], error);
+            // The first packet of a later result is held to the same.
+            let more = Event::Completed(completion(true));
+            check_fault(build, &[ok(0, 0, 10, 0, ""), payload.clone()], &[more], error);
+        }
+    }
+    for payload in [b"".to_vec(), vec![1], vec![0xfb], rows_end(2)] {
+        check_fault(pinging, &[payload.clone()], &[], UNEXPECTED);
+        check_fault(preparing, &[payload], &[], UNEXPECTED);
+    }
+}
+
+/// Every packet of an answer, at every length short of its own, and with a byte too many.
+fn packets_cut_short() {
+    let definition = column("a", 8, 63, 0x81);
+    let columns = Event::Columns(vec![described("a", 8, 63, 0x81)]);
+    let with_info = ok(1, 0, 2, 0, "info");
+    let result = [vec![1], definition.clone()];
+    // The packets before, their events, the whole packet, what a short one is, and from which length on.
+    let cases: [(fn() -> Connection, &[Vec<u8>], &[Event], Vec<u8>, &'static str, usize); 7] = [
+        (querying, &[], &[], ok(0, 0, 2, 0, ""), "OK packet", 1),
+        (pinging, &[], &[], ok(0, 0, 2, 0, ""), "OK packet", 1),
+        (querying, &result[..1], &[], definition, "column definition", 0),
+        (querying, &result, &[columns.clone()], rows_end(2), "OK packet", 1),
+        (querying, &result, &[columns.clone()], b"\x0212".to_vec(), "row", 0),
+        (executing, &result, &[columns], b"\0\0\x01\0\0\0\0\0\0\0".to_vec(), "row", 0),
+        (preparing, &[], &[], b"\0\x01\0\0\0\x02\0\x01\0\0\0\0".to_vec(), "answer to a prepare", 1),
+    ];
+    for (build, before, events, whole, part, shortest) in cases {
+        for length in shortest..whole.len() {
+            let payloads = [before, &[whole[..length].to_vec()]].concat();
+            check_fault(build, &payloads, events, malformed(part));
+        }
+        let longer = [whole.as_slice(), b"\0\0"].concat();
+        check_fault(build, &[before, &[longer]].concat(), events, malformed(part));
+    }
+    // An info is optional, so an OK may end before it, but not within it.
+    for length in (1..with_info.len()).filter(|&length| length != 7) {
+        check_fault(querying, &[with_info[..length].to_vec()], &[], malformed("OK packet"));
+    }
+    for length in 1..3 {
+        let error = b"\xff\x28\x04"[..length].to_vec();
+        for build in [querying, executing, pinging, preparing] {
+            check_fault(build, &[error.clone()], &[], malformed("ERR packet"));
+        }
+    }
+}
+
+/// A count of columns far beyond what follows reserves nothing, and only the definitions that come count.
+fn announced_columns() {
+    let start = [b"\xfe\xff\xff\xff\xff\xff\xff\xff\xff".to_vec(), column("a", 8, 63, 0x81)];
+    assert_eq!(outcome(querying, &packets(1, &start)), (Vec::new(), None));
+    // A row that comes too early is read as a definition.
+    let early = [start.as_slice(), &[b"\x011".to_vec()]].concat();
+    check_fault(querying, &early, &[], malformed("column definition"));
+}
+
+/// The definitions of one result count together against the limit, with 4 bytes for each header.
+fn columns_together() {
+    let definitions = [column("a", 8, 63, 0x81), column("b", 8, 63, 0x81), column("c", 8, 63, 0x81)];
+    let together = definitions.iter().map(|definition| definition.len() + 4).sum::<usize>();
+    let limited = |limit: usize| {
+        let options = taken(Options::new("app")).with_limits(Limits::default().with_max_packet_bytes(limit));
+        awaiting(connected_to(&options, GREETING), |connection| connection.query("select 1"))
+    };
+    let result = [&[vec![3]], definitions.as_slice()].concat();
+    let columns = Event::Columns(["a", "b", "c"].map(|name| described(name, 8, 63, 0x81)).to_vec());
+    // Each result has the whole limit for itself.
+    let twice = [result.as_slice(), &[rows_end(10)], &result].concat();
+    let events = vec![columns.clone(), Event::Completed(completion(true)), columns];
+    assert_eq!(outcome(|| limited(together), &packets(1, &twice)), (events, None));
+
+    let limit = together - 1;
+    check_fault(|| limited(limit), &result, &[], ProtocolError::PacketTooLarge { limit });
+}
+
+/// The number of each packet is the one after that of the packet before.
+fn numbers() {
+    let out_of_order = |expected, received| {
+        Some(ConnectionError::Protocol(ProtocolError::OutOfOrder { expected, received }))
+    };
+    let definition = column("a", 8, 63, 0x81);
+    for received in [0, 2, 255] {
+        let bytes = packet(received, &ok(0, 0, 2, 0, ""));
+        assert_eq!(outcome(querying, &bytes), (Vec::new(), out_of_order(1, received)));
+    }
+    let skipped = [packet(1, &[1]), packet(3, &definition)].concat();
+    assert_eq!(outcome(querying, &skipped), (Vec::new(), out_of_order(2, 3)));
+    let repeated = [packet(1, &[1]), packet(1, &definition)].concat();
+    assert_eq!(outcome(querying, &repeated), (Vec::new(), out_of_order(2, 1)));
+}
+
+/// An ERR with a number of its own is no answer to the command: the server gave the connection up.
+fn errors_unasked() {
+    let payload = b"\xff\xbf\x0f#HY000The client was disconnected".to_vec();
+    let error = ServerError {
+        code: 4031,
+        sql_state: String::from("HY000"),
+        message: String::from("The client was disconnected"),
+    };
+    let closed = Some(ConnectionError::ClosedByServer(error));
+    for build in [querying, executing, pinging, preparing] {
+        assert_eq!(outcome(build, &packet(0, &payload)), (Vec::new(), closed.clone()));
+    }
+    let bytes = [packets(1, &[vec![1], column("a", 8, 63, 0x81)]), packet(0, &payload)].concat();
+    let columns = Event::Columns(vec![described("a", 8, 63, 0x81)]);
+    assert_eq!(outcome(querying, &bytes), (vec![columns], closed));
+}
+
+fn server_error(code: u16) -> ServerError {
+    ServerError { code, sql_state: String::from("42000"), message: String::from("You have an error") }
+}
+
+fn texts() {
+    let server_text = "1064 (42000): You have an error";
+    assert_eq!(server_error(1064).to_string(), server_text);
+    assert_eq!(NulByte.to_string(), "NUL byte in an option");
+
+    let protocol_errors = [
+        (malformed("row"), "malformed row"),
+        (ProtocolError::OutOfOrder { expected: 1, received: 2 }, "packet 2 where packet 1 is due"),
+        (ProtocolError::PacketTooLarge { limit: 9 }, "packet longer than the limit of 9 bytes"),
+        (ProtocolError::UnexpectedPacket, "packet that nothing waits for"),
+        (ProtocolError::UnsupportedVersion { version: 9 }, "unsupported protocol version 9"),
+        (ProtocolError::MissingCapabilities, "server lacks a needed part of the protocol"),
+        (ProtocolError::PlainBytesBeforeTls, "bytes before TLS"),
+        (ProtocolError::LocalInfile, "server asks for a local file"),
+    ];
+    for (error, text) in protocol_errors {
+        assert_eq!(error.to_string(), text);
+        assert_eq!(ConnectionError::Protocol(error).to_string(), text);
+    }
+
+    let method = String::from("client_ed25519");
+    let connection_errors = [
+        (ConnectionError::ClosedByServer(server_error(1064)), format!("closed by the server: {}", server_text)),
+        (ConnectionError::TlsUnavailable, String::from("server offers no TLS")),
+        (ConnectionError::PasswordNeedsTls, String::from("server asks for the password without TLS")),
+        (
+            ConnectionError::UnsupportedAuthentication { method },
+            String::from("unsupported authentication method client_ed25519"),
+        ),
+    ];
+    for (error, text) in connection_errors {
+        assert_eq!(error.to_string(), text);
+    }
+
+    let send_errors = [
+        (SendError::Failed(ConnectionError::TlsUnavailable), "connection failed before: server offers no TLS"),
+        (SendError::Busy, "connection has not ended the command before"),
+        (SendError::ForeignStatement, "statement of another connection"),
+        (SendError::ParameterCount { expected: 2, given: 1 }, "statement takes 2 parameters, but 1 were given"),
+        (SendError::TooLarge { limit: 9 }, "command longer than the limit of 9 bytes"),
+        (SendError::TlsNotRequested, "TLS was not requested"),
+    ];
+    for (error, text) in send_errors {
+        assert_eq!(error.to_string(), text);
+    }
+}
+
+fn lawful_traits() {
+    let (_, statement) = prepared(1);
+    assert!(lawful::holds_laws(&statement, &prepared(1).1, &prepared(2).1));
+    let of_a = || described("a", 8, 63, 0);
+    assert!(lawful::holds_laws(&of_a(), &of_a(), &described("b", 8, 63, 0)));
+    assert!(lawful::holds_laws(&completion(false), &completion(false), &completion(true)));
+    let none = TransactionState::None;
+    assert!(lawful::holds_laws(&none, &TransactionState::None, &TransactionState::Unknown));
+    let limits = |bytes| Limits::default().with_max_packet_bytes(bytes);
+    assert!(lawful::holds_laws(&limits(1), &limits(1), &limits(2)));
+    assert_eq!(Limits::default().max_packet_bytes(), 64 * 1024 * 1024);
+    assert!(lawful::holds_laws_of_one_value(&NulByte));
+    assert!(lawful::holds_laws(&server_error(1), &server_error(1), &server_error(2)));
+    assert!(lawful::holds_laws(&malformed("row"), &malformed("row"), &UNEXPECTED));
+    let protocol = || ConnectionError::Protocol(UNEXPECTED);
+    assert!(lawful::holds_laws(&protocol(), &protocol(), &ConnectionError::TlsUnavailable));
+    let failed = || SendError::Failed(protocol());
+    assert!(lawful::holds_laws(&failed(), &failed(), &SendError::Busy));
+}

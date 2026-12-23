@@ -2,13 +2,29 @@
 
 //! The connection: its phases, and the hand-over of each packet to the login or to the command.
 
+use crate::binary::write_parameters;
 use crate::error::{ConnectionError, ProtocolError, SendError};
 use crate::event::{Event, TransactionState};
-use crate::login::{Login, Step};
+use crate::exchange::{self, Command, Exchange};
+use crate::limits::Limits;
+use crate::login::{self, Login};
 use crate::options::Options;
 use crate::packet::PacketStream;
 use crate::reply::{closed_by_server, ERROR_HEADER};
-use crate::statement::NONCE_BYTES;
+use crate::statement::{Statement, NONCE_BYTES};
+use crate::value::Value;
+
+// The first byte of each command.
+const QUIT: u8 = 0x01;
+const QUERY: u8 = 0x03;
+const PING: u8 = 0x0e;
+const PREPARE: u8 = 0x16;
+const EXECUTE: u8 = 0x17;
+const CLOSE_STATEMENT: u8 = 0x19;
+
+/// What an execute holds behind the number of its statement: no cursor, and one iteration, the only
+/// count the protocol knows.
+const NO_CURSOR_ONE_ITERATION: [u8; 5] = [0, 1, 0, 0, 0];
 
 /// The client side of one connection to a server, without its socket.
 ///
@@ -23,6 +39,7 @@ use crate::statement::NONCE_BYTES;
 pub struct Connection {
     phase: Phase,
     packets: PacketStream,
+    limits: Limits,
     /// The nonce of the greeting, which each `Statement` of this connection carries. It is zeros until
     /// the login ends, before which no statement exists.
     nonce: [u8; NONCE_BYTES],
@@ -33,6 +50,7 @@ enum Phase {
     LoggingIn(Login),
     /// Nothing is asked of the server, so nothing is due from it.
     Idle,
+    Exchanging(Exchange),
     Failed(ConnectionError),
 }
 
@@ -42,6 +60,7 @@ impl Connection {
         Connection {
             phase: Phase::LoggingIn(Login::new(options)),
             packets: PacketStream::new(options.limits),
+            limits: options.limits,
             nonce: [0; NONCE_BYTES],
             transaction: TransactionState::None,
         }
@@ -87,6 +106,65 @@ impl Connection {
         sent
     }
 
+    /// Runs `statement` as it stands, whose rows come in the text protocol.
+    ///
+    /// Each of its results ends with an `Event::Completed`, one with rows after its `Event::Columns` and
+    /// `Event::Row`s, or `Event::Failed` ends them all. It holds one statement, since the connection never
+    /// allows the server to take several. Never write a value into it: a value belongs into the
+    /// parameters of a prepared statement, where it cannot change what the statement does.
+    pub fn query(&mut self, statement: &str) -> Result<(), SendError> {
+        self.check_idle()?;
+        self.start(QUERY, statement.as_bytes(), Command::Query)
+    }
+
+    /// Has the server prepare `statement`, where a `?` stands for each parameter. `Event::Prepared`
+    /// answers it, or `Event::Failed`.
+    pub fn prepare(&mut self, statement: &str) -> Result<(), SendError> {
+        self.check_idle()?;
+        self.start(PREPARE, statement.as_bytes(), Command::Prepare)
+    }
+
+    /// Runs the prepared `statement` with `parameters`, one for each `?` in their order. The events are
+    /// those of `query`, whose rows come in the binary protocol.
+    pub fn execute(&mut self, statement: &Statement, parameters: &[Value]) -> Result<(), SendError> {
+        self.check_idle()?;
+        self.check_own(statement)?;
+        let (expected, given) = (statement.parameter_count(), parameters.len());
+        if given != expected {
+            return Err(SendError::ParameterCount { expected, given });
+        }
+        let mut body = statement.id.to_le_bytes().to_vec();
+        body.extend_from_slice(&NO_CURSOR_ONE_ITERATION);
+        write_parameters(&mut body, parameters);
+        self.start(EXECUTE, &body, Command::Execute)
+    }
+
+    /// Has the server forget `statement`, which no `execute` may name after it. The server does not
+    /// answer, so no event comes and the connection stays idle.
+    pub fn close_statement(&mut self, statement: &Statement) -> Result<(), SendError> {
+        self.check_idle()?;
+        self.check_own(statement)?;
+        self.send(CLOSE_STATEMENT, &statement.id.to_le_bytes())
+    }
+
+    /// Asks the server whether it is there, which `Event::Completed` answers. It also tells the state of
+    /// the transaction again after an `Event::Failed`.
+    pub fn ping(&mut self) -> Result<(), SendError> {
+        self.check_idle()?;
+        self.start(PING, &[], Command::Ping)
+    }
+
+    /// Ends the connection, and answers the last bytes to write before the socket is closed: the output
+    /// not taken yet and, where the connection is idle, the word to the server that it ends.
+    pub fn quit(self) -> Vec<u8> {
+        let mut packets = self.packets;
+        if matches!(self.phase, Phase::Idle) {
+            packets.start_command();
+            packets.write(&[QUIT]);
+        }
+        packets.take_output()
+    }
+
     /// Whether the connection takes a command: the login and every command have ended.
     pub fn is_idle(&self) -> bool {
         matches!(self.phase, Phase::Idle)
@@ -100,9 +178,46 @@ impl Connection {
 
     fn check_open(&self) -> Result<(), ConnectionError> {
         match &self.phase {
-            Phase::LoggingIn(_) | Phase::Idle => Ok(()),
+            Phase::LoggingIn(_) | Phase::Idle | Phase::Exchanging(_) => Ok(()),
             Phase::Failed(error) => Err(error.clone()),
         }
+    }
+
+    fn check_idle(&self) -> Result<(), SendError> {
+        self.check_open().map_err(SendError::Failed)?;
+        if self.is_idle() {
+            Ok(())
+        } else {
+            Err(SendError::Busy)
+        }
+    }
+
+    /// Refuses a statement another connection prepared.
+    fn check_own(&self, statement: &Statement) -> Result<(), SendError> {
+        if statement.nonce == self.nonce {
+            Ok(())
+        } else {
+            Err(SendError::ForeignStatement)
+        }
+    }
+
+    /// Sends the command of the first byte `code`, and waits for the answer to `command`.
+    fn start(&mut self, code: u8, body: &[u8], command: Command) -> Result<(), SendError> {
+        self.send(code, body)?;
+        self.phase = Phase::Exchanging(Exchange::new(command, self.limits));
+        Ok(())
+    }
+
+    /// Puts the command of the first byte `code` into the output, unless it is beyond the limit.
+    fn send(&mut self, code: u8, body: &[u8]) -> Result<(), SendError> {
+        let limit = self.limits.max_packet_bytes();
+        // The code takes one byte more.
+        if body.len() >= limit {
+            return Err(SendError::TooLarge { limit });
+        }
+        self.packets.start_command();
+        self.packets.write(&[&[code], body].concat());
+        Ok(())
     }
 
     /// Ends the connection, which answers `error` to every later call.
@@ -143,22 +258,50 @@ impl Connection {
             }
             Phase::Idle if payload.first() == Some(&ERROR_HEADER) => Err(closed_by_server(payload)),
             Phase::Idle => Err(unexpected()),
+            Phase::Exchanging(exchange) => {
+                let step = exchange.take(payload).map_err(ConnectionError::Protocol)?;
+                Ok(self.follow_exchange(step))
+            }
             Phase::Failed(error) => Err(error.clone()),
         }
     }
 
-    fn follow_login(&mut self, step: Step) -> Option<Event> {
+    fn follow_exchange(&mut self, step: exchange::Step) -> Option<Event> {
         match step {
-            Step::Wait => None,
-            Step::Send(payload) => {
+            exchange::Step::Wait => None,
+            exchange::Step::Columns(columns) => Some(Event::Columns(columns)),
+            exchange::Step::Row(row) => Some(Event::Row(row)),
+            exchange::Step::Completed { completion, transaction } => {
+                self.transaction = transaction;
+                if !completion.has_more_results {
+                    self.phase = Phase::Idle;
+                }
+                Some(Event::Completed(completion))
+            }
+            exchange::Step::Prepared { id, parameter_count } => {
+                self.phase = Phase::Idle;
+                Some(Event::Prepared(Statement { nonce: self.nonce, id, parameter_count }))
+            }
+            exchange::Step::Failed(error) => {
+                self.phase = Phase::Idle;
+                self.transaction = TransactionState::Unknown;
+                Some(Event::Failed(error))
+            }
+        }
+    }
+
+    fn follow_login(&mut self, step: login::Step) -> Option<Event> {
+        match step {
+            login::Step::Wait => None,
+            login::Step::Send(payload) => {
                 self.packets.write(&payload);
                 None
             }
-            Step::StartTls(payload) => {
+            login::Step::StartTls(payload) => {
                 self.packets.write(&payload);
                 Some(Event::StartTls)
             }
-            Step::Accepted { greeting, transaction } => {
+            login::Step::Accepted { greeting, transaction } => {
                 self.nonce = greeting.nonce;
                 self.transaction = transaction;
                 self.phase = Phase::Idle;

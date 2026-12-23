@@ -1,0 +1,437 @@
+//! Each command: the bytes it sends, the events of its answer, the state it leaves, and what refuses it.
+//! The answers are those MySQL and MariaDB send.
+
+use rattlebell__mysql::{
+    Completion, Connection, ConnectionError, Event, Limits, Options, ProtocolError, SendError, ServerError,
+    TransactionState, Value,
+};
+
+use super::values::{date, date_time, decimal, time};
+use super::{
+    column, completion, connected, connected_to, described, drain, every_command, executing, ok, outcome,
+    over_tls, packet, packets, pinging, prepare, prepared, preparing, querying, rows_end, taken, GREETING,
+};
+
+/// The length of a part of a payload that another one follows.
+const FULL_PART: usize = 0xff_ffff;
+
+/// The status of a session with autocommit, of one in a transaction, and of one whose next result follows.
+const PLAIN: u16 = 0x0002;
+const IN_TRANSACTION: u16 = 0x0003;
+const MORE: u16 = 0x000a;
+
+/// The status behind the OUT parameters of a procedure.
+const MORE_AFTER_OUT_PARAMETERS: u16 = 0x100a;
+
+const SYNTAX_ERROR: &[u8] = b"\xff(\x04#42000You have an error in your SQL syntax";
+const INTERRUPTED: &[u8] = b"\xff%\x05#70100Query execution was interrupted";
+
+pub fn run() {
+    sent();
+    sent_parameters();
+    results();
+    prepares();
+    pings();
+    quits();
+    transactions();
+    busy();
+    refused_statements();
+    limits();
+    commands_in_parts();
+    numbers_that_wrap();
+    long_rows();
+}
+
+fn failed(code: u16, sql_state: &str, message: &str) -> Event {
+    Event::Failed(ServerError { code, sql_state: String::from(sql_state), message: String::from(message) })
+}
+
+fn syntax_error() -> Event {
+    failed(1064, "42000", "You have an error in your SQL syntax")
+}
+
+fn interrupted() -> Event {
+    failed(1317, "70100", "Query execution was interrupted")
+}
+
+/// Checks that the answer `payloads` to the command `build` has sent comes to `events`, that the connection
+/// is idle after the last packet and not before it, and that no packet more is taken.
+fn check_answer(build: impl Fn() -> Connection, payloads: &[Vec<u8>], events: Vec<Event>) {
+    let bytes = packets(1, payloads);
+    assert_eq!(outcome(&build, &bytes), (events.clone(), None));
+
+    let mut connection = build();
+    for (index, payload) in payloads.iter().enumerate() {
+        assert!(!connection.is_idle());
+        assert_eq!(connection.receive(&packet(index as u8 + 1, payload)), Ok(()));
+        assert_eq!(drain(&mut connection).1, None);
+    }
+    assert!(connection.is_idle());
+    assert_eq!(connection.take_output(), Vec::new());
+
+    let more = [bytes, packet(payloads.len() as u8 + 1, &ok(0, 0, PLAIN, 0, ""))].concat();
+    let unexpected = ConnectionError::Protocol(ProtocolError::UnexpectedPacket);
+    assert_eq!(outcome(build, &more), (events, Some(unexpected)));
+}
+
+/// Hands `connection` the answer `payloads`, and drops the events.
+fn answer(connection: &mut Connection, payloads: &[Vec<u8>]) {
+    assert_eq!(connection.receive(&packets(1, payloads)), Ok(()));
+    assert_eq!(drain(connection).1, None);
+    assert!(connection.is_idle());
+}
+
+/// Every command starts the numbers anew.
+fn sent() {
+    let mut connection = connected();
+    let done = [ok(0, 0, PLAIN, 0, "")];
+    assert_eq!(connection.query("select 'ü'"), Ok(()));
+    assert_eq!(connection.take_output(), packet(0, b"\x03select '\xc3\xbc'"));
+    assert_eq!(connection.take_output(), Vec::new());
+    answer(&mut connection, &done);
+
+    assert_eq!(connection.ping(), Ok(()));
+    assert_eq!(connection.take_output(), packet(0, b"\x0e"));
+    answer(&mut connection, &done);
+
+    assert_eq!(connection.prepare("select ?"), Ok(()));
+    assert_eq!(connection.take_output(), packet(0, b"\x16select ?"));
+    answer(&mut connection, &[b"\0\x01\0\0\0\0\0\0\0\0\0\0".to_vec()]);
+
+    let statement = prepare(&mut connection, 0);
+    assert_eq!(connection.execute(&statement, &[]), Ok(()));
+    assert_eq!(connection.take_output(), packet(0, b"\x17\x01\0\0\0\0\x01\0\0\0"));
+    answer(&mut connection, &done);
+
+    // A close has no answer, so a command can follow before the output is taken, and gets its own answer.
+    assert_eq!(connection.close_statement(&statement), Ok(()));
+    assert!(connection.is_idle());
+    assert_eq!(connection.next_event(), Ok(None));
+    assert_eq!(connection.ping(), Ok(()));
+    let both = [packet(0, b"\x19\x01\0\0\0"), packet(0, b"\x0e")].concat();
+    assert_eq!(connection.take_output(), both);
+    answer(&mut connection, &done);
+}
+
+/// The bitmap of the `NULL`s, the types, and the values of an execute.
+fn sent_parameters() {
+    let day = date(2024, 2, 29);
+    let every_kind = vec![
+        Value::from("grü"),
+        Value::from(vec![0u8, 255]),
+        Value::from(decimal("1.2500")),
+        Value::from(day),
+        Value::from(date_time(day, 13, 14, 15, 123_456)),
+        Value::from(time(true, 838, 59, 58, 1)),
+        Value::Null,
+        Value::from(-2.25),
+        Value::from(u64::MAX),
+        Value::from(-1i64),
+        Value::Json(String::from("{}")),
+        Value::Null,
+    ];
+    let every_kind_sent = [
+        b"\x40\x08\x01".as_slice(),
+        b"\xfd\0\xfc\0\xf6\0\x0a\0\x0c\0\x0b\0\x06\0\x05\0\x08\x80\x08\0\xfd\0\x06\0",
+        b"\x04gr\xc3\xbc\x02\0\xff\x061.2500\x04\xe8\x07\x02\x1d\x0b\xe8\x07\x02\x1d\r\x0e\x0f@\xe2\x01\0",
+        b"\x0c\x01\"\0\0\0\x16;:\x01\0\0\0\0\0\0\0\0\0\x02\xc0",
+        b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02{}",
+    ];
+    let long = "a".repeat(251);
+    let cases = [
+        (every_kind, every_kind_sent.concat()),
+        (vec![Value::Null; 8], [b"\xff\x01".as_slice(), &[6, 0].repeat(8)].concat()),
+        (vec![Value::Null; 9], [b"\xff\x01\x01".as_slice(), &[6, 0].repeat(9)].concat()),
+        (vec![Value::from(long.as_str())], [b"\0\x01\xfd\0\xfc\xfb\0", long.as_bytes()].concat()),
+    ];
+    for (parameters, sent) in cases {
+        let (mut connection, statement) = prepared(parameters.len() as u8);
+        assert_eq!(statement.parameter_count(), parameters.len());
+        assert_eq!(connection.execute(&statement, &parameters), Ok(()));
+        let payload = [b"\x17\x01\0\0\0\0\x01\0\0\0", sent.as_slice()].concat();
+        assert_eq!(connection.take_output(), packet(0, &payload));
+    }
+}
+
+/// The answers a query and an execute have in common, and those with rows in the form of each.
+fn results() {
+    let info = "Rows matched: 1  Changed: 1  Warnings: 0";
+    let updated = Completion { affected_rows: 1, info: String::from(info), ..completion(false) };
+    let inserted = Completion { affected_rows: 1, last_insert_id: 2, warnings: 3, ..completion(false) };
+    let integer = || column("a", 8, 63, 0x81);
+    let columns = || Event::Columns(vec![described("a", 8, 63, 0x81)]);
+    let end = |has_more_results| Event::Completed(completion(has_more_results));
+    for build in [querying, executing] {
+        check_answer(build, &[ok(0, 0, PLAIN, 0, "")], vec![end(false)]);
+        check_answer(build, &[ok(1, 0, PLAIN, 0, info)], vec![Event::Completed(updated.clone())]);
+        check_answer(build, &[ok(1, 2, PLAIN, 3, "")], vec![Event::Completed(inserted.clone())]);
+        check_answer(build, &[SYNTAX_ERROR.to_vec()], vec![syntax_error()]);
+        // An ERR may come after some results too, and in the place of a definition.
+        check_answer(build, &[ok(0, 0, MORE, 0, ""), SYNTAX_ERROR.to_vec()], vec![end(true), syntax_error()]);
+        check_answer(build, &[vec![2], integer(), INTERRUPTED.to_vec()], vec![interrupted()]);
+        check_answer(build, &[vec![1], integer(), rows_end(PLAIN)], vec![columns(), end(false)]);
+    }
+
+    let row = |value| Event::Row(vec![Value::Int(value)]);
+    // The first byte of a row is no header: an empty text starts it with that of an OK.
+    let empty_text = [vec![1], column("t", 253, 45, 0), vec![0], rows_end(PLAIN)];
+    let empty_text_events =
+        vec![Event::Columns(vec![described("t", 253, 45, 0)]), Event::Row(vec![Value::from("")]), end(false)];
+    check_answer(querying, &empty_text, empty_text_events);
+    let rows = [vec![1], integer(), b"\x011".to_vec(), b"\x012".to_vec()];
+    let events = [columns(), row(1), row(2)];
+    let whole = [rows.as_slice(), &[rows_end(PLAIN)]].concat();
+    check_answer(querying, &whole, [events.as_slice(), &[end(false)]].concat());
+    let given_up = [rows.as_slice(), &[INTERRUPTED.to_vec()]].concat();
+    check_answer(querying, &given_up, [events.as_slice(), &[interrupted()]].concat());
+
+    calls();
+}
+
+/// A procedure with two results, by `CALL p(@x)`, and prepared, where its OUT parameter is one more.
+fn calls() {
+    let integer = |name| column(name, 8, 63, 0x81);
+    let described = |name| described(name, 8, 63, 0x81);
+    let end = |has_more_results| Event::Completed(completion(has_more_results));
+    let start_events = |row: Vec<Value>| {
+        vec![Event::Columns(vec![described("a")]), Event::Row(row), end(true)]
+    };
+    let two = Event::Row(vec![Value::Int(2), Value::Int(3)]);
+    let second = [Event::Columns(vec![described("b"), described("c")]), two, end(true)];
+
+    let by_query = [
+        vec![1],
+        integer("a"),
+        b"\x011".to_vec(),
+        rows_end(MORE),
+        vec![2],
+        integer("b"),
+        integer("c"),
+        b"\x012\x013".to_vec(),
+        rows_end(MORE),
+        ok(0, 0, PLAIN, 0, ""),
+    ];
+    let events = [start_events(vec![Value::Int(1)]).as_slice(), &second, &[end(false)]].concat();
+    check_answer(querying, &by_query, events);
+
+    let by_execute = [
+        vec![1],
+        integer("a"),
+        b"\0\0\x01\0\0\0\0\0\0\0".to_vec(),
+        rows_end(MORE),
+        vec![2],
+        integer("b"),
+        integer("c"),
+        b"\0\0\x02\0\0\0\0\0\0\0\x03\0\0\0\0\0\0\0".to_vec(),
+        rows_end(MORE),
+        vec![1],
+        column("o", 3, 63, 0),
+        b"\0\0\x07\0\0\0".to_vec(),
+        rows_end(MORE_AFTER_OUT_PARAMETERS),
+        ok(0, 0, PLAIN, 0, ""),
+    ];
+    let out_parameters =
+        [Event::Columns(vec![super::described("o", 3, 63, 0)]), Event::Row(vec![Value::Int(7)]), end(true)];
+    let start = start_events(vec![Value::Int(1)]);
+    let events = [start.as_slice(), &second, &out_parameters, &[end(false)]].concat();
+    check_answer(executing, &by_execute, events);
+}
+
+fn prepares() {
+    let parameter = || column("?", 8, 63, 0x80);
+    // The number of the statement, the counts of its columns and its parameters, and the definitions.
+    let cases = [
+        (b"\0\x01\0\0\0\x02\0\x01\0\0\0\0", vec![parameter(), column("a", 3, 63, 0), column("b", 3, 63, 0)], 1),
+        (b"\0\x03\0\0\0\0\0\x01\0\0\0\0", vec![parameter()], 1),
+        (b"\0\x04\x03\x02\x01\x01\0\0\0\0\0\0", vec![column("a", 3, 63, 0)], 0),
+        (b"\0\x05\0\0\0\0\0\0\0\0\x07\0", Vec::new(), 0),
+    ];
+    for (first, definitions, parameter_count) in cases {
+        let payloads = [&[first.to_vec()], definitions.as_slice()].concat();
+        let mut connection = preparing();
+        assert_eq!(connection.receive(&packets(1, &payloads)), Ok(()));
+        let (events, error) = drain(&mut connection);
+        assert_eq!(error, None);
+        let [Event::Prepared(statement)] = events.as_slice() else { panic!("no statement: {:?}", events) };
+        assert_eq!(statement.parameter_count(), parameter_count);
+        // The number of the statement shows in what a command with it sends.
+        assert_eq!(connection.close_statement(statement), Ok(()));
+        assert_eq!(connection.take_output(), packet(0, &[b"\x19", &first[1..5]].concat()));
+        check_answer(preparing, &payloads, events);
+    }
+    check_answer(preparing, &[SYNTAX_ERROR.to_vec()], vec![syntax_error()]);
+    // In the place of the second of three definitions.
+    let given_up = [b"\0\x01\0\0\0\x02\0\x01\0\0\0\0".to_vec(), parameter(), INTERRUPTED.to_vec()];
+    check_answer(preparing, &given_up, vec![interrupted()]);
+}
+
+fn pings() {
+    check_answer(pinging, &[ok(0, 0, PLAIN, 0, "")], vec![Event::Completed(completion(false))]);
+    check_answer(pinging, &[SYNTAX_ERROR.to_vec()], vec![syntax_error()]);
+}
+
+fn quits() {
+    let word = packet(0, b"\x01");
+    assert_eq!(connected().quit(), word);
+
+    let (mut connection, statement) = prepared(0);
+    assert_eq!(connection.close_statement(&statement), Ok(()));
+    assert_eq!(connection.quit(), [packet(0, b"\x19\x01\0\0\0"), word].concat());
+
+    // Without the word, but with what waits to be sent.
+    assert_eq!(querying().quit(), Vec::new());
+    let mut busy = connected();
+    assert_eq!(busy.ping(), Ok(()));
+    assert_eq!(busy.quit(), packet(0, b"\x0e"));
+    assert_eq!(Connection::new(&taken(Options::new("app"))).quit(), Vec::new());
+    let mut failed = connected();
+    assert_eq!(failed.receive(&packet(0, b"\xff\xbf\x0fgone")), Ok(()));
+    assert!(drain(&mut failed).1.is_some());
+    assert_eq!(failed.quit(), Vec::new());
+}
+
+/// The state after each answer in the life of one connection.
+fn transactions() {
+    let mut connection = connected();
+    let rows = |status| vec![vec![1], column("a", 8, 63, 0x81), b"\x011".to_vec(), rows_end(status)];
+    let steps = [
+        (vec![ok(0, 0, IN_TRANSACTION, 0, "")], TransactionState::ReadWrite),
+        (rows(IN_TRANSACTION), TransactionState::ReadWrite),
+        (vec![SYNTAX_ERROR.to_vec()], TransactionState::Unknown),
+        (vec![ok(0, 0, IN_TRANSACTION, 0, "")], TransactionState::ReadWrite),
+        (vec![ok(0, 0, PLAIN, 0, "")], TransactionState::None),
+        (vec![ok(0, 0, 0x2003, 0, "")], TransactionState::ReadOnly),
+        (vec![vec![1], INTERRUPTED.to_vec()], TransactionState::Unknown),
+        (rows(PLAIN), TransactionState::None),
+    ];
+    for (payloads, transaction) in steps {
+        let before = connection.transaction();
+        assert_eq!(connection.query("select 1"), Ok(()));
+        assert_eq!(connection.transaction(), before);
+        answer(&mut connection, &payloads);
+        assert_eq!(connection.transaction(), transaction);
+    }
+
+    // The answer to a prepare tells no state, but its error does as every other.
+    assert_eq!(connection.query("begin"), Ok(()));
+    answer(&mut connection, &[ok(0, 0, IN_TRANSACTION, 0, "")]);
+    let statement = prepare(&mut connection, 1);
+    assert_eq!(connection.transaction(), TransactionState::ReadWrite);
+    assert_eq!(connection.close_statement(&statement), Ok(()));
+    assert_eq!(connection.transaction(), TransactionState::ReadWrite);
+    assert_eq!(connection.prepare("selec"), Ok(()));
+    answer(&mut connection, &[SYNTAX_ERROR.to_vec()]);
+    assert_eq!(connection.transaction(), TransactionState::Unknown);
+    assert_eq!(connection.ping(), Ok(()));
+    answer(&mut connection, &[ok(0, 0, IN_TRANSACTION, 0, "")]);
+    assert_eq!(connection.transaction(), TransactionState::ReadWrite);
+}
+
+/// No command is taken before the login or the command before has ended.
+fn busy() {
+    let refused = [(); 5].map(|_| Err(SendError::Busy));
+    let options = taken(Options::new("app"));
+    for mut connection in [Connection::new(&options), over_tls(&options, GREETING), querying(), pinging()] {
+        assert_eq!(every_command(&mut connection), refused);
+        assert_eq!(connection.take_output(), Vec::new());
+    }
+
+    // Nor between two results of a command, and the refusal leaves the rest of the answer as it is.
+    let mut connection = querying();
+    assert_eq!(connection.receive(&packet(1, &ok(0, 0, MORE, 0, ""))), Ok(()));
+    assert_eq!(drain(&mut connection), (vec![Event::Completed(completion(true))], None));
+    assert_eq!(every_command(&mut connection), refused);
+    assert_eq!(connection.receive(&packet(2, &ok(0, 0, PLAIN, 0, ""))), Ok(()));
+    assert_eq!(drain(&mut connection), (vec![Event::Completed(completion(false))], None));
+    assert!(connection.is_idle());
+}
+
+/// A statement of another connection, and one with another number of parameters.
+fn refused_statements() {
+    let mut greeting = GREETING.to_vec();
+    greeting[12] ^= 1;
+    let mut other = connected_to(&taken(Options::new("app")), &greeting);
+    let (mut connection, statement) = prepared(2);
+    // Whether it is foreign counts before how many parameters it takes.
+    assert_eq!(other.execute(&statement, &[]), Err(SendError::ForeignStatement));
+    assert_eq!(other.execute(&statement, &[Value::Null, Value::Null]), Err(SendError::ForeignStatement));
+    assert_eq!(other.close_statement(&statement), Err(SendError::ForeignStatement));
+    assert!(other.is_idle());
+    assert_eq!(other.take_output(), Vec::new());
+
+    for given in [0, 1, 3] {
+        let refused = connection.execute(&statement, &vec![Value::Null; given]);
+        assert_eq!(refused, Err(SendError::ParameterCount { expected: 2, given }));
+    }
+    assert!(connection.is_idle());
+    assert_eq!(connection.take_output(), Vec::new());
+    assert_eq!(connection.execute(&statement, &[Value::Null, Value::Null]), Ok(()));
+}
+
+/// A command at the limit is sent, and one a byte longer is refused.
+fn limits() {
+    let limit = 100;
+    let options = taken(Options::new("app")).with_limits(Limits::default().with_max_packet_bytes(limit));
+    let mut connection = connected_to(&options, GREETING);
+    let too_large = Err(SendError::TooLarge { limit });
+
+    // The code of the command counts too.
+    let (fits, beyond) = ("a".repeat(limit - 1), "a".repeat(limit));
+    assert_eq!(connection.query(&beyond), too_large);
+    assert_eq!(connection.prepare(&beyond), too_large);
+    let statement = prepare(&mut connection, 1);
+    // Beside the text stand 10 bytes, the bitmap, the mark of the types, a type, and the length.
+    assert_eq!(connection.execute(&statement, &[Value::from("a".repeat(limit - 14))]), too_large);
+    assert!(connection.is_idle());
+    assert_eq!(connection.take_output(), Vec::new());
+
+    assert_eq!(connection.execute(&statement, &[Value::from("a".repeat(limit - 15))]), Ok(()));
+    assert_eq!(connection.take_output().len(), limit + 4);
+    answer(&mut connection, &[ok(0, 0, PLAIN, 0, "")]);
+    assert_eq!(connection.query(&fits), Ok(()));
+    assert_eq!(connection.take_output(), packet(0, &[b"\x03", fits.as_bytes()].concat()));
+    answer(&mut connection, &[ok(0, 0, PLAIN, 0, "")]);
+    assert_eq!(connection.prepare(&fits), Ok(()));
+    assert_eq!(connection.take_output(), packet(0, &[b"\x16", fits.as_bytes()].concat()));
+}
+
+/// A command of 16 MiB, whose last part is empty. Each part takes a number, so the answer starts at 2.
+fn commands_in_parts() {
+    let mut connection = connected();
+    let statement = "a".repeat(FULL_PART - 1);
+    assert_eq!(connection.query(&statement), Ok(()));
+    let payload = [b"\x03", statement.as_bytes()].concat();
+    assert!(connection.take_output() == [packet(0, &payload), packet(1, b"")].concat());
+    assert_eq!(connection.receive(&packet(2, &ok(0, 0, PLAIN, 0, ""))), Ok(()));
+    assert_eq!(drain(&mut connection), (vec![Event::Completed(completion(false))], None));
+}
+
+/// A result of more packets than there are numbers.
+fn numbers_that_wrap() {
+    let mut payloads = vec![vec![1], column("a", 8, 63, 0x81)];
+    payloads.extend(vec![b"\x011".to_vec(); 600]);
+    payloads.push(rows_end(PLAIN));
+    let mut connection = querying();
+    assert_eq!(connection.receive(&packets(1, &payloads)), Ok(()));
+    let (events, error) = drain(&mut connection);
+    assert_eq!((events.len(), error), (602, None));
+    assert_eq!(events.last(), Some(&Event::Completed(completion(false))));
+    assert!(connection.is_idle());
+}
+
+/// A row whose value has 16 MiB starts with the byte that ends the rows, and is still a row.
+fn long_rows() {
+    let value = vec![b'a'; FULL_PART + 1];
+    let row = [b"\xfe".as_slice(), &(value.len() as u64).to_le_bytes(), &value].concat();
+    let mut connection = querying();
+    assert_eq!(connection.receive(&packets(1, &[vec![1], column("a", 252, 63, 0)])), Ok(()));
+    assert_eq!(connection.receive(&packet(3, &row[..FULL_PART])), Ok(()));
+    assert_eq!(connection.receive(&packet(4, &row[FULL_PART..])), Ok(()));
+    assert_eq!(connection.receive(&packet(5, &rows_end(PLAIN))), Ok(()));
+    let (events, error) = drain(&mut connection);
+    assert_eq!(error, None);
+    let [Event::Columns(_), Event::Row(row), Event::Completed(_)] = events.as_slice() else {
+        panic!("{} events", events.len())
+    };
+    assert!(matches!(row.as_slice(), [Value::Bytes(bytes)] if *bytes == value));
+}

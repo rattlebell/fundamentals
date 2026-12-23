@@ -1,3 +1,178 @@
 #![dialect(Rust)]
 
 //! The state machine of one command and its answer.
+
+use crate::binary;
+use crate::column::Column;
+use crate::error::{ProtocolError, ServerError};
+use crate::event::{Completion, TransactionState};
+use crate::limits::Limits;
+use crate::packet::{FULL_PART_BYTES, HEADER_BYTES};
+use crate::reply::{read_error, read_ok, ERROR_HEADER, OK_HEADER, ROWS_END_HEADER};
+use crate::text;
+use crate::value::Value;
+use crate::wire::Reader;
+
+/// The first byte of the packet by which the server asks for a file of the client.
+const LOCAL_INFILE_HEADER: u8 = 0xfb;
+
+/// The commands the server answers.
+#[derive(Clone, Copy)]
+pub enum Command {
+    Query,
+    Prepare,
+    Execute,
+    Ping,
+}
+
+/// A command whose answer has not ended.
+pub struct Exchange {
+    /// What the definitions of the columns of one result may take together.
+    max_packet_bytes: usize,
+    state: State,
+}
+
+/// What is due next. An ERR may come in the place of each.
+enum State {
+    /// The first packet of a result.
+    Result { protocol: Protocol },
+    /// The definitions of `left` columns, at least one, behind those of `columns`, which took `bytes`.
+    Columns { protocol: Protocol, left: u64, columns: Vec<Column>, bytes: usize },
+    /// A row, or the end of the rows.
+    Rows { protocol: Protocol, columns: Vec<Column> },
+    /// The OK to a ping.
+    Pong,
+    /// The first packet of the answer to a prepare.
+    Preparation,
+    /// The definitions of `left` parameters and columns of a statement, at least one.
+    Definitions { id: u32, parameter_count: u16, left: u32 },
+}
+
+/// The form of the rows.
+#[derive(Clone, Copy)]
+enum Protocol {
+    Text,
+    Binary,
+}
+
+/// What a packet of the server came to.
+pub enum Step {
+    /// The server says more by itself.
+    Wait,
+    Columns(Vec<Column>),
+    Row(Vec<Value>),
+    /// A result ended, and the command with it unless it `has_more_results`.
+    Completed { completion: Completion, transaction: TransactionState },
+    /// The server prepared the statement `id`, which ends the command.
+    Prepared { id: u32, parameter_count: u16 },
+    /// The server refused the command, which ends it.
+    Failed(ServerError),
+}
+
+impl Exchange {
+    /// The exchange of a `command` that was just sent.
+    pub fn new(command: Command, limits: Limits) -> Exchange {
+        let state = match command {
+            Command::Query => State::Result { protocol: Protocol::Text },
+            Command::Execute => State::Result { protocol: Protocol::Binary },
+            Command::Prepare => State::Preparation,
+            Command::Ping => State::Pong,
+        };
+        Exchange { max_packet_bytes: limits.max_packet_bytes(), state }
+    }
+
+    /// Takes the next payload of the server.
+    pub fn take(&mut self, payload: &[u8]) -> Result<Step, ProtocolError> {
+        let header = payload.first().copied();
+        // Neither a definition nor a row of either protocol starts with this byte.
+        if header == Some(ERROR_HEADER) {
+            return read_error(payload).map(Step::Failed);
+        }
+        match &mut self.state {
+            State::Result { protocol } => {
+                match header {
+                    Some(OK_HEADER) => return complete(payload),
+                    Some(LOCAL_INFILE_HEADER) => return Err(ProtocolError::LocalInfile),
+                    _ => {}
+                }
+                let left = read_column_count(payload)?;
+                self.state = State::Columns { protocol: *protocol, left, columns: Vec::new(), bytes: 0 };
+                Ok(Step::Wait)
+            }
+            State::Columns { protocol, left, columns, bytes } => {
+                *bytes = bytes.saturating_add(HEADER_BYTES).saturating_add(payload.len());
+                if *bytes > self.max_packet_bytes {
+                    return Err(ProtocolError::PacketTooLarge { limit: self.max_packet_bytes });
+                }
+                columns.push(Column::parse(payload)?);
+                if *left > 1 {
+                    *left -= 1;
+                    return Ok(Step::Wait);
+                }
+                let columns = std::mem::take(columns);
+                self.state = State::Rows { protocol: *protocol, columns: columns.clone() };
+                Ok(Step::Columns(columns))
+            }
+            State::Rows { protocol, columns } => {
+                // In a longer payload the byte starts the length of a value of 16 MiB or more.
+                if header == Some(ROWS_END_HEADER) && payload.len() < FULL_PART_BYTES {
+                    self.state = State::Result { protocol: *protocol };
+                    return complete(payload);
+                }
+                let row = match protocol {
+                    Protocol::Text => text::read_row(payload, columns)?,
+                    Protocol::Binary => binary::read_row(payload, columns)?,
+                };
+                Ok(Step::Row(row))
+            }
+            State::Pong if header == Some(OK_HEADER) => complete(payload),
+            State::Preparation if header == Some(OK_HEADER) => {
+                let (id, parameter_count, left) = read_preparation(payload)?;
+                if left == 0 {
+                    return Ok(Step::Prepared { id, parameter_count });
+                }
+                self.state = State::Definitions { id, parameter_count, left };
+                Ok(Step::Wait)
+            }
+            State::Pong | State::Preparation => Err(ProtocolError::UnexpectedPacket),
+            State::Definitions { id, parameter_count, left } => {
+                if *left > 1 {
+                    *left -= 1;
+                    return Ok(Step::Wait);
+                }
+                Ok(Step::Prepared { id: *id, parameter_count: *parameter_count })
+            }
+        }
+    }
+}
+
+/// The end of a result, by an OK whose header the caller checked.
+fn complete(payload: &[u8]) -> Result<Step, ProtocolError> {
+    let (completion, transaction) = read_ok(payload)?;
+    Ok(Step::Completed { completion, transaction })
+}
+
+/// Reads how many columns a result has, which is never 0.
+fn read_column_count(payload: &[u8]) -> Result<u64, ProtocolError> {
+    let mut reader = Reader::new(payload, "column count");
+    let count = reader.length_encoded_integer()?;
+    reader.finish()?;
+    if count == 0 {
+        return Err(reader.malformed());
+    }
+    Ok(count)
+}
+
+/// Reads the number of a prepared statement, how many parameters it takes, and how many definitions
+/// follow.
+fn read_preparation(payload: &[u8]) -> Result<(u32, u16, u32), ProtocolError> {
+    let mut reader = Reader::new(payload, "answer to a prepare");
+    reader.u8()?;
+    let id = reader.u32()?;
+    let column_count = reader.u16()?;
+    let parameter_count = reader.u16()?;
+    // A filler, and the warnings, which `SHOW WARNINGS` lists.
+    reader.bytes(3)?;
+    reader.finish()?;
+    Ok((id, parameter_count, u32::from(column_count) + u32::from(parameter_count)))
+}
