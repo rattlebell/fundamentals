@@ -1,8 +1,13 @@
 #![dialect(Rust)]
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::mem;
 
+use crate::error::ResponseError;
 use crate::headers::Headers;
+use crate::inbox::Inbox;
+use crate::limits::Limits;
+use crate::syntax::{is_field_text, is_token, number, trimmed};
 
 /// The head of a response: its status and its headers. The body comes as `Event::Body`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -22,4 +27,141 @@ impl Response {
     pub fn headers(&self) -> &Headers {
         &self.headers
     }
+}
+
+/// A `Response` with what only its framing depends on.
+pub(crate) struct ResponseHead {
+    pub(crate) response: Response,
+    /// Whether the version is HTTP/1.0, which has no `transfer-encoding` and closes unless it says
+    /// `keep-alive`. Every other minor version counts as 1.1 (RFC 9110, section 2.5).
+    pub(crate) is_http_1_0: bool,
+}
+
+/// Reads the head of one response, from its status line to the empty line.
+pub(crate) struct HeadReader {
+    status_line: Option<StatusLine>,
+    fields: FieldReader,
+}
+
+#[derive(Clone, Copy)]
+struct StatusLine {
+    status: u16,
+    is_http_1_0: bool,
+}
+
+impl HeadReader {
+    pub(crate) fn new(limits: &Limits) -> HeadReader {
+        HeadReader { status_line: None, fields: FieldReader::new(limits) }
+    }
+
+    /// Reads each line that is there. Answers the head at its empty line, and `None` before it.
+    pub(crate) fn read(&mut self, inbox: &mut Inbox) -> Result<Option<ResponseHead>, ResponseError> {
+        let status_line = match self.status_line {
+            Some(status_line) => status_line,
+            None => match self.fields.take_line(inbox)? {
+                Some(line) => parse_status_line(line)?,
+                None => return Ok(None),
+            },
+        };
+        self.status_line = Some(status_line);
+        let Some(headers) = self.fields.read(inbox)? else {
+            return Ok(None);
+        };
+        let response = Response { status: status_line.status, headers };
+        Ok(Some(ResponseHead { response, is_http_1_0: status_line.is_http_1_0 }))
+    }
+}
+
+/// Reads the field lines of a head or of the trailers, and holds them to `Limits::max_head_bytes` and
+/// `Limits::max_fields`.
+pub(crate) struct FieldReader {
+    headers: Headers,
+    bytes_left: usize,
+    fields_left: usize,
+}
+
+impl FieldReader {
+    pub(crate) fn new(limits: &Limits) -> FieldReader {
+        FieldReader {
+            headers: Headers::default(),
+            bytes_left: limits.max_head_bytes(),
+            fields_left: limits.max_fields(),
+        }
+    }
+
+    /// Reads each line that is there. Answers the fields at the empty line, and `None` before it.
+    pub(crate) fn read(&mut self, inbox: &mut Inbox) -> Result<Option<Headers>, ResponseError> {
+        while let Some(line) = self.take_line(inbox)? {
+            if line.is_empty() {
+                return Ok(Some(mem::take(&mut self.headers)));
+            }
+            self.read_field_line(line)?;
+        }
+        Ok(None)
+    }
+
+    /// The next line, counted against the limit of bytes.
+    fn take_line<'a>(&mut self, inbox: &'a mut Inbox) -> Result<Option<&'a [u8]>, ResponseError> {
+        let line = inbox.take_line(self.bytes_left, ResponseError::HeadTooLarge)?;
+        if let Some(line) = line {
+            // The inbox held the line and its CRLF to what is left, so this stays above zero.
+            self.bytes_left -= line.len() + 2;
+        }
+        Ok(line)
+    }
+
+    fn read_field_line(&mut self, line: &[u8]) -> Result<(), ResponseError> {
+        // A user agent joins a folded line to the value before it (RFC 9112, section 5.2).
+        if line.starts_with(b" ") || line.starts_with(b"\t") {
+            let content = trimmed(line);
+            if !is_field_text(content) || !self.headers.continue_last(content) {
+                return Err(ResponseError::InvalidFieldLine);
+            }
+            return Ok(());
+        }
+        if self.fields_left == 0 {
+            return Err(ResponseError::TooManyFields);
+        }
+        self.fields_left -= 1;
+        let (name, value) = parse_field_line(line).ok_or(ResponseError::InvalidFieldLine)?;
+        self.headers.append(name, value);
+        Ok(())
+    }
+}
+
+/// The version and the status of a status line (RFC 9112, section 4), whose reason is checked and dropped.
+fn parse_status_line(line: &[u8]) -> Result<StatusLine, ResponseError> {
+    let rest = line.strip_prefix(b"HTTP/").ok_or(ResponseError::InvalidStatusLine)?;
+    let version_length = rest.iter().position(|byte| *byte == b' ').unwrap_or(rest.len());
+    let is_http_1_0 = match &rest[..version_length] {
+        [b'1', b'.', minor] if minor.is_ascii_digit() => *minor == b'0',
+        _ => return Err(ResponseError::UnsupportedVersion),
+    };
+    let status = parse_status(&rest[version_length..]).ok_or(ResponseError::InvalidStatusLine)?;
+    Ok(StatusLine { status, is_http_1_0 })
+}
+
+/// The status in what follows the version: a space, three digits from 100, then nothing or a space and
+/// a reason.
+fn parse_status(text: &[u8]) -> Option<u16> {
+    let text = text.strip_prefix(b" ")?;
+    let status = number(text.get(..3)?, 10)?;
+    let reason = &text[3..];
+    let is_reason = reason.is_empty() || (reason.starts_with(b" ") && is_field_text(reason));
+    if status < 100 || !is_reason {
+        return None;
+    }
+    // Three digits fit a `u16`.
+    Some(status as u16)
+}
+
+/// The name and the trimmed value of a field line. A name with whitespace before its colon is no token.
+fn parse_field_line(line: &[u8]) -> Option<(&str, &[u8])> {
+    let colon = line.iter().position(|byte| *byte == b':')?;
+    let name = &line[..colon];
+    let value = trimmed(&line[colon + 1..]);
+    if !is_token(name) || !is_field_text(value) {
+        return None;
+    }
+    Some((std::str::from_utf8(name).ok()?, value))
 }

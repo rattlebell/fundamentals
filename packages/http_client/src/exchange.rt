@@ -4,12 +4,13 @@ use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use crate::error::{ResponseError, SendError};
-use crate::framing::{Asked, AskedKind};
+use crate::framing::{chunk_size, frame, persists, Asked, AskedKind, Framing};
 use crate::headers::Headers;
+use crate::inbox::Inbox;
 use crate::limits::Limits;
 use crate::method::Method;
 use crate::request::{Body, Request};
-use crate::response::Response;
+use crate::response::{FieldReader, HeadReader, Response, ResponseHead};
 use crate::tunnel::Tunnel;
 
 /// What `Exchange::next_event` answers.
@@ -79,8 +80,15 @@ impl fmt::Debug for Connection {
 /// It has no `Debug` and no comparison, since it holds received bytes not yet read, a cookie among them.
 pub struct Exchange {
     asked: Asked,
-    sending: Sending,
     limits: Limits,
+    sending: Sending,
+    inbox: Inbox,
+    /// Whether the server closed its side.
+    is_closed: bool,
+    reading: Reading,
+    interim_responses_left: usize,
+    body_bytes_left: u64,
+    after_end: AfterEnd,
 }
 
 /// What is still to be sent of the body of the request. `Sized` with 0 left is a whole request.
@@ -88,6 +96,32 @@ pub struct Exchange {
 enum Sending {
     Sized { left: u64 },
     Chunked,
+}
+
+/// Which part of the response the next unread byte belongs to.
+enum Reading {
+    /// The head of an interim or the final response.
+    Head(HeadReader),
+    /// A body, or one chunk of it, with this many bytes left. A response without a body has 0 left.
+    Data { left: u64, is_chunk: bool },
+    /// A body that ends with the connection.
+    UntilClose,
+    /// The line with the size of a chunk.
+    ChunkLine,
+    /// The CRLF after the data of a chunk.
+    ChunkEnd,
+    Trailers(FieldReader),
+    /// `Event::End` was answered.
+    Ended { trailers: Headers },
+    Failed(ResponseError),
+}
+
+/// What the head of the final response leaves of the connection, once the response has ended.
+#[derive(Debug, Clone, Copy)]
+enum AfterEnd {
+    Closes,
+    Persists,
+    HandsOver,
 }
 
 impl Exchange {
@@ -108,13 +142,13 @@ impl Exchange {
             Body::Sized(length) => Sending::Sized { left: *length },
             Body::Chunked => Sending::Chunked,
         };
-        (Exchange { asked: Asked::new(kind, request.headers()), sending, limits }, bytes)
+        (Exchange::new(Asked::new(kind, request.headers()), sending, limits), bytes)
     }
 
     /// Starts the exchange of `tunnel`, and answers the bytes to write to the proxy.
     pub fn connect(tunnel: &Tunnel, limits: Limits) -> (Exchange, Vec<u8>) {
         let asked = Asked::new(AskedKind::Tunnel, tunnel.headers());
-        (Exchange { asked, sending: Sending::Sized { left: 0 }, limits }, tunnel.head_bytes())
+        (Exchange::new(asked, Sending::Sized { left: 0 }, limits), tunnel.head_bytes())
     }
 
     /// The bytes to write for `data`, the next part of a `Body::Sized` or a `Body::Chunked`.
@@ -123,36 +157,189 @@ impl Exchange {
     /// without a body to send. An empty part of a chunked body writes nothing, since an empty chunk
     /// would end it.
     pub fn send_body(&mut self, data: &[u8]) -> Result<Vec<u8>, SendError> {
-        todo!()
+        match self.sending {
+            Sending::Sized { left } => {
+                let length = data.len() as u64;
+                if length > left {
+                    return Err(SendError::BodyTooLong { excess: length - left });
+                }
+                self.sending = Sending::Sized { left: left - length };
+                Ok(data.to_vec())
+            }
+            Sending::Chunked if data.is_empty() => Ok(Vec::new()),
+            Sending::Chunked => {
+                let mut bytes = format!("{:x}\r\n", data.len()).into_bytes();
+                bytes.extend_from_slice(data);
+                bytes.extend_from_slice(b"\r\n");
+                Ok(bytes)
+            }
+        }
     }
 
     /// The bytes to write for the end of the body, which only a chunked one has. A body short of its
     /// declared length is `SendError::BodyTooShort`. A second call writes nothing.
     pub fn finish_body(&mut self) -> Result<Vec<u8>, SendError> {
-        todo!()
+        match self.sending {
+            Sending::Sized { left: 0 } => Ok(Vec::new()),
+            Sending::Sized { left } => Err(SendError::BodyTooShort { missing: left }),
+            Sending::Chunked => {
+                self.sending = Sending::Sized { left: 0 };
+                Ok(b"0\r\n\r\n".to_vec())
+            }
+        }
     }
 
     /// Takes the bytes the caller read from the connection.
     pub fn receive(&mut self, data: &[u8]) {
-        todo!()
+        self.inbox.receive(data);
     }
 
     /// Takes note that the server closed its side. Only a clean end counts, such as a read of 0 bytes and
     /// under TLS its `close_notify`, because a body until close cannot tell a cut from its end: on any
     /// other end the caller drops the exchange.
     pub fn receive_end(&mut self) {
-        todo!()
+        self.is_closed = true;
     }
 
     /// The next event of the response. `None` says that more bytes are due, and nothing else, so it never
     /// comes after `receive_end`. An error comes again at each later call.
     pub fn next_event(&mut self) -> Result<Option<Event>, ResponseError> {
-        todo!()
+        let answer = self.read_event();
+        if let Err(error) = &answer {
+            self.reading = Reading::Failed(*error);
+        }
+        answer
     }
 
     /// What the connection is good for now. Before `Event::End`, before the end of the body of the
     /// request, and after an error it is `Connection::MustClose`.
     pub fn finish(self) -> Connection {
-        todo!()
+        let is_request_whole = matches!(self.sending, Sending::Sized { left: 0 });
+        if !is_request_whole || !matches!(self.reading, Reading::Ended { .. }) {
+            return Connection::MustClose;
+        }
+        match self.after_end {
+            AfterEnd::HandsOver => Connection::HandedOver { received: self.inbox.unread().to_vec() },
+            // A byte after the response answers no request, so whatever follows it is not to be trusted.
+            AfterEnd::Persists if !self.is_closed && self.inbox.is_empty() => Connection::Reusable,
+            AfterEnd::Persists | AfterEnd::Closes => Connection::MustClose,
+        }
+    }
+
+    fn new(asked: Asked, sending: Sending, limits: Limits) -> Exchange {
+        Exchange {
+            asked,
+            limits,
+            sending,
+            inbox: Inbox::new(),
+            is_closed: false,
+            reading: Reading::Head(HeadReader::new(&limits)),
+            interim_responses_left: limits.max_interim_responses(),
+            body_bytes_left: limits.max_body_bytes(),
+            after_end: AfterEnd::Closes,
+        }
+    }
+
+    /// Reads the received bytes up to the next event. An error it answers ends the reading.
+    fn read_event(&mut self) -> Result<Option<Event>, ResponseError> {
+        loop {
+            match &mut self.reading {
+                Reading::Head(reader) => {
+                    let Some(head) = reader.read(&mut self.inbox)? else {
+                        return self.starved();
+                    };
+                    return self.take_head(head).map(Some);
+                }
+                Reading::Data { left: 0, is_chunk } => {
+                    self.reading =
+                        if *is_chunk { Reading::ChunkEnd } else { Reading::Ended { trailers: Headers::default() } };
+                }
+                Reading::Data { left, .. } => {
+                    // Judged before the first byte, so a caller never gets a part of a body it cannot have.
+                    if *left > self.body_bytes_left {
+                        return Err(ResponseError::BodyTooLarge);
+                    }
+                    let bytes = self.inbox.take_bytes(*left).to_vec();
+                    if bytes.is_empty() {
+                        return self.starved();
+                    }
+                    *left -= bytes.len() as u64;
+                    self.body_bytes_left -= bytes.len() as u64;
+                    return Ok(Some(Event::Body(bytes)));
+                }
+                Reading::UntilClose => {
+                    let bytes = self.inbox.take_bytes(self.body_bytes_left).to_vec();
+                    if !bytes.is_empty() {
+                        self.body_bytes_left -= bytes.len() as u64;
+                        return Ok(Some(Event::Body(bytes)));
+                    }
+                    if !self.inbox.is_empty() {
+                        return Err(ResponseError::BodyTooLarge);
+                    }
+                    if !self.is_closed {
+                        return Ok(None);
+                    }
+                    self.reading = Reading::Ended { trailers: Headers::default() };
+                }
+                Reading::ChunkLine => {
+                    let max_bytes = self.limits.max_chunk_line_bytes();
+                    let Some(line) = self.inbox.take_line(max_bytes, ResponseError::ChunkLineTooLong)? else {
+                        return self.starved();
+                    };
+                    self.reading = match chunk_size(line)? {
+                        0 => Reading::Trailers(FieldReader::new(&self.limits)),
+                        size => Reading::Data { left: size, is_chunk: true },
+                    };
+                }
+                Reading::ChunkEnd => {
+                    if !self.inbox.take_chunk_end()? {
+                        return self.starved();
+                    }
+                    self.reading = Reading::ChunkLine;
+                }
+                Reading::Trailers(reader) => {
+                    let Some(trailers) = reader.read(&mut self.inbox)? else {
+                        return self.starved();
+                    };
+                    self.reading = Reading::Ended { trailers };
+                }
+                Reading::Ended { trailers } => return Ok(Some(Event::End { trailers: trailers.clone() })),
+                Reading::Failed(error) => return Err(*error),
+            }
+        }
+    }
+
+    /// The answer where the received bytes end inside a response: more are due, unless the server closed.
+    fn starved(&self) -> Result<Option<Event>, ResponseError> {
+        if !self.is_closed {
+            return Ok(None);
+        }
+        if self.inbox.has_received() {
+            return Err(ResponseError::ClosedInsideResponse);
+        }
+        Err(ResponseError::ClosedBeforeResponse)
+    }
+
+    /// The event of a whole `head`, and the turn to what follows it.
+    fn take_head(&mut self, head: ResponseHead) -> Result<Event, ResponseError> {
+        let framing = frame(&self.asked, &head)?;
+        let after_http = if persists(&self.asked, &head) { AfterEnd::Persists } else { AfterEnd::Closes };
+        let (reading, after_end) = match framing {
+            Framing::Interim => {
+                if self.interim_responses_left == 0 {
+                    return Err(ResponseError::TooManyInterimResponses);
+                }
+                self.interim_responses_left -= 1;
+                self.reading = Reading::Head(HeadReader::new(&self.limits));
+                return Ok(Event::Interim(head.response));
+            }
+            Framing::HandOver => (Reading::Data { left: 0, is_chunk: false }, AfterEnd::HandsOver),
+            Framing::Length(length) => (Reading::Data { left: length, is_chunk: false }, after_http),
+            Framing::Chunked => (Reading::ChunkLine, after_http),
+            Framing::UntilClose => (Reading::UntilClose, after_http),
+        };
+        self.reading = reading;
+        self.after_end = after_end;
+        Ok(Event::Response(head.response))
     }
 }
