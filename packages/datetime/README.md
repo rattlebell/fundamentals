@@ -1,8 +1,9 @@
 # @rattlebell/datetime
 
 A date and time in UTC on the proleptic Gregorian calendar, for the years 0000 to 9999 of RFC 3339: from and to
-seconds since the Unix epoch, from a `SystemTime` the caller passes, and RFC 3339 text, read and written. Bad input is
-an `Err`, never a panic, and no function reads a clock or does IO.
+seconds since the Unix epoch, from a `SystemTime` the caller passes, and RFC 3339 text, read and written. Beside it, the
+days of that calendar in every year, as a count from and to year, month, and day. Bad input is an `Err`, never a panic,
+and no function reads a clock or does IO.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -30,6 +31,9 @@ assert_eq!(parse_rfc3339("2016-12-31T23:59:60Z"), Err(ParseError::LeapSecond { i
   - `year`, `month`, `day`, `hour`, `minute`, `second`, `nanosecond`, `unix_seconds() -> i64`,
     `weekday() -> Weekday`, `day_of_year() -> u16`.
 - `parse_rfc3339(text: &str) -> Result<DateTime, ParseError>`: a `date-time` of RFC 3339, section 5.6, moved to UTC.
+- `days_from_civil(year: i32, month: u8, day: u8) -> Result<i64, FieldError>`: the days from 1970-01-01 to a date of any
+  year, where the year 0 is 1 BC.
+- `civil_from_days(days: i32) -> (i32, u8, u8)`: the way back, the year, the month, and the day, for every `i32`.
 - `Weekday`: `Monday` to `Sunday`, in the order of ISO 8601.
 - `FieldError`: the field out of range and its value: `Year`, `Month`, `Day { day, last_day }`, `Hour`, `Minute`,
   `Second`, `Nanosecond`.
@@ -44,8 +48,8 @@ Each error has `Display` and the lawful `Eq`, `Ord`, and `Hash`.
 
 - **No leap second.** `:60` is `ParseError::LeapSecond`, and `DateTime::new` refuses second 60. A `DateTime` is an
   instant counted in Unix seconds, where every day has 86 400 seconds, so a 61st second of a minute has no place.
-- **The years 0000 to 9999 alone,** the years RFC 3339 can write. Seconds outside them, and text whose offset moves it
-  outside them, are refused.
+- **A `DateTime` has the years 0000 to 9999 alone,** the years RFC 3339 can write. Seconds outside them, and text whose
+  offset moves it outside them, are refused. Only `days_from_civil` and `civil_from_days` go beyond them.
 - **UTC alone.** An offset is applied as the text is read and not kept; `-00:00` reads as UTC. `Display` always writes
   `Z`, the fraction only when it is not zero, and without trailing zeros.
 - **The strict form of section 5.6.** `T` and `Z` may be lower case, but the space in place of `T` is refused, and so
