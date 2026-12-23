@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+
+//! The identifier octets and the length octets of an element, X.690 sections 8.1.2, 8.1.3, and 10.1.
+//! Each parser reads from the start of a slice, which may go on after what it reads.
+
+use crate::error::DerErrorKind;
+use crate::tag::{Tag, TagClass};
+
+/// The low five bits of an identifier octet that say that the number follows in octets of its own.
+const HIGH_TAG_NUMBER: u8 = 0x1f;
+
+/// The most octets of a length that a `u64` holds.
+const MAX_LENGTH_OCTETS: usize = 8;
+
+/// The tag at the start of `bytes` and the count of octets it takes.
+pub fn parse_tag(bytes: &[u8]) -> Result<(Tag, usize), DerErrorKind> {
+    if bytes.is_empty() {
+        return Err(DerErrorKind::Truncated);
+    }
+    let first = bytes[0];
+    let class = match first >> 6 {
+        0 => TagClass::Universal,
+        1 => TagClass::Application,
+        2 => TagClass::ContextSpecific,
+        _ => TagClass::Private,
+    };
+    let low_number = first & HIGH_TAG_NUMBER;
+    let (number, size) = if low_number == HIGH_TAG_NUMBER {
+        parse_high_tag_number(bytes)?
+    } else {
+        (low_number as u32, 1)
+    };
+    let tag = Tag { class, is_constructed: first & 0x20 != 0, number };
+    if class == TagClass::Universal && number == 0 {
+        return Err(DerErrorKind::ReservedTag);
+    }
+    if !tag.has_valid_form() {
+        return Err(DerErrorKind::InvalidForm);
+    }
+    Ok((tag, size))
+}
+
+/// The number of a tag in the high form, whose octets start at index 1 of `bytes`, and the count of
+/// octets of the whole tag.
+fn parse_high_tag_number(bytes: &[u8]) -> Result<(u32, usize), DerErrorKind> {
+    let mut number: u32 = 0;
+    let mut index = 1;
+    while index < bytes.len() {
+        let octet = bytes[index];
+        if index == 1 && octet == 0x80 {
+            return Err(DerErrorKind::NonMinimalTag);
+        }
+        if number > u32::MAX >> 7 {
+            return Err(DerErrorKind::TagNumberTooLarge);
+        }
+        number = number << 7 | (octet & 0x7f) as u32;
+        index += 1;
+        if octet & 0x80 == 0 {
+            if number < HIGH_TAG_NUMBER as u32 {
+                return Err(DerErrorKind::NonMinimalTag);
+            }
+            return Ok((number, index));
+        }
+    }
+    Err(DerErrorKind::Truncated)
+}
+
+/// The length at the start of `bytes` and the count of octets it takes.
+pub fn parse_length(bytes: &[u8]) -> Result<(u64, usize), DerErrorKind> {
+    if bytes.is_empty() {
+        return Err(DerErrorKind::Truncated);
+    }
+    let first = bytes[0];
+    if first < 0x80 {
+        return Ok((first as u64, 1));
+    }
+    if first == 0x80 {
+        return Err(DerErrorKind::IndefiniteLength);
+    }
+    if bytes.len() < 2 {
+        return Err(DerErrorKind::Truncated);
+    }
+    if bytes[1] == 0 {
+        return Err(DerErrorKind::NonMinimalLength);
+    }
+    // The first octet is not zero, so a ninth one makes the length 2^64 or more.
+    let count = (first & 0x7f) as usize;
+    if count > MAX_LENGTH_OCTETS {
+        return Err(DerErrorKind::LengthTooLarge);
+    }
+    if bytes.len() < 1 + count {
+        return Err(DerErrorKind::Truncated);
+    }
+    let mut length: u64 = 0;
+    for &octet in &bytes[1..1 + count] {
+        length = length << 8 | octet as u64;
+    }
+    if length < 0x80 {
+        return Err(DerErrorKind::NonMinimalLength);
+    }
+    Ok((length, 1 + count))
+}
