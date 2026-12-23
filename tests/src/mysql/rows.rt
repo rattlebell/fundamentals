@@ -4,7 +4,7 @@
 use rattlebell__mysql::{Column, Connection, ConnectionError, Event, ProtocolError, Value};
 
 use super::values::{date, date_time, decimal, time};
-use super::{column, described, drain, executing, outcome, packets, querying};
+use super::{column, completion, described, drain, executing, outcome, packets, querying, rows_end};
 
 const ROW: ConnectionError = ConnectionError::Protocol(ProtocolError::Malformed { part: "row" });
 
@@ -27,23 +27,9 @@ pub fn run() {
     names();
     texts();
     binaries();
+    floats_of_expressions();
+    decimals_of_expressions();
     bitmaps();
-}
-
-#[derive(Clone, Copy)]
-enum Protocol {
-    Text,
-    Binary,
-}
-
-impl Protocol {
-    /// A connection that waits for a result whose rows are of this protocol.
-    fn connection(self) -> Connection {
-        match self {
-            Protocol::Text => querying(),
-            Protocol::Binary => executing(),
-        }
-    }
 }
 
 /// The start of a result: the count of `definitions`, and them.
@@ -53,9 +39,14 @@ fn start(definitions: &[Vec<u8>]) -> Vec<Vec<u8>> {
     payloads
 }
 
-/// The values of the row `payload` below `definitions`, or the error that ends the connection.
-fn read(protocol: Protocol, definitions: &[Vec<u8>], payload: &[u8]) -> Result<Vec<Value>, ConnectionError> {
-    let mut connection = protocol.connection();
+/// The values of the row `payload` below `definitions` on the connection `build` gives, or the error that
+/// ends it.
+fn read(
+    build: fn() -> Connection,
+    definitions: &[Vec<u8>],
+    payload: &[u8],
+) -> Result<Vec<Value>, ConnectionError> {
+    let mut connection = build();
     let mut payloads = start(definitions);
     payloads.push(payload.to_vec());
     assert_eq!(connection.receive(&packets(1, &payloads)), Ok(()));
@@ -125,30 +116,28 @@ fn values(kinds: &[Kind]) -> Vec<Value> {
 fn every_kind() {
     let text_nulls = [b"\x012".as_slice(), &[0xfb; 22]].concat();
     let binary_nulls = b"\0\xf8\xff\xff\x01\x02\0\0\0".to_vec();
-    let rows = [
-        (Protocol::Text, TEXT_ROW.to_vec(), text_nulls),
-        (Protocol::Binary, BINARY_ROW.to_vec(), binary_nulls),
-    ];
+    let rows: [(fn() -> Connection, Vec<u8>, Vec<u8>); 2] =
+        [(querying, TEXT_ROW.to_vec(), text_nulls), (executing, BINARY_ROW.to_vec(), binary_nulls)];
     for kinds in [kinds(), kinds_of_mariadb()] {
         let columns: Vec<Column> =
             kinds.iter().map(|(name, code, collation, flags, _)| described(name, *code, *collation, *flags)).collect();
         let mut nulls = vec![Value::Null; 23];
         nulls[0] = Value::UInt(2);
-        for (protocol, full, empty) in &rows {
+        for (build, full, empty) in &rows {
             let mut payloads = start(&definitions(&kinds));
             payloads.extend([full.clone(), empty.clone()]);
             let events = vec![Event::Columns(columns.clone()), Event::Row(values(&kinds)), Event::Row(nulls.clone())];
-            assert_eq!(outcome(|| protocol.connection(), &packets(1, &payloads)), (events, None));
+            assert_eq!(outcome(*build, &packets(1, &payloads)), (events, None));
         }
     }
 
     let definitions = definitions(&kinds());
-    for (protocol, full, empty) in &rows {
+    for (build, full, empty) in &rows {
         for row in [full, empty] {
             for length in 0..row.len() {
-                assert_eq!(read(*protocol, &definitions, &row[..length]), Err(ROW), "cut at {}", length);
+                assert_eq!(read(*build, &definitions, &row[..length]), Err(ROW), "cut at {}", length);
             }
-            assert_eq!(read(*protocol, &definitions, &[row.as_slice(), b"\0"].concat()), Err(ROW));
+            assert_eq!(read(*build,&definitions, &[row.as_slice(), b"\0"].concat()), Err(ROW));
         }
     }
 }
@@ -189,23 +178,23 @@ fn captured() {
         ("i", 5, 63, 0x80, Value::Double(-2.25)),
         ("j", 8, 63, 0xa0, Value::UInt(u64::MAX)),
     ];
-    let cases: [(Protocol, &[Kind], &[u8]); 4] = [
+    let cases: [(fn() -> Connection, &[Kind], &[u8]); 4] = [
         (
-            Protocol::Text,
+            querying,
             &expressions,
             b"\x132024-01-02 00:00:00\x0810:11:12\x0800:00:00\x011\x060.3333\x083.141593\x051e300\xfb\0\x011",
         ),
-        (Protocol::Text, &zero_dates, b"\n0000-00-00\n2024-00-00"),
-        (Protocol::Text, &latin1, b"\x01\xe9\x04gr\xfc\xdf"),
+        (querying, &zero_dates, b"\n0000-00-00\n2024-00-00"),
+        (querying, &latin1, b"\x01\xe9\x04gr\xfc\xdf"),
         (
-            Protocol::Binary,
+            executing,
             &parameters,
             b"\0\0\x01\x04gr\xc3\xbc\x02\0\xff\x061.2500\x04\xe8\x07\x02\x1d\x0b\xe8\x07\x02\x1d\r\x0e\x0f@\xe2\x01\0\
                 \x0c\x01\"\0\0\0\x16;:\x01\0\0\0\0\0\0\0\0\0\xf8?\0\0\0\0\0\0\x02\xc0\xff\xff\xff\xff\xff\xff\xff\xff",
         ),
     ];
-    for (protocol, kinds, payload) in cases {
-        assert_eq!(read(protocol, &definitions(kinds), payload), Ok(values(kinds)));
+    for (build, kinds, payload) in cases {
+        assert_eq!(read(build,&definitions(kinds), payload), Ok(values(kinds)));
     }
 }
 
@@ -294,7 +283,7 @@ fn texts() {
     for (code, collation, flags, text, expected) in cases {
         let payload = [&[text.len() as u8], text].concat();
         let expected = expected.map(|value| vec![value]).ok_or(ROW);
-        let row = read(Protocol::Text, &[column("c", code, collation, flags)], &payload);
+        let row = read(querying,&[column("c", code, collation, flags)], &payload);
         assert_eq!(row, expected, "type {}: {:?}", code, text);
     }
 }
@@ -312,9 +301,8 @@ fn binaries() {
         (3, 0, b"\0\0\0\x80", Some(Value::Int(-2_147_483_648))),
         (8, 0, b"\xff\xff\xff\xff\xff\xff\xff\x7f", Some(Value::Int(i64::MAX))),
         (4, 0, b"\xcd\xcc\xcc\x3d", Some(Value::Double(f64::from(0.1f32)))),
-        // An infinity and a NaN.
-        (4, 0, b"\0\0\x80\x7f", None),
-        (5, 0, b"\0\0\0\0\0\0\xf8\x7f", None),
+        (4, 0, b"\0\0\x80\x7f", Some(Value::Double(f64::INFINITY))),
+        (5, 0, b"\0\0\0\0\0\0\xf0\x7f", Some(Value::Double(f64::INFINITY))),
         (10, 0, b"\0", Some(Value::Date(zero))),
         (10, 0, b"\x05\xe8\x07\x02\x1d\0", None),
         (10, 0, b"\x04\x10\x27\x01\x01", None),
@@ -340,8 +328,40 @@ fn binaries() {
     for (code, flags, bytes, expected) in cases {
         let payload = [b"\0\0", bytes].concat();
         let expected = expected.map(|value| vec![value]).ok_or(ROW);
-        let row = read(Protocol::Binary, &[column("c", code, 63, flags)], &payload);
+        let row = read(executing,&[column("c", code, 63, flags)], &payload);
         assert_eq!(row, expected, "type {}: {:?}", code, bytes);
+    }
+}
+
+/// The floats no column holds, which an expression may give, and the packets after a row with one.
+fn floats_of_expressions() {
+    let mut payloads = start(&[column("d", 5, 63, 0)]);
+    payloads.extend([b"\0\0\0\0\0\0\0\0\xf0\x7f".to_vec(), b"\0\0\0\0\0\0\0\0\xf0\xff".to_vec(), rows_end(2)]);
+    let events = vec![
+        Event::Columns(vec![described("d", 5, 63, 0)]),
+        Event::Row(vec![Value::Double(f64::INFINITY)]),
+        Event::Row(vec![Value::Double(f64::NEG_INFINITY)]),
+        Event::Completed(completion(false)),
+    ];
+    assert_eq!(outcome(executing, &packets(1, &payloads)), (events, None));
+
+    // A NaN does not equal itself.
+    for (code, payload) in [(4, b"\0\0\0\0\xc0\x7f".as_slice()), (5, b"\0\0\0\0\0\0\0\0\xf8\x7f")] {
+        let row = read(executing, &[column("d", code, 63, 0)], payload).unwrap();
+        assert!(matches!(row.as_slice(), [Value::Double(value)] if value.is_nan()), "type {}", code);
+    }
+}
+
+/// A `DECIMAL` of an expression has up to 81 digits, more than the 65 of a column.
+fn decimals_of_expressions() {
+    let sum = format!("1{}", "0".repeat(65));
+    let longest = format!("-{}", "9".repeat(81));
+    let row = |text: &str| Ok(vec![Value::Decimal(decimal(text))]);
+    for (text, expected) in [(&sum, row(&sum)), (&longest, row(&longest)), (&"9".repeat(82), Err(ROW))] {
+        let definitions = [column("c", 246, 63, 0)];
+        let value = [&[text.len() as u8], text.as_bytes()].concat();
+        assert_eq!(read(querying, &definitions, &value), expected);
+        assert_eq!(read(executing, &definitions, &[b"\0\0", value.as_slice()].concat()), expected);
     }
 }
 
@@ -349,10 +369,10 @@ fn binaries() {
 fn bitmaps() {
     let integers = |count| vec![column("c", 1, 63, 0); count];
     let nulls = |count| Ok(vec![Value::Null; count]);
-    assert_eq!(read(Protocol::Binary, &integers(1), b"\0\x04"), nulls(1));
-    assert_eq!(read(Protocol::Binary, &integers(1), b"\x01\x04"), Err(ROW));
-    assert_eq!(read(Protocol::Binary, &integers(6), b"\0\xfc"), nulls(6));
-    assert_eq!(read(Protocol::Binary, &integers(7), b"\0\xfc"), Err(ROW));
-    assert_eq!(read(Protocol::Binary, &integers(7), b"\0\xfc\x01"), nulls(7));
-    assert_eq!(read(Protocol::Binary, &integers(7), b"\0\xfc\0\x07").map(|row| row[6].clone()), Ok(Value::Int(7)));
+    assert_eq!(read(executing, &integers(1), b"\0\x04"), nulls(1));
+    assert_eq!(read(executing, &integers(1), b"\x01\x04"), Err(ROW));
+    assert_eq!(read(executing, &integers(6), b"\0\xfc"), nulls(6));
+    assert_eq!(read(executing, &integers(7), b"\0\xfc"), Err(ROW));
+    assert_eq!(read(executing, &integers(7), b"\0\xfc\x01"), nulls(7));
+    assert_eq!(read(executing, &integers(7), b"\0\xfc\0\x07").map(|row| row[6].clone()), Ok(Value::Int(7)));
 }

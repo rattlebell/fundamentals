@@ -86,14 +86,14 @@ loop {
 - `Column`: `name`, `original_name`, `table`, `original_table`, `schema`, `type_code`, `collation`, `length`,
   `decimals`, `is_unsigned`, and `is_nullable`.
 - `Statement`: a statement the server prepared, with `parameter_count()`.
-- `Decimal`: `parse(text)`, at most 65 digits.
+- `Decimal`: `parse(text)`, at most 81 digits, of which a column holds 65.
 - `Date`: `new(year, month, day)`. `Time`: `new(is_negative, hours, minutes, seconds, microseconds)`, a span of at most
   838:59:59.999999. `DateTime`: `new(date, hour, minute, second, microsecond)`. Each has a getter per part.
 - `TransactionState`: `None`, `ReadWrite`, `ReadOnly`, or `Unknown`.
 - `Limits`: `with_max_packet_bytes(bytes)` and `max_packet_bytes()`.
 - The errors, each with `Display`: `ConnectionError`, which ends the connection, with a `ProtocolError` or a
-  `ServerError { code, sql_state, message }` in it; `SendError`, a command that was not sent; `InvalidValue`, what a
-  maker of a value refused; and `NulByte`.
+  `ServerError { code, sql_state, message }` in it; `SendError`, a command that was not sent, after which the
+  connection stands unless it is `Failed`; `InvalidValue`, what a maker of a value refused; and `NulByte`.
 
 ## The answer to a command
 
@@ -103,7 +103,8 @@ One command runs at a time. `is_idle` tells whether the connection takes one, an
 - `query`, a statement as text, and `execute`, a prepared one, answer with one or more results. A result with rows is a
   `Columns`, its `Row`s, and a `Completed`; one without is a `Completed` alone. The last `Completed` has no
   `has_more_results`. A `CALL` has a result for each `SELECT` of the procedure and one at its end.
-- `prepare` answers with `Prepared`, `ping` with `Completed`, and `close_statement` with nothing.
+- `prepare` answers with `Prepared`, `ping` with `Completed`, and `close_statement` with nothing. The warnings of a
+  prepare are not counted; `SHOW WARNINGS` lists them.
 - `Failed` ends any of them, also after some rows. The connection stands.
 
 **Give every value of a program as a parameter.** The server gets it beside the statement, never as text of it, so no
@@ -126,6 +127,8 @@ The type of the column decides, and `query` and `execute` give the same case:
 
 - A `FLOAT` fits every `f64` exactly, so it comes as a `Double`. The server rounds it to 6 digits in the answer to a
   `query`, but not to an `execute`.
+- No column holds an infinity, but an expression that overflows may give one: an `execute` answers it as it is, while
+  the server sends 0 to a `query`.
 - The text of a column whose bytes are no UTF-8 comes as `Bytes`, and `Column::collation` names its character set.
 - A `Date` can hold a month or a day of 0, and a day its month lacks, since MySQL stores them. A `DateTime` names no
   time zone: a `TIMESTAMP` comes in the one of the session.
@@ -155,8 +158,8 @@ before you read more.
   file all the same ends the connection.
 - **After a `Failed` the state of the transaction is `Unknown`**, since an error does not tell it: a deadlock rolls the
   transaction back, a duplicate key does not. The end of the next command tells it, so a `ping` is enough.
-- **The connection speaks utf8mb4.** Do not change that by `SET NAMES`, or your texts are stored as others and come back
-  as `Bytes`.
+- **The connection speaks utf8mb4.** Do not change that by `SET NAMES`, or your texts are stored as others. One comes
+  back as `Bytes` only where its bytes are no UTF-8; else it is a wrong text, and nothing tells you.
 - **The message of a `ServerError` can hold values of the statement**, such as the duplicate key: think before you log
   it.
 - **Whether an account has a password, and its length, may show in the timing** of the login. The scramble is written

@@ -2,13 +2,12 @@
 //! other checks do not name.
 
 use rattlebell__mysql::{
-    Connection, ConnectionError, Event, Limits, NulByte, Options, ProtocolError, SendError, ServerError,
-    TransactionState,
+    Connection, ConnectionError, Event, Limits, NulByte, ProtocolError, SendError, TransactionState,
 };
 
 use super::{
-    awaiting, column, completion, connected_to, described, executing, ok, outcome, packet, packets, pinging,
-    prepared, preparing, querying, rows_end, taken, GREETING,
+    awaiting, column, completion, connected_to, described, executing, limited, ok, outcome, packet, packets, pinging,
+    prepared, preparing, querying, rows_end, server_error, GREETING,
 };
 use crate::lawful;
 
@@ -116,19 +115,18 @@ fn announced_columns() {
 fn columns_together() {
     let definitions = [column("a", 8, 63, 0x81), column("b", 8, 63, 0x81), column("c", 8, 63, 0x81)];
     let together = definitions.iter().map(|definition| definition.len() + 4).sum::<usize>();
-    let limited = |limit: usize| {
-        let options = taken(Options::new("app")).with_limits(Limits::default().with_max_packet_bytes(limit));
-        awaiting(connected_to(&options, GREETING), |connection| connection.query("select 1"))
+    let querying_within = |limit: usize| {
+        awaiting(connected_to(&limited(limit), GREETING), |connection| connection.query("select 1"))
     };
     let result = [&[vec![3]], definitions.as_slice()].concat();
     let columns = Event::Columns(["a", "b", "c"].map(|name| described(name, 8, 63, 0x81)).to_vec());
     // Each result has the whole limit for itself.
     let twice = [result.as_slice(), &[rows_end(10)], &result].concat();
     let events = vec![columns.clone(), Event::Completed(completion(true)), columns];
-    assert_eq!(outcome(|| limited(together), &packets(1, &twice)), (events, None));
+    assert_eq!(outcome(|| querying_within(together),&packets(1, &twice)), (events, None));
 
     let limit = together - 1;
-    check_fault(|| limited(limit), &result, &[], ProtocolError::PacketTooLarge { limit });
+    check_fault(|| querying_within(limit),&result, &[], ProtocolError::PacketTooLarge { limit });
 }
 
 /// The number of each packet is the one after that of the packet before.
@@ -150,11 +148,7 @@ fn numbers() {
 /// An ERR with a number of its own is no answer to the command: the server gave the connection up.
 fn errors_unasked() {
     let payload = b"\xff\xbf\x0f#HY000The client was disconnected".to_vec();
-    let error = ServerError {
-        code: 4031,
-        sql_state: String::from("HY000"),
-        message: String::from("The client was disconnected"),
-    };
+    let error = server_error(4031, "HY000", "The client was disconnected");
     let closed = Some(ConnectionError::ClosedByServer(error));
     for build in [querying, executing, pinging, preparing] {
         assert_eq!(outcome(build, &packet(0, &payload)), (Vec::new(), closed.clone()));
@@ -164,13 +158,10 @@ fn errors_unasked() {
     assert_eq!(outcome(querying, &bytes), (vec![columns], closed));
 }
 
-fn server_error(code: u16) -> ServerError {
-    ServerError { code, sql_state: String::from("42000"), message: String::from("You have an error") }
-}
-
 fn texts() {
+    let syntax_error = server_error(1064, "42000", "You have an error");
     let server_text = "1064 (42000): You have an error";
-    assert_eq!(server_error(1064).to_string(), server_text);
+    assert_eq!(syntax_error.to_string(), server_text);
     assert_eq!(NulByte.to_string(), "NUL byte in an option");
 
     let protocol_errors = [
@@ -190,7 +181,7 @@ fn texts() {
 
     let method = String::from("client_ed25519");
     let connection_errors = [
-        (ConnectionError::ClosedByServer(server_error(1064)), format!("closed by the server: {}", server_text)),
+        (ConnectionError::ClosedByServer(syntax_error), format!("closed by the server: {}", server_text)),
         (ConnectionError::TlsUnavailable, String::from("server offers no TLS")),
         (ConnectionError::PasswordNeedsTls, String::from("server asks for the password without TLS")),
         (
@@ -203,7 +194,7 @@ fn texts() {
     }
 
     let send_errors = [
-        (SendError::Failed(ConnectionError::TlsUnavailable), "connection failed before: server offers no TLS"),
+        (SendError::Failed(ConnectionError::TlsUnavailable), "connection failed: server offers no TLS"),
         (SendError::Busy, "connection has not ended the command before"),
         (SendError::ForeignStatement, "statement of another connection"),
         (SendError::ParameterCount { expected: 2, given: 1 }, "statement takes 2 parameters, but 1 were given"),
@@ -227,7 +218,8 @@ fn lawful_traits() {
     assert!(lawful::holds_laws(&limits(1), &limits(1), &limits(2)));
     assert_eq!(Limits::default().max_packet_bytes(), 64 * 1024 * 1024);
     assert!(lawful::holds_laws_of_one_value(&NulByte));
-    assert!(lawful::holds_laws(&server_error(1), &server_error(1), &server_error(2)));
+    let error_of = |code| server_error(code, "42000", "You have an error");
+    assert!(lawful::holds_laws(&error_of(1), &error_of(1), &error_of(2)));
     assert!(lawful::holds_laws(&malformed("row"), &malformed("row"), &UNEXPECTED));
     let protocol = || ConnectionError::Protocol(UNEXPECTED);
     assert!(lawful::holds_laws(&protocol(), &protocol(), &ConnectionError::TlsUnavailable));

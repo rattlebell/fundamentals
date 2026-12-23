@@ -2,31 +2,53 @@
 
 //! The state machine of the login, from the greeting of the server to its first OK.
 
-use crate::authentication::Method;
+use crate::authentication::{Method, NONCE_BYTES};
 use crate::error::{ConnectionError, ProtocolError};
 use crate::event::TransactionState;
 use crate::options::Options;
 use crate::reply::{closed_by_server, read_ok, ERROR_HEADER, OK_HEADER};
-use crate::statement::NONCE_BYTES;
 use crate::wire::{lossy_text, write_length_encoded, write_nul_terminated, Reader};
 
 /// The version of the protocol a greeting starts with.
 const PROTOCOL_VERSION: u8 = 10;
 
-/// The bits of the capabilities each login sends: the long password (0x1), which tells MariaDB a client
-/// of MySQL, the long flags of a column (0x4), the protocol of 4.1 (0x200), the status in an OK (0x2000),
-/// the nonce of 20 bytes (0x8000), several results of a statement (0x20000) and of a prepared one
-/// (0x40000), the methods by name (0x80000), and no EOF packet (0x1000000).
-const ALWAYS_SENT: u32 = 0x010e_a205;
+/// What MariaDB before 11 puts before its version, a mark for old replicas and no part of it.
+const REPLICA_MARK: &[u8] = b"5.5.5-";
 
-/// Those among them the connection cannot work without: 0x200, 0x8000, 0x80000, and 0x1000000.
-const REQUIRED: u32 = 0x0108_8200;
-
+// The bits of the capabilities.
+/// Tells MariaDB that the client is one of MySQL; a login without it is that of a client of MariaDB.
+const WITH_LONG_PASSWORD: u32 = 0x0001;
+/// The flags of a column take two bytes.
+const WITH_LONG_COLUMN_FLAGS: u32 = 0x0004;
 /// The login packet names a database.
 const WITH_DATABASE: u32 = 0x0008;
-
+/// The packets have the form of MySQL 4.1 and later.
+const WITH_PROTOCOL_41: u32 = 0x0200;
 /// The connection goes on over TLS.
 const WITH_TLS: u32 = 0x0800;
+/// An OK holds the status, with the state of the transaction.
+const WITH_STATUS: u32 = 0x2000;
+/// The nonce has 20 bytes in place of 8.
+const WITH_LONG_NONCE: u32 = 0x8000;
+/// A statement may have several results, as a `CALL` has.
+const WITH_SEVERAL_RESULTS: u32 = 0x0002_0000;
+/// The same for a prepared statement.
+const WITH_SEVERAL_PREPARED_RESULTS: u32 = 0x0004_0000;
+/// The methods of authentication go by their names.
+const WITH_NAMED_METHODS: u32 = 0x0008_0000;
+/// No packet ends the definitions of the columns, and an OK ends the rows.
+const WITHOUT_EOF_PACKETS: u32 = 0x0100_0000;
+
+/// The capabilities the connection cannot work without.
+const REQUIRED: u32 = WITH_PROTOCOL_41 | WITH_LONG_NONCE | WITH_NAMED_METHODS | WITHOUT_EOF_PACKETS;
+
+/// Those each login sends.
+const ALWAYS_SENT: u32 = REQUIRED
+    | WITH_LONG_PASSWORD
+    | WITH_LONG_COLUMN_FLAGS
+    | WITH_STATUS
+    | WITH_SEVERAL_RESULTS
+    | WITH_SEVERAL_PREPARED_RESULTS;
 
 /// `utf8mb4_general_ci`, the collation of utf8mb4 that every server knows.
 const COLLATION: u8 = 45;
@@ -172,7 +194,8 @@ fn read_greeting(payload: &[u8]) -> Result<(Greeting, u32), ProtocolError> {
     if version != PROTOCOL_VERSION {
         return Err(ProtocolError::UnsupportedVersion { version });
     }
-    let server_version = lossy_text(reader.nul_terminated()?);
+    let marked_version = reader.nul_terminated()?;
+    let server_version = lossy_text(marked_version.strip_prefix(REPLICA_MARK).unwrap_or(marked_version));
     let connection_id = reader.u32()?;
     let nonce_start = reader.bytes(FIRST_NONCE_BYTES)?;
     reader.u8()?;
@@ -183,15 +206,13 @@ fn read_greeting(payload: &[u8]) -> Result<(Greeting, u32), ProtocolError> {
     if capabilities & REQUIRED != REQUIRED {
         return Err(ProtocolError::MissingCapabilities);
     }
-    if reader.u8()? != ANNOUNCED_NONCE_BYTES {
-        return Err(reader.malformed());
-    }
+    reader.expect(ANNOUNCED_NONCE_BYTES)?;
     reader.bytes(10)?;
     let mut nonce = [0; NONCE_BYTES];
     let (start, end) = nonce.split_at_mut(FIRST_NONCE_BYTES);
     start.copy_from_slice(nonce_start);
     end.copy_from_slice(reader.bytes(NONCE_BYTES - FIRST_NONCE_BYTES)?);
-    read_nul(&mut reader)?;
+    reader.expect(0)?;
     // The default method of the server says nothing about the account, so the login does not follow it.
     reader.nul_terminated()?;
     reader.finish()?;
@@ -215,17 +236,9 @@ fn read_switch(payload: &[u8]) -> Result<(Method, [u8; NONCE_BYTES]), Connection
 
 fn read_switch_nonce(reader: &mut Reader<'_>) -> Result<[u8; NONCE_BYTES], ProtocolError> {
     let nonce = reader.array()?;
-    read_nul(reader)?;
+    reader.expect(0)?;
     reader.finish()?;
     Ok(nonce)
-}
-
-/// Reads the NUL that ends a nonce.
-fn read_nul(reader: &mut Reader<'_>) -> Result<(), ProtocolError> {
-    if reader.u8()? != 0 {
-        return Err(reader.malformed());
-    }
-    Ok(())
 }
 
 fn unsupported(method: &str) -> ConnectionError {
