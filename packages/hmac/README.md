@@ -2,8 +2,9 @@
 
 HMAC, the keyed hash of RFC 2104, over each SHA-2 hash function of
 [`@rattlebell/sha2`](../sha2): HMAC-SHA-224, HMAC-SHA-256, HMAC-SHA-384, and HMAC-SHA-512. One
-generic `Hmac<H>` takes a message in parts or in one call, and `verify` checks a received tag. No
-input aborts, and no function does IO.
+generic `Hmac<H>` takes a message in parts or in one call, and `verify` checks a received tag. Any
+other hash function that implements the `Digest` of `@rattlebell/sha2` works too, such as `Sha1` of
+[`@rattlebell/sha1`](../sha1) for an old protocol. No input aborts, and no function does IO.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -27,8 +28,9 @@ assert_eq!(check(b"massage", &tag), Err(TagMismatch));
 
 ## API
 
-- `Hmac<H: Digest>`: a keyed state over a hash function `H` of `rattlebell__sha2`, with `Clone`.
-  It holds state derived from the key, so it has no `Debug`, no comparison, and no `Hash`.
+- `Hmac<H: Digest>`: a keyed state over a hash function `H`, which implements the `Digest` of
+  `rattlebell__sha2`, with `Clone`. It holds state derived from the key, so it has no `Debug`, no
+  comparison, and no `Hash`.
   - `Hmac::<H>::new(key: &[u8]) -> Hmac<H>`: keys a state with a key of any length; a key longer
     than the block of `H` is hashed first.
   - `update(&mut self, data: &[u8])`: takes the next part of the message.
@@ -49,8 +51,8 @@ assert_eq!(check(b"massage", &tag), Err(TagMismatch));
   channel.
 - No key is refused: the empty key and a key of any length give a tag, as RFC 2104 allows. RFC 2104
   advises a key of at least `H::OUTPUT_LEN` bytes.
-- RFC 2104 needs a hash function whose output is no longer than its block, which every function of
-  `rattlebell__sha2` meets.
+- RFC 2104 needs a hash function whose output is no longer than its block, which every implementation
+  of `Digest` promises.
 - The key and the keyed states are not erased from memory when a state ends.
 
 ## License
