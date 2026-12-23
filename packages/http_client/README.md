@@ -76,10 +76,11 @@ assert_eq!(exchange.finish(), Connection::Reusable);
   first bytes of the new protocol.
 - `Response`: `status()`, `headers()`, and `retry_after(now) -> Result<Option<Duration>, RetryAfterError>`.
 - `Headers`: `get(name)`, `get_str(name)`, `get_all(name)`, `iter()`, `len()`, `is_empty()`; names in any case.
-- `RedirectPolicy::default()`, `with_max_redirects(count)`, `with_downgrade_allowed(is_allowed)`, and
+- `RedirectPolicy`: the public fields `max_redirects` and `is_downgrade_allowed`, `Default`, and
   `next_request(&request, &response, followed) -> Result<Option<Request>, RedirectError>`.
 - `Failure`: `NotSent`, `ConnectionLost`, `Status(u16)`, for `Request::may_retry`.
-- `Limits::default()` and one `with_` method and one getter for each bound below.
+- `Limits`: one public field for each bound below, and `Default`. Write
+  `Limits { max_head_bytes: 1024, ..Limits::default() }`, so that a bound added later does not break the call.
 - `RequestError`, `AuthorizationError`, `SendError`, `ResponseError`, `RedirectError`, `RetryAfterError`, each with
   `Display`.
 
@@ -104,15 +105,15 @@ assert_eq!(exchange.finish(), Connection::Reusable);
   again.
 - Call `receive_end` for a clean end alone, under TLS its `close_notify`, because a body until close cannot tell a cut
   from its end.
-- The work is linear in the received bytes, however they are cut, and the bounds are, each settable:
+- The work is linear in the received bytes, however they are cut, and the bounds are, each a field of `Limits`:
 
-| Bound | Default |
-| --- | --- |
-| bytes of a head, and of the trailers | 64 KiB |
-| fields of a head, and of the trailers | 128 |
-| interim responses | 16 |
-| bytes of the line of a chunk size, with its extensions | 4 KiB |
-| bytes of a body | 64 MiB |
+| Field | Bound | Default |
+| --- | --- | --- |
+| `max_head_bytes` | bytes of a head, and of the trailers | 64 KiB |
+| `max_fields` | fields of a head, and of the trailers | 128 |
+| `max_interim_responses` | interim responses | 16 |
+| `max_chunk_line_bytes` | bytes of the line of a chunk size, with its extensions | 4 KiB |
+| `max_body_bytes` | bytes of a body | 64 MiB |
 
 ## Redirects and retries
 

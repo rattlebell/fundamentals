@@ -4,7 +4,8 @@ use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use crate::error::{ResponseError, SendError};
-use crate::framing::{frame, parse_chunk_size, persists, Asked, AskedKind, Framing};
+use crate::framing::{frame, parse_chunk_size, Asked, AskedKind, Framing};
+use crate::head::DeclaredBody;
 use crate::headers::Headers;
 use crate::inbox::Inbox;
 use crate::limits::Limits;
@@ -234,8 +235,8 @@ impl Exchange {
             inbox: Inbox::new(),
             is_closed: false,
             reading: Reading::Head(HeadReader::new(&limits)),
-            interim_responses_left: limits.max_interim_responses(),
-            body_bytes_left: limits.max_body_bytes(),
+            interim_responses_left: limits.max_interim_responses,
+            body_bytes_left: limits.max_body_bytes,
             after_end: AfterEnd::Closes,
         }
     }
@@ -282,7 +283,7 @@ impl Exchange {
                     self.reading = Reading::Ended { trailers: Headers::default() };
                 }
                 Reading::ChunkLine => {
-                    let max_bytes = self.limits.max_chunk_line_bytes();
+                    let max_bytes = self.limits.max_chunk_line_bytes;
                     let Some(line) = self.inbox.take_line(max_bytes, ResponseError::ChunkLineTooLong)? else {
                         return self.starved();
                     };
@@ -322,9 +323,7 @@ impl Exchange {
 
     /// The event of a whole `head`, and the turn to what follows it.
     fn take_head(&mut self, head: ResponseHead) -> Result<Event, ResponseError> {
-        let framing = frame(&self.asked, &head)?;
-        let after_http = if persists(&self.asked, &head) { AfterEnd::Persists } else { AfterEnd::Closes };
-        let (reading, after_end) = match framing {
+        let (reading, after_end) = match frame(&self.asked, &head)? {
             Framing::Interim => {
                 if self.interim_responses_left == 0 {
                     return Err(ResponseError::TooManyInterimResponses);
@@ -334,9 +333,14 @@ impl Exchange {
                 return Ok(Event::Interim(head.response));
             }
             Framing::HandOver => (Reading::Data { left: 0, is_chunk: false }, AfterEnd::HandsOver),
-            Framing::Length(length) => (Reading::Data { left: length, is_chunk: false }, after_http),
-            Framing::Chunked => (Reading::ChunkLine, after_http),
-            Framing::UntilClose => (Reading::UntilClose, after_http),
+            Framing::Final { body, persists } => {
+                let reading = match body {
+                    DeclaredBody::Undeclared => Reading::UntilClose,
+                    DeclaredBody::Length(length) => Reading::Data { left: length, is_chunk: false },
+                    DeclaredBody::Chunked => Reading::ChunkLine,
+                };
+                (reading, if persists { AfterEnd::Persists } else { AfterEnd::Closes })
+            }
         };
         self.reading = reading;
         self.after_end = after_end;

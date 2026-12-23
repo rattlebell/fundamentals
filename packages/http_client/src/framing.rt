@@ -44,12 +44,15 @@ pub(crate) enum Framing {
     Interim,
     /// The bytes of another protocol.
     HandOver,
-    /// A body of this many bytes, 0 for a response without one.
-    Length(u64),
-    /// A body in chunks (RFC 9112, section 7.1).
-    Chunked,
-    /// A body that ends with the connection.
-    UntilClose,
+    /// The body of the final response.
+    Final {
+        /// How the body is framed. A response that has none has a `Length` of 0, and `Undeclared` is a
+        /// body until close here.
+        body: DeclaredBody,
+        /// Whether the connection can serve another exchange once the body has ended (RFC 9112, section
+        /// 9.3).
+        persists: bool,
+    },
 }
 
 /// What follows `head`, the head of a response to what was `asked`, or the fault in what it declares.
@@ -63,7 +66,7 @@ pub(crate) fn frame(asked: &Asked, head: &ResponseHead) -> Result<Framing, Respo
     let declared = declared_body(headers, head.is_http_1_0)?;
     if matches!(status, 100..=199) {
         // Its body would be read as the start of the final response.
-        if !matches!(declared, DeclaredBody::Undeclared | DeclaredBody::Length(0)) {
+        if declared.declares_bytes() {
             return Err(ResponseError::InterimWithBody);
         }
         if status != 101 {
@@ -72,33 +75,24 @@ pub(crate) fn frame(asked: &Asked, head: &ResponseHead) -> Result<Framing, Respo
         check_upgrade(asked, headers)?;
         return Ok(Framing::HandOver);
     }
-    if matches!(asked.kind, AskedKind::Head) || matches!(status, 204 | 304) {
-        return Ok(Framing::Length(0));
-    }
-    Ok(match declared {
-        DeclaredBody::Undeclared => Framing::UntilClose,
-        DeclaredBody::Length(length) => Framing::Length(length),
-        DeclaredBody::Chunked => Framing::Chunked,
-    })
+    let has_no_body = matches!(asked.kind, AskedKind::Head) || matches!(status, 204 | 304);
+    let body = if has_no_body { DeclaredBody::Length(0) } else { declared };
+    let is_until_close = matches!(body, DeclaredBody::Undeclared);
+    // A 204 has no body, so a server that declares one may send bytes the next exchange would read as
+    // its response.
+    let is_untrusted = status == 204 && declared.declares_bytes();
+    let persists = !is_until_close && !is_untrusted && is_kept_open(asked, head);
+    Ok(Framing::Final { body, persists })
 }
 
-/// Whether the connection can serve another exchange once the response of this `head` has ended by its
-/// own framing (RFC 9112, section 9.3).
-pub(crate) fn persists(asked: &Asked, head: &ResponseHead) -> bool {
+/// Whether both sides keep the connection open after the response, by what each says in `connection`
+/// and by the version of the response.
+fn is_kept_open(asked: &Asked, head: &ResponseHead) -> bool {
     let headers = head.response.headers();
     if asked.is_last || connection_says(headers, b"close") {
         return false;
     }
-    if head.is_http_1_0 && !connection_says(headers, b"keep-alive") {
-        return false;
-    }
-    // A 204 has no body, so a server that declares one may send bytes the next exchange would read as
-    // its response.
-    head.response.status() != 204
-        || matches!(
-            declared_body(headers, head.is_http_1_0),
-            Ok(DeclaredBody::Undeclared | DeclaredBody::Length(0))
-        )
+    !head.is_http_1_0 || connection_says(headers, b"keep-alive")
 }
 
 /// The size in the line of a chunk (RFC 9112, section 7.1), whose extensions are checked and skipped.
