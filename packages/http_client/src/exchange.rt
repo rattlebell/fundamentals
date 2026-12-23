@@ -1,0 +1,158 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::error::{ResponseError, SendError};
+use crate::framing::{Asked, AskedKind};
+use crate::headers::Headers;
+use crate::limits::Limits;
+use crate::method::Method;
+use crate::request::{Body, Request};
+use crate::response::Response;
+use crate::tunnel::Tunnel;
+
+/// What `Exchange::next_event` answers.
+///
+/// `Debug` shows the count of the bytes of a body part and never the bytes.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Event {
+    /// An interim response, a 1xx but 101, such as 100 or 103. The final response is still to come.
+    Interim(Response),
+    /// The head of the final response, a 101 among them. It comes once.
+    Response(Response),
+    /// The next bytes of the body, never empty.
+    Body(Vec<u8>),
+    /// The response is complete, or HTTP on the connection is, after a 101 or the 2xx of a tunnel. Each
+    /// later call answers it again, and `Exchange::finish` says what the connection is good for.
+    End {
+        /// The fields after a chunked body (RFC 9112, section 7.1.2); empty for every other one.
+        trailers: Headers,
+    },
+}
+
+impl fmt::Debug for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Event::Interim(response) => write!(f, "Interim({:?})", response),
+            Event::Response(response) => write!(f, "Response({:?})", response),
+            Event::Body(bytes) => write!(f, "Body({} bytes)", bytes.len()),
+            Event::End { trailers } => write!(f, "End {{ trailers: {:?} }}", trailers),
+        }
+    }
+}
+
+/// What the connection is good for after an exchange (RFC 9112, section 9.3).
+///
+/// `Debug` shows the count of the received bytes and never the bytes.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Connection {
+    /// It can serve another exchange.
+    Reusable,
+    /// It can serve nothing more, so the caller closes it.
+    MustClose,
+    /// It speaks another protocol from here on: the one of a 101, or the one inside a tunnel.
+    HandedOver {
+        /// The first bytes of that protocol, which came with the response.
+        received: Vec<u8>,
+    },
+}
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Connection::Reusable => write!(f, "Reusable"),
+            Connection::MustClose => write!(f, "MustClose"),
+            Connection::HandedOver { received } => write!(f, "HandedOver {{ received: {} bytes }}", received.len()),
+        }
+    }
+}
+
+/// One request, or one tunnel, and its response on one connection.
+///
+/// The caller writes the bytes `start` or `connect` answers, then pulls `next_event` until it answers
+/// `None`, reads the socket, and hands the bytes to `receive`, or tells `receive_end` when the server
+/// closed its side. After `Event::End`, `finish` says what the connection is good for. A body the
+/// request declared goes out through `send_body` and `finish_body` at any time in between, so a caller
+/// can stop sending once the response is there.
+///
+/// It has no `Debug` and no comparison, since it holds received bytes not yet read, a cookie among them.
+pub struct Exchange {
+    asked: Asked,
+    sending: Sending,
+    limits: Limits,
+}
+
+/// What is still to be sent of the body of the request. `Sized` with 0 left is a whole request.
+#[derive(Debug, Clone, Copy)]
+enum Sending {
+    Sized { left: u64 },
+    Chunked,
+}
+
+impl Exchange {
+    /// Starts the exchange of `request`, and answers the bytes to write to its endpoint: the head, and a
+    /// `Body::Whole` with it.
+    pub fn start(request: &Request, limits: Limits) -> (Exchange, Vec<u8>) {
+        let kind = match request.method() {
+            Method::Head => AskedKind::Head,
+            _ => AskedKind::Other,
+        };
+        let mut bytes = request.head_bytes();
+        let sending = match request.body() {
+            Body::Empty => Sending::Sized { left: 0 },
+            Body::Whole(body) => {
+                bytes.extend_from_slice(body);
+                Sending::Sized { left: 0 }
+            }
+            Body::Sized(length) => Sending::Sized { left: *length },
+            Body::Chunked => Sending::Chunked,
+        };
+        (Exchange { asked: Asked::new(kind, request.headers()), sending, limits }, bytes)
+    }
+
+    /// Starts the exchange of `tunnel`, and answers the bytes to write to the proxy.
+    pub fn connect(tunnel: &Tunnel, limits: Limits) -> (Exchange, Vec<u8>) {
+        let asked = Asked::new(AskedKind::Tunnel, tunnel.headers());
+        (Exchange { asked, sending: Sending::Sized { left: 0 }, limits }, tunnel.head_bytes())
+    }
+
+    /// The bytes to write for `data`, the next part of a `Body::Sized` or a `Body::Chunked`.
+    ///
+    /// A part beyond the declared length is `SendError::BodyTooLong`, and so is any part of a request
+    /// without a body to send. An empty part of a chunked body writes nothing, since an empty chunk
+    /// would end it.
+    pub fn send_body(&mut self, data: &[u8]) -> Result<Vec<u8>, SendError> {
+        todo!()
+    }
+
+    /// The bytes to write for the end of the body, which only a chunked one has. A body short of its
+    /// declared length is `SendError::BodyTooShort`. A second call writes nothing.
+    pub fn finish_body(&mut self) -> Result<Vec<u8>, SendError> {
+        todo!()
+    }
+
+    /// Takes the bytes the caller read from the connection.
+    pub fn receive(&mut self, data: &[u8]) {
+        todo!()
+    }
+
+    /// Takes note that the server closed its side. Only a clean end counts, such as a read of 0 bytes and
+    /// under TLS its `close_notify`, because a body until close cannot tell a cut from its end: on any
+    /// other end the caller drops the exchange.
+    pub fn receive_end(&mut self) {
+        todo!()
+    }
+
+    /// The next event of the response. `None` says that more bytes are due, and nothing else, so it never
+    /// comes after `receive_end`. An error comes again at each later call.
+    pub fn next_event(&mut self) -> Result<Option<Event>, ResponseError> {
+        todo!()
+    }
+
+    /// What the connection is good for now. Before `Event::End`, before the end of the body of the
+    /// request, and after an error it is `Connection::MustClose`.
+    pub fn finish(self) -> Connection {
+        todo!()
+    }
+}

@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__url::{Host, Url};
+
+use crate::error::RequestError;
+
+/// What the caller connects to: a host, a port, and whether TLS is needed.
+///
+/// `Display` writes `host:port`, with the brackets of an IPv6 address, the form
+/// `std::net::TcpStream::connect` takes. Two equal endpoints are one origin (RFC 9110, section 4.3.1),
+/// which is what `RedirectPolicy` compares before it keeps a credential.
+///
+/// The host is the one the URL names, not where it resolves: `127.0.0.1`, `localhost`, and a name that
+/// resolves to an inner address are endpoints like any other, so a caller that takes URLs from
+/// strangers checks the address it connects to.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Endpoint {
+    host: Host,
+    port: u16,
+    is_tls: bool,
+}
+
+impl Endpoint {
+    /// The endpoint of an absolute URL of scheme `http` or `https`.
+    pub(crate) fn of_url(url: &Url) -> Result<Endpoint, RequestError> {
+        let scheme = url.scheme().unwrap_or("");
+        let is_tls = scheme.eq_ignore_ascii_case("https");
+        if !is_tls && !scheme.eq_ignore_ascii_case("http") {
+            return Err(RequestError::UnsupportedScheme);
+        }
+        let host = match url.host() {
+            Some(Host::Ipv4(address)) => Host::Ipv4(*address),
+            Some(Host::Ipv6(address)) => Host::Ipv6(*address),
+            Some(Host::Name(name)) if is_plain_name(name) => Host::Name(name.to_ascii_lowercase()),
+            Some(Host::Name(_)) | Some(Host::Future(_)) | None => return Err(RequestError::InvalidHost),
+        };
+        let port = url.port().unwrap_or(default_port(is_tls));
+        Ok(Endpoint { host, port, is_tls })
+    }
+
+    /// The host, a name in lower case.
+    pub fn host(&self) -> &Host {
+        &self.host
+    }
+
+    /// The port: the one of the URL, else 443 with TLS and 80 without.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Whether the connection needs TLS, which the URL says by its scheme `https`.
+    pub fn is_tls(&self) -> bool {
+        self.is_tls
+    }
+
+    /// The value of the `host` field of a request to this endpoint (RFC 9110, section 7.2), which
+    /// leaves out the port its scheme implies.
+    pub(crate) fn host_field(&self) -> String {
+        if self.port == default_port(self.is_tls) {
+            return host_text(&self.host);
+        }
+        self.to_string()
+    }
+}
+
+impl fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", host_text(&self.host), self.port)
+    }
+}
+
+/// The host as a URL writes it, with the brackets of an IP literal.
+fn host_text(host: &Host) -> String {
+    match host {
+        Host::Ipv4(address) => address.to_string(),
+        Host::Ipv6(address) => format!("[{}]", address),
+        Host::Future(text) => format!("[{}]", text),
+        Host::Name(name) => name.clone(),
+    }
+}
+
+fn default_port(is_tls: bool) -> u16 {
+    if is_tls { 443 } else { 80 }
+}
+
+/// Whether `name` reads the same to every resolver: letters, digits, `-`, `.`, and `_` alone. RFC 3986
+/// also takes percent escapes and sub-delimiters, which one resolver decodes and another does not.
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
+}

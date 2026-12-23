@@ -1,0 +1,192 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__url::Url;
+
+use crate::authorization::Authorization;
+use crate::endpoint::Endpoint;
+use crate::error::RequestError;
+use crate::head::{DeclaredBody, Head};
+use crate::headers::Headers;
+use crate::method::Method;
+
+/// The body of a request, and with it how the head declares its length.
+///
+/// `Debug` shows the count of the bytes of a whole body and never the bytes.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Body {
+    /// No body.
+    Empty,
+    /// The whole body, which `Exchange::start` answers with the head.
+    Whole(Vec<u8>),
+    /// A body of this many bytes, which the caller hands to `Exchange::send_body` part by part.
+    Sized(u64),
+    /// A body of unknown length, sent as chunks (RFC 9112, section 7.1), which the caller hands to
+    /// `Exchange::send_body` part by part. Only a server that speaks HTTP/1.1 takes one.
+    Chunked,
+}
+
+impl fmt::Debug for Body {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Body::Empty => write!(f, "Empty"),
+            Body::Whole(bytes) => write!(f, "Whole({} bytes)", bytes.len()),
+            Body::Sized(length) => write!(f, "Sized({})", length),
+            Body::Chunked => write!(f, "Chunked"),
+        }
+    }
+}
+
+/// A request to an origin server: a method, a URL, headers, and a body.
+///
+/// Each `with_` method takes the request and answers it changed. The package writes `host`,
+/// `content-length`, and `transfer-encoding` itself, so no value of it can split the request.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Request {
+    method: Method,
+    url: Url,
+    endpoint: Endpoint,
+    headers: Headers,
+    body: Body,
+}
+
+impl Request {
+    /// A request without headers and body.
+    ///
+    /// The URL is absolute, of scheme `http` or `https`, without user info, and its host is an IP
+    /// address or a name of letters, digits, `-`, `.`, and `_`; any other is the `RequestError`. Its
+    /// fragment stays in `url()` and never goes on the wire.
+    pub fn new(method: Method, url: &Url) -> Result<Request, RequestError> {
+        Request::from_parts(method, url.clone(), Headers::default(), Body::Empty)
+    }
+
+    /// The request of parts that hold already but for the URL, which is checked here.
+    pub(crate) fn from_parts(
+        method: Method,
+        url: Url,
+        headers: Headers,
+        body: Body,
+    ) -> Result<Request, RequestError> {
+        let endpoint = Endpoint::of_url(&url)?;
+        if url.user_info().is_some() {
+            return Err(RequestError::UserInfoInUrl);
+        }
+        Ok(Request { method, url, endpoint, headers, body })
+    }
+
+    /// This request with the header `name` set to `value`, in place of any of that name.
+    ///
+    /// The name is a token; the value holds no control byte but a tab and neither starts nor ends with
+    /// whitespace. `host`, `content-length`, and `transfer-encoding` are refused, because the package
+    /// writes them, and `proxy-authorization`, because a request goes to the origin itself; a `Tunnel`
+    /// takes it.
+    pub fn with_header(self, name: &str, value: &str) -> Result<Request, RequestError> {
+        self.with_field(name, value, false)
+    }
+
+    /// The same as `with_header`, for a value that is a credential, such as an API key: `Debug` shows it
+    /// as `***`, and `RedirectPolicy` sends it to no other endpoint. `authorization` and `cookie` are
+    /// credentials without it.
+    pub fn with_credential(self, name: &str, value: &str) -> Result<Request, RequestError> {
+        self.with_field(name, value, true)
+    }
+
+    fn with_field(self, name: &str, value: &str, is_credential: bool) -> Result<Request, RequestError> {
+        if name.eq_ignore_ascii_case("proxy-authorization") {
+            return Err(RequestError::ReservedHeader { name: name.to_ascii_lowercase() });
+        }
+        let mut request = self;
+        request.headers.set_checked(name, value, is_credential)?;
+        Ok(request)
+    }
+
+    /// This request with `value` as its `authorization`.
+    pub fn with_authorization(self, value: Authorization) -> Request {
+        let mut request = self;
+        request.headers.set("authorization", value.field_value(), true);
+        request
+    }
+
+    /// This request with `body`, in place of the one it had. A `TRACE` takes none.
+    pub fn with_body(self, body: Body) -> Result<Request, RequestError> {
+        if self.method == Method::Trace && body != Body::Empty {
+            return Err(RequestError::BodyNotAllowed);
+        }
+        let mut request = self;
+        request.body = body;
+        Ok(request)
+    }
+
+    /// This request with the whole body `bytes` and its `content-type`.
+    pub(crate) fn with_content(self, content_type: &str, bytes: Vec<u8>) -> Result<Request, RequestError> {
+        let mut request = self.with_body(Body::Whole(bytes))?;
+        request.headers.set("content-type", content_type, false);
+        Ok(request)
+    }
+
+    /// The method.
+    pub fn method(&self) -> &Method {
+        &self.method
+    }
+
+    /// The URL, with its fragment.
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    /// What the caller connects to for this request.
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// The headers the caller set, without those the package writes.
+    pub fn headers(&self) -> &Headers {
+        &self.headers
+    }
+
+    /// The body. After a redirect it says whether the caller has a body to send again.
+    pub fn body(&self) -> &Body {
+        &self.body
+    }
+
+    /// The bytes of the head.
+    pub(crate) fn head_bytes(&self) -> Vec<u8> {
+        let head = Head {
+            method: self.method.as_str(),
+            target: self.target(),
+            host: self.endpoint.host_field(),
+            headers: &self.headers,
+            body: self.declared_body(),
+        };
+        head.to_bytes()
+    }
+
+    /// The origin-form of the target (RFC 9112, section 3.2.1), or the asterisk-form for an `OPTIONS`
+    /// about the server as a whole (section 3.2.4).
+    fn target(&self) -> String {
+        let path = self.url.path();
+        match self.url.query() {
+            None if path.is_empty() && self.method == Method::Options => String::from("*"),
+            None if path.is_empty() => String::from("/"),
+            None => String::from(path),
+            Some(query) if path.is_empty() => format!("/?{}", query),
+            Some(query) => format!("{}?{}", path, query),
+        }
+    }
+
+    /// How the head declares the body. RFC 9110, section 8.6, asks for a length of 0 where the method
+    /// gives a body a meaning and there is none.
+    fn declared_body(&self) -> DeclaredBody {
+        match &self.body {
+            Body::Empty => match self.method {
+                Method::Post | Method::Put | Method::Patch => DeclaredBody::Length(0),
+                _ => DeclaredBody::Undeclared,
+            },
+            Body::Whole(bytes) => DeclaredBody::Length(bytes.len() as u64),
+            Body::Sized(length) => DeclaredBody::Length(*length),
+            Body::Chunked => DeclaredBody::Chunked,
+        }
+    }
+}
