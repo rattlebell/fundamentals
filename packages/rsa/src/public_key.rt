@@ -9,10 +9,7 @@ use rattlebell__sha2::Digest;
 use crate::invalid_signature::InvalidSignature;
 use crate::pkcs1_v15::{self, Pkcs1Digest};
 use crate::pss;
-use crate::size_limits::SizeLimits;
-
-/// The longest exponent in bytes.
-const EXPONENT_LEN: usize = 8;
+use crate::size_limits::{SizeLimits, WIDEST_MAX_BITS};
 
 /// An RSA public key whose modulus and exponent `new` checked.
 ///
@@ -23,8 +20,7 @@ pub struct PublicKey {
     modulus_bits: usize,
     /// The big-endian bytes of the modulus, without leading zeros.
     modulus: Vec<u8>,
-    /// The big-endian bytes of the exponent.
-    exponent: [u8; EXPONENT_LEN],
+    exponent: u64,
 }
 
 /// Why a modulus and an exponent are no `PublicKey`: the first rule they break.
@@ -54,23 +50,23 @@ impl PublicKey {
     pub fn new(modulus: &[u8], exponent: &[u8], limits: SizeLimits) -> Result<PublicKey, KeyError> {
         let modulus = without_leading_zeros(modulus);
         let exponent = without_leading_zeros(exponent);
-        if exponent.len() > EXPONENT_LEN {
+        if exponent.len() > 8 {
             return Err(KeyError::ExponentTooLarge);
         }
-        let mut padded = [0; EXPONENT_LEN];
-        padded[EXPONENT_LEN - exponent.len()..].copy_from_slice(exponent);
+        let exponent = exponent.iter().fold(0, |value, &byte| value << 8 | byte as u64);
 
-        let key = PublicKey { modulus_bits: bit_length(modulus), modulus: modulus.to_vec(), exponent: padded };
+        let key = PublicKey { modulus_bits: bit_length(modulus), modulus: modulus.to_vec(), exponent };
         if !key.is_within(limits) {
             return Err(KeyError::ModulusSize);
         }
-        if is_even(modulus) {
+        // No limits admit a modulus without a byte.
+        if modulus[modulus.len() - 1] & 1 == 0 {
             return Err(KeyError::EvenModulus);
         }
-        if u64::from_be_bytes(padded) < 3 {
+        if exponent < 3 {
             return Err(KeyError::ExponentTooSmall);
         }
-        if is_even(exponent) {
+        if exponent & 1 == 0 {
             return Err(KeyError::EvenExponent);
         }
         Ok(key)
@@ -78,7 +74,7 @@ impl PublicKey {
 
     /// Whether the count of bits of the modulus is within `limits`.
     pub fn is_within(&self, limits: SizeLimits) -> bool {
-        limits.admit(self.modulus_bits)
+        limits.can_admit(self.modulus_bits)
     }
 
     /// `Ok(())` when `signature` is one of `message` by RSASSA-PKCS1-v1_5 with the hash function `D`
@@ -120,7 +116,7 @@ impl PublicKey {
             ..=2048 => self.recover_with_limbs::<32>(signature),
             ..=3072 => self.recover_with_limbs::<48>(signature),
             ..=4096 => self.recover_with_limbs::<64>(signature),
-            _ => self.recover_with_limbs::<128>(signature),
+            _ => self.recover_with_limbs::<{ WIDEST_MAX_BITS / 64 }>(signature),
         }
     }
 
@@ -131,7 +127,7 @@ impl PublicKey {
         }
         let modulus = Modulus::<Key, N>::from_be_bytes(&self.modulus).map_err(|_| InvalidSignature)?;
         let signature = modulus.residue(signature).map_err(|_| InvalidSignature)?;
-        let recovered = modulus.to_be_bytes(&modulus.power(&signature, &self.exponent));
+        let recovered = modulus.to_be_bytes(&modulus.power(&signature, &self.exponent.to_be_bytes()));
         Ok(recovered[recovered.len() - self.modulus.len()..].to_vec())
     }
 }
@@ -147,11 +143,6 @@ fn bit_length(bytes: &[u8]) -> usize {
         Some(first) => 8 * bytes.len() - first.leading_zeros() as usize,
         None => 0,
     }
-}
-
-/// Whether the big-endian number of `bytes` is even; the empty one is 0.
-fn is_even(bytes: &[u8]) -> bool {
-    bytes.last().map_or(true, |last| last & 1 == 0)
 }
 
 impl fmt::Display for KeyError {
