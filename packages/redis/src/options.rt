@@ -2,6 +2,7 @@
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
+use crate::command::Command;
 use crate::limits::Limits;
 
 /// The version of the protocol a connection speaks.
@@ -19,5 +20,105 @@ pub enum Protocol {
 #[derive(Clone)]
 pub struct Options {
     protocol: Protocol,
+    credentials: Option<Credentials>,
+    client_name: Option<Vec<u8>>,
+    database: u32,
     limits: Limits,
+}
+
+#[derive(Clone)]
+struct Credentials {
+    /// The user, or `None` where only a password was given.
+    user: Option<Vec<u8>>,
+    password: Vec<u8>,
+}
+
+impl Options {
+    /// A connection that speaks `protocol`, with no password, no name, the database 0, and
+    /// `Limits::default()`.
+    pub fn new(protocol: Protocol) -> Options {
+        Options { protocol, credentials: None, client_name: None, database: 0, limits: Limits::default() }
+    }
+
+    /// These options with `password` for the default user, as `requirepass` of a server sets it. It
+    /// takes the place of a user set before.
+    pub fn with_password(self, password: &[u8]) -> Options {
+        let mut options = self;
+        options.credentials = Some(Credentials { user: None, password: password.to_vec() });
+        options
+    }
+
+    /// These options with `user` and its `password`, which a server takes from Redis 6 on. They take
+    /// the place of a password set before.
+    pub fn with_user(self, user: &[u8], password: &[u8]) -> Options {
+        let mut options = self;
+        options.credentials = Some(Credentials { user: Some(user.to_vec()), password: password.to_vec() });
+        options
+    }
+
+    /// These options with `name` as the name of the connection, which `CLIENT LIST` shows. A server
+    /// refuses one with a space or a line end.
+    pub fn with_client_name(self, name: &[u8]) -> Options {
+        let mut options = self;
+        options.client_name = Some(name.to_vec());
+        options
+    }
+
+    /// These options with `database` as the number of the database the commands run on.
+    pub fn with_database(self, database: u32) -> Options {
+        let mut options = self;
+        options.database = database;
+        options
+    }
+
+    /// These options with `limits` as the bounds of each frame of the server.
+    pub fn with_limits(self, limits: Limits) -> Options {
+        let mut options = self;
+        options.limits = limits;
+        options
+    }
+
+    pub(crate) fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+
+    pub(crate) fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// The commands of the handshake, in order. RESP2 sends no `HELLO`, which a server knows only from
+    /// Redis 6 on; under RESP3 it is always the first.
+    pub(crate) fn handshake(&self) -> Vec<Command> {
+        let mut steps = Vec::new();
+        match self.protocol {
+            Protocol::Resp2 => {
+                if let Some(Credentials { user, password }) = &self.credentials {
+                    let auth = Command::new("AUTH");
+                    let auth = match user {
+                        Some(user) => auth.arg(user),
+                        None => auth,
+                    };
+                    steps.push(auth.arg(password));
+                }
+                if let Some(name) = &self.client_name {
+                    steps.push(Command::new("CLIENT").arg(b"SETNAME").arg(name));
+                }
+            }
+            Protocol::Resp3 => {
+                let mut hello = Command::new("HELLO").arg(b"3");
+                if let Some(Credentials { user, password }) = &self.credentials {
+                    let user = user.as_deref().unwrap_or(b"default");
+                    hello = hello.arg(b"AUTH").arg(user).arg(password);
+                }
+                if let Some(name) = &self.client_name {
+                    hello = hello.arg(b"SETNAME").arg(name);
+                }
+                steps.push(hello);
+            }
+        }
+        if self.database != 0 {
+            steps.push(Command::new("SELECT").number(self.database));
+        }
+        steps
+    }
 }
