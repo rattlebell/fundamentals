@@ -1,1 +1,190 @@
 #![dialect(Rust)]
+
+//! The bytes of one frame, by RFC 6455, section 5.2: its header read and written, and its mask.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::receive_error::ReceiveError;
+
+/// The most bytes a header has: the first two, 8 of an extended length, and 4 of a masking key.
+pub(crate) const MAX_HEADER_BYTES: usize = 14;
+
+/// The longest payload of a control frame (section 5.5), which is also the longest without an extended
+/// length.
+pub(crate) const MAX_CONTROL_BYTES: usize = 125;
+
+const FIN: u8 = 0x80;
+const RESERVED_BITS: u8 = 0x70;
+const MASK: u8 = 0x80;
+
+/// The value of the 7-bit length that says that the length is in the next 2 bytes.
+const LENGTH_OF_16_BITS: u8 = 126;
+/// The value of the 7-bit length that says that the length is in the next 8 bytes.
+const LENGTH_OF_64_BITS: u8 = 127;
+
+/// What a frame is, by the lowest 4 bits of its first byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Opcode {
+    Continuation,
+    Text,
+    Binary,
+    Close,
+    Ping,
+    Pong,
+}
+
+impl Opcode {
+    fn from_number(number: u8) -> Option<Opcode> {
+        Some(match number {
+            0x0 => Opcode::Continuation,
+            0x1 => Opcode::Text,
+            0x2 => Opcode::Binary,
+            0x8 => Opcode::Close,
+            0x9 => Opcode::Ping,
+            0xa => Opcode::Pong,
+            _ => return None,
+        })
+    }
+
+    fn number(self) -> u8 {
+        match self {
+            Opcode::Continuation => 0x0,
+            Opcode::Text => 0x1,
+            Opcode::Binary => 0x2,
+            Opcode::Close => 0x8,
+            Opcode::Ping => 0x9,
+            Opcode::Pong => 0xa,
+        }
+    }
+
+    pub fn is_control(self) -> bool {
+        match self {
+            Opcode::Close | Opcode::Ping | Opcode::Pong => true,
+            Opcode::Continuation | Opcode::Text | Opcode::Binary => false,
+        }
+    }
+}
+
+/// What the header of the next frame has to agree with.
+#[derive(Clone, Copy)]
+pub(crate) struct Expected {
+    /// Whether the peer has to mask its frames.
+    pub masked: bool,
+    /// Whether fragments of a message are due, so that a data frame has to continue it.
+    pub continuation: bool,
+}
+
+/// The header of a frame.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Header {
+    /// Whether the frame is the last of its message.
+    pub fin: bool,
+    pub opcode: Opcode,
+    pub masking_key: Option<[u8; 4]>,
+    /// How many bytes the payload has.
+    pub payload_length: u64,
+}
+
+/// The header at the start of `bytes` and how many of them it takes, or `None` until more of it arrives.
+/// A byte that breaks a rule is an error at once, also when the header is not whole.
+pub(crate) fn read_header(bytes: &[u8], expected: Expected) -> Result<Option<(Header, usize)>, ReceiveError> {
+    let Some(&first) = bytes.first() else { return Ok(None) };
+    let fin = first & FIN != 0;
+    let opcode = read_opcode(first, expected.continuation)?;
+
+    let Some(&second) = bytes.get(1) else { return Ok(None) };
+    let masked = second & MASK != 0;
+    if masked != expected.masked {
+        return Err(if masked { ReceiveError::UnexpectedMask } else { ReceiveError::MissingMask });
+    }
+    let short_length = second & !MASK;
+    if opcode.is_control() && short_length as usize > MAX_CONTROL_BYTES {
+        return Err(ReceiveError::ControlTooLong);
+    }
+
+    let (payload_length, key_start) = match short_length {
+        LENGTH_OF_16_BITS => (read_extended_length(&bytes[2..], 2, 126)?, 4),
+        LENGTH_OF_64_BITS => (read_extended_length(&bytes[2..], 8, 65_536)?, 10),
+        length => (Some(length as u64), 2),
+    };
+    let Some(payload_length) = payload_length else { return Ok(None) };
+    if !masked {
+        return Ok(Some((Header { fin, opcode, masking_key: None, payload_length }, key_start)));
+    }
+    let end = key_start + 4;
+    match bytes.get(key_start..end) {
+        Some([first, second, third, fourth]) => {
+            let masking_key = Some([*first, *second, *third, *fourth]);
+            Ok(Some((Header { fin, opcode, masking_key, payload_length }, end)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The opcode in the `first` byte of a header, once everything that byte says holds.
+fn read_opcode(first: u8, continuation_is_due: bool) -> Result<Opcode, ReceiveError> {
+    if first & RESERVED_BITS != 0 {
+        return Err(ReceiveError::ReservedBits);
+    }
+    let number = first & 0x0f;
+    let opcode = Opcode::from_number(number).ok_or(ReceiveError::UnknownOpcode { opcode: number })?;
+    match opcode {
+        Opcode::Close | Opcode::Ping | Opcode::Pong if first & FIN == 0 => Err(ReceiveError::FragmentedControl),
+        Opcode::Continuation if !continuation_is_due => Err(ReceiveError::UnexpectedContinuation),
+        Opcode::Text | Opcode::Binary if continuation_is_due => Err(ReceiveError::UnfinishedMessage),
+        _ => Ok(opcode),
+    }
+}
+
+/// The length in the first `size` of `bytes`, or `None` until all of them have arrived. A length below
+/// `least` has a shorter form.
+fn read_extended_length(bytes: &[u8], size: usize, least: u64) -> Result<Option<u64>, ReceiveError> {
+    // A byte that has not arrived counts as 0xff, so this is the most the length can still be.
+    let mut most: u64 = 0;
+    for index in 0..size {
+        most = most << 8 | bytes.get(index).copied().unwrap_or(0xff) as u64;
+    }
+    if !bytes.is_empty() && most > i64::MAX as u64 {
+        return Err(ReceiveError::LengthOutOfRange);
+    }
+    if most < least {
+        return Err(ReceiveError::LengthNotShortest);
+    }
+    Ok((bytes.len() >= size).then_some(most))
+}
+
+/// The bytes of a whole message in one frame, masked if there is a `masking_key`.
+pub(crate) fn write_frame(opcode: Opcode, payload: &[u8], masking_key: Option<[u8; 4]>) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(MAX_HEADER_BYTES + payload.len());
+    frame.push(FIN | opcode.number());
+    let mask = if masking_key.is_some() { MASK } else { 0 };
+    match payload.len() {
+        length @ 0..=125 => frame.push(mask | length as u8),
+        length @ 126..=65_535 => {
+            frame.push(mask | LENGTH_OF_16_BITS);
+            frame.extend_from_slice(&(length as u16).to_be_bytes());
+        }
+        length => {
+            frame.push(mask | LENGTH_OF_64_BITS);
+            frame.extend_from_slice(&(length as u64).to_be_bytes());
+        }
+    }
+    if let Some(key) = masking_key {
+        frame.extend_from_slice(&key);
+    }
+    append_masked(&mut frame, payload, masking_key, 0);
+    frame
+}
+
+/// Appends `part` of a payload to `output`, masked with `masking_key` or, which is the same, unmasked
+/// (section 5.3). `position` is that of the part in the payload.
+pub(crate) fn append_masked(output: &mut Vec<u8>, part: &[u8], masking_key: Option<[u8; 4]>, position: u64) {
+    let start = output.len();
+    output.extend_from_slice(part);
+    if let Some(key) = masking_key {
+        let first = (position % 4) as usize;
+        for (index, byte) in output[start..].iter_mut().enumerate() {
+            *byte ^= key[(first + index) % 4];
+        }
+    }
+}
