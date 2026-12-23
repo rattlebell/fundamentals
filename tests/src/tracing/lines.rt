@@ -1,1 +1,442 @@
-pub fn run() {}
+//! The line for a terminal and the line of JSON: their grammar, the escape rule, and what a hostile text
+//! can do to them. The values of the JSON line follow "AnyValue representation for non-OTLP protocols" of
+//! the OpenTelemetry specification.
+
+use rattlebell__json::parse;
+use rattlebell__tracing::{
+    otlp_logs, otlp_traces, Attributes, EndedSpan, Event, Level, Limits, Link, LogRecord, Secret, Span,
+    SpanContext, SpanId, SpanKind, Status, Timestamp, Value,
+};
+
+use super::{context, span_id, start, trace_id};
+
+/// The first and the last character of each range of the escape rule.
+const UNSAFE_EDGES: [u32; 12] =
+    [0x00, 0x1F, 0x7F, 0x9F, 0x061C, 0x200E, 0x200F, 0x2028, 0x2029, 0x202E, 0x2066, 0x2069];
+
+/// The neighbors of those ranges.
+const SAFE_EDGES: [u32; 11] =
+    [0x20, 0x7E, 0xA0, 0x061B, 0x061D, 0x200D, 0x2010, 0x2027, 0x202F, 0x2065, 0x206A];
+
+pub fn run() {
+    examples();
+    record_parts();
+    span_parts();
+    durations();
+    escape_rule();
+    quoting_of_messages();
+    quoting_of_words();
+    values();
+    forgeries();
+    secrets();
+}
+
+fn character(code: u32) -> char {
+    char::from_u32(code).unwrap()
+}
+
+/// The escape of JSON with four digits.
+fn json_escape(code: u32) -> String {
+    format!("\\u{:04x}", code)
+}
+
+fn record(message: &str) -> LogRecord {
+    LogRecord::new(start(), Level::Info, "t", message)
+}
+
+fn record_with(attributes: Attributes) -> LogRecord {
+    let mut record = record("m");
+    record.attributes = attributes;
+    record
+}
+
+fn ids(id: u64, parent: u64) -> (SpanContext, SpanId) {
+    let parent = SpanContext::new(trace_id(), SpanId::from_bytes(parent.to_be_bytes()).unwrap(), true);
+    (parent, SpanId::from_bytes(id.to_be_bytes()).unwrap())
+}
+
+/// The two examples of the grammar, with their ids in full.
+fn examples() {
+    let time = Timestamp::from_unix_nanos(1_797_997_208_160_000_000);
+    let (parent, id) = ids(0x00f067aa0ba902b7, 0x53ce929d0e0e4736);
+    let mut record = LogRecord::new(time, Level::Info, "http", "request done");
+    record.attributes = Attributes::new().with("http.response.status_code", 200).with("user", "J. Doe");
+    record.context = Some(SpanContext::new(trace_id(), id, true));
+    assert_eq!(
+        record.to_line(),
+        concat!(
+            r#"2026-12-23T03:40:08.16Z INFO  http: request done {http.response.status_code=200 user="J. Doe"}"#,
+            " trace_id=4bf92f3577b34da6a3ce929d0e0e4736 span_id=00f067aa0ba902b7"
+        )
+    );
+    assert_eq!(
+        record.to_json_line(),
+        concat!(
+            r#"{"time":"2026-12-23T03:40:08.16Z","level":"INFO","target":"http","message":"request done","#,
+            r#""attributes":{"http.response.status_code":200,"user":"J. Doe"},"#,
+            r#""trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","trace_flags":1}"#
+        )
+    );
+
+    let mut span = Span::child(&parent, id, "http", "GET /users", time).with_kind(SpanKind::Server);
+    span.set_attribute("retries", 1);
+    span.set_status(Status::Error(String::from("no route")));
+    span.add_event(Event::new("a", time));
+    span.add_event(Event::new("b", time));
+    let ended = span.end(Timestamp::from_unix_nanos(time.unix_nanos() + 12_345_000));
+    assert_eq!(
+        ended.to_line(),
+        concat!(
+            "2026-12-23T03:40:08.16Z SPAN  http: GET /users {retries=1} kind=server duration=12.345ms",
+            r#" status=error("no route") events=2 trace_id=4bf92f3577b34da6a3ce929d0e0e4736"#,
+            " span_id=00f067aa0ba902b7 parent_id=53ce929d0e0e4736"
+        )
+    );
+}
+
+fn record_parts() {
+    let mut record = LogRecord::new(start(), Level::Error, "http::server", "");
+    assert_eq!(record.to_line(), r#"2025-12-23T03:40:08.16Z ERROR http::server: """#);
+    assert_eq!(
+        record.to_json_line(),
+        r#"{"time":"2025-12-23T03:40:08.16Z","level":"ERROR","target":"http::server","message":""}"#
+    );
+
+    record.message = String::from("done");
+    record.attributes = Attributes::new().with("", 1);
+    record.context = Some(context().with_sampled(false));
+    assert_eq!(
+        record.to_line(),
+        concat!(
+            "2025-12-23T03:40:08.16Z ERROR http::server: done dropped_attributes=1",
+            " trace_id=4bf92f3577b34da6a3ce929d0e0e4736 span_id=0909090909090909"
+        )
+    );
+    assert_eq!(
+        record.to_json_line(),
+        concat!(
+            r#"{"time":"2025-12-23T03:40:08.16Z","level":"ERROR","target":"http::server","message":"done","#,
+            r#""dropped_attributes":1,"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","#,
+            r#""span_id":"0909090909090909","trace_flags":0}"#
+        )
+    );
+}
+
+fn span_parts() {
+    let bare = Span::root(context(), "t", "n", start()).end(start());
+    assert_eq!(
+        bare.to_line(),
+        concat!(
+            "2025-12-23T03:40:08.16Z SPAN  t: n kind=internal duration=0ns",
+            " trace_id=4bf92f3577b34da6a3ce929d0e0e4736 span_id=0909090909090909"
+        )
+    );
+    assert_eq!(
+        bare.to_json_line(),
+        concat!(
+            r#"{"time":"2025-12-23T03:40:08.16Z","end":"2025-12-23T03:40:08.16Z","target":"t","span":"n","#,
+            r#""kind":"internal","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"0909090909090909","#,
+            r#""trace_flags":1}"#
+        )
+    );
+
+    let (parent, id) = ids(1, 2);
+    let mut span = Span::child(&parent, id, "t", "n", start())
+        .with_kind(SpanKind::Consumer)
+        .with_limits(Limits::default().with_max_items(1));
+    let details = Attributes::new().with("a", 1).with("b", 2);
+    let mut event = Event::new("e", start());
+    event.attributes = details.clone();
+    let mut link = Link::new(context());
+    link.attributes = details;
+    for key in ["a", "b", "c", "d"] {
+        span.set_attribute(key, 1);
+        if key != "d" {
+            span.add_event(event.clone());
+        }
+    }
+    span.add_link(link.clone());
+    span.add_link(link);
+    span.set_status(Status::Error(String::from("a \"b\"")));
+    let ended = span.end(Timestamp::from_unix_nanos(start().unix_nanos() + 1_000_000_000));
+    assert_eq!(
+        ended.to_line(),
+        concat!(
+            r#"2025-12-23T03:40:08.16Z SPAN  t: n {a=1} kind=consumer duration=1s status=error("a \"b\"")"#,
+            " events=1 links=1 dropped_attributes=3 dropped_events=2 dropped_links=1",
+            " trace_id=4bf92f3577b34da6a3ce929d0e0e4736 span_id=0000000000000001 parent_id=0000000000000002"
+        )
+    );
+    assert_eq!(
+        ended.to_json_line(),
+        concat!(
+            r#"{"time":"2025-12-23T03:40:08.16Z","end":"2025-12-23T03:40:09.16Z","target":"t","span":"n","#,
+            r#""kind":"consumer","status":"error","status_message":"a \"b\"","#,
+            r#""attributes":{"a":1},"dropped_attributes":3,"#,
+            r#""events":[{"name":"e","time":"2025-12-23T03:40:08.16Z","attributes":{"a":1},"#,
+            r#""dropped_attributes":1}],"dropped_events":2,"#,
+            r#""links":[{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"0909090909090909","#,
+            r#""trace_flags":1,"attributes":{"a":1},"dropped_attributes":1}],"dropped_links":1,"#,
+            r#""trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"0000000000000001","trace_flags":1,"#,
+            r#""parent_span_id":"0000000000000002"}"#
+        )
+    );
+
+    for (status, line, json) in [
+        (Status::Ok, " status=ok", r#","status":"ok""#),
+        (Status::Error(String::new()), " status=error", r#","status":"error""#),
+        (Status::Error(String::from("x")), r#" status=error("x")"#, r#","status":"error","status_message":"x""#),
+    ] {
+        let mut span = Span::root(context(), "t", "n", start());
+        span.set_status(status);
+        let ended = span.end(start());
+        let duration = " duration=0ns";
+        assert_eq!(ended.to_line(), bare.to_line().replace(duration, &format!("{}{}", duration, line)));
+        let kind = r#""kind":"internal""#;
+        assert_eq!(ended.to_json_line(), bare.to_json_line().replace(kind, &format!("{}{}", kind, json)));
+    }
+}
+
+fn durations() {
+    let cases = [
+        (1, "1ns"),
+        (1_500, "1.5\u{b5}s"),
+        (999_999_999, "999.999999ms"),
+        (90_000_000_000, "90s"),
+        (u64::MAX - start().unix_nanos(), "16680282865.549551615s"),
+    ];
+    for (nanos, text) in cases {
+        let end = Timestamp::from_unix_nanos(start().unix_nanos() + nanos);
+        let line = Span::root(context(), "t", "n", start()).end(end).to_line();
+        assert!(line.contains(&format!(" duration={} trace_id=", text)), "{}", line);
+    }
+}
+
+/// Each edge of each range, and its neighbors outside.
+fn escape_rule() {
+    for code in UNSAFE_EDGES {
+        let message = format!("a{}b", character(code));
+        let record = record(&message);
+        assert_eq!(record.to_line(), format!("2025-12-23T03:40:08.16Z INFO  t: \"a\\u{{{:x}}}b\"", code));
+        let json = record.to_json_line();
+        assert!(json.ends_with(&format!(r#""message":"a{}b"}}"#, json_escape(code))), "{}", json);
+        assert_eq!(parse(&json).unwrap().get("message").unwrap().as_str(), Some(message.as_str()));
+    }
+    for code in SAFE_EDGES {
+        let message = format!("a{}b", character(code));
+        let record = record(&message);
+        assert_eq!(record.to_line(), format!("2025-12-23T03:40:08.16Z INFO  t: {}", message));
+        let json = record.to_json_line();
+        assert!(json.ends_with(&format!(r#""message":"{}"}}"#, message)), "{}", json);
+    }
+    // The characters with a short escape in one of the two lines or in both.
+    let short = format!("{}\t\n{}\r", character(0x08), character(0x0C));
+    let record = record(&short);
+    assert_eq!(record.to_line(), r#"2025-12-23T03:40:08.16Z INFO  t: "\u{8}\t\n\u{c}\r""#);
+    assert!(record.to_json_line().ends_with(r#""message":"\b\t\n\f\r"}"#));
+}
+
+fn quoting_of_messages() {
+    let cases = [
+        ("a b", "a b"),
+        ("a [b] (c), d: 'e'", "a [b] (c), d: 'e'"),
+        ("gr\u{fc}n \u{1f600}", "gr\u{fc}n \u{1f600}"),
+        ("", r#""""#),
+        (" a", r#"" a""#),
+        ("a ", r#""a ""#),
+        (" ", r#"" ""#),
+        ("a\"b", r#""a\"b""#),
+        ("a\\b", r#""a\\b""#),
+        ("a{b", r#""a{b""#),
+        ("a}b", r#""a}b""#),
+        ("a=b", r#""a=b""#),
+    ];
+    for (message, written) in cases {
+        assert_eq!(record(message).to_line(), format!("2025-12-23T03:40:08.16Z INFO  t: {}", written));
+        let span = Span::root(context(), "t", message, start()).end(start());
+        let line = format!("2025-12-23T03:40:08.16Z SPAN  t: {} kind=internal ", written);
+        assert!(span.to_line().starts_with(&line), "{}", span.to_line());
+    }
+}
+
+/// A target, a key, and a value stand bare or in quotes by one rule.
+fn quoting_of_words() {
+    let cases = [
+        ("a.b-c/d:e'f", "a.b-c/d:e'f"),
+        ("", r#""""#),
+        ("a b", r#""a b""#),
+        (" ", r#"" ""#),
+        ("a[", r#""a[""#),
+        ("a]", r#""a]""#),
+        ("a(", r#""a(""#),
+        ("a)", r#""a)""#),
+        ("a,b", r#""a,b""#),
+        ("a\"", r#""a\"""#),
+        ("a\\", r#""a\\""#),
+        ("a{", r#""a{""#),
+        ("a}", r#""a}""#),
+        ("a=", r#""a=""#),
+        ("a\n", r#""a\n""#),
+        ("\u{1b}[31m", r#""\u{1b}[31m""#),
+    ];
+    for (text, written) in cases {
+        let mut record = LogRecord::new(start(), Level::Warn, text, "m");
+        assert_eq!(record.to_line(), format!("2025-12-23T03:40:08.16Z WARN  {}: m", written));
+        // No collection takes an empty key.
+        let (key, written_key) = if text.is_empty() { ("k", "k") } else { (text, written) };
+        record.attributes = Attributes::new().with(key, text);
+        assert_eq!(
+            record.to_line(),
+            format!("2025-12-23T03:40:08.16Z WARN  {}: m {{{}={}}}", written, written_key, written)
+        );
+    }
+}
+
+/// Each kind of value, in the line for a terminal and in the line of JSON.
+fn values() {
+    let map = Attributes::new().with("a b", vec![Value::Empty]).with("c", Attributes::new().with("d", 1));
+    let cases = [
+        (Value::Empty, "null", "null"),
+        (Value::from("a"), "a", r#""a""#),
+        (Value::from(""), r#""""#, r#""""#),
+        (Value::from(true), "true", "true"),
+        (Value::from(false), "false", "false"),
+        (Value::from(i64::MIN), "-9223372036854775808", "-9223372036854775808"),
+        (Value::from(u64::MAX), "18446744073709551615", r#""18446744073709551615""#),
+        (Value::from(1.0), "1.0", "1.0"),
+        (Value::from(-0.0), "-0.0", "-0.0"),
+        (Value::from(f64::NAN), "NaN", r#""NaN""#),
+        (Value::from(f64::INFINITY), "Infinity", r#""Infinity""#),
+        (Value::from(f64::NEG_INFINITY), "-Infinity", r#""-Infinity""#),
+        (Value::Bytes(vec![1, 2, 3]), "AQID", r#""AQID""#),
+        (Value::Bytes(vec![0xfb, 0xff]), r#""+/8=""#, r#""+/8=""#),
+        (Value::Bytes(vec![]), r#""""#, r#""""#),
+        (Value::from(vec![]), "[]", "[]"),
+        (Value::from(Attributes::new()), "{}", "{}"),
+        (
+            Value::from(vec![Value::from(1), Value::from("b c"), Value::from(vec![Value::from(2)])]),
+            r#"[1 "b c" [2]]"#,
+            r#"[1,"b c",[2]]"#,
+        ),
+        (Value::from(map), r#"{"a b"=[null] c={d=1}}"#, r#"{"a b":[null],"c":{"d":1}}"#),
+        (Value::Redacted, "[redacted]", r#""[redacted]""#),
+    ];
+    for (value, written, json) in cases {
+        let record = record_with(Attributes::new().with("k", value).with("z", 0));
+        assert_eq!(record.to_line(), format!("2025-12-23T03:40:08.16Z INFO  t: m {{k={} z=0}}", written));
+        let expected = format!(r#""message":"m","attributes":{{"k":{},"z":0}}}}"#, json);
+        assert!(record.to_json_line().ends_with(&expected), "{}", record.to_json_line());
+    }
+}
+
+/// Texts that try to pass for a part of the line that they are not.
+fn forgeries() {
+    // A string, and bytes whose base64 is the word, alone in an array.
+    let word = Value::Bytes(rattlebell__base64::decode("redacted").unwrap());
+    let cases = [
+        (Value::from("[redacted]"), r#""[redacted]""#),
+        (Value::from("redacted"), r#""redacted""#),
+        (Value::from(vec![Value::from("redacted")]), r#"["redacted"]"#),
+        (Value::from(vec![word]), r#"["redacted"]"#),
+    ];
+    for (value, written) in cases {
+        let line = record_with(Attributes::new().with("k", value)).to_line();
+        assert_eq!(line, format!("2025-12-23T03:40:08.16Z INFO  t: m {{k={}}}", written));
+    }
+
+    let hostile = format!(
+        "x\n2025-12-23T03:40:08.16Z INFO  t: m {{admin=true}} k=[redacted] trace_id=1\" {}[2J{}{}",
+        character(0x1B),
+        character(0x2028),
+        character(0x202E)
+    );
+    let written = concat!(
+        r#""x\n2025-12-23T03:40:08.16Z INFO  t: m {admin=true} k=[redacted] trace_id=1\" "#,
+        r#"\u{1b}[2J\u{2028}\u{202e}""#
+    );
+    let mut record = LogRecord::new(start(), Level::Info, hostile.as_str(), hostile.as_str());
+    record.attributes = Attributes::new().with(hostile.as_str(), hostile.as_str());
+    assert_eq!(
+        record.to_line(),
+        format!("2025-12-23T03:40:08.16Z INFO  {}: {} {{{}={}}}", written, written, written, written)
+    );
+    let json = record.to_json_line();
+    assert_shows_no_control(&json);
+    let read = parse(&json).unwrap();
+    assert_eq!(read.get("target").unwrap().as_str(), Some(hostile.as_str()));
+    assert_eq!(read.get("message").unwrap().as_str(), Some(hostile.as_str()));
+    let attributes = read.get("attributes").unwrap();
+    assert_eq!(attributes.get(&hostile).unwrap().as_str(), Some(hostile.as_str()));
+
+    let mut span = Span::root(context(), hostile.as_str(), hostile.as_str(), start());
+    span.set_attribute(hostile.as_str(), hostile.as_str());
+    span.set_status(Status::Error(hostile.clone()));
+    let mut event = Event::new(hostile.as_str(), start());
+    event.attributes.insert(hostile.as_str(), hostile.as_str());
+    span.add_event(event);
+    let ended = span.end(start());
+    assert_eq!(
+        ended.to_line(),
+        format!(
+            "2025-12-23T03:40:08.16Z SPAN  {}: {} {{{}={}}} kind=internal duration=0ns status=error({}) events=1 trace_id={} span_id={}",
+            written, written, written, written, written, trace_id(), span_id()
+        )
+    );
+    let json = ended.to_json_line();
+    assert_shows_no_control(&json);
+    let read = parse(&json).unwrap();
+    assert_eq!(read.get("span").unwrap().as_str(), Some(hostile.as_str()));
+    assert_eq!(read.get("status_message").unwrap().as_str(), Some(hostile.as_str()));
+    let event = read.get("events").unwrap().get_index(0).unwrap();
+    assert_eq!(event.get("name").unwrap().as_str(), Some(hostile.as_str()));
+    assert_eq!(event.get("attributes").unwrap().get(&hostile).unwrap().as_str(), Some(hostile.as_str()));
+
+    // A key named as a field of the line stays within the attributes.
+    let json = record_with(Attributes::new().with("level", "FATAL").with("trace_id", "1")).to_json_line();
+    let read = parse(&json).unwrap();
+    assert_eq!(read.get("level").unwrap().as_str(), Some("INFO"));
+    assert_eq!(read.get("trace_id"), None);
+}
+
+fn assert_shows_no_control(line: &str) {
+    for code in [0x0A, 0x1B, 0x2028, 0x202E] {
+        assert!(!line.contains(character(code)), "{:x}", code);
+    }
+}
+
+/// A secret at every place an attribute can stand: no form holds its text.
+fn secrets() {
+    let secret = Secret::new(String::from("hunter2"));
+    let attributes = Attributes::new()
+        .with("token", &secret)
+        .with("nested", Attributes::new().with("list", vec![Value::from(&secret)]));
+    let mut record = record(&format!("login with {}", secret));
+    record.attributes = attributes.clone();
+    assert_eq!(
+        record.to_line(),
+        "2025-12-23T03:40:08.16Z INFO  t: login with [redacted] {token=[redacted] nested={list=[[redacted]]}}"
+    );
+
+    let mut span = Span::root(context(), "t", "n", start());
+    span.set_attribute("token", &secret);
+    let mut event = Event::new("e", start());
+    event.attributes = attributes.clone();
+    span.add_event(event);
+    let mut link = Link::new(context());
+    link.attributes = attributes.clone();
+    span.add_link(link);
+    let ended: EndedSpan = span.end(start());
+
+    let forms = [
+        (record.to_line(), 3),
+        (record.to_json_line(), 3),
+        (ended.to_line(), 1),
+        (ended.to_json_line(), 5),
+        (otlp_logs(&attributes, &[record]), 5),
+        (otlp_traces(&attributes, &[ended]), 7),
+    ];
+    for (form, count) in forms {
+        assert!(!form.contains("hunter2"), "{}", form);
+        assert_eq!(form.matches("[redacted]").count(), count, "{}", form);
+    }
+}

@@ -1,20 +1,185 @@
 #![dialect(Rust)]
 
 //! The line form of a log record and of a span, for a terminal.
+//!
+//! A text from outside is written bare only where it can imitate no part of the grammar, and in quotes
+//! anywhere else.
 
+use std::fmt::Display;
+use std::time::Duration;
+
+use rattlebell__base64::encode;
+
+use crate::attributes::Attributes;
+use crate::escape::is_unsafe;
 use crate::log_record::LogRecord;
-use crate::span::EndedSpan;
+use crate::secret::REDACTED;
+use crate::span::{EndedSpan, Status};
+use crate::span_context::SpanContext;
+use crate::timestamp::Timestamp;
+use crate::value::Value;
+
+/// What stands in the place of the level in the line of a span.
+const SPAN_WORD: &str = "SPAN";
 
 impl LogRecord {
     /// The record as one line for a terminal, with no line feed at its end.
     pub fn to_line(&self) -> String {
-        String::new()
+        let mut line = head(self.time, self.level.name(), &self.target, &self.message, &self.attributes);
+        push_count(&mut line, "dropped_attributes", self.attributes.dropped());
+        if let Some(context) = &self.context {
+            push_ids(&mut line, context);
+        }
+        line
     }
 }
 
 impl EndedSpan {
     /// The span as one line for a terminal, with no line feed at its end.
     pub fn to_line(&self) -> String {
-        String::new()
+        let span = self.span();
+        let mut line = head(span.start(), SPAN_WORD, span.target(), span.name(), span.attributes());
+        push_field(&mut line, "kind", span.kind().name());
+        push_field(&mut line, "duration", format!("{:?}", Duration::from_nanos(self.duration_nanos())));
+        push_status(&mut line, span.status());
+        push_count(&mut line, "events", span.events().len());
+        push_count(&mut line, "links", span.links().len());
+        push_count(&mut line, "dropped_attributes", span.attributes().dropped());
+        push_count(&mut line, "dropped_events", span.dropped_events());
+        push_count(&mut line, "dropped_links", span.dropped_links());
+        push_ids(&mut line, span.context());
+        if let Some(parent) = span.parent() {
+            push_field(&mut line, "parent_id", parent.span_id());
+        }
+        line
     }
+}
+
+/// The parts both lines start with. `word` is padded, so that the targets of all lines stand below each
+/// other.
+fn head(time: Timestamp, word: &str, target: &str, message: &str, attributes: &Attributes) -> String {
+    let mut line = format!("{} {:<5} ", time, word);
+    push_word(&mut line, target);
+    line.push_str(": ");
+    if is_bare_message(message) {
+        line.push_str(message);
+    } else {
+        push_quoted(&mut line, message);
+    }
+    if !attributes.is_empty() {
+        line.push(' ');
+        push_entries(&mut line, attributes);
+    }
+    line
+}
+
+fn push_field(line: &mut String, name: &str, value: impl Display) {
+    line.push_str(&format!(" {}={}", name, value));
+}
+
+/// Adds the field `name`, unless `count` is zero.
+fn push_count<N: Display + Default + PartialEq>(line: &mut String, name: &str, count: N) {
+    if count != N::default() {
+        push_field(line, name, count);
+    }
+}
+
+fn push_ids(line: &mut String, context: &SpanContext) {
+    push_field(line, "trace_id", context.trace_id());
+    push_field(line, "span_id", context.span_id());
+}
+
+fn push_status(line: &mut String, status: &Status) {
+    if *status == Status::Unset {
+        return;
+    }
+    push_field(line, "status", status.name());
+    if let Status::Error(description) = status {
+        if !description.is_empty() {
+            line.push('(');
+            push_quoted(line, description);
+            line.push(')');
+        }
+    }
+}
+
+fn push_entries(line: &mut String, entries: &Attributes) {
+    line.push('{');
+    for (index, (key, value)) in entries.iter().enumerate() {
+        if index > 0 {
+            line.push(' ');
+        }
+        push_word(line, key);
+        line.push('=');
+        push_value(line, value);
+    }
+    line.push('}');
+}
+
+fn push_value(line: &mut String, value: &Value) {
+    match value {
+        Value::Empty => line.push_str("null"),
+        Value::String(text) => push_text_value(line, text),
+        Value::Bool(is_true) => line.push_str(&is_true.to_string()),
+        Value::Int(number) => line.push_str(&number.to_string()),
+        Value::Double(number) => line.push_str(&number.to_string()),
+        Value::Bytes(bytes) => push_text_value(line, &encode(bytes)),
+        Value::Array(items) => {
+            line.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    line.push(' ');
+                }
+                push_value(line, item);
+            }
+            line.push(']');
+        }
+        Value::Map(entries) => push_entries(line, entries),
+        Value::Redacted => line.push_str(REDACTED),
+    }
+}
+
+/// Adds `text` as a value. The word within `REDACTED` stands in quotes, since an array of it alone would
+/// read as the place of a secret.
+fn push_text_value(line: &mut String, text: &str) {
+    if text == REDACTED.trim_matches(['[', ']']) {
+        push_quoted(line, text);
+    } else {
+        push_word(line, text);
+    }
+}
+
+/// Adds a text that a space or a bracket would end: a target, a key, or a value.
+fn push_word(line: &mut String, text: &str) {
+    if is_bare_message(text) && !text.contains([' ', '[', ']', '(', ')', ',']) {
+        line.push_str(text);
+    } else {
+        push_quoted(line, text);
+    }
+}
+
+/// Whether the grammar leaves no doubt where a message or a name ends without quotes.
+fn is_bare_message(text: &str) -> bool {
+    !text.is_empty()
+        && !text.starts_with(' ')
+        && !text.ends_with(' ')
+        && !text.chars().any(|character| {
+            matches!(character, '"' | '\\' | '{' | '}' | '=') || is_unsafe(character)
+        })
+}
+
+fn push_quoted(line: &mut String, text: &str) {
+    line.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => line.push_str("\\\""),
+            '\\' => line.push_str("\\\\"),
+            '\n' => line.push_str("\\n"),
+            '\r' => line.push_str("\\r"),
+            '\t' => line.push_str("\\t"),
+            _ if is_unsafe(character) => line.push_str(&format!("\\u{{{:x}}}", character as u32)),
+            _ => line.push(character),
+        }
+    }
+    line.push('"');
 }

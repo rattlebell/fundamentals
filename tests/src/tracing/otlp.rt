@@ -1,1 +1,392 @@
-pub fn run() {}
+//! OTLP JSON, by the section "JSON Protobuf Encoding" of the OTLP specification 1.12.0 and the messages
+//! and the example files of opentelemetry-proto 1.9.0.
+
+use rattlebell__json::parse;
+use rattlebell__tracing::{
+    otlp_logs, otlp_traces, Attributes, EndedSpan, Event, Level, Limits, Link, LogRecord, Secret, Span,
+    SpanContext, SpanId, SpanKind, Status, Timestamp, TraceId, TraceState, Value,
+};
+
+use super::{context, start, trace_id};
+
+pub fn run() {
+    example_of_traces();
+    example_of_logs();
+    whole_span();
+    kinds_and_statuses();
+    flags();
+    values();
+    defaults();
+    records();
+    targets();
+    many_targets();
+}
+
+/// The compact text of `json`, so that an expected text can stand here on many lines.
+fn compact(json: &str) -> String {
+    parse(json).unwrap().to_string()
+}
+
+fn nanos(unix_nanos: u64) -> Timestamp {
+    Timestamp::from_unix_nanos(unix_nanos)
+}
+
+fn example_context() -> SpanContext {
+    let trace_id = TraceId::from_bytes(0x5b8efff798038103d269b633813fc60cu128.to_be_bytes()).unwrap();
+    SpanContext::new(trace_id, SpanId::from_bytes(0xeee19b7ec3c1b174u64.to_be_bytes()).unwrap(), false)
+}
+
+fn example_resource() -> Attributes {
+    Attributes::new().with("service.name", "my.service")
+}
+
+/// `examples/trace.json` in the order of the messages, with the departures of the package: ids in lower
+/// case, a scope with neither a version nor attributes, and the `flags`, which it always writes.
+fn example_of_traces() {
+    let id = |id: u64| SpanId::from_bytes(id.to_be_bytes()).unwrap();
+    let parent = SpanContext::new(example_context().trace_id(), id(0xeee19b7ec3c1b173), false);
+    let mut span = Span::child(
+        &parent,
+        id(0xeee19b7ec3c1b174),
+        "my.library",
+        "I'm a server span",
+        nanos(1_544_712_660_000_000_000),
+    )
+    .with_kind(SpanKind::Server);
+    span.set_attribute("my.span.attr", "some value");
+    let expected = r#"{
+        "resourceSpans": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "my.service"}}]},
+            "scopeSpans": [{
+                "scope": {"name": "my.library"},
+                "spans": [{
+                    "traceId": "5b8efff798038103d269b633813fc60c",
+                    "spanId": "eee19b7ec3c1b174",
+                    "parentSpanId": "eee19b7ec3c1b173",
+                    "flags": 256,
+                    "name": "I'm a server span",
+                    "kind": 2,
+                    "startTimeUnixNano": "1544712660000000000",
+                    "endTimeUnixNano": "1544712661000000000",
+                    "attributes": [{"key": "my.span.attr", "value": {"stringValue": "some value"}}]
+                }]
+            }]
+        }]
+    }"#;
+    let ended = span.end(nanos(1_544_712_661_000_000_000));
+    assert_eq!(otlp_traces(&example_resource(), &[ended]), compact(expected));
+}
+
+/// `examples/logs.json` in the order of the messages, with the departures of the package: ids in lower
+/// case, a scope with neither a version nor attributes, and a level of its own, `INFO` with 9.
+fn example_of_logs() {
+    let time = nanos(1_544_712_660_300_000_000);
+    let mut record = LogRecord::new(time, Level::Info, "my.library", "Example log record");
+    record.context = Some(example_context());
+    record.attributes = Attributes::new()
+        .with("string.attribute", "some string")
+        .with("boolean.attribute", true)
+        .with("int.attribute", 10)
+        .with("double.attribute", 637.704)
+        .with("array.attribute", vec![Value::from("many"), Value::from("values")])
+        .with("map.attribute", Attributes::new().with("some.map.key", "some value"));
+    let expected = r#"{
+        "resourceLogs": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "my.service"}}]},
+            "scopeLogs": [{
+                "scope": {"name": "my.library"},
+                "logRecords": [{
+                    "timeUnixNano": "1544712660300000000",
+                    "observedTimeUnixNano": "1544712660300000000",
+                    "severityNumber": 9,
+                    "severityText": "INFO",
+                    "body": {"stringValue": "Example log record"},
+                    "attributes": [
+                        {"key": "string.attribute", "value": {"stringValue": "some string"}},
+                        {"key": "boolean.attribute", "value": {"boolValue": true}},
+                        {"key": "int.attribute", "value": {"intValue": "10"}},
+                        {"key": "double.attribute", "value": {"doubleValue": 637.704}},
+                        {"key": "array.attribute", "value": {"arrayValue": {"values": [
+                            {"stringValue": "many"}, {"stringValue": "values"}
+                        ]}}},
+                        {"key": "map.attribute", "value": {"kvlistValue": {"values": [
+                            {"key": "some.map.key", "value": {"stringValue": "some value"}}
+                        ]}}}
+                    ],
+                    "traceId": "5b8efff798038103d269b633813fc60c",
+                    "spanId": "eee19b7ec3c1b174"
+                }]
+            }]
+        }]
+    }"#;
+    assert_eq!(otlp_logs(&example_resource(), &[record]), compact(expected));
+}
+
+/// Every member of a span, of an event, and of a link.
+fn whole_span() {
+    let remote = SpanContext::from_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        .unwrap()
+        .with_state(TraceState::parse("rojo=00f0,congo=t61").unwrap());
+    let id = SpanId::from_bytes([1; 8]).unwrap();
+    let mut span = Span::child(&remote, id, "http", "GET /", nanos(5))
+        .with_kind(SpanKind::Server)
+        .with_limits(Limits::default().with_max_items(1));
+    let details = Attributes::new().with("a", 1).with("b", 2);
+    span.set_attribute("a", 1);
+    span.set_attribute("b", 2);
+    let mut event = Event::new("exception", nanos(6));
+    event.attributes = details.clone();
+    let mut link = Link::new(remote.clone());
+    link.attributes = details.clone();
+    for _ in 0..3 {
+        span.add_event(event.clone());
+        span.add_link(link.clone());
+    }
+    span.set_status(Status::Error(String::from("no route")));
+    let resource = details.limited(&Limits::default().with_max_items(1));
+    let expected = r#"{
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [{"key": "a", "value": {"intValue": "1"}}],
+                "droppedAttributesCount": 1
+            },
+            "scopeSpans": [{
+                "scope": {"name": "http"},
+                "spans": [{
+                    "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+                    "spanId": "0101010101010101",
+                    "traceState": "rojo=00f0,congo=t61",
+                    "parentSpanId": "00f067aa0ba902b7",
+                    "flags": 769,
+                    "name": "GET /",
+                    "kind": 2,
+                    "startTimeUnixNano": "5",
+                    "endTimeUnixNano": "18446744073709551615",
+                    "attributes": [{"key": "a", "value": {"intValue": "1"}}],
+                    "droppedAttributesCount": 1,
+                    "events": [{
+                        "timeUnixNano": "6",
+                        "name": "exception",
+                        "attributes": [{"key": "a", "value": {"intValue": "1"}}],
+                        "droppedAttributesCount": 1
+                    }],
+                    "droppedEventsCount": 2,
+                    "links": [{
+                        "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+                        "spanId": "00f067aa0ba902b7",
+                        "traceState": "rojo=00f0,congo=t61",
+                        "attributes": [{"key": "a", "value": {"intValue": "1"}}],
+                        "droppedAttributesCount": 1,
+                        "flags": 769
+                    }],
+                    "droppedLinksCount": 2,
+                    "status": {"message": "no route", "code": 2}
+                }]
+            }]
+        }]
+    }"#;
+    assert_eq!(otlp_traces(&resource, &[span.end(nanos(u64::MAX))]), compact(expected));
+}
+
+/// The request with the one span whose members are `members`, for no resource and the target `t`.
+fn request_of_span(members: &str) -> String {
+    let before = r#"{"resourceSpans":[{"resource":{},"scopeSpans":[{"scope":{"name":"t"},"spans":[{"#;
+    format!("{}{}{}", before, members, "}]}]}]}")
+}
+
+fn request_of(span: Span) -> String {
+    let start = span.start();
+    otlp_traces(&Attributes::new(), &[span.end(start)])
+}
+
+fn kinds_and_statuses() {
+    let ids = r#""traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"0909090909090909""#;
+    let kinds = [
+        (SpanKind::Internal, 1),
+        (SpanKind::Server, 2),
+        (SpanKind::Client, 3),
+        (SpanKind::Producer, 4),
+        (SpanKind::Consumer, 5),
+    ];
+    for (kind, number) in kinds {
+        let span = Span::root(context(), "t", "n", nanos(0)).with_kind(kind);
+        let members = format!(r#"{},"flags":257,"name":"n","kind":{}"#, ids, number);
+        assert_eq!(request_of(span), request_of_span(&members));
+    }
+    let statuses = [
+        (Status::Unset, ""),
+        (Status::Ok, r#","status":{"code":1}"#),
+        (Status::Error(String::new()), r#","status":{"code":2}"#),
+        (Status::Error(String::from("a\nb")), r#","status":{"message":"a\nb","code":2}"#),
+    ];
+    for (status, member) in statuses {
+        let mut span = Span::root(context(), "t", "n", nanos(0));
+        span.set_status(status);
+        let members = format!(r#"{},"flags":257,"name":"n","kind":1{}"#, ids, member);
+        assert_eq!(request_of(span), request_of_span(&members));
+    }
+}
+
+/// `SpanFlags`: bit 0 for sampled, bit 8 always, bit 9 for a parent or a linked span of another program.
+fn flags() {
+    let remote = |flags: &str| {
+        let header = format!("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-{}", flags);
+        SpanContext::from_traceparent(&header).unwrap()
+    };
+    let local = |sampled: bool| {
+        SpanContext::new(trace_id(), SpanId::from_bytes(0x00f067aa0ba902b7u64.to_be_bytes()).unwrap(), sampled)
+    };
+    let ids = r#""traceId":"4bf92f3577b34da6a3ce929d0e0e4736","spanId":"#;
+    for (other, number) in [(local(false), 256), (local(true), 257), (remote("00"), 768), (remote("01"), 769)] {
+        let id = SpanId::from_bytes([9; 8]).unwrap();
+        let child = Span::child(&other, id, "t", "n", nanos(0));
+        let members = format!(
+            r#"{}"0909090909090909","parentSpanId":"00f067aa0ba902b7","flags":{},"name":"n","kind":1"#,
+            ids, number
+        );
+        assert_eq!(request_of(child), request_of_span(&members));
+
+        let mut span = Span::root(context().with_sampled(false), "t", "n", nanos(0));
+        span.add_link(Link::new(other));
+        let link = format!(r#"{}"00f067aa0ba902b7","flags":{}"#, ids, number);
+        let members = format!(
+            r#"{}"0909090909090909","flags":256,"name":"n","kind":1,"links":[{{{}}}]"#,
+            ids, link
+        );
+        assert_eq!(request_of(span), request_of_span(&members));
+    }
+}
+
+/// Every member of the `oneof` of `AnyValue`, also at the default of its type.
+fn values() {
+    let cases = [
+        (Value::Empty, r#"{}"#),
+        (Value::from(""), r#"{"stringValue":""}"#),
+        (Value::from("a\"b"), r#"{"stringValue":"a\"b"}"#),
+        (Value::from(false), r#"{"boolValue":false}"#),
+        (Value::from(true), r#"{"boolValue":true}"#),
+        (Value::from(0), r#"{"intValue":"0"}"#),
+        (Value::from(i64::MIN), r#"{"intValue":"-9223372036854775808"}"#),
+        (Value::from(i64::MAX), r#"{"intValue":"9223372036854775807"}"#),
+        (Value::from(u64::MAX), r#"{"stringValue":"18446744073709551615"}"#),
+        (Value::from(0.0), r#"{"doubleValue":0.0}"#),
+        (Value::from(-0.0), r#"{"doubleValue":-0.0}"#),
+        (Value::from(1.5), r#"{"doubleValue":1.5}"#),
+        (Value::from(f64::NAN), r#"{"doubleValue":"NaN"}"#),
+        (Value::from(f64::INFINITY), r#"{"doubleValue":"Infinity"}"#),
+        (Value::from(f64::NEG_INFINITY), r#"{"doubleValue":"-Infinity"}"#),
+        (Value::Bytes(vec![]), r#"{"bytesValue":""}"#),
+        (Value::Bytes(vec![0xfb, 0xff]), r#"{"bytesValue":"+/8="}"#),
+        (Value::from(vec![]), r#"{"arrayValue":{}}"#),
+        (Value::from(Attributes::new()), r#"{"kvlistValue":{}}"#),
+        (Value::from(Secret::new("hunter2")), r#"{"stringValue":"[redacted]"}"#),
+        (
+            Value::from(vec![Value::Empty, Value::from(vec![Value::from(Secret::new("hunter2"))])]),
+            r#"{"arrayValue":{"values":[{},{"arrayValue":{"values":[{"stringValue":"[redacted]"}]}}]}}"#,
+        ),
+        (
+            Value::from(Attributes::new().with("k", Attributes::new().with("e", Value::Empty))),
+            r#"{"kvlistValue":{"values":[{"key":"k","value":{"kvlistValue":{"values":[{"key":"e","value":{}}]}}}]}}"#,
+        ),
+    ];
+    for (value, expected) in cases {
+        let resource = Attributes::new().with("k", value);
+        let expected = format!(
+            r#"{{"resourceSpans":[{{"resource":{{"attributes":[{{"key":"k","value":{}}}]}}}}]}}"#,
+            expected
+        );
+        assert_eq!(otlp_traces(&resource, &[]), expected);
+    }
+}
+
+/// A plain field at its default is left out, and a message that is present is not.
+fn defaults() {
+    assert_eq!(otlp_traces(&Attributes::new(), &[]), r#"{"resourceSpans":[{"resource":{}}]}"#);
+    assert_eq!(otlp_logs(&Attributes::new(), &[]), r#"{"resourceLogs":[{"resource":{}}]}"#);
+
+    let mut span = Span::root(context(), "", "", nanos(0));
+    span.add_event(Event::new("", nanos(0)));
+    let expected = r#"{"resourceSpans": [{"resource": {}, "scopeSpans": [{"scope": {}, "spans": [{
+        "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+        "spanId": "0909090909090909",
+        "flags": 257,
+        "kind": 1,
+        "events": [{}]
+    }]}]}]}"#;
+    assert_eq!(request_of(span), compact(expected));
+
+    let record = LogRecord::new(nanos(0), Level::Trace, "", "");
+    let expected = r#"{"resourceLogs": [{"resource": {}, "scopeLogs": [{"scope": {}, "logRecords": [
+        {"severityNumber": 1, "severityText": "TRACE", "body": {"stringValue": ""}}
+    ]}]}]}"#;
+    assert_eq!(otlp_logs(&Attributes::new(), &[record]), compact(expected));
+}
+
+fn records() {
+    let mut sampled = LogRecord::new(nanos(u64::MAX), Level::Fatal, "t", "down");
+    // The flags of a record are the trace flags alone, also for a context of another program.
+    let header = "00-4bf92f3577b34da6a3ce929d0e0e4736-0909090909090909-01";
+    sampled.context = Some(SpanContext::from_traceparent(header).unwrap());
+    sampled.attributes = Attributes::new().with("", 1).with("token", Secret::new("hunter2"));
+    let mut unsampled = LogRecord::new(nanos(1), Level::Warn, "t", "slow");
+    unsampled.context = Some(context().with_sampled(false));
+    let expected = r#"{"resourceLogs": [{"resource": {}, "scopeLogs": [{"scope": {"name": "t"}, "logRecords": [
+        {
+            "timeUnixNano": "18446744073709551615",
+            "observedTimeUnixNano": "18446744073709551615",
+            "severityNumber": 21,
+            "severityText": "FATAL",
+            "body": {"stringValue": "down"},
+            "attributes": [{"key": "token", "value": {"stringValue": "[redacted]"}}],
+            "droppedAttributesCount": 1,
+            "flags": 1,
+            "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+            "spanId": "0909090909090909"
+        },
+        {
+            "timeUnixNano": "1",
+            "observedTimeUnixNano": "1",
+            "severityNumber": 13,
+            "severityText": "WARN",
+            "body": {"stringValue": "slow"},
+            "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+            "spanId": "0909090909090909"
+        }
+    ]}]}]}"#;
+    assert_eq!(otlp_logs(&Attributes::new(), &[sampled, unsampled]), compact(expected));
+}
+
+/// The targets stand in the order of their first span, and the spans of each in their own order.
+fn targets() {
+    let mut spans: Vec<EndedSpan> = Vec::new();
+    for (target, name) in [("sql", "1"), ("http", "2"), ("sql", "3"), ("auth", "4"), ("http", "5")] {
+        spans.push(Span::root(context(), target, name, start()).end(start()));
+    }
+    let json = parse(&otlp_traces(&Attributes::new(), &spans)).unwrap();
+    let mut found = Vec::new();
+    let resource = json.get("resourceSpans").unwrap().get_index(0).unwrap();
+    for scope in resource.get("scopeSpans").unwrap().as_array().unwrap() {
+        found.push(String::from(scope.get("scope").unwrap().get("name").unwrap().as_str().unwrap()));
+        for span in scope.get("spans").unwrap().as_array().unwrap() {
+            found.push(String::from(span.get("name").unwrap().as_str().unwrap()));
+        }
+    }
+    assert_eq!(found, ["sql", "1", "3", "http", "2", "5", "auth", "4"]);
+}
+
+/// Each of many targets gets one scope.
+fn many_targets() {
+    let mut records = Vec::new();
+    for index in 0..4000 {
+        records.push(LogRecord::new(start(), Level::Info, (index % 2000).to_string(), "m"));
+    }
+    let json = parse(&otlp_logs(&Attributes::new(), &records)).unwrap();
+    let scopes = json.get("resourceLogs").unwrap().get_index(0).unwrap().get("scopeLogs").unwrap();
+    let scopes = scopes.as_array().unwrap();
+    assert_eq!(scopes.len(), 2000);
+    for (index, scope) in scopes.iter().enumerate() {
+        let name = index.to_string();
+        assert_eq!(scope.get("scope").unwrap().get("name").unwrap().as_str(), Some(name.as_str()));
+        assert_eq!(scope.get("logRecords").unwrap().as_array().unwrap().len(), 2);
+    }
+}

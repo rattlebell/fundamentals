@@ -2,17 +2,197 @@
 
 //! The JSON form of OTLP over HTTP, by the OTLP specification 1.12.0 and the messages of
 //! opentelemetry-proto 1.9.0.
+//!
+//! The members stand in the order of the messages. A plain field at its default is left out, as proto3
+//! does; a member of the `oneof` of `AnyValue` never is, since its presence names the type.
+
+use std::collections::BTreeMap;
+
+use rattlebell__json::Value as Json;
 
 use crate::attributes::Attributes;
+use crate::json_parts::{bytes, double, list, nonempty, nonzero, object, redacted, text};
 use crate::log_record::LogRecord;
-use crate::span::EndedSpan;
+use crate::span::{EndedSpan, Event, Link, SpanKind, Status};
+use crate::span_context::SpanContext;
+use crate::timestamp::Timestamp;
+use crate::value::Value;
+
+/// The bit of `SpanFlags` that says that the bit `IS_REMOTE` is known.
+const HAS_IS_REMOTE: u32 = 0x100;
+
+/// The bit of `SpanFlags` for a context that came from another program.
+const IS_REMOTE: u32 = 0x200;
 
 /// The body of a POST to `/v1/traces`: the given spans of the program `resource` describes.
-pub fn otlp_traces(_resource: &Attributes, _spans: &[EndedSpan]) -> String {
-    String::new()
+pub fn otlp_traces(resource: &Attributes, spans: &[EndedSpan]) -> String {
+    let spans = spans.iter().map(|span| (span.span().target(), span_message(span)));
+    request(resource, ["resourceSpans", "scopeSpans", "spans"], spans)
 }
 
 /// The body of a POST to `/v1/logs`: the given records of the program `resource` describes.
-pub fn otlp_logs(_resource: &Attributes, _records: &[LogRecord]) -> String {
-    String::new()
+pub fn otlp_logs(resource: &Attributes, records: &[LogRecord]) -> String {
+    let records = records.iter().map(|record| (record.target.as_str(), record_message(record)));
+    request(resource, ["resourceLogs", "scopeLogs", "logRecords"], records)
+}
+
+/// The request for `items`, each with its target, under the names of its three lists from the outside
+/// in.
+fn request<'a>(
+    resource: &Attributes,
+    names: [&str; 3],
+    items: impl Iterator<Item = (&'a str, Json)>,
+) -> String {
+    let [resources_name, scopes_name, items_name] = names;
+    let scopes = by_target(items).into_iter().map(|(target, items)| {
+        object([
+            ("scope", Some(object([("name", nonempty(target))]))),
+            (items_name, Some(Json::Array(items))),
+        ])
+    });
+    let resource = object([
+        ("attributes", key_values(resource)),
+        ("droppedAttributesCount", nonzero(resource.dropped())),
+    ]);
+    let of_resource = object([("resource", Some(resource)), (scopes_name, list(scopes))]);
+    object([(resources_name, Some(Json::Array(vec![of_resource])))]).to_string()
+}
+
+/// The items of each target, the targets in the order of their first item.
+fn by_target<'a>(items: impl Iterator<Item = (&'a str, Json)>) -> Vec<(&'a str, Vec<Json>)> {
+    let mut groups: Vec<(&'a str, Vec<Json>)> = Vec::new();
+    // A tree and no hash map, whose seed is fixed, so that chosen targets could all collide.
+    let mut places: BTreeMap<&'a str, usize> = BTreeMap::new();
+    for (target, item) in items {
+        let place = *places.entry(target).or_insert(groups.len());
+        match groups.get_mut(place) {
+            Some((_, items)) => items.push(item),
+            None => groups.push((target, vec![item])),
+        }
+    }
+    groups
+}
+
+fn span_message(ended: &EndedSpan) -> Json {
+    let span = ended.span();
+    let context = span.context();
+    object([
+        ("traceId", Some(text(context.trace_id()))),
+        ("spanId", Some(text(context.span_id()))),
+        ("traceState", trace_state(context)),
+        ("parentSpanId", span.parent().map(|parent| text(parent.span_id()))),
+        ("flags", nonzero(span_flags(context, span.parent()))),
+        ("name", nonempty(span.name())),
+        ("kind", Some(Json::from(kind_number(span.kind())))),
+        ("startTimeUnixNano", time(span.start())),
+        ("endTimeUnixNano", time(ended.end())),
+        ("attributes", key_values(span.attributes())),
+        ("droppedAttributesCount", nonzero(span.attributes().dropped())),
+        ("events", list(span.events().iter().map(event_message))),
+        ("droppedEventsCount", nonzero(span.dropped_events())),
+        ("links", list(span.links().iter().map(link_message))),
+        ("droppedLinksCount", nonzero(span.dropped_links())),
+        ("status", status_message(span.status())),
+    ])
+}
+
+fn event_message(event: &Event) -> Json {
+    object([
+        ("timeUnixNano", time(event.time)),
+        ("name", nonempty(&event.name)),
+        ("attributes", key_values(&event.attributes)),
+        ("droppedAttributesCount", nonzero(event.attributes.dropped())),
+    ])
+}
+
+fn link_message(link: &Link) -> Json {
+    object([
+        ("traceId", Some(text(link.context.trace_id()))),
+        ("spanId", Some(text(link.context.span_id()))),
+        ("traceState", trace_state(&link.context)),
+        ("attributes", key_values(&link.attributes)),
+        ("droppedAttributesCount", nonzero(link.attributes.dropped())),
+        ("flags", nonzero(span_flags(&link.context, Some(&link.context)))),
+    ])
+}
+
+fn record_message(record: &LogRecord) -> Json {
+    let context = record.context.as_ref();
+    object([
+        ("timeUnixNano", time(record.time)),
+        // The time it was observed, which is the same for a record that originates here.
+        ("observedTimeUnixNano", time(record.time)),
+        ("severityNumber", Some(Json::from(record.level.severity_number() as u64))),
+        ("severityText", Some(text(record.level.name()))),
+        ("body", Some(string_value(&record.message))),
+        ("attributes", key_values(&record.attributes)),
+        ("droppedAttributesCount", nonzero(record.attributes.dropped())),
+        ("flags", context.and_then(|context| nonzero(context.trace_flags() as u32))),
+        ("traceId", context.map(|context| text(context.trace_id()))),
+        ("spanId", context.map(|context| text(context.span_id()))),
+    ])
+}
+
+/// The `SpanFlags`: the trace flags of `context`, and whether `origin`, the parent of a span or the
+/// context of a link, came from another program.
+fn span_flags(context: &SpanContext, origin: Option<&SpanContext>) -> u32 {
+    let is_remote = origin.is_some_and(|origin| origin.is_remote());
+    context.trace_flags() as u32 | HAS_IS_REMOTE | if is_remote { IS_REMOTE } else { 0 }
+}
+
+fn trace_state(context: &SpanContext) -> Option<Json> {
+    nonempty(&context.state().to_string())
+}
+
+/// The number of the kind in the enum `SpanKind`, whose 0 stands for an unknown kind.
+fn kind_number(kind: SpanKind) -> u64 {
+    match kind {
+        SpanKind::Internal => 1,
+        SpanKind::Server => 2,
+        SpanKind::Client => 3,
+        SpanKind::Producer => 4,
+        SpanKind::Consumer => 5,
+    }
+}
+
+fn status_message(status: &Status) -> Option<Json> {
+    let (message, code) = match status {
+        Status::Unset => return None,
+        Status::Ok => (None, 1u64),
+        Status::Error(description) => (nonempty(description), 2u64),
+    };
+    Some(object([("message", message), ("code", Some(Json::from(code)))]))
+}
+
+/// The nanoseconds as a decimal string, since a JSON number may lose digits of 64 bits.
+fn time(time: Timestamp) -> Option<Json> {
+    match time.unix_nanos() {
+        0 => None,
+        nanos => Some(text(nanos)),
+    }
+}
+
+fn key_values(attributes: &Attributes) -> Option<Json> {
+    list(attributes.iter().map(|(key, value)| {
+        object([("key", Some(text(key))), ("value", Some(any_value(value)))])
+    }))
+}
+
+fn any_value(value: &Value) -> Json {
+    let (name, member) = match value {
+        Value::Empty => return object([]),
+        Value::String(content) => return string_value(content),
+        Value::Bool(is_true) => ("boolValue", Json::Bool(*is_true)),
+        Value::Int(number) => ("intValue", text(number)),
+        Value::Double(number) => ("doubleValue", double(*number)),
+        Value::Bytes(content) => ("bytesValue", bytes(content)),
+        Value::Array(items) => ("arrayValue", object([("values", list(items.iter().map(any_value)))])),
+        Value::Map(entries) => ("kvlistValue", object([("values", key_values(entries))])),
+        Value::Redacted => ("stringValue", redacted()),
+    };
+    object([(name, Some(member))])
+}
+
+fn string_value(content: &str) -> Json {
+    object([("stringValue", Some(text(content)))])
 }
