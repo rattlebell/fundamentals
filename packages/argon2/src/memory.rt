@@ -1,0 +1,201 @@
+#![dialect(Rust)]
+
+//! The memory of Argon2 and how it is filled: RFC 9106, sections 3.2 and 3.4.
+
+use crate::algorithm::Algorithm;
+use crate::block::{compress, xor_into, Block, BLOCK_BYTES, BLOCK_WORDS, ZERO};
+use crate::error::ComputeError;
+use crate::params::Params;
+use crate::variable_hash::variable_hash;
+
+/// The slices of a pass. A lane reads another lane only in the slices that are finished, so the lanes may run one
+/// after another.
+const SLICES: usize = 4;
+
+/// Fills the memory `params` ask for from the initial hash `H_0` and answers the final block: the XOR of the last
+/// block of every lane.
+pub(crate) fn final_block(
+    algorithm: Algorithm,
+    params: Params,
+    initial_hash: &[u8],
+) -> Result<[u8; BLOCK_BYTES], ComputeError> {
+    let mut memory = Memory::new(params, initial_hash)?;
+    for pass in 0..params.passes() {
+        for slice in 0..SLICES {
+            for lane in 0..memory.lanes {
+                memory.fill_segment(algorithm, params, Segment { pass, slice, lane });
+            }
+        }
+    }
+    Ok(memory.last_column())
+}
+
+/// The part of a lane that one slice fills in one pass.
+#[derive(Clone, Copy)]
+struct Segment {
+    pass: u32,
+    slice: usize,
+    lane: usize,
+}
+
+impl Segment {
+    /// Whether this is the segment that starts a lane: nothing but its own blocks stands in the lane yet.
+    fn is_first(self) -> bool {
+        self.pass == 0 && self.slice == 0
+    }
+}
+
+/// The memory: `lanes` lanes of `SLICES * segment_length` blocks, one lane after the other.
+struct Memory {
+    blocks: Vec<Block>,
+    lanes: usize,
+    segment_length: usize,
+}
+
+impl Memory {
+    /// The memory with the first two blocks of every lane filled from the initial hash and zeros everywhere else.
+    fn new(params: Params, initial_hash: &[u8]) -> Result<Memory, ComputeError> {
+        let lanes = params.lanes() as usize;
+        let segment_length = params.memory_kib() as usize / (SLICES * lanes);
+        let lane_length = SLICES * segment_length;
+        let block_count = lanes * lane_length;
+
+        let mut blocks = Vec::new();
+        blocks
+            .try_reserve_exact(block_count)
+            .map_err(|_| ComputeError::OutOfMemory { bytes: block_count as u64 * BLOCK_BYTES as u64 })?;
+        blocks.resize(block_count, ZERO);
+        for lane in 0..lanes {
+            for column in 0..2 {
+                blocks[lane * lane_length + column] = first_block(initial_hash, column as u32, lane as u32)?;
+            }
+        }
+        Ok(Memory { blocks, lanes, segment_length })
+    }
+
+    fn lane_length(&self) -> usize {
+        SLICES * self.segment_length
+    }
+
+    /// Fills the blocks of `segment`, each from the block before it in its lane and one that a pseudo-random value
+    /// chooses. The first pass meets zeros, so the XOR that the later passes ask for changes nothing in it.
+    fn fill_segment(&mut self, algorithm: Algorithm, params: Params, segment: Segment) {
+        let lane_length = self.lane_length();
+        let lane_start = segment.lane * lane_length;
+        let mut addresses = if is_data_independent(algorithm, segment) {
+            Some(Addresses::new(algorithm, params, segment, self.blocks.len()))
+        } else {
+            None
+        };
+        let first_index = if segment.is_first() { 2 } else { 0 };
+        for index in first_index..self.segment_length {
+            let column = segment.slice * self.segment_length + index;
+            let previous = lane_start + (column + lane_length - 1) % lane_length;
+            let pseudo_random = match &mut addresses {
+                Some(addresses) => addresses.value(index),
+                None => self.blocks[previous][0],
+            };
+            let reference = self.reference(segment, index, pseudo_random);
+            let mixed = compress(&self.blocks[previous], &self.blocks[reference]);
+            xor_into(&mut self.blocks[lane_start + column], &mixed);
+        }
+    }
+
+    /// The position of the block that `pseudo_random` chooses for the block `index` of `segment`: section 3.4.2.
+    ///
+    /// Its upper half chooses the lane, its lower half one of the blocks that lane may be read at, the later ones more
+    /// often. Those are the blocks of the finished slices, of the last three at most, and in the lane of the segment
+    /// also those the segment filled so far, without the one just before, which is read anyway.
+    fn reference(&self, segment: Segment, index: usize, pseudo_random: u64) -> usize {
+        let lane = if segment.is_first() {
+            segment.lane
+        } else {
+            ((pseudo_random >> 32) % self.lanes as u64) as usize
+        };
+        let finished = if segment.pass == 0 { segment.slice } else { SLICES - 1 } * self.segment_length;
+        let area = if lane == segment.lane {
+            finished + index - 1
+        } else if index == 0 {
+            finished - 1
+        } else {
+            finished
+        };
+        let chosen = pseudo_random & 0xffff_ffff;
+        let squared = (chosen * chosen) >> 32;
+        let from_end = ((area as u64 * squared) >> 32) as usize;
+        let oldest = if segment.pass == 0 { 0 } else { (segment.slice + 1) * self.segment_length };
+        let lane_length = self.lane_length();
+        lane * lane_length + (oldest + area - 1 - from_end) % lane_length
+    }
+
+    /// The XOR of the last block of every lane, as bytes.
+    fn last_column(&self) -> [u8; BLOCK_BYTES] {
+        let lane_length = self.lane_length();
+        let mut sum = ZERO;
+        for lane in 0..self.lanes {
+            xor_into(&mut sum, &self.blocks[lane * lane_length + lane_length - 1]);
+        }
+        let mut bytes = [0; BLOCK_BYTES];
+        for (index, word) in sum.iter().enumerate() {
+            bytes[8 * index..8 * index + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+}
+
+/// The block at `column`, 0 or 1, of `lane` before the first pass: H' of the initial hash and both numbers.
+fn first_block(initial_hash: &[u8], column: u32, lane: u32) -> Result<Block, ComputeError> {
+    let mut input = initial_hash.to_vec();
+    input.extend_from_slice(&column.to_le_bytes());
+    input.extend_from_slice(&lane.to_le_bytes());
+    let bytes = variable_hash(BLOCK_BYTES as u32, &input)?;
+    let (words, _) = bytes.as_chunks::<8>();
+    let mut block = ZERO;
+    for (index, &word) in words.iter().enumerate() {
+        block[index] = u64::from_le_bytes(word);
+    }
+    Ok(block)
+}
+
+/// Whether `algorithm` chooses the blocks that `segment` reads without looking at the memory: section 3.4.1.
+fn is_data_independent(algorithm: Algorithm, segment: Segment) -> bool {
+    match algorithm {
+        Algorithm::Argon2d => false,
+        Algorithm::Argon2i => true,
+        Algorithm::Argon2id => segment.pass == 0 && segment.slice < SLICES / 2,
+    }
+}
+
+/// The pseudo-random values of a segment that come from its place alone: section 3.4.1.2. One block holds the values
+/// of 128 indices.
+struct Addresses {
+    /// What the values are made from, with the number of the block of values, from 1, in its word `COUNTER`.
+    input: Block,
+    values: Block,
+}
+
+/// The word of the input of `Addresses` that counts the blocks of values.
+const COUNTER: usize = 6;
+
+impl Addresses {
+    fn new(algorithm: Algorithm, params: Params, segment: Segment, block_count: usize) -> Addresses {
+        let mut input = ZERO;
+        input[0] = segment.pass as u64;
+        input[1] = segment.lane as u64;
+        input[2] = segment.slice as u64;
+        input[3] = block_count as u64;
+        input[4] = params.passes() as u64;
+        input[5] = algorithm.number() as u64;
+        Addresses { input, values: ZERO }
+    }
+
+    /// The value for the block `index` of the segment. The indices are asked for in order.
+    fn value(&mut self, index: usize) -> u64 {
+        let counter = (index / BLOCK_WORDS + 1) as u64;
+        if self.input[COUNTER] != counter {
+            self.input[COUNTER] = counter;
+            self.values = compress(&ZERO, &compress(&ZERO, &self.input));
+        }
+        self.values[index % BLOCK_WORDS]
+    }
+}

@@ -1,0 +1,81 @@
+#![dialect(Rust)]
+
+//! Reading a PHC string. The parser takes exactly the strings `to_phc_string` writes, each in its one form.
+
+use crate::algorithm::Algorithm;
+use crate::error::ParseError;
+use crate::limits::Limits;
+use crate::params::Params;
+use crate::password_hash::{encoding, params_field, PasswordHash, VERSION_FIELD};
+use crate::salt::Salt;
+use crate::tag::Tag;
+
+/// The length in bytes of the longest string `to_phc_string` writes: Argon2id, the greatest numbers, a salt of 48
+/// bytes, and a tag of 64 bytes.
+const MAX_TEXT_BYTES: usize = 198;
+
+impl PasswordHash {
+    /// The hash a PHC string holds, under the default `Limits`: 128 MiB of memory and 10 passes. For hashes made with
+    /// more, take `parse_with`.
+    pub fn parse(text: &str) -> Result<PasswordHash, ParseError> {
+        PasswordHash::parse_with(text, Limits::default())
+    }
+
+    /// The hash a PHC string holds, under the given `limits`.
+    ///
+    /// The string is `$<algorithm>$v=19$m=<memory>,t=<passes>,p=<lanes>$<salt>$<tag>`, where the algorithm is
+    /// `argon2d`, `argon2i`, or `argon2id`, the numbers have no sign and no leading zero, and the salt of 8 to 48 bytes
+    /// and the tag of 12 to 64 bytes are base64 without padding. Any other text is an `Err`, also one that some other
+    /// library takes: one without its version or of version 16, and one with a `keyid` or `data` beside the numbers.
+    /// The first fault is reported.
+    pub fn parse_with(text: &str, limits: Limits) -> Result<PasswordHash, ParseError> {
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(ParseError::TooLong { length: text.len() });
+        }
+        let fields: Vec<&str> = text.split('$').collect();
+        // The empty field stands before the first `$`.
+        let ["", algorithm, version, params, salt, tag] = fields[..] else {
+            return Err(ParseError::FieldCount);
+        };
+        let algorithm = Algorithm::from_identifier(algorithm).ok_or(ParseError::UnknownAlgorithm)?;
+        if version != VERSION_FIELD {
+            return Err(ParseError::UnsupportedVersion);
+        }
+        let params = parse_params(params)?;
+        if params.memory_kib() > limits.max_memory_kib() {
+            return Err(ParseError::MemoryLimit { memory_kib: params.memory_kib(), limit: limits.max_memory_kib() });
+        }
+        if params.passes() > limits.max_passes() {
+            return Err(ParseError::PassesLimit { passes: params.passes(), limit: limits.max_passes() });
+        }
+        let salt_bytes = encoding().decode(salt).map_err(|_| ParseError::InvalidSalt)?;
+        let salt = Salt::new(&salt_bytes).ok_or(ParseError::InvalidSalt)?;
+        let tag_bytes = encoding().decode(tag).map_err(|_| ParseError::InvalidTag)?;
+        let tag = Tag::new(tag_bytes).ok_or(ParseError::InvalidTag)?;
+        Ok(PasswordHash::new(algorithm, params, salt, tag))
+    }
+}
+
+/// The parameters of the field `m=<memory>,t=<passes>,p=<lanes>`.
+///
+/// The number parser of `std` takes a sign and leading zeros, so the field is compared with the one form its numbers
+/// are written in.
+fn parse_params(field: &str) -> Result<Params, ParseError> {
+    let parts: Vec<&str> = field.split(',').collect();
+    let [memory, passes, lanes] = parts[..] else {
+        return Err(ParseError::InvalidParams);
+    };
+    let memory_kib = parse_number(memory, "m=")?;
+    let passes = parse_number(passes, "t=")?;
+    let lanes = parse_number(lanes, "p=")?;
+    if params_field(memory_kib, passes, lanes) != field {
+        return Err(ParseError::InvalidParams);
+    }
+    Params::new(memory_kib, passes, lanes).map_err(ParseError::ParamsOutOfRange)
+}
+
+/// The number after `name` in `part`.
+fn parse_number(part: &str, name: &str) -> Result<u32, ParseError> {
+    let digits = part.strip_prefix(name).ok_or(ParseError::InvalidParams)?;
+    digits.parse::<u32>().map_err(|_| ParseError::InvalidParams)
+}

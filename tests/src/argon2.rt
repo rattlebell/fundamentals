@@ -1,0 +1,435 @@
+//! The checks of `rattlebell__argon2`.
+//!
+//! The known answers come from four sources: RFC 9106, section 5, one vector per algorithm with every input; the
+//! file `src/test.c` of the reference implementation (https://github.com/P-H-C/phc-winner-argon2), its strings for
+//! version 0x13 and its error cases; the example of the PHC string format
+//! (https://github.com/P-H-C/phc-string-format/blob/master/phc-sf-spec.md) with its secret; and
+//! `argon2.low_level.hash_secret_raw` of Python's argon2-cffi, which wraps the reference implementation, for the shapes
+//! of the memory and the lengths of the output that the other three leave out. The two strings of `test.c` that take
+//! 256 MiB are left out for their time.
+//!
+//! `ComputeError::OutOfMemory` and `InputTooLong` are not provoked, since the one needs a machine that refuses the
+//! memory and the other an input of 4 GiB.
+
+use rattlebell__argon2::{
+    Algorithm, Argon2, ComputeError, DeriveError, HashError, Limits, Params, ParamsError, ParseError, PasswordHash,
+    SecretLengthError, VerifyError,
+};
+use rattlebell__base64::{Alphabet, Config};
+use rattlebell__hex::encode;
+
+use crate::lawful;
+use crate::splits::patterned;
+use crate::tags::wrong_tags;
+
+/// RFC 9106, sections 5.1 to 5.3: the tag of 32 bytes for a password of 32 bytes 1, a salt of 16 bytes 2, a secret of
+/// 8 bytes 3, and associated data of 12 bytes 4, with 32 KiB, 3 passes, and 4 lanes.
+const RFC_9106_ANSWERS: [(Algorithm, &str); 3] = [
+    (Algorithm::Argon2d, "512b391b6f1162975371d30919734294f868e3be3984f3c1a13a4db9fabe4acb"),
+    (Algorithm::Argon2i, "c814d9d1dc7f37aa13f0d77f2494bda1c8de6b016dd388d29952a4c4672b6ce8"),
+    (Algorithm::Argon2id, "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"),
+];
+
+/// The strings of `test.c` as (password, salt, string).
+const REFERENCE_STRINGS: [(&[u8], &[u8], &str); 14] = [
+    (b"password", b"somesalt", "$argon2i$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$wWKIMhR9lyDFvRz9YTZweHKfbftvj+qf+YFY4NeBbtA"),
+    (b"password", b"somesalt", "$argon2i$v=19$m=256,t=2,p=1$c29tZXNhbHQ$iekCn0Y3spW+sCcFanM2xBT63UP2sghkUoHLIUpWRS8"),
+    (b"password", b"somesalt", "$argon2i$v=19$m=256,t=2,p=2$c29tZXNhbHQ$T/XOJ2mh1/TIpJHfCdQan76Q5esCFVoT5MAeIM1Oq2E"),
+    (b"password", b"somesalt", "$argon2i$v=19$m=65536,t=1,p=1$c29tZXNhbHQ$0WgHXE2YXhPr6uVgz4uUw7XYoWxRkWtvSsLaOsEbvs8"),
+    (b"password", b"somesalt", "$argon2i$v=19$m=65536,t=4,p=1$c29tZXNhbHQ$qqlT1YrzcGzj3xrv1KZKhOMdf1QXUjHxKFJZ+IF0zls"),
+    (b"differentpassword", b"somesalt", "$argon2i$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$FK6NoBr+qHAMI1jc73xTWNkCEoK9iGY6RWL1n7dNIu4"),
+    (b"password", b"diffsalt", "$argon2i$v=19$m=65536,t=2,p=1$ZGlmZnNhbHQ$sDV8zPvvkfOGCw26RHsjSMvv7K2vmQq/6cxAcmxSEnE"),
+    (b"password", b"somesalt", "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc"),
+    (b"password", b"somesalt", "$argon2id$v=19$m=256,t=2,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4"),
+    (b"password", b"somesalt", "$argon2id$v=19$m=256,t=2,p=2$c29tZXNhbHQ$bQk8UB/VmZZF4Oo79iDXuL5/0ttZwg2f/5U52iv1cDc"),
+    (b"password", b"somesalt", "$argon2id$v=19$m=65536,t=1,p=1$c29tZXNhbHQ$9qWtwbpyPd3vm1rB1GThgPzZ3/ydHL92zKL+15XZypg"),
+    (b"password", b"somesalt", "$argon2id$v=19$m=65536,t=4,p=1$c29tZXNhbHQ$kCXUjmjvc5XMqQedpMTsOv+zyJEf5PhtGiUghW9jFyw"),
+    (b"differentpassword", b"somesalt", "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$C4TWUs9rDEvq7w3+J4umqA32aWKB1+DSiRuBfYxFj94"),
+    (b"password", b"diffsalt", "$argon2id$v=19$m=65536,t=2,p=1$ZGlmZnNhbHQ$vfMrBczELrFdWP0ZsfhWsRPaHppYdP3MVEMIVlqoFBw"),
+];
+
+/// The cheap string of `REFERENCE_STRINGS` for "password" that the checks of `verify` and of the parser start from.
+/// `with_field` puts other fields in the places of these.
+const STORED: &str = "$argon2id$v=19$m=256,t=2,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4";
+const ALGORITHM_FIELD: usize = 1;
+const VERSION_FIELD: usize = 2;
+const PARAMS_FIELD: usize = 3;
+const SALT_FIELD: usize = 4;
+const TAG_FIELD: usize = 5;
+
+/// The example of the PHC string format: the hash of "hunter2" under the secret "pepper".
+const PHC_EXAMPLE: &str = "$argon2id$v=19$m=65536,t=2,p=1$gZiV/M1gPc22ElAH/Jh1Hw$CWOrkoo7oJBQ/iyh7uJ0LO2aLEfrHwTWllSAxT0zRno";
+
+/// What the default gives for "password" and "somesalt", by argon2-cffi.
+const DEFAULT_ANSWER: &str = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$PL01amPyeUuxG7H0vIr5X+qHkZvWnHmGBGXFYvh8z2E";
+
+/// Answers of argon2-cffi for "password" and "somesalt", as (algorithm, memory in KiB, passes, lanes, output). The
+/// outputs have the lengths around one BLAKE2b, 64 bytes, and around the next link of the chain, 96 bytes. The memory
+/// is the least there is, no multiple of 4 KiB per lane, or cut into lanes whose segments need more than one block of
+/// addresses, over 128 blocks.
+const DERIVED: [(Algorithm, u32, u32, u32, &str); 16] = [
+    (Algorithm::Argon2id, 8, 1, 1, "6b7a947d"),
+    (Algorithm::Argon2id, 8, 1, 1, "1437f91898f231ac18bc80cbcd32883b34264c2927195fec7a7773226927033688422945a19069302e7e70233131350f89cb8a96daa78cee92f6b8416a5efd6c"),
+    (Algorithm::Argon2id, 8, 1, 1, "8312a1bdee14a6d32536e6431973022d944b1083e293aac8591b4a5efce2e2a31136619e4dca5f7b66c2e276d63493204d058460930f1ab523546bb4d324361ddd"),
+    (Algorithm::Argon2id, 8, 1, 1, "bc6171b9335c4f17fcca090bbbbccaef8e53b648ef45717fc574360b90fd174c8e35e745a8283348643f0707937324f2d2ee9146a024f960e00f7ff428feee5f7979906fd494694eb5db638717a0287ee077de26263150017034e217138da1e5"),
+    (Algorithm::Argon2id, 8, 1, 1, "2e7fd9bc96710711d9b230607ac7ce8ce0906921536b6fe10f43463ed9821f2ef7fbf51bbde7e16ccd4726f857f867fa5f0436b5c5f6f05c7b771d89a599514c838343d875f6be3f9ccb260439f3d79db15c2a0477a905d60889816128419aa7d2"),
+    (Algorithm::Argon2id, 8, 1, 1, "582a93e70ab3ac439ece470306d7dc4935c96b69657d4dd292897ca6c5d9aac8aa6805912c135be5fe97d8d989ef4e6410c9c4cfe6ba6b4391849045d4f8a116dd1808b679c12ef51b859c8bc328328b78d4dc25ea1e0fc099586734723dcbb7653856397b82f6349094f5f6b797ac9d84f048eb1b6fca68dac3ffdac9365252"),
+    (Algorithm::Argon2d, 256, 2, 1, "25c4ee8ba448054b49efc804e478b9d823be1f9bd2e99f51d6ec4007a3a1501f"),
+    (Algorithm::Argon2d, 256, 2, 2, "7b69c92d7c3889aad1281dbc8baefc12cc37c80f1c75e33ef2c2d40c28ebc573"),
+    (Algorithm::Argon2id, 71, 3, 3, "df81e7639e20e45762c8d475c780a5323b0db8702ce2f0ef82c879c8a7be3c04"),
+    (Algorithm::Argon2id, 95, 2, 3, "33efae4cebc2c68839ba61d4c11b93214af64ebbb8f67cb9b3ee33555b02f142"),
+    (Algorithm::Argon2i, 1031, 3, 1, "08e7f717ca984179cc09765a77cd69fbb26ccce45dd1c4b7c059f36e383acd2e"),
+    (Algorithm::Argon2id, 2071, 2, 1, "5b581585fb6e74685590085b9d08d685b131dbb4fd8e2114786daa5d086c7a18"),
+    (Algorithm::Argon2d, 2071, 2, 2, "e3a89b628240e490aa1671ac68ac2037ab91c50cea216e621eedc4a642ccbddd"),
+    (Algorithm::Argon2id, 2040, 1, 255, "484f70011575fcaf007d70f430ff1e2562105be1febd5fed084a91e0ed0d805b"),
+    (Algorithm::Argon2i, 4127, 1, 2, "1b30c0030294dc73726dd68273e216fd1aa8d6dba50a12d28f5919aaa8a10ed9"),
+    (Algorithm::Argon2id, 19456, 2, 1, "3cbd356a63f2794bb11bb1f4bc8af95fea87919bd69c79860465c562f87ccf61"),
+];
+
+/// Argon2id of the empty password and "somesalt" with 8 KiB, 1 pass, and 1 lane, by argon2-cffi.
+const EMPTY_PASSWORD_ANSWER: &str = "65eeedf51f4006be43eb26d1214182a97d5087767e3487bfbc849dd328145651";
+
+pub fn run() {
+    check_known_answers();
+    check_verify();
+    check_secret();
+    check_every_cut();
+    check_string_form();
+    check_string_limits();
+    check_needs_rehash();
+    check_input_limits();
+    check_error_texts();
+    check_lawful_traits();
+}
+
+fn check_known_answers() {
+    for (algorithm, answer) in RFC_9106_ANSWERS {
+        let argon2 = Argon2::new(algorithm, Params::new(32, 3, 4).unwrap()).with_secret(&[3; 8]).unwrap();
+        assert_eq!(encode(&argon2.derive(&[1; 32], &[2; 16], &[4; 12], 32).unwrap()), answer);
+    }
+
+    for (algorithm, memory_kib, passes, lanes, answer) in DERIVED {
+        let argon2 = Argon2::new(algorithm, Params::new(memory_kib, passes, lanes).unwrap());
+        let output = argon2.derive(b"password", b"somesalt", b"", answer.len() / 2).unwrap();
+        assert_eq!(encode(&output), answer);
+    }
+    assert_eq!(encode(&least().derive(b"", b"somesalt", b"", 32).unwrap()), EMPTY_PASSWORD_ANSWER);
+
+    for (password, salt, text) in REFERENCE_STRINGS {
+        let stored = parsed(text);
+        assert_eq!(stored.to_phc_string(), text);
+        let argon2 = Argon2::new(stored.algorithm(), stored.params());
+        assert_eq!(argon2.hash(password, salt).unwrap().to_phc_string(), text);
+    }
+    assert_eq!(Argon2::default().hash(b"password", b"somesalt").unwrap().to_phc_string(), DEFAULT_ANSWER);
+}
+
+/// Checks that `verify` takes the right password under the parameters of the stored hash, whatever its own are, and
+/// refuses every other password and every other tag.
+fn check_verify() {
+    let argon2 = Argon2::default();
+    let stored = parsed(STORED);
+    assert_eq!(argon2.verify(b"password", &stored), Ok(()));
+    assert_eq!(argon2.verify(b"Password", &stored), Err(VerifyError::Mismatch));
+    assert_eq!(argon2.verify(b"password\0", &stored), Err(VerifyError::Mismatch));
+    assert_eq!(argon2.verify(b"", &stored), Err(VerifyError::Mismatch));
+
+    // The error case of `test.c`: the tag of "passwore".
+    let other = parsed("$argon2i$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$8iIuixkI73Js3G1uMbezQXD0b8LG4SXGsOwoQkdAQIM");
+    assert_eq!(argon2.verify(b"password", &other), Err(VerifyError::Mismatch));
+
+    // Every length of a tag is checked at that length, not only the 32 bytes that `hash` gives.
+    let as_stored = Argon2::new(stored.algorithm(), stored.params());
+    for length in 12..=64 {
+        let tag = as_stored.derive(b"password", b"somesalt", b"", length).unwrap();
+        assert_eq!(argon2.verify(b"password", &parsed(&with_tag(&tag))), Ok(()));
+        for wrong in wrong_tags(&tag) {
+            let text = with_tag(&wrong);
+            if wrong.len() < 12 || wrong.len() > 64 {
+                assert_eq!(parse_error(&text), ParseError::InvalidTag);
+            } else {
+                assert_eq!(argon2.verify(b"password", &parsed(&text)), Err(VerifyError::Mismatch));
+            }
+        }
+    }
+}
+
+/// Checks that a hash made under a secret passes under that secret alone.
+fn check_secret() {
+    let stored = parsed(PHC_EXAMPLE);
+    let argon2 = Argon2::default().with_secret(b"pepper").unwrap();
+    assert_eq!(argon2.verify(b"hunter2", &stored), Ok(()));
+    assert_eq!(Argon2::default().verify(b"hunter2", &stored), Err(VerifyError::Mismatch));
+    let other = argon2.with_secret(b"salt").unwrap();
+    assert_eq!(other.verify(b"hunter2", &stored), Err(VerifyError::Mismatch));
+
+    assert_eq!(Argon2::default().with_secret(b"").err(), Some(SecretLengthError { length: 0 }));
+}
+
+/// Checks each start of a string: it is an `Err`, or, where the cut leaves a shorter tag, a string that no password
+/// passes.
+fn check_every_cut() {
+    let mut shorter_tags = 0;
+    for end in 0..STORED.len() {
+        let text = &STORED[..end];
+        if let Ok(stored) = PasswordHash::parse(text) {
+            assert_eq!(stored.to_phc_string(), text);
+            assert_eq!(Argon2::default().verify(b"password", &stored), Err(VerifyError::Mismatch));
+            shorter_tags += 1;
+        }
+    }
+    // A cut of the 43 digits leaves whole bytes after 16, 20, 24, 28, 32, 36, and 40 of them.
+    assert!(shorter_tags >= 7);
+}
+
+/// Checks each way a text misses the one form of a string.
+fn check_string_form() {
+    for text in [
+        "",
+        "$",
+        "password",
+        // The two error cases of `test.c` that miss a `$`.
+        "$argon2i$v=19$m=65536,t=2,p=1c29tZXNhbHQ$wWKIMhR9lyDFvRz9YTZweHKfbftvj+qf+YFY4NeBbtA",
+        "$argon2i$v=19$m=65536,t=2,p=1$c29tZXNhbHQwWKIMhR9lyDFvRz9YTZweHKfbftvj+qf+YFY4NeBbtA",
+        // The form of version 0x10, which names no version.
+        "$argon2i$m=65536,t=2,p=1$c29tZXNhbHQ$9sTbSlTio3Biev89thdrlKKiCaYsjjYVJxGAL3swxpQ",
+        "argon2id$v=19$m=256,t=2,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4",
+        " $argon2id$v=19$m=256,t=2,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4",
+        "$argon2id$v=19$m=256,t=2,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4$",
+    ] {
+        assert_eq!(parse_error(text), ParseError::FieldCount);
+    }
+    for algorithm in ["", "argon2", "argon2x", "Argon2id", "argon2id ", "scrypt"] {
+        assert_eq!(parse_error(&with_field(ALGORITHM_FIELD, algorithm)), ParseError::UnknownAlgorithm);
+    }
+    for version in ["", "19", "v=", "v=16", "v=019", "v=+19", "v=19 ", "V=19"] {
+        assert_eq!(parse_error(&with_field(VERSION_FIELD, version)), ParseError::UnsupportedVersion);
+    }
+    for form in [
+        "",
+        "m=256,t=2",
+        "m=256,t=2,p=1,",
+        "m=256,t=2,p=1,keyid=c29tZQ",
+        "m=256,t=2,p=1,data=c29tZQ",
+        "t=2,m=256,p=1",
+        "m=256,t=2,t=1",
+        "256,2,1",
+        "m=,t=2,p=1",
+        "m=+256,t=2,p=1",
+        "m=-256,t=2,p=1",
+        "m=0256,t=2,p=1",
+        "m=256,t=02,p=1",
+        "m=256,t=2,p=01",
+        "m= 256,t=2,p=1",
+        "m=0x100,t=2,p=1",
+        "m=4294967296,t=2,p=1",
+        "M=256,t=2,p=1",
+    ] {
+        assert_eq!(parse_error(&with_field(PARAMS_FIELD, form)), ParseError::InvalidParams);
+    }
+    for salt in [
+        // The error case of `test.c`.
+        "",
+        // 7 bytes, padding, a last digit whose spare bits are set, the alphabet of base64url, and 49 bytes.
+        "c29tZXNhbA",
+        "c29tZXNhbHQ=",
+        "c29tZXNhbHR",
+        "c29tZXNhbH-_",
+        "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQ",
+    ] {
+        assert_eq!(parse_error(&with_field(SALT_FIELD, salt)), ParseError::InvalidSalt);
+    }
+    for tag in ["", "YWFhYWFhYWFhYWE", "YWFhYWFhYWFhYWFh=", "YWFhYWFhYWFhYWFhY", "YWFhYWFhYWFhYWF*"] {
+        assert_eq!(parse_error(&with_field(TAG_FIELD, tag)), ParseError::InvalidTag);
+    }
+}
+
+/// Checks each limit of a string at its edge: the ranges of the parameters, the limits of the caller, and the length
+/// of the text.
+fn check_string_limits() {
+    for (form, error) in [
+        ("m=7,t=1,p=1", ParamsError::Memory { memory_kib: 7, minimum: 8 }),
+        ("m=2039,t=1,p=255", ParamsError::Memory { memory_kib: 2039, minimum: 2040 }),
+        ("m=256,t=0,p=1", ParamsError::Passes),
+        ("m=256,t=1,p=0", ParamsError::Lanes { lanes: 0 }),
+        ("m=4096,t=1,p=256", ParamsError::Lanes { lanes: 256 }),
+    ] {
+        assert_eq!(parse_error(&with_field(PARAMS_FIELD, form)), ParseError::ParamsOutOfRange(error));
+    }
+
+    let most = parsed(&with_field(PARAMS_FIELD, "m=131072,t=10,p=1"));
+    assert_eq!(Ok(most.params()), Params::new(131072, 10, 1));
+    let more_memory = with_field(PARAMS_FIELD, "m=131073,t=10,p=1");
+    assert_eq!(parse_error(&more_memory), ParseError::MemoryLimit { memory_kib: 131073, limit: 131072 });
+    let more_passes = with_field(PARAMS_FIELD, "m=131072,t=11,p=1");
+    assert_eq!(parse_error(&more_passes), ParseError::PassesLimit { passes: 11, limit: 10 });
+
+    let wider = Limits::default().with_max_memory_kib(131073).with_max_passes(11);
+    assert_eq!((wider.max_memory_kib(), wider.max_passes()), (131073, 11));
+    assert!(PasswordHash::parse_with(&more_memory, wider).is_ok());
+    assert!(PasswordHash::parse_with(&more_passes, wider).is_ok());
+    let narrower = Limits::default().with_max_memory_kib(255);
+    assert_eq!(
+        PasswordHash::parse_with(STORED, narrower).err(),
+        Some(ParseError::MemoryLimit { memory_kib: 256, limit: 255 }),
+    );
+
+    let unlimited = Limits::default().with_max_memory_kib(u32::MAX).with_max_passes(u32::MAX);
+    let longest = format!(
+        "$argon2id$v=19$m=4294967295,t=4294967295,p=255${}${}",
+        base64(&patterned(48)),
+        base64(&patterned(64)),
+    );
+    assert_eq!(longest.len(), 198);
+    assert_eq!(PasswordHash::parse_with(&longest, unlimited).unwrap().to_phc_string(), longest);
+    let too_long = format!("{}A", longest);
+    assert_eq!(PasswordHash::parse_with(&too_long, unlimited).err(), Some(ParseError::TooLong { length: 199 }));
+}
+
+/// Checks each cause of a rehash alone, and what is no cause.
+fn check_needs_rehash() {
+    let argon2 = Argon2::new(Algorithm::Argon2id, parsed(STORED).params());
+    // More memory does not make up for fewer passes, nor the reverse. More lanes change nothing.
+    for (field, value, expected) in [
+        (PARAMS_FIELD, "m=256,t=2,p=1", false),
+        (PARAMS_FIELD, "m=255,t=2,p=1", true),
+        (PARAMS_FIELD, "m=256,t=1,p=1", true),
+        (PARAMS_FIELD, "m=65536,t=1,p=1", true),
+        (PARAMS_FIELD, "m=255,t=10,p=1", true),
+        (PARAMS_FIELD, "m=65536,t=3,p=1", false),
+        (PARAMS_FIELD, "m=256,t=2,p=4", false),
+        (ALGORITHM_FIELD, "argon2i", true),
+        (ALGORITHM_FIELD, "argon2d", true),
+    ] {
+        assert_eq!(argon2.needs_rehash(&parsed(&with_field(field, value))), expected);
+    }
+    for (length, expected) in [(31, true), (32, false), (64, false)] {
+        assert_eq!(argon2.needs_rehash(&parsed(&with_tag(&vec![7; length]))), expected);
+    }
+}
+
+/// Checks the limits of `Params::new`, `hash`, and `derive` at their edges.
+fn check_input_limits() {
+    let greatest = Params::new(u32::MAX, u32::MAX, 255).unwrap();
+    assert_eq!((greatest.memory_kib(), greatest.passes(), greatest.lanes()), (u32::MAX, u32::MAX, 255));
+    assert!(Params::new(2040, 1, 255).is_ok());
+    // The error case of `test.c` with too little memory.
+    assert_eq!(Params::new(1, 2, 1), Err(ParamsError::Memory { memory_kib: 1, minimum: 8 }));
+    assert_eq!(Params::new(2039, 1, 255), Err(ParamsError::Memory { memory_kib: 2039, minimum: 2040 }));
+    assert_eq!(Params::new(8, 0, 1), Err(ParamsError::Passes));
+    assert_eq!(Params::new(8, 1, 0), Err(ParamsError::Lanes { lanes: 0 }));
+    assert_eq!(Params::new(u32::MAX, 1, 256), Err(ParamsError::Lanes { lanes: 256 }));
+    assert_eq!(Params::new(u32::MAX, 1, u32::MAX), Err(ParamsError::Lanes { lanes: u32::MAX }));
+
+    // 1 byte is the error case of `test.c` with a salt that is too short.
+    for length in [0, 1, 7, 49] {
+        assert_eq!(least().hash(b"password", &vec![7; length]).err(), Some(HashError::SaltLength { length }));
+    }
+    for length in [8, 48] {
+        let stored = least().hash(b"password", &vec![7; length]).unwrap();
+        assert_eq!(least().verify(b"password", &parsed(&stored.to_phc_string())), Ok(()));
+    }
+
+    for length in [0, 3, 4294967296] {
+        let output = least().derive(b"password", b"somesalt", b"", length);
+        assert_eq!(output, Err(DeriveError::OutputLength { length }));
+    }
+    // `derive` takes the empty salt too.
+    assert_eq!(least().derive(b"password", b"", b"", 4).unwrap().len(), 4);
+}
+
+fn check_error_texts() {
+    let memory = ParamsError::Memory { memory_kib: 7, minimum: 8 };
+    let input = ComputeError::InputTooLong { length: 4294967296 };
+    for (text, expected) in [
+        (format!("{}", memory), "the memory of 7 KiB is below the minimum of 8 KiB"),
+        (format!("{}", ParamsError::Passes), "there is no pass over the memory"),
+        (format!("{}", ParamsError::Lanes { lanes: 256 }), "there are 1 to 255 lanes, not 256"),
+        (format!("{}", SecretLengthError { length: 0 }), "a secret has 1 to 4294967295 bytes, not 0"),
+        (format!("{}", ParseError::TooLong { length: 199 }), "a text of 199 bytes is no PHC string of Argon2"),
+        (format!("{}", ParseError::FieldCount), "the text is not five fields with a $ before each"),
+        (format!("{}", ParseError::UnknownAlgorithm), "the algorithm is none of argon2d, argon2i, and argon2id"),
+        (format!("{}", ParseError::UnsupportedVersion), "the version is not v=19"),
+        (format!("{}", ParseError::InvalidParams), "the parameters do not have the form m=65536,t=3,p=4"),
+        (format!("{}", ParseError::ParamsOutOfRange(memory)), "the memory of 7 KiB is below the minimum of 8 KiB"),
+        (
+            format!("{}", ParseError::MemoryLimit { memory_kib: 9, limit: 8 }),
+            "the memory of 9 KiB is above the limit of 8 KiB",
+        ),
+        (format!("{}", ParseError::PassesLimit { passes: 11, limit: 10 }), "the 11 passes are above the limit of 10"),
+        (format!("{}", ParseError::InvalidSalt), "the salt is not the unpadded base64 of 8 to 48 bytes"),
+        (format!("{}", ParseError::InvalidTag), "the tag is not the unpadded base64 of 12 to 64 bytes"),
+        (format!("{}", input), "an input has at most 4294967295 bytes, not 4294967296"),
+        (format!("{}", ComputeError::OutOfMemory { bytes: 8192 }), "there are no 8192 bytes of memory"),
+        (format!("{}", HashError::SaltLength { length: 7 }), "a salt has 8 to 48 bytes, not 7"),
+        (format!("{}", HashError::Compute(input)), "an input has at most 4294967295 bytes, not 4294967296"),
+        (format!("{}", VerifyError::Mismatch), "the password does not match the hash"),
+        (format!("{}", VerifyError::Compute(input)), "an input has at most 4294967295 bytes, not 4294967296"),
+        (format!("{}", DeriveError::OutputLength { length: 3 }), "an output has 4 to 4294967295 bytes, not 3"),
+        (format!("{}", DeriveError::Compute(input)), "an input has at most 4294967295 bytes, not 4294967296"),
+    ] {
+        assert_eq!(text, expected);
+    }
+}
+
+fn check_lawful_traits() {
+    let input = ComputeError::InputTooLong { length: 1 };
+    let memory = ComputeError::OutOfMemory { bytes: 1 };
+    assert!(lawful::holds_laws(&Algorithm::Argon2i, &Algorithm::Argon2i, &Algorithm::Argon2id));
+    let least = Params::new(8, 9, 1).unwrap();
+    assert!(lawful::holds_laws(&least, &Params::new(8, 9, 1).unwrap(), &Params::new(9, 1, 1).unwrap()));
+    assert!(lawful::holds_laws(&Limits::default(), &Limits::default(), &Limits::default().with_max_passes(11)));
+    assert!(lawful::holds_laws(&ParamsError::Passes, &ParamsError::Passes, &ParamsError::Lanes { lanes: 0 }));
+    assert!(lawful::holds_laws(
+        &SecretLengthError { length: 0 },
+        &SecretLengthError { length: 0 },
+        &SecretLengthError { length: 1 },
+    ));
+    assert!(lawful::holds_laws(&ParseError::InvalidSalt, &ParseError::InvalidSalt, &ParseError::InvalidTag));
+    assert!(lawful::holds_laws(&input, &input, &memory));
+    assert!(lawful::holds_laws(&HashError::Compute(input), &HashError::Compute(input), &HashError::Compute(memory)));
+    assert!(lawful::holds_laws(&VerifyError::Mismatch, &VerifyError::Mismatch, &VerifyError::Compute(input)));
+    assert!(lawful::holds_laws(
+        &DeriveError::OutputLength { length: 3 },
+        &DeriveError::OutputLength { length: 3 },
+        &DeriveError::Compute(input),
+    ));
+}
+
+/// `STORED` with `value` as the field at the index `field`, counted from the empty one before the first `$`.
+fn with_field(field: usize, value: &str) -> String {
+    let mut fields: Vec<&str> = STORED.split('$').collect();
+    fields[field] = value;
+    fields.join("$")
+}
+
+/// `STORED` with `tag` as its tag.
+fn with_tag(tag: &[u8]) -> String {
+    with_field(TAG_FIELD, &base64(tag))
+}
+
+/// The base64 of a PHC string.
+fn base64(bytes: &[u8]) -> String {
+    Config { alphabet: Alphabet::Standard, padded: false }.encode(bytes)
+}
+
+/// Argon2id with the least memory, passes, and lanes, for the checks whose cost is not the point.
+fn least() -> Argon2 {
+    Argon2::new(Algorithm::Argon2id, Params::new(8, 1, 1).unwrap())
+}
+
+/// The hash that `text` holds. A panic names the text.
+fn parsed(text: &str) -> PasswordHash {
+    match PasswordHash::parse(text) {
+        Ok(stored) => stored,
+        Err(error) => panic!("{}: {}", text, error),
+    }
+}
+
+/// The error that `text` is refused with. A panic names the text.
+fn parse_error(text: &str) -> ParseError {
+    match PasswordHash::parse(text) {
+        Ok(_) => panic!("taken: {}", text),
+        Err(error) => error,
+    }
+}

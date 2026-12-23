@@ -1,0 +1,151 @@
+#![dialect(Rust)]
+
+use rattlebell__blake2::{Blake2b, OutputLength};
+
+use crate::algorithm::Algorithm;
+use crate::block::BLOCK_BYTES;
+use crate::error::{ComputeError, DeriveError, HashError, SecretLengthError, VerifyError};
+use crate::memory;
+use crate::params::Params;
+use crate::password_hash::PasswordHash;
+use crate::salt::Salt;
+use crate::tag::Tag;
+use crate::variable_hash::variable_hash;
+
+/// The version of Argon2, 0x13 of RFC 9106.
+const VERSION: u32 = 0x13;
+
+/// The shortest output of Argon2 in bytes.
+const MIN_OUTPUT_BYTES: u32 = 4;
+
+/// How passwords are hashed: the algorithm, its parameters, and the secret if there is one.
+///
+/// `Argon2::default()` follows the recommendation of OWASP: Argon2id with 19 MiB of memory, 2 passes, 1 lane, and no
+/// secret. It may hold a secret, so it has no `Debug`, no comparison, and no `Hash`.
+#[derive(Clone)]
+pub struct Argon2 {
+    algorithm: Algorithm,
+    params: Params,
+    /// The secret, empty for none.
+    secret: Vec<u8>,
+}
+
+impl Argon2 {
+    /// Hashing with `algorithm` under `params`, without a secret.
+    pub fn new(algorithm: Algorithm, params: Params) -> Argon2 {
+        Argon2 { algorithm, params, secret: Vec::new() }
+    }
+
+    /// This hashing with `secret` in every hash: the pepper of a server, kept apart from the stored hashes, without
+    /// which a stolen one cannot be tested against guesses.
+    ///
+    /// The secret has 1 to 2^32 - 1 bytes. RFC 9106 defines Argon2 under an empty secret as Argon2 without one, so an
+    /// empty secret is an `Err`. A stored hash does not say that a secret was used: `verify` under another secret, or
+    /// under none, is a `VerifyError::Mismatch`.
+    pub fn with_secret(self, secret: &[u8]) -> Result<Argon2, SecretLengthError> {
+        if secret.is_empty() || u32::try_from(secret.len()).is_err() {
+            return Err(SecretLengthError { length: secret.len() });
+        }
+        let mut argon2 = self;
+        argon2.secret = secret.to_vec();
+        Ok(argon2)
+    }
+
+    /// The hash of `password` with `salt`, with a tag of 32 bytes.
+    ///
+    /// The salt has 8 to 48 bytes and is drawn at random by the caller for each hash; 16 bytes are the advice of
+    /// RFC 9106.
+    pub fn hash(&self, password: &[u8], salt: &[u8]) -> Result<PasswordHash, HashError> {
+        let salt = Salt::new(salt).ok_or(HashError::SaltLength { length: salt.len() })?;
+        let final_block =
+            self.final_block(self.algorithm, self.params, password, salt.bytes(), b"", Tag::LENGTH.bytes() as u32)?;
+        Ok(PasswordHash::new(self.algorithm, self.params, salt, Tag::compute(&final_block)))
+    }
+
+    /// `Ok(())` when `stored` is a hash of `password`, made under the secret of this hashing.
+    ///
+    /// The algorithm, the parameters, and the salt are those of `stored`, so hashes made with other parameters stay
+    /// valid; `needs_rehash` says when to replace one. The time and the memory are those of `stored` too, which
+    /// `PasswordHash::parse` bounds. The tags are compared in full, whatever their bytes are.
+    pub fn verify(&self, password: &[u8], stored: &PasswordHash) -> Result<(), VerifyError> {
+        let tag = stored.tag();
+        let final_block = self.final_block(
+            stored.algorithm(),
+            stored.params(),
+            password,
+            stored.salt().bytes(),
+            b"",
+            tag.length().bytes() as u32,
+        )?;
+        tag.verify(&final_block).map_err(|_| VerifyError::Mismatch)
+    }
+
+    /// Whether `stored` was made with less than this hashing asks for: by another algorithm, with less memory, with
+    /// fewer passes, or with a tag shorter than the 32 bytes of `hash`.
+    ///
+    /// Ask after a login whose `verify` was `Ok`, and hash the password anew when it answers true. The lanes do not
+    /// count, since they change how the memory is cut and not the work. A stored hash does not say which secret it was
+    /// made under, so neither does this.
+    pub fn needs_rehash(&self, stored: &PasswordHash) -> bool {
+        stored.algorithm() != self.algorithm
+            || stored.params().memory_kib() < self.params.memory_kib()
+            || stored.params().passes() < self.params.passes()
+            || stored.tag().length() < Tag::LENGTH
+    }
+
+    /// The raw output of Argon2 for `output_len` bytes, 4 to 2^32 - 1: a key from a password, or a value another
+    /// protocol defines.
+    ///
+    /// The salt may have any length up to 2^32 - 1 bytes; RFC 9106 advises 16. The associated data is bound into the
+    /// output, and is empty where the protocol has none.
+    pub fn derive(
+        &self,
+        password: &[u8],
+        salt: &[u8],
+        associated_data: &[u8],
+        output_len: usize,
+    ) -> Result<Vec<u8>, DeriveError> {
+        let refused = DeriveError::OutputLength { length: output_len };
+        let output_len = u32::try_from(output_len).map_err(|_| refused)?;
+        if output_len < MIN_OUTPUT_BYTES {
+            return Err(refused);
+        }
+        let final_block =
+            self.final_block(self.algorithm, self.params, password, salt, associated_data, output_len)?;
+        Ok(variable_hash(output_len, &final_block)?)
+    }
+
+    /// The final block of the memory, from which an output of `output_len` bytes is hashed. `hash` and `derive` give
+    /// the algorithm and the parameters of this hashing, `verify` those of the stored hash.
+    fn final_block(
+        &self,
+        algorithm: Algorithm,
+        params: Params,
+        password: &[u8],
+        salt: &[u8],
+        associated_data: &[u8],
+        output_len: u32,
+    ) -> Result<[u8; BLOCK_BYTES], ComputeError> {
+        // The initial hash H_0 of section 3.2.
+        let mut state = Blake2b::new(OutputLength::BYTES_64);
+        for number in
+            [params.lanes(), output_len, params.memory_kib(), params.passes(), VERSION, algorithm.number()]
+        {
+            state.update(&number.to_le_bytes());
+        }
+        for input in [password, salt, &self.secret, associated_data] {
+            let length =
+                u32::try_from(input.len()).map_err(|_| ComputeError::InputTooLong { length: input.len() })?;
+            state.update(&length.to_le_bytes());
+            state.update(input);
+        }
+        memory::final_block(algorithm, params, &state.finalize())
+    }
+}
+
+/// Argon2id with 19 MiB of memory, 2 passes, 1 lane, and no secret, the minimum OWASP recommends.
+impl Default for Argon2 {
+    fn default() -> Argon2 {
+        Argon2::new(Algorithm::Argon2id, Params::OWASP_ARGON2ID)
+    }
+}
