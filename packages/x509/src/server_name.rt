@@ -1,0 +1,91 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use crate::constraints::SubjectName;
+use crate::dns_name::{DnsName, DnsPattern};
+
+/// The name a client asked a server for: a DNS name or an IP address (RFC 9525, 6.1).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ServerName {
+    host: Host,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Host {
+    Dns(DnsName),
+    /// The 4 bytes of an IPv4 address or the 16 of an IPv6 address.
+    Address(Vec<u8>),
+}
+
+/// Why a text is no `ServerName`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ServerNameError {
+    /// The name has more than 253 characters.
+    TooLong,
+    /// A label is empty or has more than 63 characters. A dot at the end makes an empty one.
+    InvalidLabel,
+    /// A character is none of the ASCII letters, the digits, `-`, `_`, and `.`.
+    InvalidCharacter,
+    /// The text has a colon or a last label of digits alone, as only an address has, and is no address.
+    InvalidAddress,
+}
+
+impl ServerName {
+    /// The name `text` stands for: an IPv6 address without brackets, an IPv4 address of four decimal
+    /// numbers, or a DNS name, which is lower-cased.
+    ///
+    /// A DNS name is ASCII, has at most 253 characters, and has no dot at its end. Its labels have 1 to 63
+    /// letters, digits, `-`, and `_`, and the last one is not all digits. Turn an internationalized name
+    /// into its A-labels first.
+    pub fn parse(text: &str) -> Result<ServerName, ServerNameError> {
+        if let Ok(address) = text.parse::<Ipv4Addr>() {
+            return Ok(ServerName { host: Host::Address(address.octets().to_vec()) });
+        }
+        if text.contains(':') {
+            let address = text.parse::<Ipv6Addr>().map_err(|_| ServerNameError::InvalidAddress)?;
+            return Ok(ServerName { host: Host::Address(address.octets().to_vec()) });
+        }
+        Ok(ServerName { host: Host::Dns(DnsName::parse(text)?) })
+    }
+
+    /// The DNS name in lower case, such as for the extension server_name of TLS, or `None` for an address.
+    pub fn as_dns_name(&self) -> Option<&str> {
+        match &self.host {
+            Host::Dns(name) => Some(name.as_str()),
+            Host::Address(_) => None,
+        }
+    }
+
+    /// Whether `presented`, a name of the certificate, is this one: a DNS name by RFC 9525, 6.3, an
+    /// address byte by byte.
+    pub(crate) fn is_presented_by(&self, presented: &SubjectName) -> bool {
+        match (&self.host, presented) {
+            (Host::Dns(name), SubjectName::Dns(Some(pattern))) => pattern.matches(name),
+            (Host::Address(address), SubjectName::Address(presented)) => address == presented,
+            _ => false,
+        }
+    }
+
+    /// The name as one a certificate claims, for the name constraints.
+    pub(crate) fn to_subject_name(&self) -> SubjectName {
+        match &self.host {
+            Host::Dns(name) => SubjectName::Dns(Some(DnsPattern::exact(name.clone()))),
+            Host::Address(address) => SubjectName::Address(address.clone()),
+        }
+    }
+}
+
+impl fmt::Display for ServerNameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            ServerNameError::TooLong => "the name has more than 253 characters",
+            ServerNameError::InvalidLabel => "a label of the name is empty or has more than 63 characters",
+            ServerNameError::InvalidCharacter => "the name has a character no host name has",
+            ServerNameError::InvalidAddress => "the name looks like an address and is none",
+        };
+        write!(f, "{}", text)
+    }
+}

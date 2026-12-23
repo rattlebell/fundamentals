@@ -1,0 +1,154 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__der::{DerError, Element, Reader, TagClass};
+
+use crate::constraints::Relation;
+
+/// emailAddress, 1.2.840.113549.1.9.1.
+const EMAIL_ADDRESS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01];
+
+/// A distinguished name in the form the name constraints compare it in (RFC 5280, 7.1).
+///
+/// Names chain by their encodings, byte by byte, and not by this form.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct DistinguishedName {
+    relative_names: Vec<RelativeName>,
+}
+
+/// The attributes of one level, in ascending order, so that two levels with the same ones are equal.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct RelativeName {
+    attributes: Vec<Attribute>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Attribute {
+    /// The object identifier of the type.
+    kind: Vec<u8>,
+    value: AttributeValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum AttributeValue {
+    /// Printable ASCII with its letters in lower case, each run of spaces as one, and none at the ends.
+    /// Two such texts are the same exactly when they are equal, whatever their types.
+    Ascii(Vec<u8>),
+    /// The encoding of any other text. Equal encodings are the same text, but different ones may be too,
+    /// since the tables of Unicode RFC 4518 prescribes are not here.
+    OtherText(Vec<u8>),
+    /// The encoding of a value that is no text.
+    Binary(Vec<u8>),
+}
+
+impl DistinguishedName {
+    /// Reads a Name (RFC 5280, 4.1.2.4). A level without an attribute is an `Err`.
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<DistinguishedName, DerError> {
+        let mut levels = reader.read_sequence()?;
+        let mut relative_names = Vec::new();
+        while !levels.is_empty() {
+            let mut set = levels.read_set()?;
+            let mut attributes = Vec::new();
+            loop {
+                let mut fields = set.read_sequence()?;
+                let kind = fields.read_object_identifier()?.as_bytes().to_vec();
+                let value = AttributeValue::new(&fields.read_element()?);
+                fields.finish()?;
+                attributes.push(Attribute { kind, value });
+                if set.is_empty() {
+                    break;
+                }
+            }
+            attributes.sort();
+            relative_names.push(RelativeName { attributes });
+        }
+        Ok(DistinguishedName { relative_names })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.relative_names.is_empty()
+    }
+
+    /// How many attributes the name has, which bounds the work of a comparison with it.
+    pub(crate) fn attribute_count(&self) -> usize {
+        self.relative_names.iter().map(|level| level.attributes.len()).sum()
+    }
+
+    /// Whether the name has an attribute emailAddress.
+    pub(crate) fn has_email_address(&self) -> bool {
+        self.relative_names.iter().any(|level| level.attributes.iter().any(|attribute| attribute.kind == EMAIL_ADDRESS))
+    }
+
+    /// How the name stands to the subtree of `base`: within it when it starts with the levels of `base`.
+    pub(crate) fn relation_to(&self, base: &DistinguishedName) -> Relation {
+        if self.relative_names.len() < base.relative_names.len() {
+            return Relation::Outside;
+        }
+        let mut relation = Relation::Inside;
+        for (level, base_level) in self.relative_names.iter().zip(&base.relative_names) {
+            match level.relation_to(base_level) {
+                Relation::Inside => {}
+                Relation::Undecidable => relation = Relation::Undecidable,
+                outside => return outside,
+            }
+        }
+        relation
+    }
+}
+
+impl RelativeName {
+    /// `Inside` when both levels have the same attributes, and `Undecidable` when they have the same types
+    /// and a text whose sameness is not known.
+    fn relation_to(&self, other: &RelativeName) -> Relation {
+        if self == other {
+            return Relation::Inside;
+        }
+        if self.attributes.len() != other.attributes.len() {
+            return Relation::Outside;
+        }
+        let mut relation = Relation::Outside;
+        for (attribute, other) in self.attributes.iter().zip(&other.attributes) {
+            if attribute.kind != other.kind {
+                return Relation::Outside;
+            }
+            if attribute.value.is_other_text() || other.value.is_other_text() {
+                relation = Relation::Undecidable;
+            }
+        }
+        relation
+    }
+}
+
+impl AttributeValue {
+    fn is_other_text(&self) -> bool {
+        matches!(self, AttributeValue::OtherText(_))
+    }
+
+    fn new(element: &Element<'_>) -> AttributeValue {
+        let is_printable = element.contents.iter().all(|byte| matches!(byte, b' '..=b'~'));
+        if element.tag.class != TagClass::Universal {
+            return AttributeValue::Binary(element.encoding.to_vec());
+        }
+        // The numbers of the string types (X.680, 41). UTF8String, NumericString, PrintableString,
+        // IA5String, and VisibleString agree on what a byte of ASCII means.
+        match element.tag.number {
+            12 | 18 | 19 | 22 | 26 if is_printable => AttributeValue::Ascii(prepared(element.contents)),
+            12 | 18..=22 | 25..=28 | 30 => AttributeValue::OtherText(element.encoding.to_vec()),
+            _ => AttributeValue::Binary(element.encoding.to_vec()),
+        }
+    }
+}
+
+/// `text`, printable ASCII, with its letters in lower case, each run of spaces as one, and none at the ends:
+/// what the preparation of RFC 4518 leaves to compare of it.
+fn prepared(text: &[u8]) -> Vec<u8> {
+    let mut prepared = Vec::new();
+    for word in text.split(|&byte| byte == b' ').filter(|word| !word.is_empty()) {
+        if !prepared.is_empty() {
+            prepared.push(b' ');
+        }
+        prepared.extend(word.iter().map(u8::to_ascii_lowercase));
+    }
+    prepared
+}

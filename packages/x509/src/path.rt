@@ -1,0 +1,193 @@
+#![dialect(Rust)]
+
+//! The search for a path from the certificate of a server to an anchor, and the checks of RFC 5280,
+//! section 6, on each certificate of it.
+
+use rattlebell__datetime::DateTime;
+
+use crate::certificate::Certificate;
+use crate::chain::{Chain, TrustAnchor, VerifiedServer};
+use crate::chain_error::{ChainError, ChainErrorKind};
+use crate::constraints::{ComparisonBudget, SubjectName};
+use crate::limits::ChainLimits;
+use crate::public_key::PublicKey;
+use crate::server_name::ServerName;
+
+/// Checks that the end entity of `chain` is a server for `name` at `time`, by a path to one of `anchors`.
+///
+/// `Ok` promises for that path:
+/// - Each certificate is signed by the key of the next one, whose subject is its issuer.
+/// - Each certificate is valid at `time`, both ends of the validity included and a fraction of a second
+///   dropped, has no critical extension the package does not know, and has a key within
+///   `ChainLimits::rsa_sizes`.
+/// - Each issuer, the anchor too, is a CA by its basic constraints, within its path length, and has
+///   keyCertSign where it has a key usage.
+/// - The end entity has digitalSignature where it has a key usage. It may be a CA itself, which section 6
+///   does not refuse.
+/// - Each certificate, the anchor too, that has an extended key usage lists serverAuth in it.
+/// - The name constraints of each issuer permit the names of every certificate below it, but for a
+///   self-issued one that is not the end entity, and permit `name`.
+/// - `name` is one of the names in the subjectAltName of the end entity (RFC 9525).
+///
+/// The search tries the anchors before the certificates of `chain`, and another issuer when one fails. An
+/// end entity that is an anchor itself is no path. Revocation is not checked.
+pub fn verify_server_chain(
+    chain: &Chain,
+    anchors: &[TrustAnchor],
+    name: &ServerName,
+    time: DateTime,
+    limits: ChainLimits,
+) -> Result<VerifiedServer, ChainError> {
+    let mut search = Search {
+        name: name.to_subject_name(),
+        seconds: time.unix_seconds(),
+        limits,
+        signature_checks_left: limits.max_signature_checks(),
+        comparisons: ComparisonBudget { left: limits.max_name_comparisons() },
+    };
+    let key = search.check_end_entity(&chain.end_entity, name).map_err(|kind| ChainError { depth: 0, kind })?;
+
+    // The certificates of the path from the end entity on, each with the index of the candidate to try next
+    // as its issuer.
+    let mut path = vec![(&chain.end_entity, 0)];
+    let mut furthest = ChainError { depth: 0, kind: ChainErrorKind::UnknownIssuer };
+    while let Some((last, next)) = path.last_mut() {
+        let index = *next;
+        *next += 1;
+        let is_anchor = index < anchors.len();
+        let candidate = if is_anchor {
+            &anchors[index].certificate
+        } else if index - anchors.len() < chain.others.len() {
+            &chain.others[index - anchors.len()]
+        } else {
+            path.pop();
+            continue;
+        };
+        if !last.names_as_issuer(candidate) || path.iter().any(|(certificate, _)| *certificate == candidate) {
+            continue;
+        }
+
+        let depth = path.len();
+        match search.check_issuer(candidate, is_anchor, &path) {
+            Ok(()) if is_anchor => return Ok(VerifiedServer::new(key.clone())),
+            Ok(()) => {
+                path.push((candidate, 0));
+                furthest = furthest.max(ChainError { depth, kind: ChainErrorKind::UnknownIssuer });
+            }
+            Err(kind @ (ChainErrorKind::TooManySignatureChecks | ChainErrorKind::TooManyNameComparisons)) => {
+                return Err(ChainError { depth, kind });
+            }
+            Err(kind) => furthest = furthest.max(ChainError { depth, kind }),
+        }
+    }
+    Err(furthest)
+}
+
+/// What the checks of one search ask for, and the work they may still do.
+struct Search {
+    /// The name of the server, as one the constraints apply to.
+    name: SubjectName,
+    /// The time in seconds since the Unix epoch.
+    seconds: i64,
+    limits: ChainLimits,
+    signature_checks_left: usize,
+    comparisons: ComparisonBudget,
+}
+
+impl Search {
+    /// Checks what no path can make up for, and answers the key of the end entity.
+    fn check_end_entity<'a>(
+        &self,
+        certificate: &'a Certificate,
+        name: &ServerName,
+    ) -> Result<&'a PublicKey, ChainErrorKind> {
+        let key = self.check_certificate(certificate, false)?;
+        if certificate.extensions.key_usage.is_some_and(|usage| !usage.has_digital_signature) {
+            return Err(ChainErrorKind::KeyUsage);
+        }
+        if !certificate.alternative_names().iter().any(|presented| name.is_presented_by(presented)) {
+            return Err(ChainErrorKind::NameMismatch);
+        }
+        Ok(key)
+    }
+
+    /// Checks `issuer` as the next certificate of `path`, the cheap rules first.
+    fn check_issuer(
+        &mut self,
+        issuer: &Certificate,
+        is_anchor: bool,
+        path: &[(&Certificate, usize)],
+    ) -> Result<(), ChainErrorKind> {
+        if path.len() >= self.limits.max_certificates() {
+            return Err(ChainErrorKind::TooManyCertificates);
+        }
+        let key = self.check_certificate(issuer, is_anchor)?;
+        let authority = issuer.extensions.authority.ok_or(ChainErrorKind::NotAnAuthority)?;
+        let followers = path[1..].iter().filter(|(certificate, _)| !certificate.is_self_issued()).count() as u64;
+        if authority.max_path_length.is_some_and(|max_path_length| followers > max_path_length) {
+            return Err(ChainErrorKind::PathTooLong);
+        }
+        if issuer.extensions.key_usage.is_some_and(|usage| !usage.has_key_cert_sign) {
+            return Err(ChainErrorKind::KeyUsage);
+        }
+
+        self.signature_checks_left =
+            self.signature_checks_left.checked_sub(1).ok_or(ChainErrorKind::TooManySignatureChecks)?;
+        if !path[path.len() - 1].0.is_signed_by(key) {
+            return Err(ChainErrorKind::InvalidSignature);
+        }
+        self.check_name_constraints(issuer, path)
+    }
+
+    /// Checks what holds for every certificate of a path, and answers its key. The signature on an anchor
+    /// is not checked, so its algorithm does not matter.
+    fn check_certificate<'a>(
+        &self,
+        certificate: &'a Certificate,
+        is_anchor: bool,
+    ) -> Result<&'a PublicKey, ChainErrorKind> {
+        if self.seconds < certificate.not_before.unix_seconds() {
+            return Err(ChainErrorKind::NotYetValid);
+        }
+        if self.seconds > certificate.not_after.unix_seconds() {
+            return Err(ChainErrorKind::Expired);
+        }
+        if certificate.extensions.has_unknown_critical {
+            return Err(ChainErrorKind::UnknownCriticalExtension);
+        }
+        let key = certificate.public_key().ok_or(ChainErrorKind::UnsupportedPublicKey)?;
+        if !key.is_within(self.limits.rsa_sizes()) {
+            return Err(ChainErrorKind::RsaKeySize);
+        }
+        if !is_anchor && certificate.signature_algorithm.is_none() {
+            return Err(ChainErrorKind::UnsupportedSignatureAlgorithm);
+        }
+        if certificate.extensions.allows_server_auth == Some(false) {
+            return Err(ChainErrorKind::ExtendedKeyUsage);
+        }
+        Ok(key)
+    }
+
+    /// Checks the name of the server and the names of each certificate of `path` against the constraints of
+    /// `issuer`. The name of the server is one of the end entity, but a wildcard there stands for more names
+    /// than the constraints may permit.
+    fn check_name_constraints(
+        &mut self,
+        issuer: &Certificate,
+        path: &[(&Certificate, usize)],
+    ) -> Result<(), ChainErrorKind> {
+        let Some(constraints) = &issuer.extensions.name_constraints else {
+            return Ok(());
+        };
+        constraints.check(&self.name, &mut self.comparisons)?;
+        for (depth, (certificate, _)) in path.iter().enumerate() {
+            if depth > 0 && certificate.is_self_issued() {
+                continue;
+            }
+            for name in certificate.constrained_names() {
+                constraints.check(name, &mut self.comparisons)?;
+            }
+        }
+        Ok(())
+    }
+}
