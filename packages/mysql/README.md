@@ -5,10 +5,6 @@ The client side of the protocol of MySQL 8 and later and of MariaDB, as a state 
 them: the columns and the rows of a result, the end of a command, or the error of the server. Bad input is an `Err`,
 never a panic, and no function does IO.
 
-**The default accounts of MariaDB are out of reach so far.** They log in by `mysql_native_password`, which needs SHA-1,
-and this repository has no SHA-1 yet. An account of MariaDB without a password works, and so does every account of
-`caching_sha2_password`, the default of MySQL 8.
-
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Nothing is proved
 about timing either, and the code is not audited.
 
@@ -150,6 +146,9 @@ before you read more.
   with, every later call answers the same `ConnectionError`. The command that ran may or may not have done its work.
 - **TLS is demanded** unless the options say `without_tls()`. A server without it, or a third party who hides that the
   server has it, is `TlsUnavailable`, and nothing was sent.
+- **The account decides how it logs in**: by `caching_sha2_password`, the default of MySQL, or by
+  `mysql_native_password`, that of MariaDB. The second rests on SHA-1 and never sends the password itself. MySQL 8.4
+  has it off and MySQL 9 no longer has it, so take the first on MySQL.
 - **The password goes out over TLS alone.** With `without_tls()`, `caching_sha2_password` works as long as the server
   has the account in its cache; else it is `PasswordNeedsTls`. The path that encrypts the password with the RSA key of
   the server is left out. Whoever reads a login without TLS gets a hash to try guesses against.
@@ -166,9 +165,9 @@ before you read more.
   without a branch or an index that depends on a byte of it, which is no proof about the compiled code.
 - **A password is not erased from memory** when an `Options` or a `Connection` ends.
 
-Left out: `mysql_native_password` with a password, `client_ed25519`, and every other method of authentication; the
-compression; the reset of a session and the change of its user; cursors, parameters sent in parts, and the attributes of
-a query; the tracking of the session state; and the replication protocol and the X protocol.
+Left out: `client_ed25519` and every other method of authentication; the compression; the reset of a session and the
+change of its user; cursors, parameters sent in parts, and the attributes of a query; the tracking of the session state;
+and the replication protocol and the X protocol.
 
 ## Lawful traits
 
