@@ -125,7 +125,9 @@ What the escaping does not cover:
 - `srcset`, `ping`, the `content` of a `meta` refresh, and the attributes a client library reads as code, such as
   `x-on:click` or `hx-get`, are ordinary attributes here.
 - An inline SVG or MathML is read as HTML: a `script` or a `style` in it that holds a `<` before a letter is read otherwise
-  by a browser, and the values of `animate` and `set` are ordinary attributes.
+  by a browser, and so is a `<![CDATA[`; the values of `animate` and `set` are ordinary attributes.
+- A `noscript` is read as a browser without scripting reads it. One with scripting ends it at the first `</noscript`, also
+  inside an attribute or a comment, so write none there.
 - The page must be sent as UTF-8, with its charset named.
 
 ## Limits
