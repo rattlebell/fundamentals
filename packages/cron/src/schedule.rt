@@ -1,28 +1,44 @@
 #![dialect(Rust)]
 
-//! `Schedule`, and the walk over the periods of a zone to its next and its previous run.
+//! `Schedule`, and the walk over the periods of a zone to its next and its previous run, with what a
+//! run does where a clock change skips or repeats its time.
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use rattlebell__datetime::DateTime;
-use rattlebell__timezone::TimeZone;
+use rattlebell__timezone::{Period, TimeZone};
 
-use crate::error::ParseError;
+use crate::calendar::Calendar;
+use crate::values::Direction;
+
+/// 400 years, after which the calendar repeats with the same weekdays, and every rule of a zone with
+/// it: a schedule with no run in them has none at all.
+const SEARCH_SECONDS: i64 = 12_622_780_800;
 
 /// When a job runs: the times of a clock that a cron expression names.
 ///
-/// Two schedules are equal when their expressions name the same times in the same way, so `*` and
-/// `0-59` differ, since they differ at a clock change.
+/// It is a set of instants in each zone, and `next_after` and `previous_before` read the same set.
+/// Where a clock change skips or repeats a time, the start of the second, the minute, and the hour
+/// decides:
+///
+/// - With a `*` at the start of one of them, as in `*/5 * * * *` and `@hourly`, the schedule runs at
+///   each instant whose local time matches: not at all for a skipped time, twice for a repeated one.
+/// - Else, as in `30 2 * * *`, it runs once for each local time that matches, at the instant the clock
+///   first reaches or passes it: at the change for a skipped time, and once however many times that
+///   match the change skips; the first time for a repeated one.
+///
+/// Two schedules are equal when their fields hold the same values and take a clock change and the two
+/// days in the same way, so `*` and `0-59` as the minute differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Schedule {
+    calendar: Calendar,
     /// Whether the second, the minute, or the hour starts with `*`.
     is_wildcard: bool,
 }
 
 impl Schedule {
-    /// The schedule of a cron expression: five fields, six with the second first, or a shorthand.
-    pub fn parse(expression: &str) -> Result<Schedule, ParseError> {
-        todo!()
+    pub(crate) fn new(calendar: Calendar, is_wildcard: bool) -> Schedule {
+        Schedule { calendar, is_wildcard }
     }
 
     /// The first run after `instant`, not at it, in `zone`.
@@ -30,11 +46,68 @@ impl Schedule {
     /// `None` when none lies within 400 years, after which the calendar repeats, or within the years 0000
     /// to 9999: so 30 February ends with an answer.
     pub fn next_after(&self, instant: DateTime, zone: &TimeZone) -> Option<DateTime> {
-        todo!()
+        // Runs lie on whole seconds. After the last second there is none.
+        let from = DateTime::from_unix(instant.unix_seconds() + 1, 0).ok()?;
+        let to = DateTime::from_unix(instant.unix_seconds() + SEARCH_SECONDS, 0).unwrap_or(DateTime::MAX);
+        self.nearest_run(from, to, zone, Direction::Forward)
     }
 
     /// The last run before `instant`, not at it, in `zone`, with the bounds of `next_after`.
     pub fn previous_before(&self, instant: DateTime, zone: &TimeZone) -> Option<DateTime> {
-        todo!()
+        let from = DateTime::from_unix(instant.unix_seconds() - SEARCH_SECONDS, 0).unwrap_or(DateTime::MIN);
+        self.nearest_run(from, instant, zone, Direction::Backward)
     }
+
+    /// The first run in `direction`, of those from `from`, a whole second, to before `to`.
+    fn nearest_run(
+        &self,
+        mut from: DateTime,
+        mut to: DateTime,
+        zone: &TimeZone,
+        direction: Direction,
+    ) -> Option<DateTime> {
+        while from < to {
+            let period = match direction {
+                Direction::Forward => zone.period_at(from),
+                Direction::Backward => zone.period_at(last_second_before(to)?),
+            };
+            let start = period.start().unwrap_or(DateTime::MIN).max(from);
+            let end = period.end().unwrap_or(to).min(to);
+            if let Some(run) = self.nearest_run_in(&period, start, end, zone, direction) {
+                return Some(run);
+            }
+            match direction {
+                Direction::Forward => from = end,
+                Direction::Backward => to = start,
+            }
+        }
+        None
+    }
+
+    /// The first run in `direction` from `from` to before `to`, both within `period` or at its end.
+    ///
+    /// A clock of a fixed schedule has come to `latest_local_before` when `from` begins. After a gap that
+    /// lies before the first reading of the period, so the skipped times are found and run at `from`;
+    /// after an overlap it lies behind it, so the times shown again are passed over.
+    fn nearest_run_in(
+        &self,
+        period: &Period<'_>,
+        from: DateTime,
+        to: DateTime,
+        zone: &TimeZone,
+        direction: Direction,
+    ) -> Option<DateTime> {
+        let low = if self.is_wildcard { period.to_local_saturating(from) } else { zone.latest_local_before(from) };
+        let reading = self.calendar.nearest(low, period.to_local_saturating(to), direction)?;
+        // Only a skipped time of the first hours of the year 0000 has no instant, and it lies before `from`.
+        Some(period.to_instant(reading).map_or(from, |instant| instant.max(from)))
+    }
+}
+
+/// The last whole second before `instant`, `None` before the first one.
+fn last_second_before(instant: DateTime) -> Option<DateTime> {
+    if instant.nanosecond() > 0 {
+        return DateTime::from_unix(instant.unix_seconds(), 0).ok();
+    }
+    DateTime::from_unix(instant.unix_seconds() - 1, 0).ok()
 }
