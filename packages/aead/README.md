@@ -1,0 +1,103 @@
+# @rattlebell/aead
+
+Authenticated encryption with associated data: ChaCha20-Poly1305 of RFC 8439, and AES-128-GCM and AES-256-GCM of NIST
+SP 800-38D, behind one trait `Aead`. `seal` encrypts a message and adds a tag; `open` checks the tag and only then
+decrypts. No input aborts, and no function does IO.
+
+Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+
+## Example
+
+A value encrypted for a row of a table, with its nonce stored in front. The caller brings the key and the nonce; see
+[Choosing a nonce](#choosing-a-nonce).
+
+```rust
+use rattlebell__aead::{Aead, Aes256Gcm, OpenError, NONCE_LEN};
+
+fn decrypt(state: &Aes256Gcm, place: &[u8], stored: &[u8]) -> Result<Vec<u8>, OpenError> {
+    let Some((nonce, sealed)) = stored.split_first_chunk::<NONCE_LEN>() else {
+        return Err(OpenError);
+    };
+    state.open(nonce, place, sealed)
+}
+
+let state = Aes256Gcm::new(&key);
+let place = b"users/42/email";
+let mut stored = nonce.to_vec();
+stored.extend_from_slice(&state.seal(&nonce, place, b"ada@example.com")?);
+
+assert_eq!(decrypt(&state, place, &stored), Ok(b"ada@example.com".to_vec()));
+assert_eq!(decrypt(&state, b"users/43/email", &stored), Err(OpenError));
+```
+
+## API
+
+- `trait Aead: Clone`: an algorithm as a state keyed once for any number of messages.
+  - `type Key`: `[u8; 16]` or `[u8; 32]`, so a key of the wrong length does not compile.
+  - `new(key: &Self::Key) -> Self`: keys a state.
+  - `seal(&self, nonce: &[u8; NONCE_LEN], associated_data: &[u8], plaintext: &[u8]) -> Result<Vec<u8>,
+    MessageTooLong>`: the ciphertext, as long as the plaintext, and then the tag of `TAG_LEN` bytes. The associated
+    data is authenticated, not encrypted, and not part of the answer.
+  - `open(&self, nonce: &[u8; NONCE_LEN], associated_data: &[u8], sealed: &[u8]) -> Result<Vec<u8>, OpenError>`: the
+    plaintext of what `seal` answered for the same nonce and associated data.
+- `ChaCha20Poly1305`, with a key of 32 bytes, `Aes128Gcm`, with a key of 16, and `Aes256Gcm`, with a key of 32,
+  implement it. Each holds its key or state derived from it, so it has `Clone`, but no `Debug`, no comparison, and no
+  `Hash`.
+- `NONCE_LEN`, 12, and `TAG_LEN`, 16, are the same for all three.
+- `MessageTooLong`: the error of `seal`, `Plaintext { length, limit }` or `AssociatedData { length, limit }`.
+- `OpenError`: the error of `open`, a unit struct. It does not tell why: a wrong key, nonce, associated data, or tag, a
+  changed ciphertext, and a message too short to hold a tag all give the same one.
+
+Both errors have `Display` and the lawful `Eq`, `Ord`, and `Hash`.
+
+## Choosing a nonce
+
+**Never seal two messages with the same nonce under one key.** The package cannot notice it, and one repeat breaks more
+than the two messages:
+
+- With each algorithm, the two ciphertexts give away the XOR of the two plaintexts. Who knows or guesses one of them
+  reads the other.
+- With AES-GCM, the two tags give away the authentication key as well, which is the same for every nonce. From then on
+  an attacker can forge messages under that key, whatever their nonce.
+- With ChaCha20-Poly1305, the two tags give away the one-time authentication key of that nonce, so an attacker can
+  forge messages under that nonce.
+
+How to keep them apart:
+
+- **A counter is the best choice.** Write a number that goes up by one with each message into the 12 bytes, and end the
+  use of the key before it wraps. The caller keeps the counter, and it must never go back: not after a restart, not
+  from a backup, and not in a second process with the same key.
+- **Random nonces are safe for a limited count of messages.** Where no counter can be kept, take 12 bytes from a random
+  generator fit for cryptography for each message, and seal at most 2^32 messages under one key, the limit of NIST SP
+  800-38D, section 8.3. Past it, the chance that two of 96 random bits meet is no longer negligible. Take a new key
+  before.
+- **Two senders never share a key and a range of nonces.** Use one key per direction of a connection, or let a fixed
+  part of the nonce name the sender and count in the rest.
+- **The random bytes come from the caller**, for the key too, since the package does no IO.
+
+For a value at rest, store the nonce beside the ciphertext: it is no secret, and `open` needs it. Encrypting a changed
+value again takes a new nonce. Put the place of the value into the associated data, such as its table, row, and column.
+Then a ciphertext that somebody copies to another place does not open there. The associated data does not tell an older
+value of the same place from the current one, unless a version is part of it.
+
+## Limits
+
+- One nonce encrypts at most 274,877,906,880 bytes with ChaCha20-Poly1305 (RFC 8439, section 2.8) and 68,719,476,704
+  with AES-GCM (NIST SP 800-38D, section 5.2.1.1), whose associated data ends at 2^61 - 1 bytes. `seal` and `open`
+  check this before any work.
+- `open` needs the whole message at once, since it answers no byte of a plaintext before the tag holds. Cut a large
+  file into parts, seal each with a nonce of its own, and bind its number, and whether it is the last, by the
+  associated data.
+- The tag does not commit to the key: somebody who chooses the keys can make one sealed message that opens under two of
+  them. Do not take a message that opens as the proof of which key sealed it, such as with keys made from passwords.
+- Nonces have 96 bits and tags 128. AES-192, nonces of another length, and shorter tags are not offered.
+- The code is written to take the same steps for every key, plaintext, and tag of one length: AES is a circuit of gates
+  with no table, GHASH and Poly1305 are integer products and masks, and the tags are compared as one number. The
+  lengths are no secret to it. Rattle proves nothing about timing, and no build can promise what the compiled code or
+  the processor does, so this is no proof against a timing side channel.
+- The code was not audited.
+- Keys, the states made from them, and plaintexts are not erased from memory when a value ends.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).
