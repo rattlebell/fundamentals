@@ -24,12 +24,7 @@ assert!(field.multiply(&three, &inverse).is_equal(&field.one()));
 // 3 * 5 + 2 * 7, by the walk a curve takes over its points.
 let five = field.residue(&[5]).unwrap();
 let seven = field.residue(&[7]).unwrap();
-let sum = sum_of_multiples(
-    field.zero(),
-    &[(five, &[3]), (seven, &[2])],
-    |left, right| field.add(left, right),
-    |term| field.add(term, term),
-);
+let sum = sum_of_multiples(field.zero(), &[(five, &[3]), (seven, &[2])], |left, right| field.add(left, right));
 assert_eq!(field.to_be_bytes(&sum), [0, 0, 0, 0, 0, 0, 0, 29]);
 ```
 
@@ -53,8 +48,9 @@ assert_eq!(field.to_be_bytes(&sum), [0, 0, 0, 0, 0, 0, 0, 29]);
   - `is_equal(&self, other: &Residue<M, N>) -> bool`: reads every limb and looks once at the result.
 - `swap_if(choice: bool, &mut Residue<M, N>, &mut Residue<M, N>)`: swaps the two when `choice` is
   true, through a mask, so `choice` may be a secret.
-- `sum_of_multiples(identity, terms: &[(T, &[u8])], add, double) -> T`: the sum of each term times its
-  public number, for any type with an addition, such as the points of a curve.
+- `sum_of_multiples(identity, terms: &[(T, &[u8])], add) -> T`: the sum of each term times its public
+  number, for any type with an addition that holds for two equal values too, such as the points of a
+  curve under a complete formula.
 - `ModulusError`: `TooLarge`, `TooSmall`, or `Even`; `NotReduced`: a unit struct. Both have `Display`
   and the lawful `Eq`, `Ord`, and `Hash`.
 
