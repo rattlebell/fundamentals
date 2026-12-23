@@ -1,0 +1,85 @@
+//! The checks of `rattlebell__http_client`: the examples of RFC 9110, 9112, 7617, and 6750, each rule of
+//! a request and a response with the error it answers, each limit at its value and one past it, and
+//! responses cut at every byte. Every expected value is copied from its RFC or worked out by hand from
+//! it, and none is computed by a script.
+
+use rattlebell__http_client::{Connection, Event, Exchange, Limits, Method, Request, Response, ResponseError};
+use rattlebell__url::parse;
+
+mod building;
+mod receiving;
+mod redirects;
+mod retries;
+mod sending;
+
+pub fn run() {
+    building::run();
+    sending::run();
+    receiving::run();
+    redirects::run();
+    retries::run();
+}
+
+/// Whether the server closes its side once it sent every part.
+#[derive(Clone, Copy)]
+enum Server {
+    StaysOpen,
+    Closes,
+}
+
+/// The request of `method` to `url`, which the test expects to hold.
+fn request(method: Method, url: &str) -> Request {
+    let url = match parse(url) {
+        Ok(url) => url,
+        Err(error) => panic!("{:?} does not parse: {}", url, error),
+    };
+    match Request::new(method, &url) {
+        Ok(request) => request,
+        Err(error) => panic!("{} takes no request: {}", url, error),
+    }
+}
+
+/// What `exchange` answers to a server that sends `parts`, each read alone: the events in order, then
+/// what the connection is good for, or the fault that ended it.
+fn answers(
+    exchange: Exchange,
+    parts: &[&[u8]],
+    server: Server,
+) -> (Vec<Event>, Result<Connection, ResponseError>) {
+    let mut exchange = exchange;
+    let mut events = Vec::new();
+    for part in parts {
+        exchange.receive(part);
+        if let Err(error) = pull(&mut exchange, &mut events) {
+            return (events, Err(error));
+        }
+    }
+    if let Server::Closes = server {
+        exchange.receive_end();
+        if let Err(error) = pull(&mut exchange, &mut events) {
+            return (events, Err(error));
+        }
+    }
+    (events, Ok(exchange.finish()))
+}
+
+/// Pulls each event `exchange` has, until more bytes are due or the exchange ends.
+fn pull(exchange: &mut Exchange, events: &mut Vec<Event>) -> Result<(), ResponseError> {
+    while !matches!(events.last(), Some(Event::End { .. })) {
+        match exchange.next_event()? {
+            Some(event) => events.push(event),
+            None => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
+/// The final response whose head is `head`, as an exchange of `request` reads it.
+fn response(request: &Request, head: &str) -> Response {
+    let (exchange, _) = Exchange::start(request, Limits::default());
+    let (events, _) = answers(exchange, &[head.as_bytes()], Server::StaysOpen);
+    match events.into_iter().next() {
+        Some(Event::Response(response)) => response,
+        other => panic!("{:?} begins no response: {:?}", head, other),
+    }
+}

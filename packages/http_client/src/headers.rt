@@ -1,0 +1,111 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::error::RequestError;
+use crate::syntax::{is_field_text, is_token, trimmed};
+
+/// The fields that carry a credential by their name alone, whoever set them.
+const CREDENTIAL_NAMES: [&str; 4] = ["authorization", "cookie", "proxy-authorization", "set-cookie"];
+
+/// The fields that decide where a message ends and whom it is for. The package writes them from the
+/// request itself, because a second one could split the request.
+const RESERVED_NAMES: [&str; 3] = ["content-length", "host", "transfer-encoding"];
+
+/// The fields of a request or a response in their order: names in lower case, values as bytes.
+///
+/// `Debug` shows the value of a credential as `***`: of `authorization`, `proxy-authorization`,
+/// `cookie`, and `set-cookie`, and of each header set by `Request::with_credential`. The mark counts
+/// for equality and order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Headers {
+    fields: Vec<Field>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Field {
+    /// In lower case.
+    name: String,
+    value: Vec<u8>,
+    is_credential: bool,
+}
+
+impl fmt::Debug for Field {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_credential {
+            return write!(f, "{}: ***", self.name);
+        }
+        write!(f, "{}: {:?}", self.name, String::from_utf8_lossy(&self.value))
+    }
+}
+
+impl Headers {
+    /// The value of the first field `name`, in any case; `None` when there is none.
+    pub fn get(&self, name: &str) -> Option<&[u8]> {
+        self.iter().find(|(field, _)| field.eq_ignore_ascii_case(name)).map(|(_, value)| value)
+    }
+
+    /// The value of the first field `name` as text; `None` also when it is not UTF-8.
+    pub fn get_str(&self, name: &str) -> Option<&str> {
+        self.get(name).and_then(|value| std::str::from_utf8(value).ok())
+    }
+
+    /// The value of each field `name`, in any case, in their order.
+    pub fn get_all(&self, name: &str) -> Vec<&[u8]> {
+        self.iter().filter(|(field, _)| field.eq_ignore_ascii_case(name)).map(|(_, value)| value).collect()
+    }
+
+    /// Each field in order, its name in lower case and its value.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> + '_ {
+        self.fields.iter().map(|field| (field.name.as_str(), field.value.as_slice()))
+    }
+
+    /// The number of fields.
+    pub fn len(&self) -> usize {
+        self.fields.len()
+    }
+
+    /// Whether there is no field.
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+
+    /// Sets the field `name` the caller gives, in place of each of that name. This is where a text of
+    /// the caller becomes a field, so it refuses what could split the request.
+    pub(crate) fn set_checked(&mut self, name: &str, value: &str, is_credential: bool) -> Result<(), RequestError> {
+        if !is_token(name.as_bytes()) {
+            return Err(RequestError::InvalidHeaderName);
+        }
+        let name = name.to_ascii_lowercase();
+        if RESERVED_NAMES.contains(&name.as_str()) {
+            return Err(RequestError::ReservedHeader { name });
+        }
+        if !is_field_text(value.as_bytes()) || trimmed(value.as_bytes()).len() != value.len() {
+            return Err(RequestError::InvalidHeaderValue { name });
+        }
+        self.set(&name, value, is_credential);
+        Ok(())
+    }
+
+    /// Sets the field `name`, a token in lower case, to `value`, a field value the package made.
+    pub(crate) fn set(&mut self, name: &str, value: &str, is_credential: bool) {
+        self.retain(|field, _| field != name);
+        self.push(name, value.as_bytes(), is_credential);
+    }
+
+    /// Adds a received field, whose `name` is a token in any case, after the others.
+    pub(crate) fn append(&mut self, name: &str, value: &[u8]) {
+        self.push(&name.to_ascii_lowercase(), value, false);
+    }
+
+    /// Keeps the fields for which `keep` answers true, given the name and whether it is a credential.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&str, bool) -> bool) {
+        self.fields.retain(|field| keep(field.name.as_str(), field.is_credential));
+    }
+
+    fn push(&mut self, name: &str, value: &[u8], is_marked: bool) {
+        let is_credential = is_marked || CREDENTIAL_NAMES.contains(&name);
+        self.fields.push(Field { name: String::from(name), value: value.to_vec(), is_credential });
+    }
+}
