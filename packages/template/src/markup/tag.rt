@@ -1,0 +1,298 @@
+#![dialect(Rust)]
+
+//! The inside of a tag: its name and its attributes, by sections 13.2.5.8 and 13.2.5.32 to 13.2.5.40 of
+//! the HTML standard. What each attribute takes as a value is decided here.
+
+use crate::error::{ParseErrorKind, UnsafePlace};
+use crate::markup::url::Url;
+use crate::markup::{Place, TextPlace};
+
+/// A name or a type is kept up to this length, past every one that decides anything.
+const LONGEST_TEXT: usize = 32;
+
+/// The name of a tag or an attribute, in lower case: its first bytes, and whether it ran on after them.
+#[derive(Clone, PartialEq)]
+pub struct Name {
+    start: Vec<u8>,
+    is_cut: bool,
+}
+
+impl Name {
+    /// The name before its first byte.
+    pub fn new() -> Name {
+        Name { start: Vec::new(), is_cut: false }
+    }
+
+    /// Reads one more `byte` of the name.
+    pub fn push(&mut self, byte: u8) {
+        if self.start.len() < LONGEST_TEXT {
+            self.start.push(byte.to_ascii_lowercase());
+        } else {
+            self.is_cut = true;
+        }
+    }
+
+    /// The whole name, or nothing for one that was cut, which is none of the names that decide.
+    pub fn whole(&self) -> &[u8] {
+        if self.is_cut {
+            b""
+        } else {
+            self.start.as_slice()
+        }
+    }
+}
+
+/// The `type` of a `script`, in lower case and without the whitespace before it. It keeps its last
+/// bytes, since a type of any length is JSON by its end, and one space for each run of whitespace.
+#[derive(Clone, PartialEq)]
+struct MediaType {
+    end: Vec<u8>,
+    is_cut: bool,
+}
+
+impl MediaType {
+    fn new() -> MediaType {
+        MediaType { end: Vec::new(), is_cut: false }
+    }
+
+    fn push(&mut self, byte: u8) {
+        let byte = if is_whitespace(byte) { b' ' } else { byte.to_ascii_lowercase() };
+        if byte == b' ' && matches!(self.end.last(), None | Some(b' ')) {
+            return;
+        }
+        if self.end.len() == LONGEST_TEXT {
+            self.end.remove(0);
+            self.is_cut = true;
+        }
+        self.end.push(byte);
+    }
+
+    fn is_json(&self) -> bool {
+        let end = self.end.as_slice();
+        let end = end.strip_suffix(b" ").unwrap_or(end);
+        end.ends_with(b"+json") || !self.is_cut && matches!(end, b"application/json" | b"text/json")
+    }
+}
+
+/// What the name of an attribute says about its value.
+#[derive(Clone, PartialEq)]
+enum Attribute {
+    /// Text.
+    Plain,
+    /// A URL, as far as it has been read.
+    Url(Url),
+    /// The first `type` of a `script`, whose text goes to `Tag::media_type`.
+    ScriptType,
+    /// Text in which no value is safe.
+    Refused(UnsafePlace),
+}
+
+/// The part of a tag that is being read.
+#[derive(Clone, PartialEq)]
+enum Part {
+    TagName,
+    /// Before the name of an attribute: after whitespace, a `/`, or a quoted value.
+    Space,
+    AttributeName(Name),
+    /// After the name of an attribute and whitespace, where a `=` still belongs to it.
+    AfterName(Attribute),
+    /// Where branches met of which one may have ended in a name, so nothing may add to it.
+    JoinedName,
+    /// After a joined name and whitespace, where a `=` would still belong to the name.
+    AfterJoinedName,
+    BeforeValue(Attribute),
+    Unquoted {
+        gives_script_type: bool,
+    },
+    Quoted {
+        quote: u8,
+        attribute: Attribute,
+    },
+}
+
+/// A tag, from the first letter of its name to its `>`.
+#[derive(Clone, PartialEq)]
+pub struct Tag {
+    name: Name,
+    is_end: bool,
+    /// The first `type` of a `script`, which is the one that counts; empty for a `type` without a value.
+    media_type: Option<MediaType>,
+    part: Part,
+}
+
+impl Tag {
+    /// A start tag before the first letter of its name.
+    pub fn start() -> Tag {
+        Tag { name: Name::new(), is_end: false, media_type: None, part: Part::TagName }
+    }
+
+    /// An end tag whose `name` has been read so far.
+    pub fn end(name: Name) -> Tag {
+        Tag { name, is_end: true, media_type: None, part: Part::TagName }
+    }
+
+    /// The name of the tag.
+    pub fn name(&self) -> &Name {
+        &self.name
+    }
+
+    /// Whether this is an end tag, which opens no element.
+    pub fn is_end(&self) -> bool {
+        self.is_end
+    }
+
+    /// Whether the text of the `script` this tag opens is JSON.
+    pub fn is_json(&self) -> bool {
+        match &self.media_type {
+            Some(media_type) => media_type.is_json(),
+            None => false,
+        }
+    }
+
+    /// Reads one `byte`, and answers whether it closes the tag.
+    pub fn read(&mut self, byte: u8) -> Result<bool, ParseErrorKind> {
+        if ends_name(byte) || byte == b'=' {
+            self.end_attribute_name();
+        }
+        if byte == b'>' && !matches!(self.part, Part::Quoted { .. }) {
+            return Ok(true);
+        }
+        let next = match &mut self.part {
+            Part::TagName if ends_name(byte) => Part::Space,
+            Part::TagName => {
+                self.name.push(byte);
+                return Ok(false);
+            }
+            Part::AttributeName(name) => {
+                name.push(byte);
+                return Ok(false);
+            }
+            Part::Quoted { quote, .. } if byte == *quote => Part::Space,
+            Part::Quoted { attribute, .. } => {
+                match (attribute, &mut self.media_type) {
+                    (Attribute::Url(url), _) => url.read(byte),
+                    (Attribute::ScriptType, Some(media_type)) => media_type.push(byte),
+                    _ => {}
+                }
+                return Ok(false);
+            }
+            Part::Unquoted { .. } if is_whitespace(byte) => Part::Space,
+            Part::Unquoted { gives_script_type } => {
+                if let (true, Some(media_type)) = (*gives_script_type, &mut self.media_type) {
+                    media_type.push(byte);
+                }
+                return Ok(false);
+            }
+            Part::BeforeValue(_) if is_whitespace(byte) => return Ok(false),
+            Part::BeforeValue(attribute) if matches!(byte, b'"' | b'\'') => {
+                Part::Quoted { quote: byte, attribute: attribute.clone() }
+            }
+            Part::BeforeValue(attribute) => {
+                self.part = Part::Unquoted { gives_script_type: matches!(attribute, Attribute::ScriptType) };
+                return self.read(byte);
+            }
+            Part::AfterName(attribute) if byte == b'=' => Part::BeforeValue(attribute.clone()),
+            Part::JoinedName | Part::AfterJoinedName if byte == b'=' => return Err(ParseErrorKind::BranchesDiffer),
+            Part::JoinedName if !ends_name(byte) => return Err(ParseErrorKind::BranchesDiffer),
+            Part::JoinedName if is_whitespace(byte) => Part::AfterJoinedName,
+            Part::Space | Part::AfterName(_) | Part::AfterJoinedName if is_whitespace(byte) => return Ok(false),
+            Part::Space | Part::AfterName(_) | Part::JoinedName | Part::AfterJoinedName if byte == b'/' => Part::Space,
+            Part::Space | Part::AfterName(_) | Part::JoinedName | Part::AfterJoinedName => {
+                let mut name = Name::new();
+                name.push(byte);
+                Part::AttributeName(name)
+            }
+        };
+        self.part = next;
+        Ok(false)
+    }
+
+    /// The place of a value that stands here, and steps past it.
+    pub fn take_value(&mut self) -> Result<Place, UnsafePlace> {
+        match &mut self.part {
+            Part::TagName => Err(UnsafePlace::TagName),
+            Part::BeforeValue(_) | Part::Unquoted { .. } => Err(UnsafePlace::UnquotedAttribute),
+            Part::Quoted { attribute, .. } => match attribute {
+                Attribute::Plain => Ok(Place::Text(TextPlace::Plain)),
+                Attribute::Url(url) => url.take_value(),
+                Attribute::ScriptType => Err(UnsafePlace::ScriptType),
+                Attribute::Refused(place) => Err(*place),
+            },
+            _ => Err(UnsafePlace::Tag),
+        }
+    }
+
+    /// The tag where a branch that ends in this one and one that ends in `other` meet, or `None` where they
+    /// differ. A name that only one of them wrote ends here for both.
+    pub fn join(mut self, mut other: Tag) -> Option<Tag> {
+        if self == other {
+            return Some(self);
+        }
+        // A `type` that ends here without a value is still the one that counts.
+        self.end_attribute_name();
+        other.end_attribute_name();
+        if self.name != other.name || self.is_end != other.is_end || self.media_type != other.media_type {
+            return None;
+        }
+        let part = match (self.part, other.part) {
+            (one, two) if one.is_around_name() && two.is_around_name() => Part::JoinedName,
+            (
+                Part::Quoted { quote, attribute: Attribute::Url(one) },
+                Part::Quoted { quote: other_quote, attribute: Attribute::Url(two) },
+            ) if quote == other_quote => Part::Quoted { quote, attribute: Attribute::Url(one.join(two)) },
+            _ => return None,
+        };
+        Some(Tag { name: self.name, is_end: self.is_end, media_type: self.media_type, part })
+    }
+
+    /// Ends the name of an attribute, if one is being read, and settles what its value is.
+    fn end_attribute_name(&mut self) {
+        let attribute = match &self.part {
+            Part::AttributeName(name) => self.attribute(name),
+            _ => return,
+        };
+        if attribute == Attribute::ScriptType {
+            self.media_type = Some(MediaType::new());
+        }
+        self.part = Part::AfterName(attribute);
+    }
+
+    /// What the attribute `name` of this tag takes as its value.
+    fn attribute(&self, name: &Name) -> Attribute {
+        if name.start.starts_with(b"on") {
+            return Attribute::Refused(UnsafePlace::EventHandler);
+        }
+        match name.whole() {
+            b"style" => Attribute::Refused(UnsafePlace::Style),
+            b"srcdoc" => Attribute::Refused(UnsafePlace::Srcdoc),
+            b"type" if self.name.whole() == b"script" => match self.media_type {
+                None => Attribute::ScriptType,
+                Some(_) => Attribute::Refused(UnsafePlace::ScriptType),
+            },
+            b"action" | b"background" | b"cite" | b"codebase" | b"data" | b"formaction" | b"href" | b"longdesc"
+            | b"manifest" | b"poster" | b"profile" | b"src" | b"usemap" | b"xlink:href" => Attribute::Url(Url::new()),
+            _ => Attribute::Plain,
+        }
+    }
+}
+
+impl Part {
+    /// Whether this part lies before, in, or after the name of an attribute, with no `=` read.
+    fn is_around_name(&self) -> bool {
+        matches!(
+            self,
+            Part::Space | Part::AttributeName(_) | Part::AfterName(_) | Part::JoinedName | Part::AfterJoinedName
+        )
+    }
+}
+
+/// Whether `byte` ends the name of a tag or an attribute.
+pub fn ends_name(byte: u8) -> bool {
+    is_whitespace(byte) || matches!(byte, b'/' | b'>')
+}
+
+/// Whether `byte` is whitespace in a tag. The standard has no carriage return there, since a browser reads
+/// each one as a line feed.
+fn is_whitespace(byte: u8) -> bool {
+    matches!(byte, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
+}

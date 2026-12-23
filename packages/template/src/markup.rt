@@ -2,8 +2,16 @@
 
 //! The HTML around the values of a template: which place the next value stands in, and whether two
 //! branches end in one place. It knows no syntax of templates.
+//!
+//! The states are those of the tokenizer of the HTML standard, section 13.2.5, read byte by byte, since
+//! every byte that decides is ASCII. The elements whose text is raw are those of section 13.2.6.4.
 
 use crate::error::{ParseErrorKind, UnsafePlace};
+
+mod tag;
+mod url;
+
+use tag::{ends_name, Name, Tag};
 
 /// A place of the HTML where a value can be written, and so how it is escaped.
 #[derive(Clone, Copy)]
@@ -40,38 +48,278 @@ pub enum TextPlace {
 
 /// How far the HTML of a template has been read.
 #[derive(Clone, PartialEq)]
-pub struct Markup {}
+pub enum Markup {
+    /// Between elements.
+    Text,
+    /// After a `<` between elements.
+    TagOpen,
+    /// After a `</` between elements.
+    EndTagOpen,
+    /// After a `<!`.
+    DeclarationOpen,
+    /// After a `<!-`.
+    DeclarationDash,
+    /// In a declaration, or in what a browser reads as a comment up to the first `>`.
+    BogusComment,
+    /// In a comment after its `<!--`.
+    Comment(Comment),
+    /// In a tag, from the first letter of its name.
+    Tag(Tag),
+    /// In an element that ends at its own end tag alone.
+    Element(Element),
+}
 
 impl Markup {
     /// The state between elements, where a template starts.
     pub fn new() -> Markup {
-        Markup {}
+        Markup::Text
     }
 
     /// Reads on over static `text`. A fault comes with its offset in `text`, or 0 when it started
     /// before.
-    pub fn read(&mut self, _text: &str) -> Result<(), (usize, ParseErrorKind)> {
+    pub fn read(&mut self, text: &str) -> Result<(), (usize, ParseErrorKind)> {
+        let mut last_less_than = 0;
+        for (offset, byte) in text.bytes().enumerate() {
+            match self.read_byte(byte) {
+                Ok(()) => {}
+                Err(ParseErrorKind::BranchesDiffer) => return Err((offset, ParseErrorKind::BranchesDiffer)),
+                Err(kind) => return Err((last_less_than, kind)),
+            }
+            if byte == b'<' {
+                last_less_than = offset;
+            }
+        }
         Ok(())
     }
 
     /// The place of a value that stands here, and steps past it; or why no escaping is safe here.
     pub fn take_value(&mut self) -> Result<Place, UnsafePlace> {
-        Ok(Place::Text(TextPlace::Elements))
+        match self {
+            Markup::Text => Ok(Place::Text(TextPlace::Elements)),
+            Markup::TagOpen | Markup::EndTagOpen => Err(UnsafePlace::TagName),
+            Markup::DeclarationOpen | Markup::DeclarationDash | Markup::BogusComment | Markup::Comment(_) => {
+                Err(UnsafePlace::Comment)
+            }
+            Markup::Tag(tag) => tag.take_value(),
+            Markup::Element(element) => element.place(),
+        }
     }
 
     /// What a hole that stands here can hold, or `None` where none can stand. An include and a component
     /// stand at `Elements` alone.
     pub fn text_place(&self) -> Option<TextPlace> {
-        Some(TextPlace::Elements)
+        match self {
+            Markup::Text => Some(TextPlace::Elements),
+            Markup::Element(element) => match element.place() {
+                Ok(Place::Text(place)) => Some(place),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// The state where a branch that ends in this state and one that ends in `other` meet, or `None`
     /// where they differ in a way that decides how the text after them is read.
     pub fn join(self, other: Markup) -> Option<Markup> {
-        if self == other {
-            Some(self)
+        match (self, other) {
+            (Markup::Tag(one), Markup::Tag(two)) => one.join(two).map(Markup::Tag),
+            (one, two) if one == two => Some(one),
+            _ => None,
+        }
+    }
+
+    /// Reads one byte. A fault other than `BranchesDiffer` is about the last `<` before the byte.
+    fn read_byte(&mut self, byte: u8) -> Result<(), ParseErrorKind> {
+        let next = match self {
+            Markup::Text if byte == b'<' => Markup::TagOpen,
+            Markup::Text => return Ok(()),
+            Markup::TagOpen => match byte {
+                b'!' => Markup::DeclarationOpen,
+                b'/' => Markup::EndTagOpen,
+                b'?' => Markup::BogusComment,
+                b'<' => Markup::TagOpen,
+                b'a'..=b'z' | b'A'..=b'Z' => Markup::in_tag(Tag::start(), byte)?,
+                _ => Markup::Text,
+            },
+            Markup::EndTagOpen => match byte {
+                b'>' => Markup::Text,
+                b'a'..=b'z' | b'A'..=b'Z' => Markup::in_tag(Tag::end(Name::new()), byte)?,
+                _ => Markup::BogusComment,
+            },
+            Markup::DeclarationOpen | Markup::DeclarationDash | Markup::BogusComment if byte == b'>' => Markup::Text,
+            Markup::DeclarationOpen if byte == b'-' => Markup::DeclarationDash,
+            Markup::DeclarationDash if byte == b'-' => Markup::Comment(Comment::Start),
+            Markup::DeclarationOpen | Markup::DeclarationDash | Markup::BogusComment => Markup::BogusComment,
+            Markup::Comment(comment) => match comment.after(byte) {
+                Some(comment) => Markup::Comment(comment),
+                None => Markup::Text,
+            },
+            Markup::Tag(tag) => {
+                if !tag.read(byte)? {
+                    return Ok(());
+                }
+                Markup::after_tag(tag)
+            }
+            Markup::Element(element) => match element.read(byte)? {
+                Some(tag) => Markup::in_tag(tag, byte)?,
+                None => return Ok(()),
+            },
+        };
+        *self = next;
+        Ok(())
+    }
+
+    /// The state once `tag`, which is still open, has read `byte`.
+    fn in_tag(mut tag: Tag, byte: u8) -> Result<Markup, ParseErrorKind> {
+        if tag.read(byte)? {
+            Ok(Markup::after_tag(&tag))
         } else {
-            None
+            Ok(Markup::Tag(tag))
+        }
+    }
+
+    /// The state after the `>` of `tag`. A start tag that closes itself, as `<script/>`, opens its
+    /// element all the same.
+    fn after_tag(tag: &Tag) -> Markup {
+        if tag.is_end() {
+            return Markup::Text;
+        }
+        let text = match tag.name().whole() {
+            b"title" | b"textarea" => ElementText::Plain,
+            b"style" | b"xmp" | b"iframe" | b"noembed" | b"noframes" => ElementText::Raw,
+            b"script" if tag.is_json() => ElementText::Json(JsonPlace::Outside),
+            b"script" => ElementText::JavaScript,
+            _ => return Markup::Text,
+        };
+        Markup::Element(Element { name: tag.name().clone(), text, opening: Opening::None })
+    }
+}
+
+/// How far a comment has been read.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Comment {
+    /// Right after the `<!--`, where a `>` ends the comment.
+    Start,
+    /// After `<!---`, where a `>` ends it too.
+    StartDash,
+    /// In its text.
+    Text,
+    /// After a `-` in its text.
+    EndDash,
+    /// After `--`.
+    End,
+    /// After `--!`.
+    EndBang,
+}
+
+impl Comment {
+    /// The state after `byte`, or `None` when it ends the comment.
+    fn after(self, byte: u8) -> Option<Comment> {
+        match (self, byte) {
+            (Comment::Start | Comment::StartDash | Comment::End | Comment::EndBang, b'>') => None,
+            (Comment::Start, b'-') => Some(Comment::StartDash),
+            (Comment::StartDash | Comment::EndDash | Comment::End, b'-') => Some(Comment::End),
+            (Comment::Text | Comment::EndBang, b'-') => Some(Comment::EndDash),
+            (Comment::End, b'!') => Some(Comment::EndBang),
+            _ => Some(Comment::Text),
+        }
+    }
+}
+
+/// An element whose text a browser reads up to its own end tag, with no element inside.
+#[derive(Clone, PartialEq)]
+pub struct Element {
+    name: Name,
+    text: ElementText,
+    opening: Opening,
+}
+
+/// How the text of an `Element` is read.
+#[derive(Clone, PartialEq)]
+enum ElementText {
+    /// `title` and `textarea`: text with character references.
+    Plain,
+    /// Text without character references.
+    Raw,
+    JavaScript,
+    Json(JsonPlace),
+}
+
+/// Where in the JSON of a `script` the next byte stands.
+#[derive(Clone, Copy, PartialEq)]
+enum JsonPlace {
+    Outside,
+    String,
+    /// After a backslash in a string.
+    Escape,
+}
+
+/// What the bytes right before may open in the text of an `Element`.
+#[derive(Clone, PartialEq)]
+enum Opening {
+    None,
+    /// After a `<`.
+    LessThan,
+    /// After a `</` and the letters of a name, which can still be none.
+    EndTag(Name),
+    /// After a `<!` in a `script`.
+    CommentBang,
+    /// After a `<!-` in a `script`.
+    CommentDash,
+}
+
+impl Element {
+    /// Reads one `byte`, and answers the end tag of the element when the byte ends its name. The tag has
+    /// not read that byte.
+    fn read(&mut self, byte: u8) -> Result<Option<Tag>, ParseErrorKind> {
+        if let ElementText::Json(place) = &mut self.text {
+            *place = place.after(byte);
+        }
+        let is_plain = self.text == ElementText::Plain;
+        let is_script = matches!(self.text, ElementText::JavaScript | ElementText::Json(_));
+        let next = match &mut self.opening {
+            Opening::EndTag(name) if byte.is_ascii_alphabetic() => {
+                name.push(byte);
+                return Ok(None);
+            }
+            Opening::EndTag(name) if ends_name(byte) && *name == self.name => return Ok(Some(Tag::end(name.clone()))),
+            Opening::EndTag(_) if is_plain => return Err(ParseErrorKind::MarkupInText),
+            Opening::LessThan if byte == b'/' => Opening::EndTag(Name::new()),
+            Opening::LessThan if is_plain && (byte.is_ascii_alphabetic() || matches!(byte, b'!' | b'?')) => {
+                return Err(ParseErrorKind::MarkupInText);
+            }
+            Opening::LessThan if is_script && byte == b'!' => Opening::CommentBang,
+            Opening::CommentBang if byte == b'-' => Opening::CommentDash,
+            Opening::CommentDash if byte == b'-' => return Err(ParseErrorKind::CommentInScript),
+            _ if byte == b'<' => Opening::LessThan,
+            _ => Opening::None,
+        };
+        self.opening = next;
+        Ok(None)
+    }
+
+    /// The place of a value that stands here, or why none is safe.
+    fn place(&self) -> Result<Place, UnsafePlace> {
+        match &self.text {
+            ElementText::Raw => Err(UnsafePlace::RawElement),
+            _ if self.opening != Opening::None => Err(UnsafePlace::TagName),
+            ElementText::Plain => Ok(Place::Text(TextPlace::Plain)),
+            ElementText::JavaScript => Err(UnsafePlace::Script),
+            ElementText::Json(JsonPlace::Outside) => Ok(Place::Json),
+            ElementText::Json(_) => Err(UnsafePlace::JsonString),
+        }
+    }
+}
+
+impl JsonPlace {
+    /// The place after `byte`.
+    fn after(self, byte: u8) -> JsonPlace {
+        match (self, byte) {
+            (JsonPlace::Outside, b'"') => JsonPlace::String,
+            (JsonPlace::Outside, _) => JsonPlace::Outside,
+            (JsonPlace::String, b'"') => JsonPlace::Outside,
+            (JsonPlace::String, b'\\') => JsonPlace::Escape,
+            (JsonPlace::String | JsonPlace::Escape, _) => JsonPlace::String,
         }
     }
 }
