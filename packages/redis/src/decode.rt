@@ -1,0 +1,412 @@
+#![dialect(Rust)]
+
+//! The bytes of a server to frames, however the bytes are cut.
+
+use std::lang::rust::native::{Eq, Hash, PartialEq};
+
+use crate::error::{ProtocolError, ProtocolErrorKind, ServerError};
+use crate::limits::Limits;
+use crate::number::{parse_double, parse_integer, parse_unsigned};
+use crate::reply::{pair_up, Reply};
+
+/// One whole thing a server sent: a reply to a command, or a push, which no command asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Frame {
+    /// The reply to the oldest command that has none yet.
+    Reply(Reply),
+    /// A push of RESP3. RESP2 has none and sends a message as an ordinary array.
+    Push {
+        /// The kind, such as `message` or `invalidate`.
+        kind: Vec<u8>,
+        /// What follows the kind.
+        data: Vec<Reply>,
+    },
+}
+
+/// A reader of RESP2 and RESP3, which takes the bytes of a server in parts of any size and answers
+/// whole frames.
+///
+/// `receive` takes bytes, and `next_frame` answers the next frame of them. The two protocols need no
+/// setting, since RESP2 is a part of RESP3. An attribute, which tells something about the element after
+/// it, is read and dropped. The streamed strings and aggregates of the draft of RESP3 are refused, since
+/// no server sends them.
+///
+/// Every frame is held to the `Limits`, and no memory is reserved for a length or a count before what it
+/// announces arrives. The first fault ends the decoder: each later call answers it again.
+#[derive(Debug, Clone)]
+pub struct Decoder {
+    limits: Limits,
+    /// The bytes received and not dropped yet. Those before `next` are read.
+    buffer: Vec<u8>,
+    next: usize,
+    /// The offset in the stream of the first byte of `buffer`.
+    buffer_offset: u64,
+    /// How many bytes after the type byte at `next` are known to hold no whole line end.
+    searched: usize,
+    /// The string whose header is read and whose content is due at `next`.
+    announced: Option<Announced>,
+    /// The aggregates whose elements are still arriving, the outermost first.
+    open: Vec<Open>,
+    /// The sum of the counts the headers of this frame announced.
+    elements: usize,
+    /// The offset in the stream of the frame being read.
+    frame_offset: u64,
+    /// The offset in the stream of the frame answered last.
+    last_frame_offset: u64,
+    fault: Option<ProtocolError>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Announced {
+    kind: Text,
+    length: usize,
+    /// The offset in the stream of the type byte.
+    offset: u64,
+}
+
+#[derive(Debug, Clone)]
+struct Open {
+    kind: Aggregate,
+    /// How many elements the aggregate has once it is whole. A pair is two.
+    count: usize,
+    items: Vec<Reply>,
+    /// The offset in the stream of the type byte.
+    offset: u64,
+}
+
+/// The type of an element, which its first byte names.
+#[derive(Debug, Clone, Copy)]
+enum Type {
+    Simple,
+    Error,
+    Integer,
+    Null,
+    Boolean,
+    Double,
+    BigNumber,
+    Text(Text),
+    Aggregate(Aggregate),
+}
+
+/// A type whose line holds a length, and whose content follows it.
+#[derive(Debug, Clone, Copy)]
+enum Text {
+    Bulk,
+    Error,
+    Verbatim,
+}
+
+/// A type whose line holds a count, and whose elements follow it.
+#[derive(Debug, Clone, Copy)]
+enum Aggregate {
+    Array,
+    Set,
+    Map,
+    Push,
+    Attribute,
+}
+
+/// What reading one element came to.
+enum Element {
+    /// Its end has not arrived.
+    Short,
+    /// It is an aggregate, which is open now.
+    Opened,
+    Whole(Reply),
+}
+
+impl Decoder {
+    /// A decoder at the start of a stream, which holds each frame to `limits`.
+    pub fn new(limits: Limits) -> Decoder {
+        Decoder {
+            limits,
+            buffer: Vec::new(),
+            next: 0,
+            buffer_offset: 0,
+            searched: 0,
+            announced: None,
+            open: Vec::new(),
+            elements: 0,
+            frame_offset: 0,
+            last_frame_offset: 0,
+            fault: None,
+        }
+    }
+
+    /// Takes `bytes` as the next part of the stream. They are only stored; `next_frame` reads them, so
+    /// call it until it answers `None` before you take more from the socket.
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), ProtocolError> {
+        if let Some(fault) = self.fault {
+            return Err(fault);
+        }
+        // Once most of the buffer is read, the rest moves to one of its own size, so each byte moves a
+        // bounded number of times, and the memory of a large frame is freed after it.
+        if self.next > self.buffer.len() / 2 {
+            self.buffer_offset = self.offset_of(self.next);
+            self.buffer = self.buffer[self.next..].to_vec();
+            self.next = 0;
+        }
+        self.buffer.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// The next whole frame of the bytes received, or `None` until more of it arrives.
+    pub fn next_frame(&mut self) -> Result<Option<Frame>, ProtocolError> {
+        if let Some(fault) = self.fault {
+            return Err(fault);
+        }
+        let read = self.read_frame();
+        if let Err(fault) = read {
+            self.fault = Some(fault);
+            self.buffer = Vec::new();
+            self.open = Vec::new();
+        }
+        read
+    }
+
+    /// The offset in the stream of the first byte of the frame that `next_frame` answered last.
+    pub(crate) fn frame_offset(&self) -> u64 {
+        self.last_frame_offset
+    }
+
+    fn read_frame(&mut self) -> Result<Option<Frame>, ProtocolError> {
+        loop {
+            let mut whole = match self.read_element()? {
+                Element::Short => return Ok(None),
+                Element::Opened => None,
+                Element::Whole(reply) => Some(reply),
+            };
+            // Puts the whole element into the aggregate it stands in, and closes each that is full then.
+            loop {
+                if let Some(reply) = whole.take() {
+                    match self.open.last_mut() {
+                        None => return Ok(Some(self.end_frame(Frame::Reply(reply)))),
+                        Some(aggregate) => aggregate.items.push(reply),
+                    }
+                }
+                let Some(aggregate) = self.pop_full() else { break };
+                whole = match aggregate.kind {
+                    Aggregate::Array => Some(Reply::Array(aggregate.items)),
+                    Aggregate::Set => Some(Reply::Set(aggregate.items)),
+                    Aggregate::Map => Some(Reply::Map(pair_up(aggregate.items))),
+                    Aggregate::Attribute => None,
+                    Aggregate::Push => match split_kind(aggregate.items) {
+                        Some((kind, data)) => return Ok(Some(self.end_frame(Frame::Push { kind, data }))),
+                        None => return Err(fault(ProtocolErrorKind::PushWithoutKind, aggregate.offset)),
+                    },
+                };
+            }
+        }
+    }
+
+    /// Takes the innermost open aggregate if all its elements have arrived.
+    fn pop_full(&mut self) -> Option<Open> {
+        match self.open.last() {
+            Some(aggregate) if aggregate.items.len() == aggregate.count => self.open.pop(),
+            _ => None,
+        }
+    }
+
+    /// Notes that `frame` ends at `next`, so the frame after it starts there.
+    fn end_frame(&mut self, frame: Frame) -> Frame {
+        self.last_frame_offset = self.frame_offset;
+        self.frame_offset = self.offset_of(self.next);
+        self.elements = 0;
+        frame
+    }
+
+    /// Reads the element at `next`, or what is left of the string there.
+    fn read_element(&mut self) -> Result<Element, ProtocolError> {
+        if let Some(announced) = self.announced {
+            return self.read_content(announced);
+        }
+        let start = self.next;
+        let Some(&first) = self.buffer.get(start) else { return Ok(Element::Short) };
+        let offset = self.offset_of(start);
+        let Some(element_type) = type_of(first) else {
+            return Err(fault(ProtocolErrorKind::UnknownType, offset));
+        };
+        let Some(end) = self.find_line_end()? else { return Ok(Element::Short) };
+        self.searched = 0;
+        self.next = end + 2;
+        if self.frame_bytes() > self.limits.max_frame_bytes() as u64 {
+            return Err(fault(ProtocolErrorKind::FrameLimit, offset));
+        }
+        let line = &self.buffer[start + 1..end];
+        let (reply, kind) = match element_type {
+            Type::Simple => (Some(Reply::Simple(line.to_vec())), ProtocolErrorKind::InvalidLine),
+            Type::Error => (Some(Reply::Error(ServerError::from_text(line))), ProtocolErrorKind::InvalidLine),
+            Type::Integer => (parse_integer(line).map(Reply::Integer), ProtocolErrorKind::InvalidInteger),
+            Type::Null => (line.is_empty().then_some(Reply::Null), ProtocolErrorKind::InvalidNull),
+            Type::Boolean => (parse_boolean(line).map(Reply::Boolean), ProtocolErrorKind::InvalidBoolean),
+            Type::Double => (parse_double(line).map(Reply::Double), ProtocolErrorKind::InvalidDouble),
+            Type::BigNumber => (parse_big_number(line).map(Reply::BigNumber), ProtocolErrorKind::InvalidBigNumber),
+            Type::Text(Text::Bulk) | Type::Aggregate(Aggregate::Array) if line == b"-1" => {
+                (Some(Reply::Null), ProtocolErrorKind::InvalidLength)
+            }
+            Type::Text(kind) => {
+                let length = parse_unsigned(line);
+                return self.announce(kind, length, offset);
+            }
+            Type::Aggregate(kind) => {
+                let count = parse_unsigned(line);
+                return self.open(kind, count, offset);
+            }
+        };
+        match reply {
+            Some(reply) => Ok(Element::Whole(reply)),
+            None => Err(fault(kind, offset)),
+        }
+    }
+
+    /// The index of the CR that ends the line of the element at `next`, or `None` until its CRLF has
+    /// arrived. A byte is looked at once, however the line is cut.
+    fn find_line_end(&mut self) -> Result<Option<usize>, ProtocolError> {
+        let start = self.next + 1;
+        let mut length = self.searched;
+        loop {
+            if length > self.limits.max_line_bytes() {
+                return Err(fault(ProtocolErrorKind::LineLimit, self.offset_of(self.next)));
+            }
+            let end = start + length;
+            match (self.buffer.get(end), self.buffer.get(end + 1)) {
+                (Some(b'\r'), Some(b'\n')) => return Ok(Some(end)),
+                (None, _) | (Some(b'\r'), None) => {
+                    self.searched = length;
+                    return Ok(None);
+                }
+                (Some(b'\r' | b'\n'), _) => {
+                    return Err(fault(ProtocolErrorKind::InvalidLine, self.offset_of(end)));
+                }
+                (Some(_), _) => length += 1,
+            }
+        }
+    }
+
+    /// Starts the string whose header, at `offset`, holds `length`, if the frame may grow by it.
+    fn announce(&mut self, kind: Text, length: Option<u64>, offset: u64) -> Result<Element, ProtocolError> {
+        let Some(length) = length else {
+            return Err(fault(ProtocolErrorKind::InvalidLength, offset));
+        };
+        let frame_bytes = self.frame_bytes().saturating_add(length).saturating_add(2);
+        if frame_bytes > self.limits.max_frame_bytes() as u64 {
+            return Err(fault(ProtocolErrorKind::FrameLimit, offset));
+        }
+        let announced = Announced { kind, length: length as usize, offset };
+        self.announced = Some(announced);
+        self.read_content(announced)
+    }
+
+    /// Reads the content of the string `announced` and the CRLF after it, once all of it has arrived.
+    fn read_content(&mut self, announced: Announced) -> Result<Element, ProtocolError> {
+        let end = self.next + announced.length;
+        if self.buffer.len() < end + 2 {
+            return Ok(Element::Short);
+        }
+        if &self.buffer[end..end + 2] != b"\r\n" {
+            return Err(fault(ProtocolErrorKind::MissingTerminator, self.offset_of(end)));
+        }
+        let content = &self.buffer[self.next..end];
+        let reply = match announced.kind {
+            Text::Bulk => Reply::Bulk(content.to_vec()),
+            Text::Error => Reply::Error(ServerError::from_text(content)),
+            Text::Verbatim => match content {
+                [first, second, third, b':', text @ ..] => {
+                    Reply::Verbatim { format: [*first, *second, *third], text: text.to_vec() }
+                }
+                _ => return Err(fault(ProtocolErrorKind::InvalidVerbatim, announced.offset)),
+            },
+        };
+        self.announced = None;
+        self.next = end + 2;
+        Ok(Element::Whole(reply))
+    }
+
+    /// Opens the aggregate whose header, at `offset`, holds `count`, if the limits allow it.
+    fn open(&mut self, kind: Aggregate, count: Option<u64>, offset: u64) -> Result<Element, ProtocolError> {
+        let Some(count) = count else {
+            return Err(fault(ProtocolErrorKind::InvalidLength, offset));
+        };
+        if matches!(kind, Aggregate::Push) && !self.open.is_empty() {
+            return Err(fault(ProtocolErrorKind::NestedPush, offset));
+        }
+        if self.open.len() >= self.limits.max_depth() {
+            return Err(fault(ProtocolErrorKind::DepthLimit, offset));
+        }
+        let count = match kind {
+            Aggregate::Map | Aggregate::Attribute => count.saturating_mul(2),
+            Aggregate::Array | Aggregate::Set | Aggregate::Push => count,
+        };
+        // `elements` never passes the limit, so the difference is what the frame may still announce.
+        if count > (self.limits.max_elements() - self.elements) as u64 {
+            return Err(fault(ProtocolErrorKind::ElementLimit, offset));
+        }
+        self.elements += count as usize;
+        self.open.push(Open { kind, count: count as usize, items: Vec::new(), offset });
+        Ok(Element::Opened)
+    }
+
+    /// How many bytes of the frame being read stand before `next`.
+    fn frame_bytes(&self) -> u64 {
+        self.offset_of(self.next) - self.frame_offset
+    }
+
+    /// The offset in the stream of the byte at `index` of the buffer.
+    fn offset_of(&self, index: usize) -> u64 {
+        self.buffer_offset + index as u64
+    }
+}
+
+fn fault(kind: ProtocolErrorKind, offset: u64) -> ProtocolError {
+    ProtocolError { kind, offset }
+}
+
+/// The type an element has whose first byte is `byte`.
+fn type_of(byte: u8) -> Option<Type> {
+    Some(match byte {
+        b'+' => Type::Simple,
+        b'-' => Type::Error,
+        b':' => Type::Integer,
+        b'_' => Type::Null,
+        b'#' => Type::Boolean,
+        b',' => Type::Double,
+        b'(' => Type::BigNumber,
+        b'$' => Type::Text(Text::Bulk),
+        b'!' => Type::Text(Text::Error),
+        b'=' => Type::Text(Text::Verbatim),
+        b'*' => Type::Aggregate(Aggregate::Array),
+        b'~' => Type::Aggregate(Aggregate::Set),
+        b'%' => Type::Aggregate(Aggregate::Map),
+        b'>' => Type::Aggregate(Aggregate::Push),
+        b'|' => Type::Aggregate(Aggregate::Attribute),
+        _ => return None,
+    })
+}
+
+fn parse_boolean(line: &[u8]) -> Option<bool> {
+    match line {
+        b"t" => Some(true),
+        b"f" => Some(false),
+        _ => None,
+    }
+}
+
+/// The digits of a big number with their sign, or `None` if `line` holds anything else.
+fn parse_big_number(line: &[u8]) -> Option<String> {
+    let digits = match line {
+        [b'+' | b'-', digits @ ..] => digits,
+        digits => digits,
+    };
+    if digits.is_empty() || !digits.iter().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    String::from_utf8(line.to_vec()).ok()
+}
+
+/// The kind that the first of `items` names, and the items after it, or `None` if the first is no
+/// string. A push of RESP3 and a publish and subscribe message of RESP2 both have this form.
+pub(crate) fn split_kind(items: Vec<Reply>) -> Option<(Vec<u8>, Vec<Reply>)> {
+    let mut items = items.into_iter();
+    let kind = items.next()?.into_bytes().ok()?;
+    Some((kind, items.collect()))
+}

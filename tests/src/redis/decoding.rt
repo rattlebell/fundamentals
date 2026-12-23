@@ -1,0 +1,403 @@
+//! The frames a decoder reads and the faults it refuses, by the RESP3 specification and the page
+//! "Redis serialization protocol specification". Offsets were counted from the bytes.
+
+use rattlebell__redis::{Decoder, Double, Frame, Limits, ProtocolError, ProtocolErrorKind, Reply, ServerError};
+
+use crate::lawful;
+
+pub fn run() {
+    each_type();
+    doubles();
+    errors();
+    aggregates();
+    pushes();
+    attributes();
+    streams();
+    faults();
+    faults_once_whole();
+    later_offsets();
+    limits();
+    lawful_traits();
+}
+
+fn bulk(text: &str) -> Reply {
+    Reply::Bulk(text.as_bytes().to_vec())
+}
+
+fn simple(text: &str) -> Reply {
+    Reply::Simple(text.as_bytes().to_vec())
+}
+
+fn push(kind: &str, data: Vec<Reply>) -> Frame {
+    Frame::Push { kind: kind.as_bytes().to_vec(), data }
+}
+
+/// Every frame of `bytes` under `limits`, received in parts of `size` bytes, up to the first fault.
+fn frames_in_parts(bytes: &[u8], limits: Limits, size: usize) -> (Vec<Frame>, Option<ProtocolError>) {
+    let mut decoder = Decoder::new(limits);
+    let mut frames = Vec::new();
+    for part in bytes.chunks(size) {
+        assert_eq!(decoder.receive(part), Ok(()));
+        loop {
+            match decoder.next_frame() {
+                Ok(Some(frame)) => frames.push(frame),
+                Ok(None) => break,
+                Err(fault) => {
+                    assert_eq!(decoder.next_frame(), Err(fault));
+                    assert_eq!(decoder.receive(b"+OK\r\n"), Err(fault));
+                    return (frames, Some(fault));
+                }
+            }
+        }
+    }
+    (frames, None)
+}
+
+/// The frames of `bytes`, which are the same whether they arrive at once, one by one, or cut in two
+/// at any byte.
+fn frames(bytes: &[u8], limits: Limits) -> (Vec<Frame>, Option<ProtocolError>) {
+    let whole = frames_in_parts(bytes, limits, bytes.len().max(1));
+    for size in [1, 2, 3, 7] {
+        assert_eq!(frames_in_parts(bytes, limits, size), whole);
+    }
+    let mut cut = 1;
+    while cut < bytes.len() {
+        let mut decoder = Decoder::new(limits);
+        let mut found = Vec::new();
+        let mut fault = None;
+        for part in [&bytes[..cut], &bytes[cut..]] {
+            if fault.is_none() {
+                assert_eq!(decoder.receive(part), Ok(()));
+            }
+            while fault.is_none() {
+                match decoder.next_frame() {
+                    Ok(Some(frame)) => found.push(frame),
+                    Ok(None) => break,
+                    Err(error) => fault = Some(error),
+                }
+            }
+        }
+        assert_eq!((found, fault), whole);
+        cut += 1;
+    }
+    whole
+}
+
+/// The one reply that `bytes` are.
+fn reply(bytes: &[u8]) -> Reply {
+    match frames(bytes, Limits::default()) {
+        (mut found, None) if found.len() == 1 => match found.pop() {
+            Some(Frame::Reply(reply)) => reply,
+            other => panic!("{:?} is no reply but {:?}", bytes, other),
+        },
+        other => panic!("{:?} is no single frame but {:?}", bytes, other),
+    }
+}
+
+/// The kind and the offset of the fault of `bytes` under `limits`.
+fn fault_under(limits: Limits, bytes: &[u8]) -> (ProtocolErrorKind, u64) {
+    match frames(bytes, limits) {
+        (_, Some(fault)) => (fault.kind, fault.offset),
+        other => panic!("{:?} has no fault but gives {:?}", bytes, other),
+    }
+}
+
+fn fault(bytes: &[u8]) -> (ProtocolErrorKind, u64) {
+    fault_under(Limits::default(), bytes)
+}
+
+fn each_type() {
+    assert_eq!(reply(b"+hello world\r\n"), simple("hello world"));
+    assert_eq!(reply(b"+\r\n"), simple(""));
+    assert_eq!(reply(b"$11\r\nhello world\r\n"), bulk("hello world"));
+    assert_eq!(reply(b"$0\r\n\r\n"), bulk(""));
+    assert_eq!(reply(b"$4\r\n\r\n\r\n\r\n"), Reply::Bulk(b"\r\n\r\n".to_vec()));
+    assert_eq!(reply(b"$3\r\n\x00\xff$\r\n"), Reply::Bulk(b"\x00\xff$".to_vec()));
+    assert_eq!(reply(b"$-1\r\n"), Reply::Null);
+    assert_eq!(reply(b"*-1\r\n"), Reply::Null);
+    assert_eq!(reply(b"_\r\n"), Reply::Null);
+    assert_eq!(reply(b":1234\r\n"), Reply::Integer(1234));
+    assert_eq!(reply(b":+7\r\n"), Reply::Integer(7));
+    assert_eq!(reply(b":-9223372036854775808\r\n"), Reply::Integer(i64::MIN));
+    assert_eq!(reply(b":9223372036854775807\r\n"), Reply::Integer(i64::MAX));
+    assert_eq!(reply(b"#t\r\n"), Reply::Boolean(true));
+    assert_eq!(reply(b"#f\r\n"), Reply::Boolean(false));
+    assert_eq!(
+        reply(b"(3492890328409238509324850943850943825024385\r\n"),
+        Reply::BigNumber(String::from("3492890328409238509324850943850943825024385"))
+    );
+    assert_eq!(reply(b"(-1\r\n"), Reply::BigNumber(String::from("-1")));
+    assert_eq!(
+        reply(b"=15\r\ntxt:Some string\r\n"),
+        Reply::Verbatim { format: *b"txt", text: b"Some string".to_vec() }
+    );
+    assert_eq!(reply(b"=4\r\nmkd:\r\n"), Reply::Verbatim { format: *b"mkd", text: Vec::new() });
+}
+
+fn doubles() {
+    let double = |value: f64| Reply::Double(Double::new(value));
+    assert_eq!(reply(b",1.23\r\n"), double(1.23));
+    assert_eq!(reply(b",10\r\n"), double(10.0));
+    assert_eq!(reply(b",-0.5\r\n"), double(-0.5));
+    assert_eq!(reply(b",1.5e-3\r\n"), double(0.0015));
+    assert_eq!(reply(b",1.7976931348623157e308\r\n"), double(f64::MAX));
+    assert_eq!(reply(b",inf\r\n"), double(f64::INFINITY));
+    assert_eq!(reply(b",-inf\r\n"), double(f64::NEG_INFINITY));
+    for spelling in ["nan", "-nan", "NAN", "nan(0x8000000000000)"] {
+        assert_eq!(reply(format!(",{}\r\n", spelling).as_bytes()), double(f64::NAN));
+    }
+}
+
+fn errors() {
+    let error = |code: &str, message: &str| {
+        Reply::Error(ServerError { code: String::from(code), message: String::from(message) })
+    };
+    assert_eq!(reply(b"-ERR this is the error description\r\n"), error("ERR", "this is the error description"));
+    assert_eq!(reply(b"!21\r\nSYNTAX invalid syntax\r\n"), error("SYNTAX", "invalid syntax"));
+    assert_eq!(reply(b"-MOVED 3999 127.0.0.1:6381\r\n"), error("MOVED", "3999 127.0.0.1:6381"));
+    assert_eq!(
+        reply(b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"),
+        error("WRONGTYPE", "Operation against a key holding the wrong kind of value")
+    );
+    assert_eq!(reply(b"-NOAUTH\r\n"), error("NOAUTH", ""));
+    assert_eq!(reply(b"-My oops\r\n"), error("", "My oops"));
+    assert_eq!(reply(b"-1ST place\r\n"), error("", "1ST place"));
+    assert_eq!(reply(b"-\r\n"), error("", ""));
+    assert_eq!(reply(b"-ERR bad \xff byte\r\n"), error("ERR", "bad \u{fffd} byte"));
+    assert_eq!(reply(b"!7\r\nERR a\r\n\r\n"), error("ERR", "a\r\n"));
+}
+
+fn aggregates() {
+    assert_eq!(reply(b"*0\r\n"), Reply::Array(Vec::new()));
+    assert_eq!(reply(b"~0\r\n"), Reply::Set(Vec::new()));
+    assert_eq!(reply(b"%0\r\n"), Reply::Map(Vec::new()));
+    assert_eq!(
+        reply(b"*3\r\n:1\r\n:2\r\n:3\r\n"),
+        Reply::Array(vec![Reply::Integer(1), Reply::Integer(2), Reply::Integer(3)])
+    );
+    assert_eq!(
+        reply(b"*2\r\n*3\r\n:1\r\n$5\r\nhello\r\n:2\r\n#f\r\n"),
+        Reply::Array(vec![
+            Reply::Array(vec![Reply::Integer(1), bulk("hello"), Reply::Integer(2)]),
+            Reply::Boolean(false),
+        ])
+    );
+    assert_eq!(
+        reply(b"%2\r\n+first\r\n:1\r\n+second\r\n:2\r\n"),
+        Reply::Map(vec![(simple("first"), Reply::Integer(1)), (simple("second"), Reply::Integer(2))])
+    );
+    assert_eq!(
+        reply(b"~5\r\n+orange\r\n+apple\r\n#t\r\n:100\r\n:999\r\n"),
+        Reply::Set(vec![
+            simple("orange"),
+            simple("apple"),
+            Reply::Boolean(true),
+            Reply::Integer(100),
+            Reply::Integer(999),
+        ])
+    );
+    assert_eq!(reply(b"*3\r\n$5\r\nhello\r\n$-1\r\n*0\r\n"), {
+        Reply::Array(vec![bulk("hello"), Reply::Null, Reply::Array(Vec::new())])
+    });
+    assert_eq!(
+        reply(b"%1\r\n*1\r\n:1\r\n%1\r\n~1\r\n_\r\n*0\r\n"),
+        Reply::Map(vec![(
+            Reply::Array(vec![Reply::Integer(1)]),
+            Reply::Map(vec![(Reply::Set(vec![Reply::Null]), Reply::Array(Vec::new()))]),
+        )])
+    );
+}
+
+fn pushes() {
+    let message = push("message", vec![bulk("somechannel"), bulk("this is the message")]);
+    assert_eq!(
+        frames(
+            b">3\r\n+message\r\n$11\r\nsomechannel\r\n$19\r\nthis is the message\r\n$9\r\nGet-Reply\r\n",
+            Limits::default()
+        ),
+        (vec![message, Frame::Reply(bulk("Get-Reply"))], None)
+    );
+    assert_eq!(
+        frames(b">1\r\n$4\r\nkind\r\n", Limits::default()),
+        (vec![push("kind", Vec::new())], None)
+    );
+    assert_eq!(
+        frames(b">2\r\n$10\r\ninvalidate\r\n*1\r\n$1\r\na\r\n", Limits::default()),
+        (vec![push("invalidate", vec![Reply::Array(vec![bulk("a")])])], None)
+    );
+}
+
+/// An attribute is dropped wherever it stands, and it is no element of the aggregate around it.
+fn attributes() {
+    assert_eq!(
+        reply(
+            b"|1\r\n+key-popularity\r\n%2\r\n$1\r\na\r\n,0.1923\r\n$1\r\nb\r\n,0.0012\r\n*2\r\n:2039123\r\n:9543892\r\n"
+        ),
+        Reply::Array(vec![Reply::Integer(2039123), Reply::Integer(9543892)])
+    );
+    assert_eq!(
+        reply(b"*3\r\n:1\r\n:2\r\n|1\r\n+ttl\r\n:3600\r\n:3\r\n"),
+        Reply::Array(vec![Reply::Integer(1), Reply::Integer(2), Reply::Integer(3)])
+    );
+    assert_eq!(reply(b"|0\r\n|0\r\n+OK\r\n"), simple("OK"));
+}
+
+/// Whole streams that Redis 7 sent, one of each protocol.
+fn streams() {
+    let subscribed = b"+PONG\r\n>3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n>3\r\n$11\r\nunsubscribe\r\n$1\r\na\r\n:0\r\n";
+    assert_eq!(
+        frames(subscribed, Limits::default()),
+        (
+            vec![
+                Frame::Reply(simple("PONG")),
+                push("subscribe", vec![bulk("a"), Reply::Integer(1)]),
+                push("unsubscribe", vec![bulk("a"), Reply::Integer(0)]),
+            ],
+            None
+        )
+    );
+    let read = b":1\r\n$3\r\n1-1\r\n+OK\r\n*1\r\n*2\r\n$1\r\ns\r\n*1\r\n*2\r\n$3\r\n1-1\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n*-1\r\n";
+    let entry = Reply::Array(vec![bulk("1-1"), Reply::Array(vec![bulk("f"), bulk("v")])]);
+    assert_eq!(
+        frames(read, Limits::default()),
+        (
+            vec![
+                Frame::Reply(Reply::Integer(1)),
+                Frame::Reply(bulk("1-1")),
+                Frame::Reply(simple("OK")),
+                Frame::Reply(Reply::Array(vec![Reply::Array(vec![bulk("s"), Reply::Array(vec![entry])])])),
+                Frame::Reply(Reply::Null),
+            ],
+            None
+        )
+    );
+}
+
+fn faults() {
+    use ProtocolErrorKind::*;
+
+    for unknown in [b"x".as_slice(), b"\r\n", b"\x00", b"PING\r\n", b";4\r\n", b".\r\n"] {
+        assert_eq!(fault(unknown), (UnknownType, 0));
+    }
+
+    assert_eq!(fault(b"+a\nb\r\n"), (InvalidLine, 2));
+    assert_eq!(fault(b"+a\rb\r\n"), (InvalidLine, 2));
+    assert_eq!(fault(b"+a\r\r\n"), (InvalidLine, 2));
+    assert_eq!(fault(b"_\n"), (InvalidLine, 1));
+
+    for length in ["$\r\n", "$-2\r\n", "$+1\r\n", "$1a\r\n", "$ 1\r\n", "$?\r\n", "$18446744073709551616\r\n"] {
+        assert_eq!(fault(length.as_bytes()), (InvalidLength, 0));
+    }
+    for count in ["*\r\n", "*-2\r\n", "*?\r\n", "%-1\r\n", "~-1\r\n", ">-1\r\n", "|-1\r\n", "!-1\r\n", "=-1\r\n"] {
+        assert_eq!(fault(count.as_bytes()), (InvalidLength, 0));
+    }
+
+    for integer in [":\r\n", ":-\r\n", ":1.0\r\n", ":9223372036854775808\r\n", ": 1\r\n"] {
+        assert_eq!(fault(integer.as_bytes()), (InvalidInteger, 0));
+    }
+    assert_eq!(fault(b":\xff\r\n"), (InvalidInteger, 0));
+    for double in [",\r\n", ",one\r\n", ",1e999\r\n", ",-1e999\r\n", ",nano\r\n", ",nan(\r\n", ",0x1\r\n"] {
+        assert_eq!(fault(double.as_bytes()), (InvalidDouble, 0));
+    }
+    for number in ["(\r\n", "(-\r\n", "(+-1\r\n", "(1.5\r\n"] {
+        assert_eq!(fault(number.as_bytes()), (InvalidBigNumber, 0));
+    }
+    for boolean in ["#\r\n", "#T\r\n", "#true\r\n", "#1\r\n"] {
+        assert_eq!(fault(boolean.as_bytes()), (InvalidBoolean, 0));
+    }
+    assert_eq!(fault(b"_x\r\n"), (InvalidNull, 0));
+    assert_eq!(fault(b"=3\r\ntxt\r\n"), (InvalidVerbatim, 0));
+    assert_eq!(fault(b"=5\r\ntext:\r\n"), (InvalidVerbatim, 0));
+
+    assert_eq!(fault(b"*1\r\n>1\r\n+message\r\n"), (NestedPush, 4));
+    assert_eq!(fault(b">0\r\n"), (PushWithoutKind, 0));
+    assert_eq!(fault(b">1\r\n:1\r\n"), (PushWithoutKind, 0));
+}
+
+/// A string is judged once it and its CRLF have arrived whole.
+fn faults_once_whole() {
+    use ProtocolErrorKind::*;
+
+    assert_eq!(fault(b"$1\r\nabc"), (MissingTerminator, 5));
+    assert_eq!(fault(b"$1\r\na\n\r"), (MissingTerminator, 5));
+    assert_eq!(fault(b"$0\r\nabc"), (MissingTerminator, 4));
+    assert_eq!(frames(b"$1\r\nab", Limits::default()), (Vec::new(), None));
+    assert_eq!(frames(b"$5\r\nhell", Limits::default()), (Vec::new(), None));
+    assert_eq!(frames(b"*2\r\n:1\r\n", Limits::default()), (Vec::new(), None));
+    assert_eq!(frames(b"+OK\r", Limits::default()), (Vec::new(), None));
+}
+
+/// An offset counts from the first byte of the stream, past frames that were read and dropped.
+fn later_offsets() {
+    let mut bytes = Vec::new();
+    let mut count = 0;
+    while count < 100 {
+        bytes.extend_from_slice(b"$5\r\nhello\r\n");
+        count += 1;
+    }
+    bytes.extend_from_slice(b"*2\r\n+OK\r\n?");
+    let (found, fault) = frames(&bytes, Limits::default());
+    assert_eq!(found.len(), 100);
+    assert_eq!(fault, Some(ProtocolError { kind: ProtocolErrorKind::UnknownType, offset: 1109 }));
+}
+
+/// Each limit takes what stands at it and refuses the next, at the header, before the content arrives.
+fn limits() {
+    use ProtocolErrorKind::*;
+    let whole = |limits: Limits, bytes: &[u8]| matches!(frames(bytes, limits), (found, None) if found.len() == 1);
+
+    let depth = Limits::default().with_max_depth(2);
+    assert!(whole(depth, b"*1\r\n*1\r\n:1\r\n"));
+    assert_eq!(fault_under(depth, b"*1\r\n*1\r\n*1\r\n"), (DepthLimit, 8));
+    assert_eq!(fault_under(depth, b"*1\r\n*1\r\n|0\r\n"), (DepthLimit, 8));
+    assert_eq!(fault_under(depth.with_max_depth(0), b"*0\r\n"), (DepthLimit, 0));
+    assert!(whole(depth.with_max_depth(0), b":1\r\n"));
+
+    let elements = Limits::default().with_max_elements(4);
+    assert!(whole(elements, b"*4\r\n:1\r\n:2\r\n:3\r\n:4\r\n"));
+    assert!(whole(elements, b"*2\r\n*2\r\n:1\r\n:2\r\n:3\r\n"));
+    assert!(whole(elements, b"%2\r\n:1\r\n:2\r\n:3\r\n:4\r\n"));
+    assert_eq!(fault_under(elements, b"*5\r\n"), (ElementLimit, 0));
+    assert_eq!(fault_under(elements, b"%3\r\n"), (ElementLimit, 0));
+    assert_eq!(fault_under(elements, b"*3\r\n*2\r\n"), (ElementLimit, 4));
+    assert_eq!(fault_under(elements, b"%9223372036854775808\r\n"), (ElementLimit, 0));
+    let (two, none) = frames(b"*4\r\n:1\r\n:2\r\n:3\r\n:4\r\n*4\r\n:1\r\n:2\r\n:3\r\n:4\r\n", elements);
+    assert_eq!((two.len(), none), (2, None));
+
+    let line = Limits::default().with_max_line_bytes(4);
+    assert!(whole(line, b"+four\r\n"));
+    assert_eq!(fault_under(line, b"+fives\r\n"), (LineLimit, 0));
+    assert_eq!(fault_under(line, b"+OK\r\n+abcde"), (LineLimit, 5));
+    assert!(whole(line, b"$10\r\n0123456789\r\n"));
+
+    let frame = Limits::default().with_max_frame_bytes(12);
+    assert!(whole(frame, b"$6\r\nsixsix\r\n"));
+    assert_eq!(fault_under(frame, b"$7\r\n"), (FrameLimit, 0));
+    assert_eq!(fault_under(frame, b"$18446744073709551615\r\n"), (FrameLimit, 0));
+    assert!(whole(frame, b"*2\r\n:1\r\n:2\r\n"));
+    assert_eq!(fault_under(frame, b"*2\r\n:1\r\n:20\r\n"), (FrameLimit, 8));
+    assert_eq!(fault_under(frame, b"*2\r\n$3\r\n"), (FrameLimit, 4));
+    assert_eq!(fault_under(frame, b"|0\r\n|0\r\n|0\r\n|0\r\n"), (FrameLimit, 12));
+    let (three, none) = frames(b"$6\r\nsixsix\r\n$6\r\nsixsix\r\n$6\r\nsixsix\r\n", frame);
+    assert_eq!((three.len(), none), (3, None));
+
+    assert_eq!(fault(b"*1048577\r\n"), (ElementLimit, 0));
+    assert_eq!(fault(b"$67108864\r\n"), (FrameLimit, 0));
+}
+
+fn lawful_traits() {
+    assert!(lawful::is_same(&Frame::Reply(bulk("a")), &Frame::Reply(bulk("a"))));
+    assert!(lawful::hashes_alike(&push("a", Vec::new()), &push("a", Vec::new())));
+
+    let limits = Limits::default();
+    assert!(lawful::holds_laws(&limits.with_max_depth(1), &limits.with_max_depth(1), &limits));
+    assert_eq!(
+        (limits.max_depth(), limits.max_elements(), limits.max_line_bytes(), limits.max_frame_bytes()),
+        (32, 1_048_576, 65_536, 67_108_864)
+    );
+
+    let first = ProtocolError { kind: ProtocolErrorKind::UnknownType, offset: 0 };
+    assert!(lawful::holds_laws(&first, &first.clone(), &ProtocolError { offset: 1, ..first }));
+    assert!(lawful::holds_laws(&first.kind, &first.kind.clone(), &ProtocolErrorKind::UnexpectedReply));
+    assert_eq!(first.to_string(), "unknown type of an element at byte 0");
+}

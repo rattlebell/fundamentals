@@ -1,0 +1,176 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::error::ServerError;
+use crate::number::{parse_double, parse_integer, Double};
+
+/// What a server answered, in the types of RESP3, of which those of RESP2 are a part.
+///
+/// A server often answers one command in another type under RESP2 than under RESP3, such as
+/// `HGETALL` with a flat array or with a map. The variants say what was sent; the methods read both
+/// forms alike, so code that uses them does not depend on the protocol of the connection.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Reply {
+    /// No value: `_`, and the null string and null array of RESP2.
+    Null,
+    /// A simple string, such as the `OK` of `SET`.
+    Simple(Vec<u8>),
+    /// A string of any bytes, such as a value.
+    Bulk(Vec<u8>),
+    /// An error. At the top it answers the whole command; in an array it answers one part.
+    Error(ServerError),
+    /// An integer.
+    Integer(i64),
+    /// A boolean of RESP3.
+    Boolean(bool),
+    /// A double of RESP3.
+    Double(Double),
+    /// An integer of any size, of RESP3, as its digits with their sign.
+    BigNumber(String),
+    /// A text of RESP3 that says how to show it.
+    Verbatim {
+        /// The format, such as `txt` or `mkd`.
+        format: [u8; 3],
+        /// The text itself.
+        text: Vec<u8>,
+    },
+    /// An array.
+    Array(Vec<Reply>),
+    /// A set of RESP3, in the order sent. An element sent twice is held twice.
+    Set(Vec<Reply>),
+    /// A map of RESP3, as its pairs of key and value in the order sent. A key sent twice is held twice.
+    Map(Vec<(Reply, Reply)>),
+}
+
+impl Reply {
+    /// Whether the reply is null, as `GET` answers for a key that does not exist.
+    pub fn is_null(&self) -> bool {
+        matches!(self, Reply::Null)
+    }
+
+    /// The bytes of a string of any kind, or `None` for another reply.
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Reply::Simple(bytes) | Reply::Bulk(bytes) | Reply::Verbatim { text: bytes, .. } => Some(bytes.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// The integer, or the integer a string writes in decimal, as a counter read by `GET` is. `None`
+    /// for another reply and for a number that does not fit.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Reply::Integer(value) => Some(*value),
+            _ => parse_integer(self.as_bytes()?),
+        }
+    }
+
+    /// The double, the double a string writes, as a score under RESP2 is, or the nearest double of an
+    /// integer. `None` for another reply.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Reply::Double(double) => Some(double.value()),
+            Reply::Integer(value) => Some(*value as f64),
+            _ => Some(parse_double(self.as_bytes()?)?.value()),
+        }
+    }
+
+    /// The boolean, or the integer 1 or 0 that stands for it, as `SISMEMBER` answers. `None` for
+    /// another reply.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Reply::Boolean(value) => Some(*value),
+            Reply::Integer(1) => Some(true),
+            Reply::Integer(0) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The reply as an `Ok`, or the error it is as the `Err`. An error inside an array stays there.
+    pub fn into_result(self) -> Result<Reply, ServerError> {
+        match self {
+            Reply::Error(error) => Err(error),
+            reply => Ok(reply),
+        }
+    }
+
+    /// The bytes of a string of any kind.
+    pub fn into_bytes(self) -> Result<Vec<u8>, ReplyError> {
+        match self {
+            Reply::Simple(bytes) | Reply::Bulk(bytes) | Reply::Verbatim { text: bytes, .. } => Ok(bytes),
+            reply => Err(reply.unexpected("a string")),
+        }
+    }
+
+    /// The elements of an array or of a set, in the order sent.
+    pub fn into_items(self) -> Result<Vec<Reply>, ReplyError> {
+        match self {
+            Reply::Array(items) | Reply::Set(items) => Ok(items),
+            reply => Err(reply.unexpected("an array")),
+        }
+    }
+
+    /// The pairs of the reply, in the order sent, from each of the forms a server gives them: a map;
+    /// an array whose first item is an array, where each item holds one pair; and any other array,
+    /// where the two parts of a pair follow each other.
+    pub fn into_pairs(self) -> Result<Vec<(Reply, Reply)>, ReplyError> {
+        const EXPECTED: &str = "pairs";
+        match self {
+            Reply::Map(pairs) => Ok(pairs),
+            Reply::Array(items) if matches!(items.first(), Some(Reply::Array(_))) => {
+                let mut pairs = Vec::with_capacity(items.len());
+                for item in items {
+                    let parts = item.into_items()?;
+                    if parts.len() != 2 {
+                        return Err(ReplyError::Unexpected { expected: EXPECTED });
+                    }
+                    pairs.extend(pair_up(parts));
+                }
+                Ok(pairs)
+            }
+            Reply::Array(items) if items.len() % 2 == 0 => Ok(pair_up(items)),
+            reply => Err(reply.unexpected(EXPECTED)),
+        }
+    }
+
+    /// The `ReplyError` of a reply that is not `expected`: the error it is, or its other shape.
+    pub(crate) fn unexpected(self, expected: &'static str) -> ReplyError {
+        match self {
+            Reply::Error(error) => ReplyError::Server(error),
+            _ => ReplyError::Unexpected { expected },
+        }
+    }
+}
+
+/// Each two `items` that follow each other as a pair. The caller has checked that their count is even.
+pub(crate) fn pair_up(items: Vec<Reply>) -> Vec<(Reply, Reply)> {
+    let mut pairs = Vec::with_capacity(items.len() / 2);
+    let mut items = items.into_iter();
+    while let (Some(first), Some(second)) = (items.next(), items.next()) {
+        pairs.push((first, second));
+    }
+    pairs
+}
+
+/// Why a reply could not be read as the answer a method or a reader of `commands` expects.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReplyError {
+    /// The server answered an error.
+    Server(ServerError),
+    /// The reply, or a part of it, has another shape than expected, such as that of another command.
+    Unexpected {
+        /// What was expected, such as `a string`.
+        expected: &'static str,
+    },
+}
+
+impl fmt::Display for ReplyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReplyError::Server(error) => write!(f, "{}", error),
+            ReplyError::Unexpected { expected } => write!(f, "expected {} in the reply", expected),
+        }
+    }
+}

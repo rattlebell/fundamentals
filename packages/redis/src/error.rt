@@ -1,0 +1,133 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+/// An error a server answered to a command. The connection stands, and the next command may succeed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ServerError {
+    /// The code of the error, its first word where that is one in upper case, such as `ERR`,
+    /// `WRONGTYPE`, `MOVED`, or `NOSCRIPT`. A script may answer an error with no code, which leaves
+    /// it empty.
+    pub code: String,
+    /// The text after the code, for a person to read. Bytes that are no UTF-8 are replaced by U+FFFD.
+    /// It may repeat parts of the command, so a log of it can hold a value of the caller.
+    pub message: String,
+}
+
+impl ServerError {
+    /// The error whose line or string, without its type byte, is `text`.
+    pub(crate) fn from_text(text: &[u8]) -> ServerError {
+        let text = String::from_utf8_lossy(text).to_string();
+        let (word, rest) = text.split_once(' ').unwrap_or((text.as_str(), ""));
+        if is_code(word) {
+            ServerError { code: String::from(word), message: String::from(rest) }
+        } else {
+            ServerError { code: String::new(), message: text }
+        }
+    }
+}
+
+/// Whether `word` is the code of an error: a letter in upper case, then only such letters, digits,
+/// `_`, and `-`.
+fn is_code(word: &str) -> bool {
+    word.starts_with(|first: char| first.is_ascii_uppercase())
+        && word.bytes().all(|byte| matches!(byte, b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+/// The error as the server wrote it: the code, a space, and the message.
+impl fmt::Display for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.code.is_empty() || self.message.is_empty() {
+            write!(f, "{}{}", self.code, self.message)
+        } else {
+            write!(f, "{} {}", self.code, self.message)
+        }
+    }
+}
+
+/// Why and where the bytes of a server are not the protocol. The bytes after a fault have no meaning
+/// any more, so the decoder and the connection that met it take no further use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProtocolError {
+    /// The kind of the fault.
+    pub kind: ProtocolErrorKind,
+    /// The position of the fault, counted in bytes from 0 at the first byte the decoder received.
+    pub offset: u64,
+}
+
+/// The kind of a fault. The offset is that of the type byte of the element at fault, where a kind
+/// says nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProtocolErrorKind {
+    /// An element starts with a byte that is no type of RESP2 or RESP3. The end of a streamed type,
+    /// which the package does not read, is one.
+    UnknownType,
+    /// A line holds a CR with no LF after it, or an LF with no CR before it. The offset is that byte.
+    InvalidLine,
+    /// The length of a string or the count of an aggregate is no decimal number. `-1` is one only for
+    /// a bulk string and an array, where it stands for null.
+    InvalidLength,
+    /// An integer is no decimal number within `i64`.
+    InvalidInteger,
+    /// A double is no number, or its digits are beyond the range of `f64`.
+    InvalidDouble,
+    /// A big number is not made of digits after at most one sign.
+    InvalidBigNumber,
+    /// A boolean is neither `t` nor `f`.
+    InvalidBoolean,
+    /// A null holds something.
+    InvalidNull,
+    /// A verbatim string does not start with a format of three bytes and a colon.
+    InvalidVerbatim,
+    /// A string has more bytes than its header says, so no CRLF ends it. The offset is that of the
+    /// byte where the CRLF is due.
+    MissingTerminator,
+    /// A push stands inside another element.
+    NestedPush,
+    /// A push does not start with a string that names its kind.
+    PushWithoutKind,
+    /// An aggregate opens one level deeper than `Limits::max_depth`.
+    DepthLimit,
+    /// The count of an aggregate takes the frame beyond `Limits::max_elements`.
+    ElementLimit,
+    /// A line is longer than `Limits::max_line_bytes`.
+    LineLimit,
+    /// The frame is longer than `Limits::max_frame_bytes`, or the string it announces makes it so.
+    FrameLimit,
+    /// A whole and valid reply that no request waits for, or that the request it meets cannot have,
+    /// such as one more reply than there were commands. Only a `Connection` answers it. The offset is
+    /// that of the first byte of the frame.
+    UnexpectedReply,
+}
+
+impl fmt::Display for ProtocolErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            ProtocolErrorKind::UnknownType => "unknown type of an element",
+            ProtocolErrorKind::InvalidLine => "CR or LF inside a line",
+            ProtocolErrorKind::InvalidLength => "invalid length or count",
+            ProtocolErrorKind::InvalidInteger => "invalid integer",
+            ProtocolErrorKind::InvalidDouble => "invalid double",
+            ProtocolErrorKind::InvalidBigNumber => "invalid big number",
+            ProtocolErrorKind::InvalidBoolean => "invalid boolean",
+            ProtocolErrorKind::InvalidNull => "invalid null",
+            ProtocolErrorKind::InvalidVerbatim => "verbatim string without a format",
+            ProtocolErrorKind::MissingTerminator => "string without CRLF at its end",
+            ProtocolErrorKind::NestedPush => "push inside another element",
+            ProtocolErrorKind::PushWithoutKind => "push without a kind",
+            ProtocolErrorKind::DepthLimit => "nesting deeper than the limit",
+            ProtocolErrorKind::ElementLimit => "more elements than the limit",
+            ProtocolErrorKind::LineLimit => "line longer than the limit",
+            ProtocolErrorKind::FrameLimit => "frame longer than the limit",
+            ProtocolErrorKind::UnexpectedReply => "reply that fits no request",
+        };
+        write!(f, "{}", text)
+    }
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} at byte {}", self.kind, self.offset)
+    }
+}
