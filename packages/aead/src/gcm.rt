@@ -2,11 +2,16 @@
 
 //! AES in Galois/Counter Mode, NIST SP 800-38D, over both key sizes, for nonces of 96 bits and tags of 128.
 
+ghost { from Rattle.core.specs.Sequences.Array use indices };
+ghost { from Rattle.core.specs.Traits.Clone use Equal, always };
+ghost { from Rattle.rattlebell__aead.specs.Internal.Planes use IsVariant, blocks_in };
+
 use crate::aead::{NONCE_LEN, TAG_LEN};
 use crate::aes::Aes;
 use crate::construction::{Authenticator, Construction, BATCH_BLOCKS};
 use crate::ghash::Ghash;
 use crate::words::{join_words, read_words};
+use std::marker::Model;
 
 /// AES-128-GCM of NIST SP 800-38D, with a key of 16 bytes.
 ///
@@ -22,15 +27,35 @@ pub type Aes256Gcm = Gcm<32, 15>;
 
 /// GCM over AES with a key of `KEY_LEN` bytes, which `Aes` expands to `ROUND_KEYS` round keys. The package exports
 /// its two aliases and not this type, so no caller names another pair.
-#[derive(Clone)]
 pub struct Gcm<const KEY_LEN: usize, const ROUND_KEYS: usize> {
     cipher: Aes<KEY_LEN, ROUND_KEYS>,
     /// GHASH under the hash subkey of the cipher, before its first block.
     ghash: Ghash,
+    ghost started: {
+        ghash ≡ record { key = specs.of_big_endian (specs.aes.cipher cipher (specs.replicate 16 0)); value = 0 }
+    },
+}
+
+/// A clause sees the key.
+impl<const KEY_LEN: usize, const ROUND_KEYS: usize> Model for Gcm<KEY_LEN, ROUND_KEYS> {
+    ghost Value = { List ℕ };
+    ghost Gcm = { λ cipher ghash. cipher };
+}
+
+impl<const KEY_LEN: usize, const ROUND_KEYS: usize> Clone for Gcm<KEY_LEN, ROUND_KEYS> {
+    ghost is_clone = { Equal };
+    ghost exact = { always };
+
+    fn clone(&self) -> Self {
+        Gcm { cipher: self.cipher.clone(), ghash: self.ghash.clone() }
+    }
 }
 
 impl<const KEY_LEN: usize, const ROUND_KEYS: usize> Gcm<KEY_LEN, ROUND_KEYS> {
-    pub(crate) fn from_key(key: &[u8; KEY_LEN]) -> Self {
+    pub(crate) fn from_key(key: &[u8; KEY_LEN]) -> Self
+        requires { IsVariant KEY_LEN ROUND_KEYS }
+        ensures { result ≡ key.now }
+    {
         let cipher = Aes::new(key);
         let subkey = cipher.encrypt(&[0; BATCH_BLOCKS])[0].swap_bytes();
         Gcm { cipher, ghash: Ghash::new(subkey) }
@@ -38,7 +63,13 @@ impl<const KEY_LEN: usize, const ROUND_KEYS: usize> Gcm<KEY_LEN, ROUND_KEYS> {
 
     /// The encrypted counter blocks of `nonce` from `counter` on: the nonce, and then the counter in big-endian
     /// order.
-    fn encrypt_counters(&self, nonce: &[u8; NONCE_LEN], counter: u32) -> [u128; BATCH_BLOCKS] {
+    fn encrypt_counters(&self, nonce: &[u8; NONCE_LEN], counter: u32) -> [u128; BATCH_BLOCKS]
+        ensures {
+            blocks_in result
+            ≡ specs.map (λ step. specs.aes.cipher self.now (specs.gcm.counter_block nonce.now (counter + step)))
+                (indices 0 4)
+        }
+    {
         let [first, second, third] = read_words(nonce);
         self.cipher.encrypt(&std::array::from_fn(|index| {
             join_words([first, second, third, counter.wrapping_add(index as u32).swap_bytes()])
@@ -47,9 +78,13 @@ impl<const KEY_LEN: usize, const ROUND_KEYS: usize> Gcm<KEY_LEN, ROUND_KEYS> {
 }
 
 impl<const KEY_LEN: usize, const ROUND_KEYS: usize> Construction for Gcm<KEY_LEN, ROUND_KEYS> {
+    ghost algorithm = { specs.aes_gcm };
+
     /// 2^32 - 2 blocks of 16 bytes: the first counter block masks the tag, and the counter of 32 bits must not
     /// come back to it.
-    const MAX_PLAINTEXT_LEN: u64 = 68_719_476_704;
+    fn max_plaintext_len() -> u64 {
+        68_719_476_704
+    }
 
     fn key_stream(&self, nonce: &[u8; NONCE_LEN], batch: u32) -> [u128; BATCH_BLOCKS] {
         self.encrypt_counters(nonce, batch.wrapping_mul(BATCH_BLOCKS as u32).wrapping_add(2))
@@ -57,10 +92,8 @@ impl<const KEY_LEN: usize, const ROUND_KEYS: usize> Construction for Gcm<KEY_LEN
 
     fn tag(&self, nonce: &[u8; NONCE_LEN], associated_data: &[u8], ciphertext: &[u8]) -> [u8; TAG_LEN] {
         let mut ghash = self.ghash.clone();
-        ghash.absorb_padded(associated_data);
-        ghash.absorb_padded(ciphertext);
         let lengths = (associated_data.len() as u128 * 8) << 64 | ciphertext.len() as u128 * 8;
-        ghash.absorb(&lengths.to_be_bytes());
+        ghash.absorb_message(associated_data, ciphertext, &lengths.to_be_bytes());
         let mask = self.encrypt_counters(nonce, 1)[0].swap_bytes();
         (ghash.finish() ^ mask).to_be_bytes()
     }

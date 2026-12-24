@@ -1,0 +1,95 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each algorithm of the package answers: RFC 8439, section 2.8, and NIST SP 800-38D, section 7.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian, of_big_endian
+from Rattle.core.specs.Sequences.Array use indices
+from Rattle.rattlebell__aead.specs.Bytes use at, blocks_of, padded, xor
+use Rattle.rattlebell__aead.specs.Aes as aes
+use Rattle.rattlebell__aead.specs.ChaCha20 as chacha20
+use Rattle.rattlebell__aead.specs.Gcm as gcm
+use Rattle.rattlebell__aead.specs.Poly1305 as poly1305
+from Rattle.rattlebell__aead.types use error-MessageTooLong, error-OpenError
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use leb
+from native.List use length, replicate, take
+from std.Bool use cond
+from std.List use List, map, zip_with, ◌++◌
+from std.Logic use ◌↔◌
+from std.Path use refl, ◌≡◌
+
+-- An algorithm of authenticated encryption: the parts in which one differs from another.
+pub record Algorithm (Key : Type 0) : Type 0 where
+  -- The longest plaintext, in bytes.
+  pub limit : ℕ
+  -- The byte of the key stream at a place.
+  pub stream : Key → (nonce : List ℕ) → (place : ℕ) → ℕ
+  pub tag : Key → (nonce associated_data ciphertext : List ℕ) → List ℕ
+  pub length-tag : (key : Key) (nonce associated_data ciphertext : List ℕ)
+      → length (tag key nonce associated_data ciphertext) ≡ 16
+
+mod _ {Key : Type 0} (algorithm : Algorithm Key) (key : Key) (nonce : List ℕ) where
+  abbrev pub key_stream : (start count : ℕ) → List ℕ
+  key_stream start count = map (algorithm.stream key nonce) (indices start count)
+
+  -- The ciphertext and its tag, or the refusal of a plaintext over the limit.
+  unfoldable pub seal : (associated_data plaintext : List ℕ) → Result (List ℕ) error-MessageTooLong
+  seal associated_data plaintext =
+      let ciphertext = xor plaintext (key_stream 0 (length plaintext)) in
+      cond (leb (length plaintext) algorithm.limit)
+        (Ok (ciphertext ++ algorithm.tag key nonce associated_data ciphertext))
+        (Err (record { length = length plaintext; limit = algorithm.limit }))
+
+  -- `open` is the inverse of `seal`: it answers a plaintext exactly if that seals to the message.
+  abbrev pub Opens : (associated_data sealed : List ℕ) → Result (List ℕ) error-OpenError → Type 0
+  Opens associated_data sealed result =
+      (plaintext : List ℕ) → (result ≡ Ok plaintext) ↔ (seal associated_data plaintext ≡ Ok sealed)
+
+-- The message that the tag covers. The standards differ in how they write its two lengths, in 8 bytes each.
+abbrev pub message : (length_bytes : ℕ → List ℕ) (associated_data ciphertext : List ℕ) → List ℕ
+message length_bytes associated_data ciphertext =
+    padded associated_data
+    ++ padded ciphertext
+    ++ length_bytes (length associated_data)
+    ++ length_bytes (length ciphertext)
+
+-- RFC 8439, section 2.8. Block 0 is the one-time key of the tag.
+abbrev pub chacha20_poly1305 : Algorithm (List ℕ)
+chacha20_poly1305 = record {
+  limit = (2 ^ 32 - 1) * 64;
+  stream = λ key nonce place. at (chacha20.block key (chacha20.add 1 (place / 64)) nonce) (place % 64);
+  tag = λ key nonce associated_data ciphertext.
+    poly1305.mac (take 32 (chacha20.block key 0 nonce))
+      (message (little_endian 8) associated_data ciphertext);
+  length-tag = λ _ _ _ _. refl;
+}
+
+-- SP 800-38D, section 7.1, over a block cipher, with nonces of 12 bytes and tags of 16. The standard allows
+-- associated data of at most 2^61 - 1 bytes, and no slice of a real machine is longer; the clauses say what the code
+-- does there too.
+abbrev pub gcm_digest : (block_cipher : List ℕ → List ℕ) (associated_data ciphertext : List ℕ) → ℕ
+gcm_digest block_cipher associated_data ciphertext =
+    gcm.ghash (of_big_endian (block_cipher (replicate 16 0)))
+      (blocks_of (message (λ n. big_endian 8 (8 * n)) associated_data ciphertext))
+
+pub length-masked : (digest : ℕ) (mask : ℕ → ℕ)
+    → length (xor (big_endian 16 digest) (map mask (indices 0 16))) ≡ 16
+unfolding zip_with
+length-masked _ _ = refl
+
+abbrev pub gcm_over : (block_cipher : (key block : List ℕ) → List ℕ) → Algorithm (List ℕ)
+gcm_over block_cipher = record {
+  limit = (2 ^ 32 - 2) * 16;
+  stream = λ key nonce. gcm.counter_stream (block_cipher key) nonce 2;
+  tag = λ key nonce associated_data ciphertext.
+    xor (big_endian 16 (gcm_digest (block_cipher key) associated_data ciphertext))
+      (map (gcm.counter_stream (block_cipher key) nonce 1) (indices 0 16));
+  length-tag = λ key nonce associated_data ciphertext.
+    length-masked (gcm_digest (block_cipher key) associated_data ciphertext)
+      (gcm.counter_stream (block_cipher key) nonce 1);
+}
+
+-- A key of 16 bytes means AES-128, and one of 32 bytes AES-256.
+abbrev pub aes_gcm : Algorithm (List ℕ)
+aes_gcm = gcm_over aes.cipher

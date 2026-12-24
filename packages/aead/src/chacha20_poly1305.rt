@@ -1,28 +1,49 @@
 #![dialect(Rust)]
 
+ghost { from Rattle.core.specs.Traits.Clone use Equal, always };
+
 use crate::aead::{NONCE_LEN, TAG_LEN};
 use crate::chacha20;
 use crate::construction::{Authenticator, Construction, BATCH_BLOCKS};
 use crate::poly1305::Poly1305;
 use crate::words::{join_words, read_words};
+use std::marker::Model;
 
 /// ChaCha20-Poly1305 of RFC 8439, section 2.8, with a key of 32 bytes.
 ///
 /// One nonce encrypts at most 274,877,906,880 bytes. The state holds the key, so it has no `Debug`, no
 /// comparison, and no `Hash`.
-#[derive(Clone)]
 pub struct ChaCha20Poly1305 {
     /// The key as little-endian words.
     key: [u32; 8],
 }
 
+/// A clause sees the key, as its bytes.
+impl Model for ChaCha20Poly1305 {
+    ghost Value = { List ℕ };
+    ghost ChaCha20Poly1305 = { λ key. specs.bytes_of 4 key };
+}
+
+impl Clone for ChaCha20Poly1305 {
+    ghost is_clone = { Equal };
+    ghost exact = { always };
+
+    fn clone(&self) -> Self {
+        ChaCha20Poly1305 { key: self.key }
+    }
+}
+
 impl ChaCha20Poly1305 {
-    pub(crate) fn from_key(key: &[u8; 32]) -> Self {
+    pub(crate) fn from_key(key: &[u8; 32]) -> Self
+        ensures { result ≡ key.now }
+    {
         ChaCha20Poly1305 { key: read_words(key) }
     }
 
     /// Block `counter` of the key stream, 64 bytes, as numbers in little-endian order.
-    fn block(&self, nonce: &[u8; NONCE_LEN], counter: u32) -> [u128; BATCH_BLOCKS] {
+    fn block(&self, nonce: &[u8; NONCE_LEN], counter: u32) -> [u128; BATCH_BLOCKS]
+        ensures { specs.bytes_of 16 result ≡ specs.chacha20.block self.now counter nonce.now }
+    {
         let words = chacha20::block(&self.key, counter, &read_words(nonce));
         let (numbers, _) = words.as_chunks::<4>();
         std::array::from_fn(|index| join_words(numbers[index]))
@@ -30,8 +51,12 @@ impl ChaCha20Poly1305 {
 }
 
 impl Construction for ChaCha20Poly1305 {
+    ghost algorithm = { specs.chacha20_poly1305 };
+
     /// 2^32 - 1 blocks of 64 bytes: block 0 is the key of the tag.
-    const MAX_PLAINTEXT_LEN: u64 = 274_877_906_880;
+    fn max_plaintext_len() -> u64 {
+        274_877_906_880
+    }
 
     fn key_stream(&self, nonce: &[u8; NONCE_LEN], batch: u32) -> [u128; BATCH_BLOCKS] {
         self.block(nonce, batch.wrapping_add(1))
@@ -40,10 +65,8 @@ impl Construction for ChaCha20Poly1305 {
     fn tag(&self, nonce: &[u8; NONCE_LEN], associated_data: &[u8], ciphertext: &[u8]) -> [u8; TAG_LEN] {
         let one_time_key = self.block(nonce, 0);
         let mut authenticator = Poly1305::new(one_time_key[0], one_time_key[1]);
-        authenticator.absorb_padded(associated_data);
-        authenticator.absorb_padded(ciphertext);
         let lengths = associated_data.len() as u128 | (ciphertext.len() as u128) << 64;
-        authenticator.absorb(&lengths.to_le_bytes());
+        authenticator.absorb_message(associated_data, ciphertext, &lengths.to_le_bytes());
         authenticator.finish().to_le_bytes()
     }
 }

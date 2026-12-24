@@ -5,8 +5,13 @@
 //! A block is a `u128` in big-endian order, so its highest bit is the coefficient of x^0, as the standard
 //! numbers them. The product comes from integer products of words with holes, with no table and no branch.
 
+ghost { from Rattle.core.specs.Traits.Clone use Equal, always };
+ghost { from Rattle.rattlebell__aead.specs.Internal.Authenticators use Running, absorbed };
+ghost { from Rattle.rattlebell__aead.specs.Internal.Products use carryless, cut };
+
 use crate::construction::{Authenticator, BLOCK_LEN};
 use crate::words::multiply_wide;
+use std::marker::Model;
 
 /// The bits a word keeps for one integer product: every fourth. The three holes between two of them take the
 /// carries, as long as at most 15 products of single bits fall on one place.
@@ -19,8 +24,7 @@ const EVERY_FOURTH_WIDE: u128 = 0x1111_1111_1111_1111_1111_1111_1111_1111;
 /// one place and carry into the next bit that counts.
 const HIGHEST_FOUR: u64 = 0xf000_0000_0000_0000;
 
-/// A GHASH in progress. `Clone` copies the keyed state, so one key schedule serves every message.
-#[derive(Clone)]
+/// A GHASH in progress.
 pub(crate) struct Ghash {
     /// The lower half of the hash subkey, its higher half, and their sum: the factors of Karatsuba's method.
     low: Factor,
@@ -28,23 +32,51 @@ pub(crate) struct Ghash {
     middle: Factor,
     /// The value after the last block.
     digest: u128,
+    ghost summed: { middle ≡ bit_xor low high },
+}
+
+/// A clause sees the hash subkey and the value after the last block.
+impl Model for Ghash {
+    ghost Value = { Running ℕ };
+    ghost Ghash = { λ low high middle digest. record { key = low + 2 ^ 64 * high; value = digest } };
+}
+
+/// Copies the keyed state, so one key schedule serves every message.
+impl Clone for Ghash {
+    ghost is_clone = { Equal };
+    ghost exact = { always };
+
+    fn clone(&self) -> Self {
+        Ghash {
+            low: self.low.clone(),
+            high: self.high.clone(),
+            middle: self.middle.clone(),
+            digest: self.digest,
+        }
+    }
 }
 
 impl Ghash {
     /// The hash of no block under the hash subkey `subkey`, the encryption of the block of zeros.
-    pub(crate) fn new(subkey: u128) -> Self {
+    pub(crate) fn new(subkey: u128) -> Self
+        ensures { result ≡ record { key = subkey; value = 0 } }
+    {
         let low = subkey as u64;
         let high = (subkey >> 64) as u64;
         Ghash { low: Factor::new(low), high: Factor::new(high), middle: Factor::new(low ^ high), digest: 0 }
     }
 
     /// The hash of the blocks taken.
-    pub(crate) fn finish(self) -> u128 {
+    pub(crate) fn finish(self) -> u128
+        ensures { result ≡ self.value }
+    {
         self.digest
     }
 }
 
 impl Authenticator for Ghash {
+    ghost after = { absorbed specs.gcm.after_block };
+
     fn absorb(&mut self, block: &[u8; BLOCK_LEN]) {
         let factor = self.digest ^ u128::from_be_bytes(*block);
         let low = self.low.times(factor as u64);
@@ -55,19 +87,38 @@ impl Authenticator for Ghash {
 }
 
 /// Cuts `word` into four parts: part `i` keeps every fourth bit from bit `i` on.
-fn cut_every_fourth(word: u64) -> [u64; 4] {
+fn cut_every_fourth(word: u64) -> [u64; 4]
+    ensures { result ≡ cut word }
+{
     std::array::from_fn(|part| word & EVERY_FOURTH << part)
 }
 
 /// A word to multiply by, with its parts, which are cut once.
-#[derive(Clone)]
 struct Factor {
     word: u64,
     parts: [u64; 4],
+    ghost are_cut: { parts ≡ cut word },
+}
+
+/// A clause sees the word.
+impl Model for Factor {
+    ghost Value = { ℕ };
+    ghost Factor = { λ word _. word };
+}
+
+impl Clone for Factor {
+    ghost is_clone = { Equal };
+    ghost exact = { always };
+
+    fn clone(&self) -> Self {
+        Factor { word: self.word, parts: self.parts }
+    }
 }
 
 impl Factor {
-    fn new(word: u64) -> Self {
+    fn new(word: u64) -> Self
+        ensures { result ≡ word }
+    {
         Factor { word, parts: cut_every_fourth(word) }
     }
 
@@ -76,7 +127,9 @@ impl Factor {
     /// Part `i` of one and part `j` of the other meet at the places `i + j` modulo 4, so the sum of the four
     /// products for one `place` keeps the bits there and drops the carries. A single bit times a word is a shift,
     /// which has none.
-    fn times(&self, other: u64) -> u128 {
+    fn times(&self, other: u64) -> u128
+        ensures { result ≡ carryless 64 other self.now }
+    {
         let parts = cut_every_fourth(other & !HIGHEST_FOUR);
         let mut product = 0;
         for place in 0..4 {
@@ -100,7 +153,11 @@ impl Factor {
 /// holds the powers from x^128 up. Since x^128 is x^7 + x^2 + x + 1, `low` is added to `high` four times, at these
 /// four places, and a step to the next power is a shift to the right. The bits those shifts push out are again
 /// powers from x^128 up, so `folded` takes them into `low` before the shifts.
-fn reduce(high: u128, low: u128) -> u128 {
+fn reduce(high: u128, low: u128) -> u128
+    ensures {
+        (x y : ℕ) → y < 2 ^ 128 → high * 2 ^ 128 + low ≡ carryless 128 x y → result ≡ specs.gcm.times x y
+    }
+{
     let high = high << 1 | low >> 127;
     let low = low << 1;
     let folded = low ^ low << 127 ^ low << 126 ^ low << 121;
