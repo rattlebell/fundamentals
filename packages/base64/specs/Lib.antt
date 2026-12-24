@@ -1,0 +1,167 @@
+-- The words that the contracts of this package are written in, to hold against RFC 4648 without reading the code.
+--
+-- A text and a list of bytes are lists of numbers here. `HasAt items index item` says that `item` stands at `index`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Sequences.Array use indices
+from Rattle.rattlebell__base64.types use
+    InvalidByte, InvalidLength, MisplacedPadding, MissingPadding, NonZeroTrailingBits, UnexpectedPadding,
+    WrongPaddingCount, alphabet-Alphabet, error-DecodeError
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.List use get_or, length, replicate, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+pub mod Message
+-- A reader of the contracts can skip `Lemmas`.
+pub mod Lemmas
+
+pub use Rattle.rattlebell__base64.specs.Message as message
+
+pub from Rattle.core.specs.Numbers.Bits use big_endian
+pub from Rattle.core.specs.Sequences.Slice use HasAt
+pub from Rattle.core.specs.Text.Str use IsAscii
+pub from Rattle.rattlebell__base64.types use Standard, UrlSafe
+
+-- ---- What `encode` writes
+
+-- The symbol of each value from 0 to 63, in order: `A` to `Z`, `a` to `z`, `0` to `9`, then `+/` or `-_`.
+abbrev pub table : alphabet-Alphabet → List ℕ
+table alphabet = indices 65 26 ++ indices 97 26 ++ indices 48 10 ++ last_two alphabet
+  where
+  last_two : alphabet-Alphabet → List ℕ
+  last_two Standard = [ 43, 47 ]
+  last_two UrlSafe = [ 45, 95 ]
+
+unfoldable pub symbol : alphabet-Alphabet → (value : ℕ) → ℕ
+symbol alphabet value = get_or (table alphabet) value 0
+
+-- The byte `=`.
+abbrev pub pad : ℕ
+pad = 61
+
+-- One to three bytes as a number of 24 bits, the first byte highest and zeros for the bytes that lack.
+abbrev pub group_of : (chunk : List ℕ) → ℕ
+group_of chunk = (get_or chunk 0 0 * 256 + get_or chunk 1 0) * 256 + get_or chunk 2 0
+
+-- The four symbols of a group, six bits each, the highest bits first.
+abbrev pub group_symbols : alphabet-Alphabet → (group : ℕ) → List ℕ
+group_symbols alphabet group = [
+    symbol alphabet (group / 2 ^ 18 % 64),
+    symbol alphabet (group / 2 ^ 12 % 64),
+    symbol alphabet (group / 2 ^ 6 % 64),
+    symbol alphabet (group % 64)
+]
+
+-- The text of one to three bytes: one symbol more than bytes, filled with `=` to four when padded.
+abbrev pub encoded_group : alphabet-Alphabet → (padded : Bool) (chunk : List ℕ) → List ℕ
+encoded_group alphabet padded chunk =
+    take (length chunk + 1) (group_symbols alphabet (group_of chunk))
+    ++ cond padded (replicate (3 - length chunk) pad) []
+
+-- The base64 text of some bytes.
+unfoldable pub encoded : alphabet-Alphabet → (padded : Bool) (bytes : List ℕ) → List ℕ
+encoded _ _ [] = []
+encoded alphabet padded (a ∷ []) = encoded_group alphabet padded [ a ]
+encoded alphabet padded (a ∷ b ∷ []) = encoded_group alphabet padded [ a, b ]
+encoded alphabet padded (a ∷ b ∷ c ∷ rest) = encoded_group alphabet padded [ a, b, c ] ++ encoded alphabet padded rest
+
+-- The length of the text of `count` bytes.
+abbrev pub encoded_length : (padded : Bool) (count : ℕ) → ℕ
+encoded_length padded count = cond padded ((count + 2) / 3 * 4) ((count * 4 + 2) / 3)
+
+abbrev pub AreBytes : List ℕ → Type 0
+AreBytes items = (index item : ℕ) → HasAt items index item → item < 256
+
+-- ---- What `decode` refuses
+
+abbrev pub IsSymbol : alphabet-Alphabet → (byte : ℕ) → Type 0
+IsSymbol alphabet byte = (value : ℕ) × HasAt (table alphabet) value byte
+
+-- Each byte before `end` is a symbol.
+abbrev pub AreSymbols : alphabet-Alphabet → (text : List ℕ) (end : ℕ) → Type 0
+AreSymbols alphabet text end = (index byte : ℕ) → index < end → HasAt text index byte → IsSymbol alphabet byte
+
+-- Each byte from `start` on and before `end` is `=`.
+abbrev pub ArePads : (text : List ℕ) (start end : ℕ) → Type 0
+ArePads text start end = (index byte : ℕ) → start ≤ index → index < end → HasAt text index byte → byte ≡ pad
+
+-- The text is `count` symbols, and nothing but `=` after them.
+abbrev pub IsSymbolsThenPads : alphabet-Alphabet → (text : List ℕ) (count : ℕ) → Type 0
+IsSymbolsThenPads alphabet text count =
+    count ≤ length text × AreSymbols alphabet text count × ArePads text count (length text)
+
+-- How many symbols the last group of `count` symbols lacks.
+abbrev pub missing_symbols : (count : ℕ) → ℕ
+missing_symbols count = (4 - count % 4) % 4
+
+-- How many `=` follow `count` symbols.
+abbrev pub pads : (padded : Bool) (count : ℕ) → ℕ
+pads padded count = cond padded (missing_symbols count) 0
+
+-- How many low bits of the last of `count` symbols belong to no byte, where the last group is not whole.
+abbrev pub spare_bits : (count : ℕ) → ℕ
+spare_bits count = 2 * (4 - count % 4)
+
+-- What is wrong with a text, for each error that `decode` gives.
+abbrev pub Refuses : alphabet-Alphabet → (padded : Bool) (text : List ℕ) → error-DecodeError → Type 0
+Refuses alphabet _ text (InvalidByte index byte) =
+    (count : ℕ)
+    × count ≤ index
+    × AreSymbols alphabet text count
+    × ArePads text count index
+    × HasAt text index byte
+    × ¬ (byte ≡ pad)
+    × ¬ (IsSymbol alphabet byte)
+Refuses alphabet _ text (MisplacedPadding index) =
+    (later : ℕ) × (byte : ℕ)
+    × index < later
+    × AreSymbols alphabet text index
+    × ArePads text index later
+    × HasAt text index pad
+    × HasAt text later byte
+    × IsSymbol alphabet byte
+Refuses alphabet _ text (InvalidLength symbols) = IsSymbolsThenPads alphabet text symbols × (symbols % 4 ≡ 1)
+Refuses alphabet padded text (UnexpectedPadding index) =
+    IsSymbolsThenPads alphabet text index × ¬ (index % 4 ≡ 1) × (padded ≡ false) × index < length text
+Refuses alphabet padded text (MissingPadding expected) =
+    IsSymbolsThenPads alphabet text (length text)
+    × ¬ (length text % 4 ≡ 1)
+    × (padded ≡ true)
+    × (expected ≡ missing_symbols (length text))
+    × 0 < expected
+Refuses alphabet padded text (WrongPaddingCount index count expected) =
+    IsSymbolsThenPads alphabet text index
+    × ¬ (index % 4 ≡ 1)
+    × (padded ≡ true)
+    × (index + count ≡ length text)
+    × 0 < count
+    × (expected ≡ missing_symbols index)
+    × ¬ (count ≡ expected)
+Refuses alphabet padded text (NonZeroTrailingBits index byte) =
+    IsSymbolsThenPads alphabet text (index + 1)
+    × 1 < (index + 1) % 4
+    × (length text ≡ index + 1 + pads padded (index + 1))
+    × HasAt text index byte
+    × (value : ℕ)
+    × HasAt (table alphabet) value byte
+    × ¬ (value % 2 ^ spare_bits (index + 1) ≡ 0)
+
+-- What `decode` makes of a text: the bytes whose text it is, or what is wrong with it. `Lemmas.Roundtrip` has what
+-- follows for a text that `encode` wrote.
+abbrev pub Decodes :
+    alphabet-Alphabet → (padded : Bool) (text : List ℕ) → Result (List ℕ) error-DecodeError → Type 0
+Decodes alphabet padded text (Ok bytes) = AreBytes bytes × (text ≡ encoded alphabet padded bytes)
+Decodes alphabet padded text (Err error) = Refuses alphabet padded text error
+
+-- ---- Only for the contracts of the private functions of `decode.rt`, so these can change with them
+
+-- After `count` symbols come the `=` that the config asks for and nothing else, and the symbols can hold whole bytes.
+abbrev pub EndsWell : (padded : Bool) (text : List ℕ) (count : ℕ) → Type 0
+EndsWell padded text count =
+    ArePads text count (length text) × ¬ (count % 4 ≡ 1) × (length text ≡ count + pads padded count)
+
+-- The error names the byte at `index` for its trailing bits.
+abbrev pub IsTrailing : (text : List ℕ) (index : ℕ) → error-DecodeError → Type 0
+IsTrailing text index error = (byte : ℕ) × HasAt text index byte × (error ≡ NonZeroTrailingBits index byte)

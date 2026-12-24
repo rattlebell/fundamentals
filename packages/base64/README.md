@@ -5,7 +5,8 @@ padding is written and demanded; `STANDARD` and `URL_SAFE_NO_PAD` are the two co
 canonical, so every text it takes is the one text `encode` writes for its bytes. Bad input is an `Err`, never a
 panic, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+Its functions are total: `bell check` proves that none panics and that each ends, so a `#[total]` caller can call them.
+"What is proven" below says what else their contracts state.
 
 ## Example
 
@@ -34,6 +35,21 @@ assert_eq!(decode("Zh=="), Err(DecodeError::NonZeroTrailingBits { index: 1, byte
   - `MissingPadding { expected }`: no padding in a config that demands it.
   - `WrongPaddingCount { index, count, expected }`: padding of another count than the last group needs.
   - `NonZeroTrailingBits { index, byte }`: the last symbol sets bits past the last byte, as `"Zh=="` does.
+
+## What is proven
+
+For both alphabets, with and without padding, and for all inputs:
+
+- `decode` gives back the bytes of every text `encode` wrote for them: `decode(&encode(bytes)) == Ok(bytes)`.
+- `encode` writes the text RFC 4648 defines, byte for byte, and its length is known from the count of bytes.
+- `decode` takes a text only when it is the one `encode` writes for the bytes it returns.
+- Any other text gives the one `DecodeError` that "API" above names for it, with the index, the byte, and the counts it
+  holds. The contract leaves no second answer for any text.
+- `Display` of a `DecodeError` writes the message `specs/Message.antt` holds for it.
+
+The contracts stand beside the functions in `src/`, and `specs/Lib.antt` defines the words they use. For the proofs of
+your own package, `lemmas/Roundtrip.antt` holds the laws of these texts, such as `injective`: two lists of bytes never
+have the same text.
 
 ## Limits
 
