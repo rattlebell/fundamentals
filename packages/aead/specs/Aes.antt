@@ -1,0 +1,83 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The forward cipher of AES, FIPS 197. A state is its 16 bytes, column by column, as the input gives them.
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.core.specs.Numbers.Bits use rotate_left
+from Rattle.core.specs.Sequences.Slice.Nested use flattened, rows
+from Rattle.rattlebell__aead.specs.Bytes use at, xor
+from Rattle.rattlebell__aead.specs.Polynomials use product
+from native.Bits use test_bit
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+
+-- Section 4.2: a product of two bytes modulo x^8 + x^4 + x^3 + x + 1.
+unfoldable pub xtime : ℕ → ℕ
+xtime b = cond (ltb b 128) (2 * b) (bit_xor (2 * b) 0x11b)
+
+abbrev pub times : (a b : ℕ) → ℕ
+times a b = product xtime 8 (test_bit a) b
+
+unfoldable pub power : (b count : ℕ) → ℕ
+power _ zero = 1
+power b (suc count) = times b (power b count)
+
+-- Section 5.1.1. The inverse of a byte is its power 254, and that of 0 is 0.
+unfoldable pub sub_byte : ℕ → ℕ
+sub_byte b =
+    let inverse = power b 254 in
+    let rotated = rotate_left 8 inverse in
+    bit_xor (bit_xor (bit_xor (bit_xor (bit_xor inverse (rotated 1)) (rotated 2)) (rotated 3)) (rotated 4)) 0x63
+
+-- Section 5.1.2.
+unfoldable pub shift_rows : List ℕ → List ℕ
+shift_rows state = map (at state) [ 0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11 ]
+
+-- Section 5.1.3.
+unfoldable pub mix_column : List ℕ → List ℕ
+mix_column column =
+    let mixed : ℕ → ℕ → ℕ → ℕ → ℕ = λ a b c d.
+          bit_xor (bit_xor (times 2 (at column a)) (times 3 (at column b)))
+            (bit_xor (at column c) (at column d)) in
+    [ mixed 0 1 2 3, mixed 1 2 3 0, mixed 2 3 0 1, mixed 3 0 1 2 ]
+
+abbrev pub mix_columns : List ℕ → List ℕ
+mix_columns state = flattened (map mix_column (rows 4 4 state))
+
+-- Section 5.2. `Nk` is the number of words of the key. A word is a list of 4 bytes.
+abbrev pub round_constant : (index : ℕ) → List ℕ
+round_constant index = [ power 2 (index - 1), 0, 0, 0 ]
+
+abbrev pub word_at : List (List ℕ) → ℕ → List ℕ
+word_at words index = get_or words index []
+
+unfoldable pub next_word : (Nk : ℕ) → List (List ℕ) → List ℕ
+next_word Nk words =
+    let index = length words in
+    let last = word_at words (index - 1) in
+    let changed = cond (eqb (index % Nk) 0)
+          (xor (map sub_byte (drop 1 last ++ take 1 last)) (round_constant (index / Nk)))
+          (cond (leb 8 Nk && eqb (index % Nk) 4) (map sub_byte last) last) in
+    xor (word_at words (index - Nk)) changed
+
+abbrev pub expanded : (Nk count : ℕ) → List (List ℕ) → List (List ℕ)
+expanded _ zero words = words
+expanded Nk (suc count) words = expanded Nk count (words ++ [ next_word Nk words ])
+
+-- The round keys, each of 16 bytes, one more than the rounds: `Nk + 7` of them.
+unfoldable pub round_keys : (key : List ℕ) → List (List ℕ)
+round_keys key =
+    let Nk = length key / 4 in
+    map flattened (rows 4 (Nk + 7) (expanded Nk (4 * (Nk + 7) - Nk) (rows 4 Nk key)))
+
+-- Section 5.1.
+abbrev pub rounds : (round_keys : List (List ℕ)) → List ℕ → List ℕ
+rounds [] state = state
+rounds (last ∷ []) state = xor (shift_rows (map sub_byte state)) last
+rounds (key ∷ keys) state = rounds keys (xor (mix_columns (shift_rows (map sub_byte state))) key)
+
+unfoldable pub cipher : (key block : List ℕ) → List ℕ
+cipher key block =
+    let keys = round_keys key in rounds (drop 1 keys) (xor block (word_at keys 0))
