@@ -5,7 +5,8 @@ padding is written and demanded; `STANDARD` and `URL_SAFE_NO_PAD` are the two co
 canonical, so every text it takes is the one text `encode` writes for its bytes. Bad input is an `Err`, never a
 panic, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+Its functions are total: `bell check` proves that none panics and that each ends, so a `#[total]` caller can call them.
+It also proves the length of the text `Config::encode` writes, but not yet that `decode` gives the bytes back.
 
 ## Example
 
