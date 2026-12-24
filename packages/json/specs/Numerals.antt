@@ -1,0 +1,88 @@
+-- How a number reads: section 6 of RFC 8259.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌^◌
+from Rattle.core.specs.Numbers.Decimal use minus, plus, value_after
+from Rattle.core.specs.Numbers.FloatText use begins, binary64, digits_len, float_of, without_sign
+from Rattle.rattlebell__json.specs.Tokens use Fault
+from Rattle.rattlebell__json.specs.Values use number_of, of_float, of_natural, signed
+from Rattle.rattlebell__json.types use InvalidNumber, NumberOutOfRange, number-Number
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use pos, ◌-ℤ◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use Option, none, some
+
+-- ---- The parts of a literal. Each is how many bytes it has, or how many of them come before the fault.
+
+abbrev pub Part : Type 0
+Part = Result ℕ ℕ
+
+-- One digit or more, after `before` bytes of the part.
+abbrev pub some_digits : (before : ℕ) → List ℕ → Part
+some_digits before text = cond (eqb (digits_len text) 0) (Err before) (Ok (before + digits_len text))
+
+abbrev pub sign : List ℕ → ℕ
+sign text = cond (begins minus text) 1 0
+
+-- No digit follows a leading zero.
+abbrev pub whole : List ℕ → Part
+whole text = cond (begins 48 text && ltb 1 (digits_len text)) (Err 1) (some_digits 0 text)
+
+abbrev pub fraction : List ℕ → Part
+fraction text = cond (begins 46 text) (some_digits 1 (drop 1 text)) (Ok 0)
+
+abbrev pub exponent_sign : List ℕ → ℕ
+exponent_sign text = cond (begins minus text || begins plus text) 1 0
+
+abbrev pub exponent : List ℕ → Part
+exponent text =
+    cond (begins 101 text || begins 69 text)
+      (let mark = 1 + exponent_sign (drop 1 text) in some_digits mark (drop mark text)) (Ok 0)
+
+-- One part after another.
+abbrev pub then_part : Part → (next : ℕ → Part) → Part
+then_part (Err fault) _ = Err fault
+then_part (Ok len) next = elim (next len) [ Ok more ↦ Ok (len + more) | Err fault ↦ Err (len + fault) ]
+
+abbrev pub integer_len : List ℕ → Part
+integer_len text = then_part (Ok (sign text)) (λ len. whole (drop len text))
+
+abbrev pub literal_len : List ℕ → Part
+literal_len text =
+    then_part (then_part (integer_len text) (λ len. fraction (drop len text))) (λ len. exponent (drop len text))
+
+-- Whether a literal of this length ends with its whole part.
+abbrev pub is_integer : List ℕ → (len : ℕ) → Bool
+is_integer text len = elim (integer_len text) [ Ok end ↦ eqb end len | Err _ ↦ false ]
+
+-- ---- The value of a literal
+
+-- With a minus sign, only what an `i64` holds.
+abbrev pub integer : (is_negative : Bool) (size : ℕ) → Option number-Number
+integer true size = cond (leb size (2 ^ 63)) (some (number_of (signed (pos 0 -ℤ pos size)))) none
+integer false size = cond (ltb size (2 ^ 64)) (some (of_natural size)) none
+
+abbrev pub nearest_float : (literal : List ℕ) → Option number-Number
+nearest_float literal = elim (float_of binary64 literal) [ some x ↦ of_float x | none ↦ none ]
+
+abbrev pub or_else : {A : Type 0} → Option A → Option A → Option A
+or_else (some it) _ = some it
+or_else none other = other
+
+-- A literal with neither a fraction nor an exponent is an integer if one of the two forms holds it.
+abbrev pub value : (is_integer : Bool) (literal : List ℕ) → Option number-Number
+value true literal =
+    or_else (integer (begins minus literal) (value_after 0 (without_sign literal))) (nearest_float literal)
+value false literal = nearest_float literal
+
+-- The number that starts at offset `at`, and the offset after it.
+abbrev pub number : (at : ℕ) → List ℕ → Result (number-Number × ℕ) Fault
+number at text = elim (literal_len text) [
+  | Err before ↦ Err (InvalidNumber, at + before)
+  | Ok len ↦ elim (value (is_integer text len) (take len text)) [
+    | some it ↦ Ok (it, at + len)
+    | none ↦ Err (NumberOutOfRange, at)
+  ]
+]

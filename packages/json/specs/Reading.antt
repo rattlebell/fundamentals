@@ -1,0 +1,166 @@
+-- How a text reads as a value: sections 2 to 5 of RFC 8259, as a machine with a stack of the arrays and objects that
+-- are open.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.core.specs.Text.Char use is_ascii_digit
+from Rattle.rattlebell__json.specs.Faults use fault_in
+from Rattle.rattlebell__json.specs.Numerals use number
+from Rattle.rattlebell__json.specs.Tokens use Fault, characters, false_word, null_word, quote, true_word
+from Rattle.rattlebell__json.specs.Values use Member, array_of, holds_key, object_of
+from Rattle.rattlebell__json.types use
+    Bool as Boolean, DepthLimit, DuplicateKey, ExpectedColon, ExpectedCommaOrClose, ExpectedKey, ExpectedValue, Null,
+    Number, String, TrailingContent, UnexpectedEnd, cursor-Cursor, error-ErrorKind, error-ParseError, value-Value
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub is_space : (byte : ℕ) → Bool
+is_space byte = eqb byte 32 || eqb byte 9 || eqb byte 10 || eqb byte 13
+
+-- An array or an object whose closing bracket is still due, with what it holds so far.
+pub data Open : Type 0 where
+  in_array : (items : List value-Value) → Open
+  -- The value of `key` is due.
+  in_object : (members : List Member) (key : List ℕ) → Open
+
+-- What the next byte that isn't whitespace has to begin.
+pub data Due : Type 0 where
+  a_value : Due
+  -- The same, or the end of an array or an object that has just begun.
+  first_item : Due
+  first_key : Due
+  a_key : (members : List Member) → Due
+  a_colon : (members : List Member) (key : List ℕ) → Due
+  -- The end of the text, or of what the value is in, or a comma.
+  after : (it : value-Value) → Due
+
+-- It goes on after `skip` more bytes, or stops at a fault.
+pub data Step : Type 0 where
+  goes : (skip : ℕ) → Due → List Open → Step
+  stops : Fault → Step
+
+-- The three words, and what each stands for.
+abbrev pub words : List (List ℕ × value-Value)
+words = [ (true_word, Boolean true), (false_word, Boolean false), (null_word, Null) ]
+
+-- From a byte at offset `at` that isn't whitespace, and the `rest` of the text.
+mod _ (max_depth at byte : ℕ) (rest : List ℕ) (around : List Open) where
+  -- The first of these words that the text goes on with.
+  abbrev pub word : List (List ℕ × value-Value) → Step
+  word [] = stops (ExpectedValue, at)
+  word ((its_bytes, it) ∷ others) =
+      cond (starts_with eqb (byte ∷ rest) its_bytes) (goes (length its_bytes - 1) (after it) around) (word others)
+
+  abbrev pub key : List Member → Step
+  key members =
+      cond (eqb byte quote)
+        (elim (characters 0 (at + 1) [] rest) [
+          | Ok (name, end) ↦
+              cond (holds_key name members) (stops (DuplicateKey, at))
+                (goes (end - (at + 1)) (a_colon members name) around)
+          | Err fault ↦ stops fault
+        ])
+        (stops (ExpectedKey, at))
+
+  abbrev pub nested : Due → Step
+  nested first = cond (leb max_depth (length around)) (stops (DepthLimit, at)) (goes 0 first around)
+
+  -- What a value begins with.
+  abbrev pub start : Step
+  start =
+      cond (eqb byte 91) (nested first_item) (
+        cond (eqb byte 123) (nested first_key) (
+          cond (eqb byte quote)
+            (elim (characters 0 (at + 1) [] rest) [
+              | Ok (text, end) ↦ goes (end - (at + 1)) (after (String text)) around
+              | Err fault ↦ stops fault
+            ]) (
+            cond (eqb byte 45 || is_ascii_digit byte)
+              (elim (number at (byte ∷ rest)) [
+                | Ok (it, end) ↦ goes (end - (at + 1)) (after (Number it)) around
+                | Err fault ↦ stops fault
+              ])
+              (word words))))
+
+-- The same byte, by what is due.
+abbrev pub token : (max_depth at byte : ℕ) (rest : List ℕ) → Due → List Open → Step
+token max_depth at byte rest a_value around = start max_depth at byte rest around
+token max_depth at byte rest first_item around =
+    cond (eqb byte 93) (goes 0 (after (array_of [])) around) (start max_depth at byte rest (in_array [] ∷ around))
+token max_depth at byte rest first_key around =
+    cond (eqb byte 125) (goes 0 (after (object_of [])) around) (key max_depth at byte rest around [])
+token max_depth at byte rest (a_key members) around = key max_depth at byte rest around members
+token _ at byte _ (a_colon members name) around =
+    cond (eqb byte 58) (goes 0 a_value (in_object members name ∷ around)) (stops (ExpectedColon, at))
+token _ at _ _ (after _) [] = stops (TrailingContent, at)
+token _ at byte _ (after it) (in_array items ∷ around) =
+    let items = items ++ [ it ] in
+    cond (eqb byte 44) (goes 0 a_value (in_array items ∷ around)) (
+      cond (eqb byte 93) (goes 0 (after (array_of items)) around) (stops (ExpectedCommaOrClose, at)))
+token _ at byte _ (after it) (in_object members name ∷ around) =
+    let members = members ++ [ (name, it) ] in
+    cond (eqb byte 44) (goes 0 (a_key members) around) (
+      cond (eqb byte 125) (goes 0 (after (object_of members)) around) (stops (ExpectedCommaOrClose, at)))
+
+abbrev pub step : (max_depth at byte : ℕ) (rest : List ℕ) → Due → List Open → Step
+step max_depth at byte rest due around =
+    cond (is_space byte) (goes 0 due around) (token max_depth at byte rest due around)
+
+-- Only a whole value may stand at the end of the text.
+abbrev pub ending : (at : ℕ) → Due → List Open → Result value-Value Fault
+ending _ (after it) [] = Ok it
+ending at _ _ = Err (UnexpectedEnd, at)
+
+-- The rest of the text from offset `at` on. The first `skip` bytes of it belong to a token that has been read.
+abbrev pub run : (max_depth skip at : ℕ) → Due → List Open → List ℕ → Result value-Value Fault
+run _ _ at due around [] = ending at due around
+run max_depth (suc skip) at due around (_ ∷ rest) = run max_depth skip (at + 1) due around rest
+run max_depth zero at due around (byte ∷ rest) = elim (step max_depth at byte rest due around) [
+  | goes skip next now_around ↦ run max_depth skip (at + 1) next now_around rest
+  | stops fault ↦ Err fault
+]
+
+-- The value of a text, or its first fault.
+abbrev pub parse : (max_depth : ℕ) (text : List ℕ) → Result value-Value error-ParseError
+parse max_depth text = elim (run max_depth 0 0 a_value [] text) [
+  | Ok it ↦ Ok it
+  | Err fault ↦ Err (fault_in text fault)
+]
+
+-- ---- What the functions of a cursor answer
+
+abbrev pub rest_of : cursor-Cursor → List ℕ
+rest_of cursor = drop cursor.position cursor.text.now
+
+abbrev pub next_byte : cursor-Cursor → Option ℕ
+next_byte cursor = get_elem? cursor.text.now cursor.position
+
+-- A token starts here that isn't a character of several bytes, so the text may be cut here.
+abbrev pub StartsToken : cursor-Cursor → Type 0
+StartsToken cursor = elim (next_byte cursor) [ none ↦ ⊥ | some byte ↦ byte < 0x80 ]
+
+-- How many bytes of whitespace come first.
+abbrev pub spaces : List ℕ → ℕ
+spaces [] = 0
+spaces (byte ∷ rest) = cond (is_space byte) (suc (spaces rest)) 0
+
+-- What is missing where a byte is due that would have begun something else.
+abbrev pub due_or_end : Option ℕ → (kind : error-ErrorKind) → error-ErrorKind
+due_or_end none _ = UnexpectedEnd
+due_or_end (some _) kind = kind
+
+-- A word that starts at offset `at`, and the offset after it.
+abbrev pub spelled : (at : ℕ) (its_bytes : List ℕ) → List ℕ → Result (Unit {0} × ℕ) Fault
+spelled at its_bytes text =
+    cond (starts_with eqb text its_bytes) (Ok (tt, at + length its_bytes)) (Err (ExpectedValue, at))
+
+-- By how a token reads, the reader of it goes past it and answers what it stands for, or answers its fault.
+abbrev pub Reads : {A : Type 0} (old new : cursor-Cursor)
+    → Result (A × ℕ) Fault → Result A error-ParseError → Type 0
+Reads old new (Ok (it, end)) result = (result ≡ Ok it) × (new.text ≡ old.text) × (new.position ≡ end)
+Reads old new (Err fault) result = (result ≡ Err (fault_in old.text.now fault)) × (new.text ≡ old.text)

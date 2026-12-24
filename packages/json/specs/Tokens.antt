@@ -1,0 +1,113 @@
+-- The words of JSON, for reading and writing, and how a string reads, byte by byte: sections 3 and 7 of RFC 8259.
+--
+-- `at` is the offset in the whole text of the first byte that a function is given.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.core.specs.Numbers.FloatText use begins
+from Rattle.core.specs.Text.Char use digit_value, is_ascii_hexdigit, is_within
+from Rattle.core.specs.Text.Utf8 use encode
+from Rattle.rattlebell__json.types use
+    ControlCharacter, InvalidEscape, InvalidUnicodeEscape, LoneSurrogate, UnexpectedEnd, error-ErrorKind
+from Rattle.std.specs.Collections.Hashed use value_of
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from package.text.TextBytes use bytes
+
+-- The kind of a fault, and its offset in the whole text.
+abbrev pub Fault : Type 0
+Fault = error-ErrorKind × ℕ
+
+abbrev pub quote : ℕ
+quote = 34
+
+abbrev pub backslash : ℕ
+backslash = 92
+
+abbrev pub true_word : List ℕ
+true_word = bytes "true"
+
+abbrev pub false_word : List ℕ
+false_word = bytes "false"
+
+abbrev pub null_word : List ℕ
+null_word = bytes "null"
+
+-- ---- Escapes
+
+-- Each escape of two bytes that is written: the byte after the backslash, and the character that it stands for.
+abbrev pub short_forms : List (ℕ × ℕ)
+short_forms = [ (quote, quote), (backslash, backslash), (98, 8), (102, 12), (110, 10), (114, 13), (116, 9) ]
+
+-- A slash may be escaped too, and is written plain.
+abbrev pub short_escape : (mark : ℕ) → Option ℕ
+short_escape mark = value_of (eqb mark) ((47, 47) ∷ short_forms)
+
+-- The code unit of `count` hexadecimal digits, after what the earlier ones gave.
+abbrev pub code_unit : (count earlier : ℕ) → List ℕ → Result ℕ error-ErrorKind
+code_unit zero earlier _ = Ok earlier
+code_unit (suc _) _ [] = Err UnexpectedEnd
+code_unit (suc count) earlier (digit ∷ rest) =
+    cond (is_ascii_hexdigit digit) (code_unit count (earlier * 16 + digit_value digit) rest) (Err InvalidUnicodeEscape)
+
+abbrev pub is_high : ℕ → Bool
+is_high = is_within 0xd800 0xdbff
+
+abbrev pub is_low : ℕ → Bool
+is_low = is_within 0xdc00 0xdfff
+
+-- A character and how many bytes after the backslash its escape has.
+abbrev pub Escaped : Type 0
+Escaped = Result (ℕ × ℕ) Fault
+
+-- The digits that are missing at the end of the text are missed there. Any other fault is at its own backslash.
+abbrev pub unit_fault : (at end : ℕ) → error-ErrorKind → Escaped
+unit_fault _ end UnexpectedEnd = Err (UnexpectedEnd, end)
+unit_fault at _ kind = Err (kind, at)
+
+-- The low half of a pair, from its own backslash on. `at` is the backslash of the high one.
+abbrev pub low_half : (at high : ℕ) → List ℕ → Escaped
+low_half at high text =
+    let digits = drop 2 text in
+    cond (begins backslash text && begins 117 (drop 1 text))
+      (elim (code_unit 4 0 digits) [
+        | Err kind ↦ unit_fault (at + 6) (at + 8 + length digits) kind
+        | Ok low ↦
+            cond (is_low low) (Ok (0x1_0000 + (high - 0xd800) * 0x400 + (low - 0xdc00), 11)) (Err (LoneSurrogate, at))
+      ])
+      (Err (LoneSurrogate, at))
+
+-- The digits after the `\u` whose backslash is at `at`.
+abbrev pub unicode : (at : ℕ) → List ℕ → Escaped
+unicode at digits = elim (code_unit 4 0 digits) [
+  | Err kind ↦ unit_fault at (at + 2 + length digits) kind
+  | Ok unit ↦ cond (is_high unit) (low_half at unit (drop 4 digits))
+      (cond (is_low unit) (Err (LoneSurrogate, at)) (Ok (unit, 5)))
+]
+
+-- What follows the backslash at `at`.
+abbrev pub escape : (at : ℕ) → List ℕ → Escaped
+escape at [] = Err (UnexpectedEnd, at + 1)
+escape at (mark ∷ rest) = cond (eqb mark 117) (unicode at rest) (elim (short_escape mark) [
+  | some character ↦ Ok (character, 1)
+  | none ↦ Err (InvalidEscape, at)
+])
+
+-- ---- Strings
+
+-- The characters up to the closing quote, after the `earlier` ones, and the offset after that quote. The first `skip`
+-- bytes belong to an escape that has been read.
+abbrev pub characters : (skip at : ℕ) (earlier : List ℕ) → List ℕ → Result (List ℕ × ℕ) Fault
+characters _ at _ [] = Err (UnexpectedEnd, at)
+characters (suc skip) at earlier (_ ∷ rest) = characters skip (at + 1) earlier rest
+characters zero at earlier (byte ∷ rest) =
+    cond (eqb byte quote) (Ok (earlier, at + 1)) (
+      cond (eqb byte backslash)
+        (elim (escape at rest) [
+          | Ok (character, len) ↦ characters len (at + 1) (earlier ++ encode character) rest
+          | Err fault ↦ Err fault
+        ])
+        (cond (ltb byte 0x20) (Err (ControlCharacter, at)) (characters 0 (at + 1) (earlier ++ [ byte ]) rest)))
