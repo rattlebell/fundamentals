@@ -5,9 +5,26 @@ of 1 to 64 bytes: BLAKE2b-256, BLAKE2b-512, and every length between. It hashes 
 with no HMAC around it, and `verify` checks a received tag. A message goes in in parts of any length. No input aborts,
 and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
-
 The code is not audited.
+
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/Rfc7693.antt`, a definition
+of BLAKE2b written from the RFC:
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- `finalize` returns exactly the output RFC 7693 defines for the key, the output length, and every part taken, joined in
+  order. So it does not matter how a message is split.
+- `verify` returns `Ok(())` exactly when the tag is that output.
+- `keyed` and `OutputLength::new` refuse exactly the lengths outside of 1 to 64 bytes, with the length in the error.
+- An output is as long as its `OutputLength` says, 1 to 64 bytes.
+- `Display` of the three errors writes exactly their text for a plain `{}`, and fails only when its writer does.
+
+In a contract, a `Blake2b` is the function from the rest of the message to the output. `lemmas/Length.antt` holds the
+length of an output for the proofs of a caller, who imports it from `Rattle.rattlebell__blake2.specs.Lemmas.Length`.
+
+Not proven: that the specs say what the RFC says, which a reader has to compare; anything about timing; the text
+`Display` writes for a hole with options such as `{:>60}`, and the text `Debug` writes; and that the memory suffices.
 
 ## Example
 
