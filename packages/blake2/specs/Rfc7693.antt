@@ -1,0 +1,127 @@
+-- BLAKE2b as RFC 7693 defines it, over lists of numbers. It is written from the RFC and takes nothing from `src/`, so
+-- the tables stand here a second time.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian, rotate_right
+from Rattle.core.specs.Sequences.Slice.Nested use flattened, rows
+from native.List use drop, get_or, length, replicate, set, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, zip_with, ◌++◌, ◌∷◌
+
+-- Section 2.1: an output has 1 to 64 bytes. A key has as many, or none for a plain hash.
+abbrev pub IsLength : ℕ → Type 0
+IsLength bytes = 0 < bytes × bytes ≤ 64
+
+-- Section 2.6: the initialization vector.
+abbrev pub iv : List ℕ
+iv = [
+  0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+  0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179
+]
+
+-- Section 2.7: the message schedule, a row for each round. Rounds 10 and 11 take rows 0 and 1 again.
+abbrev pub sigma : List (List ℕ)
+sigma = [
+  [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 ],
+  [ 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3 ],
+  [ 11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4 ],
+  [ 7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8 ],
+  [ 9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13 ],
+  [ 2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9 ],
+  [ 12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11 ],
+  [ 13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10 ],
+  [ 6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5 ],
+  [ 10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0 ]
+]
+
+-- Section 3.1: the mixing function G, on the words of `v` at the four places.
+unfoldable pub mix : (v : List ℕ) (at_a at_b at_c at_d x y : ℕ) → List ℕ
+mix v at_a at_b at_c at_d x y =
+  let a = get_or v at_a 0 in
+  let b = get_or v at_b 0 in
+  let c = get_or v at_c 0 in
+  let d = get_or v at_d 0 in
+  let a = (a + b + x) % 2 ^ 64 in
+  let d = rotate_right 64 (bit_xor d a) 32 in
+  let c = (c + d) % 2 ^ 64 in
+  let b = rotate_right 64 (bit_xor b c) 24 in
+  let a = (a + b + y) % 2 ^ 64 in
+  let d = rotate_right 64 (bit_xor d a) 16 in
+  let c = (c + d) % 2 ^ 64 in
+  let b = rotate_right 64 (bit_xor b c) 63 in
+  set (set (set (set v at_a a) at_b b) at_c c) at_d d
+
+-- Section 3.2: one round of the compression function F, with `m` the words of the block and `s` the row of the round.
+unfoldable pub round : (m s v : List ℕ) → List ℕ
+round m s v =
+  let word : ℕ → ℕ = λ at. get_or m (get_or s at 0) 0 in
+  let v = mix v 0 4 8 12 (word 0) (word 1) in
+  let v = mix v 1 5 9 13 (word 2) (word 3) in
+  let v = mix v 2 6 10 14 (word 4) (word 5) in
+  let v = mix v 3 7 11 15 (word 6) (word 7) in
+  let v = mix v 0 5 10 15 (word 8) (word 9) in
+  let v = mix v 1 6 11 12 (word 10) (word 11) in
+  let v = mix v 2 7 8 13 (word 12) (word 13) in
+  mix v 3 4 9 14 (word 14) (word 15)
+
+-- The state `v` after the first `count` rounds.
+unfoldable pub rounds : (m v : List ℕ) (count : ℕ) → List ℕ
+rounds m v zero = v
+rounds m v (suc count) = round m (get_or sigma (count % 10) []) (rounds m v count)
+
+-- The state `v` before the first round. `offset` counts the bytes up to the end of the block, modulo 2^128.
+unfoldable pub initial : (h : List ℕ) (offset : ℕ) (is_last : Bool) → List ℕ
+initial h offset is_last = h ++ [
+  get_or iv 0 0, get_or iv 1 0, get_or iv 2 0, get_or iv 3 0,
+  bit_xor (get_or iv 4 0) (offset % 2 ^ 64),
+  bit_xor (get_or iv 5 0) (offset / 2 ^ 64 % 2 ^ 64),
+  cond is_last (bit_xor (get_or iv 6 0) (2 ^ 64 - 1)) (get_or iv 6 0),
+  get_or iv 7 0
+]
+
+-- The sixteen words of a block.
+unfoldable pub words : (block : List ℕ) → List ℕ
+words block = map of_little_endian (rows 8 16 block)
+
+-- What F makes of `h` and the state `v` after the last round: each word of `h` takes both halves of `v`.
+unfoldable pub folded : (h v : List ℕ) → List ℕ
+folded h v = zip_with bit_xor h (zip_with bit_xor v (drop 8 v))
+
+-- The compression function F.
+unfoldable pub compress : (h block : List ℕ) (offset : ℕ) (is_last : Bool) → List ℕ
+compress h block offset is_last = folded h (rounds (words block) (initial h offset is_last) 12)
+
+-- `bytes` with zeros after it up to the end of a block.
+unfoldable pub padded : (bytes : List ℕ) → List ℕ
+padded bytes = bytes ++ replicate (128 - length bytes) 0
+
+-- Section 3.3: the loop over the blocks of `bytes`, of which `before_last` come before the last one. `offset` counts
+-- the bytes before `bytes`, modulo 2^128.
+unfoldable pub over_blocks : (before_last : ℕ) (h : List ℕ) (offset : ℕ) (bytes : List ℕ) → List ℕ
+over_blocks zero h offset bytes = compress h (padded bytes) ((offset + length bytes) % 2 ^ 128) true
+over_blocks (suc more) h offset bytes =
+  let offset = (offset + 128) % 2 ^ 128 in
+  over_blocks more (compress h (take 128 bytes) offset false) offset (drop 128 bytes)
+
+-- The last block holds 1 to 128 bytes, or none if `bytes` is empty.
+unfoldable pub hashed : (h : List ℕ) (offset : ℕ) (bytes : List ℕ) → List ℕ
+hashed h offset bytes = over_blocks ((length bytes - 1) / 128) h offset bytes
+
+-- Sections 2.5 and 3.3: the first state, IV with the parameters in its first word.
+unfoldable pub first_state : (output_length key_length : ℕ) → List ℕ
+first_state output_length key_length =
+  set iv 0 (bit_xor (bit_xor (bit_xor (get_or iv 0 0) 0x01010000) (key_length * 2 ^ 8)) output_length)
+
+-- A key fills the first block, and an empty one takes none.
+unfoldable pub key_block : (key : List ℕ) → List ℕ
+key_block [] = []
+key_block (byte ∷ key) = padded (byte ∷ key)
+
+-- The first bytes of a state, the lowest byte of each word first.
+unfoldable pub output : (output_length : ℕ) (h : List ℕ) → List ℕ
+output output_length h = take output_length (flattened (map (little_endian 8) h))
+
+-- Section 3.3: the hash of `message` under `key`, which is empty for a plain hash.
+unfoldable pub blake2b : (output_length : ℕ) (key message : List ℕ) → List ℕ
+blake2b output_length key message =
+  output output_length (hashed (first_state output_length (length key)) 0 (key_block key ++ message))
