@@ -1,0 +1,184 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Numbers as bytes, and lists as rows.
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.core.specs.Sequences.Slice.Nested use flattened, rows
+from Rattle.rattlebell__aead.specs.Bytes use bytes_of, words_of
+from native.Bits use bit_xor-div-two-pow, bit_xor-mod-two-pow
+from native.List use
+    drop, drop_left, get_elem?, length, length-append, length-drop, length-map, length-take_of_le, take,
+    take-append-drop, take_left
+from native.Nat use pow-suc, suc-add, zero-add
+from std.List use List, [], append-nil, append_assoc, map, zip_with, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Below : (bound : ℕ) → List ℕ → Type 0
+Below _ [] = Unit
+Below bound (first ∷ rest) = first < bound × Below bound rest
+
+pub each_below : (bound : ℕ) (list : List ℕ)
+    → ((index item : ℕ) → get_elem? list index ≡ some item → item < bound)
+    → Below bound list
+each_below _ [] _ = tt
+each_below bound (first ∷ rest) each =
+    (each 0 first refl, each_below bound rest λ index item found. each (suc index) item found)
+
+pub below-append : (bound : ℕ) (front back : List ℕ)
+    → Below bound front
+    → Below bound back
+    → Below bound (front ++ back)
+below-append _ [] _ _ below = below
+below-append bound (_ ∷ front) back (first, rest) below = (first, below-append bound front back rest below)
+
+pub below-split : (bound : ℕ) (front back : List ℕ)
+    → Below bound (front ++ back)
+    → Below bound front × Below bound back
+below-split _ [] _ below = (tt, below)
+below-split bound (_ ∷ front) back (first, rest) =
+    let (below, belows) = below-split bound front back rest in ((first, below), belows)
+
+-- ---- A number and its bytes
+
+pub length-little : (count n : ℕ) → length (little_endian count n) ≡ count
+length-little zero _ = refl
+length-little (suc count) n = ap suc (length-little count (n / 256))
+
+pub little-below : (count n : ℕ) → Below 256 (little_endian count n)
+little-below zero _ = tt
+little-below (suc count) n = (omega, little-below count (n / 256))
+
+pub written-read : (bytes : List ℕ)
+    → Below 256 bytes
+    → little_endian (length bytes) (of_little_endian bytes) ≡ bytes
+written-read [] _ = refl
+written-read (byte ∷ rest) (below, belows) =
+    ap₂ ◌∷◌ (omega only below)
+      (ap (little_endian (length rest)) (omega only below) ∙ written-read rest belows)
+
+pub read-written : (count n : ℕ) → n < 256 ^ count → of_little_endian (little_endian count n) ≡ n
+read-written zero _ below = omega only below
+read-written (suc count) n below =
+    ap (λ rest. n % 256 + 256 * rest) (read-written count (n / 256) (omega (pow-suc 256 count, below))) ∙ omega only
+
+pub little-append : (front back : List ℕ)
+    → of_little_endian (front ++ back) ≡ of_little_endian front + 256 ^ length front * of_little_endian back
+little-append [] _ = grind
+little-append (first ∷ front) back =
+    ap (λ rest. first + 256 * rest) (little-append front back) ∙ grind only (pow-suc 256 (length front))
+
+pub little-xor : (count a b : ℕ)
+    → little_endian count (bit_xor a b) ≡ zip_with bit_xor (little_endian count a) (little_endian count b)
+unfolding zip_with
+little-xor zero _ _ = refl
+little-xor (suc count) a b =
+    ap₂ ◌∷◌ (bit_xor-mod-two-pow 8 a b)
+      (ap (little_endian count) (bit_xor-div-two-pow 8 a b) ∙ little-xor count (a / 256) (b / 256))
+
+-- ---- Rows
+
+mod _ {A : Type 0} where
+  pub flattened-append : (front back : List (List A))
+      → flattened (front ++ back) ≡ flattened front ++ flattened back
+  flattened-append [] _ = refl
+  flattened-append (row ∷ front) back =
+      ap (λ rest. row ++ rest) (flattened-append front back) ∙ sym (append_assoc row (flattened front) (flattened back))
+
+  abbrev pub EachLong : (size : ℕ) → List (List A) → Type 0
+  EachLong _ [] = Unit
+  EachLong size (row ∷ rest) = (length row ≡ size) × EachLong size rest
+
+  -- Whole rows come out of a list as they went in, whatever follows them.
+  pub rows-flattened : (size more : ℕ) (front : List (List A)) (back : List A)
+      → EachLong size front
+      → rows size (length front + more) (flattened front ++ back) ≡ front ++ rows size more back
+  rows-flattened size more [] back _ = ap (λ count. rows size count back) (zero-add more)
+  rows-flattened size more (row ∷ front) back (long, longs) =
+      ap (λ count. rows size count (flattened (row ∷ front) ++ back)) (suc-add (length front) more)
+      ∙ ap (λ text. rows size (suc (length front + more)) text) (append_assoc row (flattened front) back)
+      ∙ ap₂ ◌∷◌ (ap (λ size. take size (row ++ (flattened front ++ back))) (sym long) ∙ take_left row _)
+          (ap (rows size (length front + more))
+              (ap (λ size. drop size (row ++ (flattened front ++ back))) (sym long) ∙ drop_left row _)
+            ∙ rows-flattened size more front back longs)
+
+  pub flattened-rows : (size count : ℕ) (list : List A)
+      → length list ≡ count * size
+      → flattened (rows size count list) ≡ list
+  flattened-rows _ zero [] _ = refl
+  flattened-rows _ zero (_ ∷ _) long = absurd (grind only long)
+  flattened-rows size (suc count) list long =
+      ap (λ rest. take size list ++ rest)
+        (flattened-rows size count (drop size list)
+          (length-drop size list ∙ ap (λ long. long - size) long ∙ grind))
+      ∙ take-append-drop size list
+
+  pub rows-long : (size count : ℕ) (list : List A) → count * size ≤ length list → EachLong size (rows size count list)
+  rows-long _ zero _ _ = tt
+  rows-long size (suc count) list long =
+      (length-take_of_le size list (grind only long),
+        rows-long size count (drop size list) (let left = length-drop size list in grind only (left, long)))
+
+  pub length-rows : (size count : ℕ) (list : List A) → length (rows size count list) ≡ count
+  length-rows _ zero _ = refl
+  length-rows size (suc count) list = ap suc (length-rows size count (drop size list))
+
+-- ---- Numbers and the bytes that hold them
+
+pub length-bytes_of : (size : ℕ) (numbers : List ℕ) → length (bytes_of size numbers) ≡ length numbers * size
+length-bytes_of _ [] = omega
+length-bytes_of size (first ∷ rest) =
+    length-append (little_endian size first) (bytes_of size rest)
+    ∙ ap₂ ◌+◌ (length-little size first) (length-bytes_of size rest)
+    ∙ grind
+
+pub bytes_of-below : (size : ℕ) (numbers : List ℕ) → Below 256 (bytes_of size numbers)
+bytes_of-below _ [] = tt
+bytes_of-below size (first ∷ rest) =
+    below-append 256 (little_endian size first) (bytes_of size rest) (little-below size first) (bytes_of-below size rest)
+
+-- Rows of bytes, read as numbers and written again.
+pub rows-rewritten : (size : ℕ) (rows : List (List ℕ))
+    → EachLong size rows
+    → Below 256 (flattened rows)
+    → bytes_of size (map of_little_endian rows) ≡ flattened rows
+rows-rewritten _ [] _ _ = refl
+rows-rewritten size (row ∷ rest) (long, longs) below =
+    let (first, later) = below-split 256 row (flattened rest) below in
+    ap₂ ◌++◌ (ap (λ size. little_endian size (of_little_endian row)) (sym long) ∙ written-read row first)
+      (rows-rewritten size rest longs later)
+
+pub numbers-reread : (size : ℕ) (numbers : List ℕ)
+    → Below (256 ^ size) numbers
+    → map of_little_endian (map (little_endian size) numbers) ≡ numbers
+numbers-reread _ [] _ = refl
+numbers-reread size (first ∷ rest) (below, belows) =
+    ap₂ ◌∷◌ (read-written size first below) (numbers-reread size rest belows)
+
+pub bytes-long : (size : ℕ) (numbers : List ℕ) → EachLong size (map (little_endian size) numbers)
+bytes-long _ [] = tt
+bytes-long size (first ∷ rest) = (length-little size first, bytes-long size rest)
+
+-- ---- The words of 4 bytes
+
+pub words-rewritten : (bytes : List ℕ) (count : ℕ)
+    → length bytes ≡ count * 4
+    → Below 256 bytes
+    → bytes_of 4 (words_of bytes) ≡ bytes
+words-rewritten bytes count long below =
+    let whole : length bytes ≡ length bytes / 4 * 4 = omega only long in
+    let same = flattened-rows 4 (length bytes / 4) bytes whole in
+    rows-rewritten 4 (rows 4 (length bytes / 4) bytes) (rows-long 4 (length bytes / 4) bytes (omega only whole))
+      (subst (Below 256) (sym same) below)
+    ∙ same
+
+pub words-reread : (words : List ℕ) → Below (2 ^ 32) words → words_of (bytes_of 4 words) ≡ words
+words-reread words below =
+    let bytes = map (little_endian 4) words in
+    let count : length (flattened bytes) / 4 ≡ length bytes + 0 =
+          let long = length-bytes_of 4 words in let same = length-map words (little_endian 4) in omega only (long, same) in
+    ap (λ count. map of_little_endian (rows 4 count (flattened bytes))) count
+    ∙ ap (λ text. map of_little_endian (rows 4 (length bytes + 0) text)) (sym (append-nil (flattened bytes)))
+    ∙ ap (map of_little_endian) (rows-flattened 4 0 bytes [] (bytes-long 4 words) ∙ append-nil bytes)
+    ∙ numbers-reread 4 words below
