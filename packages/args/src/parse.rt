@@ -6,22 +6,38 @@ use crate::spec::Spec;
 
 /// The matches of `arguments` against `spec`, read from left to right; the first argument that
 /// does not fit is the error.
+#[partial]
+#[never_panics]
 pub(crate) fn parse_arguments<I: Iterator<Item = String>>(
     spec: &Spec,
     arguments: I,
-) -> Result<Matches, ParseError> {
+) -> Result<Matches, ParseError>
+    ensures {
+        specs.Reads (specs.iter.Enumerates I-Iterator.next_gives) (specs.parsed spec.now)
+          (record { source = arguments; count = 0 }) result
+    }
+    total_if {
+        specs.ending.RunsOut I-Iterator.remaining (I-Iterator.next-total_if this-call) arguments
+          × ((it : _) → I-Drop.drop-total_if this-call it)
+    }
+{
     let mut arguments = arguments.enumerate();
     let mut matches = Matches::none_of(spec);
     let mut only_positionals = false;
     while let Some((index, argument)) = arguments.next() {
-        if only_positionals || argument == "-" || !argument.starts_with('-') {
-            push_positional(spec, &mut matches, index, argument)?;
-        } else if argument == "--" {
-            only_positionals = true;
-        } else if argument.starts_with("--") {
-            read_long(spec, &mut matches, index, &argument, &mut arguments)?;
-        } else {
-            read_short(spec, &mut matches, index, &argument, &mut arguments)?;
+        match argument.strip_prefix('-') {
+            Some(letters) if !only_positionals && !letters.is_empty() => {
+                match letters.strip_prefix('-') {
+                    Some(body) if body.is_empty() => only_positionals = true,
+                    Some(body) => {
+                        read_long(spec, &mut matches, index, &argument, body, &mut arguments)?;
+                    }
+                    None => {
+                        read_short(spec, &mut matches, index, &argument, letters, &mut arguments)?;
+                    }
+                }
+            }
+            _ => push_positional(spec, &mut matches, index, argument)?,
         }
     }
     if matches.positionals.len() < spec.positionals.min {
@@ -38,7 +54,15 @@ fn push_positional(
     matches: &mut Matches,
     index: usize,
     argument: String,
-) -> Result<(), ParseError> {
+) -> Result<(), ParseError>
+    ensures {
+        (parts : List specs.Part) (mode : specs.Mode) → matches.old ≡ specs.matches_of spec.now parts
+          → elim (specs.read_positional spec.now index argument parts mode) [
+              | Ok next ↦ (result ≡ Ok tt) × (matches.new ≡ specs.matches_of spec.now next.parts)
+              | Err error ↦ result ≡ Err error
+            ]
+    }
+{
     if let Some(max) = spec.positionals.max {
         if matches.positionals.len() >= max {
             return Err(ParseError::TooManyPositionals { index, argument, max });
@@ -48,20 +72,31 @@ fn push_positional(
     Ok(())
 }
 
-/// Reads `--name` or `--name=value`, and for an option without `=` the next argument.
+/// Reads `--name` or `--name=value`, and for an option without `=` the next argument. `body` is
+/// `argument` without its dashes.
+#[partial]
+#[never_panics]
 fn read_long<I: Iterator<Item = (usize, String)>>(
     spec: &Spec,
     matches: &mut Matches,
     index: usize,
     argument: &str,
+    body: &str,
     arguments: &mut I,
-) -> Result<(), ParseError> {
-    let body = &argument[2..];
-    let (name, attached) = match body.split_once('=') {
-        Some((name, value)) => (name, Some(value)),
-        None => (body, None),
-    };
-    let option = format!("--{}", name);
+) -> Result<(), ParseError>
+    requires starts { (argument.now ≡ specs.dash ∷ specs.dash ∷ body.now) × (body.now ≢ []) }
+    requires matched { (parts : List specs.Part) × (matches.old ≡ specs.matches_of spec.now parts) }
+    ensures {
+        (parts : List specs.Part) → matches.old ≡ specs.matches_of spec.now parts
+          → specs.GoesOn I-Iterator.next_gives
+              (λ rest. specs.read_from spec.now (record { parts = parts; mode = specs.any })
+                ((index, argument.now) ∷ rest))
+              arguments.old spec.now result matches.new arguments.new
+    }
+    total_if { I-Iterator.next-total_if this-call arguments }
+{
+    let (name, attached) = split_value(body);
+    let option = long_option(name);
     let Some(position) = spec.find_long(name) else {
         return Err(ParseError::UnknownOption { index, argument: String::from(argument), option });
     };
@@ -87,30 +122,58 @@ fn read_long<I: Iterator<Item = (usize, String)>>(
     Ok(())
 }
 
+/// The name before the first `=`, and the value after it.
+fn split_value(body: &str) -> (&str, Option<&str>)
+    ensures { (result.0.now, specs.referent result.1) ≡ specs.split_value body.now }
+{
+    match body.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (body, None),
+    }
+}
+
 /// Reads a cluster of short letters, `-abc`, each a flag until one is an option: that option
 /// takes the rest of the cluster as its value, or the next argument when the cluster ends with it.
+/// `letters` is `argument` without its dash.
+#[partial]
+#[never_panics]
 fn read_short<I: Iterator<Item = (usize, String)>>(
     spec: &Spec,
     matches: &mut Matches,
     index: usize,
     argument: &str,
+    letters: &str,
     arguments: &mut I,
-) -> Result<(), ParseError> {
-    let letters = &argument[1..];
-    for (offset, letter) in letters.char_indices() {
+) -> Result<(), ParseError>
+    requires starts {
+        (argument.now ≡ specs.dash ∷ letters.now)
+          × (first : ℕ) × (rest : List ℕ) × (letters.now ≡ first ∷ rest) × (first ≢ specs.dash)
+    }
+    requires matched { (parts : List specs.Part) × (matches.old ≡ specs.matches_of spec.now parts) }
+    ensures {
+        (parts : List specs.Part) → matches.old ≡ specs.matches_of spec.now parts
+          → specs.GoesOn I-Iterator.next_gives
+              (λ rest. specs.read_from spec.now (record { parts = parts; mode = specs.any })
+                ((index, argument.now) ∷ rest))
+              arguments.old spec.now result matches.new arguments.new
+    }
+    total_if { I-Iterator.next-total_if this-call arguments }
+{
+    let mut letters = letters.chars();
+    while let Some(letter) = letters.next() {
         let Some(position) = spec.find_short(letter) else {
             return Err(ParseError::UnknownOption {
                 index,
                 argument: String::from(argument),
-                option: format!("-{}", letter),
+                option: short_option(letter),
             });
         };
         match &mut matches.given[position].1 {
             Given::Count(count) => *count = count.saturating_add(1),
             Given::Values(values) => {
-                let rest = &letters[offset + letter.len_utf8()..];
+                let rest = letters.as_str();
                 let value = if rest.is_empty() {
-                    next_value(index, argument, format!("-{}", letter), arguments)?
+                    next_value(index, argument, short_option(letter), arguments)?
                 } else {
                     String::from(rest)
                 };
@@ -122,13 +185,38 @@ fn read_short<I: Iterator<Item = (usize, String)>>(
     Ok(())
 }
 
+/// The long option `name` as an error names it.
+fn long_option(name: &str) -> String
+    ensures { result ≡ specs.dash ∷ specs.dash ∷ name.now }
+{
+    format!("--{}", name)
+}
+
+/// The short option `letter` as an error names it.
+fn short_option(letter: char) -> String
+    ensures { result ≡ specs.dash ∷ specs.encode letter }
+{
+    format!("-{}", letter)
+}
+
 /// The argument after the option at `index`, taken as its value whatever it holds.
+#[partial]
+#[never_panics]
 fn next_value<I: Iterator<Item = (usize, String)>>(
     index: usize,
     argument: &str,
     option: String,
     arguments: &mut I,
-) -> Result<String, ParseError> {
+) -> Result<String, ParseError>
+    ensures {
+        elim result [
+          | Ok value ↦ (number : ℕ) × I-Iterator.next_gives arguments.old (Some (number, value)) arguments.new
+          | Err error ↦ I-Iterator.next_gives arguments.old None arguments.new
+              × (let argument = argument.now in error ≡ types.MissingValue index argument option)
+        ]
+    }
+    total_if { I-Iterator.next-total_if this-call arguments }
+{
     match arguments.next() {
         Some((_, value)) => Ok(value),
         None => Err(ParseError::MissingValue { index, argument: String::from(argument), option }),
