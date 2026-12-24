@@ -9,13 +9,15 @@ use std::fmt;
 
 use crate::value::Value;
 
+ghost { use Rattle.rattlebell__json.specs.Writing as writing };
+
 /// The compact JSON text of the value: no whitespace between its tokens.
 impl fmt::Display for Value {
     ghost shows = { λ value. Some (specs.exactly (specs.compact value)) };
 
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut text = String::new();
-        write_value(self, None, 0, &mut text);
+        write_value(self, None, "", &mut text);
         write!(f, "{}", text)
     }
 }
@@ -29,14 +31,16 @@ impl Value {
         ensures { result ≡ specs.indented indent self.now }
     {
         let mut text = String::new();
-        write_value(self, Some(indent as usize), 0, &mut text);
+        write_value(self, Some(indent as usize), "", &mut text);
         text
     }
 }
 
-/// Writes `value` at nesting `level`: compact for no `indent`, else indented by that many spaces
-/// per level.
-fn write_value(value: &Value, indent: Option<usize>, level: usize, out: &mut String) {
+/// Writes `value` compact for no `indent`, else indented by that many spaces per level. `margin` is
+/// the space in front of each line at the level of `value`.
+fn write_value(value: &Value, indent: Option<usize>, margin: &str, out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.written indent margin.now value.now }
+{
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(true) => out.push_str("true"),
@@ -45,73 +49,82 @@ fn write_value(value: &Value, indent: Option<usize>, level: usize, out: &mut Str
         Value::String(text) => write_string(text, out),
         Value::Array(items) => {
             out.push('[');
-            let mut index = 0;
-            while index < items.len() {
-                if index > 0 {
-                    out.push(',');
-                }
-                break_line(indent, level + 1, out);
-                write_value(&items[index], indent, level + 1, out);
-                index += 1;
-            }
             if !items.is_empty() {
-                break_line(indent, level, out);
+                let inner = deeper(indent, margin);
+                let mut index = 0;
+                while index < items.len() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    break_line(indent, &inner, out);
+                    write_value(&items[index], indent, &inner, out);
+                    index += 1;
+                }
+                break_line(indent, margin, out);
             }
             out.push(']');
         }
         Value::Object(object) => {
             out.push('{');
-            let mut first = true;
-            for (key, member) in object {
-                if !first {
-                    out.push(',');
-                }
-                first = false;
-                break_line(indent, level + 1, out);
-                write_string(key, out);
-                out.push_str(if indent.is_some() { ": " } else { ":" });
-                write_value(member, indent, level + 1, out);
-            }
             if !object.is_empty() {
-                break_line(indent, level, out);
+                let inner = deeper(indent, margin);
+                let mut first = true;
+                for (key, member) in object {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    break_line(indent, &inner, out);
+                    write_string(key, out);
+                    out.push_str(if indent.is_some() { ": " } else { ":" });
+                    write_value(member, indent, &inner, out);
+                }
+                break_line(indent, margin, out);
             }
             out.push('}');
         }
     }
 }
 
-/// Starts a new line indented to `level`; compact text, with no `indent`, has no lines.
-fn break_line(indent: Option<usize>, level: usize, out: &mut String) {
+/// The margin one level below `margin`. Compact text has an empty margin on every level, so its
+/// copy allocates nothing.
+fn deeper(indent: Option<usize>, margin: &str) -> String
+    ensures { result ≡ writing.deeper indent margin.now }
+{
+    let mut inner = String::from(margin);
     if let Some(indent) = indent {
+        inner.push_str(&" ".repeat(indent));
+    }
+    inner
+}
+
+/// Starts a new line at `margin`; compact text, with no `indent`, has no lines.
+fn break_line(indent: Option<usize>, margin: &str, out: &mut String)
+    ensures { out.new ≡ out.old ++ writing.line_break indent margin.now }
+{
+    if indent.is_some() {
         out.push('\n');
-        out.push_str(&" ".repeat(indent * level));
+        out.push_str(margin);
     }
 }
 
 /// Writes `text` as a JSON string: the quote, the backslash, and each byte below 0x20 escaped as
 /// section 7 demands, the short form where one exists, and every other character as it is.
-fn write_string(text: &str, out: &mut String) {
+fn write_string(text: &str, out: &mut String)
+    ensures { out.new ≡ out.old ++ specs.string_text text.now }
+{
     out.push('"');
     let bytes = text.as_bytes();
     let mut run = 0;
     let mut index = 0;
     while index < bytes.len() {
         let byte = bytes[index];
-        let short = match byte {
-            b'"' => Some("\\\""),
-            b'\\' => Some("\\\\"),
-            0x08 => Some("\\b"),
-            0x0c => Some("\\f"),
-            b'\n' => Some("\\n"),
-            b'\r' => Some("\\r"),
-            b'\t' => Some("\\t"),
-            _ => None,
-        };
+        let short = short_escape(byte);
         if short.is_some() || byte < 0x20 {
             out.push_str(&text[run..index]);
             match short {
                 Some(escape) => out.push_str(escape),
-                None => out.push_str(&format!("\\u{:04x}", byte)),
+                None => write_code(byte, out),
             }
             run = index + 1;
         }
@@ -119,4 +132,29 @@ fn write_string(text: &str, out: &mut String) {
     }
     out.push_str(&text[run..]);
     out.push('"');
+}
+
+/// The two-character escape of `byte`, if section 7 has one.
+fn short_escape(byte: u8) -> Option<&'static str>
+    ensures { specs.seen result ≡ elim (writing.short_mark byte) [ Some mark ↦ Some [ 92, mark ] | None ↦ None ] }
+{
+    match byte {
+        b'"' => Some("\\\""),
+        b'\\' => Some("\\\\"),
+        0x08 => Some("\\b"),
+        0x0c => Some("\\f"),
+        b'\n' => Some("\\n"),
+        b'\r' => Some("\\r"),
+        b'\t' => Some("\\t"),
+        _ => None,
+    }
+}
+
+/// Writes the escape of a control byte by its code, whose two high digits are zero.
+fn write_code(byte: u8, out: &mut String)
+    requires is_control { byte < 0x20 }
+    requires has_no_mark { writing.short_mark byte ≡ None }
+    ensures { out.new ≡ out.old ++ writing.written_byte byte }
+{
+    out.push_str(&format!("\\u00{:x}{:x}", byte / 16, byte % 16));
 }
