@@ -5,8 +5,8 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::marker::PhantomData;
 
 use crate::limbs;
+use crate::montgomery;
 use crate::residue::Residue;
-use crate::walk::sum_of_multiples;
 
 /// An odd modulus of at least 3 that fits `N` limbs of 64 bits, with what its products need.
 ///
@@ -55,24 +55,20 @@ impl<M, const N: usize> Modulus<M, N> {
         if modulus[0] & 1 == 0 {
             return Err(ModulusError::Even);
         }
-        let mut made = Modulus {
-            modulus,
-            negative_inverse: negative_inverse(modulus[0]),
-            one: [0; N],
-            r_squared: [0; N],
-            marker: PhantomData,
-        };
+        let negative_inverse = montgomery::negative_inverse(modulus[0]);
 
         // The highest power of two below the modulus, doubled up to R.
-        made.one[(bit_length - 1) / 64] = 1 << ((bit_length - 1) % 64);
+        let mut one = [0; N];
+        one[(bit_length - 1) / 64] = 1 << ((bit_length - 1) % 64);
         for _ in bit_length - 1..64 * N {
-            made.one = made.add_limbs(&made.one, &made.one);
+            one = montgomery::add(&modulus, &one, &one);
         }
 
         // The Montgomery form of 2^(64 * N), which is R, is R^2.
-        let two = Residue::from_montgomery_form(made.add_limbs(&made.one, &made.one));
-        made.r_squared = made.power(&two, &(64 * N as u64).to_be_bytes()).limbs;
-        Ok(made)
+        let two = montgomery::add(&modulus, &one, &one);
+        let exponent = (64 * N as u64).to_be_bytes();
+        let r_squared = montgomery::power(&modulus, negative_inverse, &one, &two, &exponent);
+        Ok(Modulus { modulus, negative_inverse, one, r_squared, marker: PhantomData })
     }
 
     /// The residue 0.
@@ -94,7 +90,7 @@ impl<M, const N: usize> Modulus<M, N> {
         if !borrow {
             return Err(NotReduced);
         }
-        Ok(Residue::from_montgomery_form(self.multiply_limbs(&number, &self.r_squared)))
+        Ok(self.residue_of(&number))
     }
 
     /// The number whose big-endian bytes are `bytes`, of any length, modulo the modulus; the empty one
@@ -102,36 +98,35 @@ impl<M, const N: usize> Modulus<M, N> {
     pub fn reduce(&self, bytes: &[u8]) -> Residue<M, N> {
         // The Montgomery form of the number read so far is that number times R, so the next chunk is
         // added to it as it stands, and one product with R^2 makes the Montgomery form of the two.
-        let mut sum = [0; N];
+        let mut sum = self.zero();
         for chunk in bytes.rchunks(8 * N).rev() {
             let number = limbs::from_be_bytes(chunk).unwrap_or([0; N]);
-            sum = self.multiply_limbs(&self.add_limbs(&sum, &number), &self.r_squared);
+            sum = self.residue_of(&montgomery::add(&self.modulus, &sum.limbs, &number));
         }
-        Residue::from_montgomery_form(sum)
+        sum
     }
 
     /// The big-endian bytes of `residue`, eight per limb, so `8 * N` of them with leading zeros.
     pub fn to_be_bytes(&self, residue: &Residue<M, N>) -> Vec<u8> {
         let mut one = [0; N];
         one[0] = 1;
-        limbs::to_be_bytes(&self.multiply_limbs(&residue.limbs, &one))
+        limbs::to_be_bytes(&montgomery::multiply(&self.modulus, self.negative_inverse, &residue.limbs, &one))
     }
 
     /// `left + right`.
     pub fn add(&self, left: &Residue<M, N>, right: &Residue<M, N>) -> Residue<M, N> {
-        Residue::from_montgomery_form(self.add_limbs(&left.limbs, &right.limbs))
+        Residue::from_montgomery_form(montgomery::add(&self.modulus, &left.limbs, &right.limbs))
     }
 
     /// `left - right`.
     pub fn subtract(&self, left: &Residue<M, N>, right: &Residue<M, N>) -> Residue<M, N> {
-        let (difference, borrow) = limbs::subtract(&left.limbs, &right.limbs);
-        let (wrapped, _) = limbs::add(&difference, &self.modulus);
-        Residue::from_montgomery_form(limbs::select(borrow, &wrapped, &difference))
+        Residue::from_montgomery_form(montgomery::subtract(&self.modulus, &left.limbs, &right.limbs))
     }
 
     /// `left * right`.
     pub fn multiply(&self, left: &Residue<M, N>, right: &Residue<M, N>) -> Residue<M, N> {
-        Residue::from_montgomery_form(self.multiply_limbs(&left.limbs, &right.limbs))
+        let product = montgomery::multiply(&self.modulus, self.negative_inverse, &left.limbs, &right.limbs);
+        Residue::from_montgomery_form(product)
     }
 
     /// `residue * residue`.
@@ -143,7 +138,8 @@ impl<M, const N: usize> Modulus<M, N> {
     /// empty one is 0. The exponent has to be public, since the steps depend on it; `base` may be a
     /// secret.
     pub fn power(&self, base: &Residue<M, N>, exponent: &[u8]) -> Residue<M, N> {
-        sum_of_multiples(self.one(), &[(*base, exponent)], |left, right| self.multiply(left, right))
+        let power = montgomery::power(&self.modulus, self.negative_inverse, &self.one, &base.limbs, exponent);
+        Residue::from_montgomery_form(power)
     }
 
     /// The inverse of `residue` where the modulus is a prime p, which the caller has to know: its power
@@ -156,41 +152,10 @@ impl<M, const N: usize> Modulus<M, N> {
         self.power(residue, &limbs::to_be_bytes(&exponent))
     }
 
-    /// `left + right`, less the modulus once where the sum is not below it. With `left` below the modulus
-    /// the answer is below R, and with `right` below it too the answer is below the modulus.
-    fn add_limbs(&self, left: &[u64; N], right: &[u64; N]) -> [u64; N] {
-        let (sum, carry) = limbs::add(left, right);
-        self.subtract_modulus_once(&sum, carry)
-    }
-
-    /// `left * right / R` modulo the modulus, for `right` below the modulus and any `left`: the
-    /// Montgomery product, with one step of the reduction after each limb of `left`.
-    fn multiply_limbs(&self, left: &[u64; N], right: &[u64; N]) -> [u64; N] {
-        // `sum`, with `top` as the bit above it, stays below twice the modulus.
-        let mut sum = [0; N];
-        let mut top = false;
-        for &factor in left {
-            let mut high = 0;
-            for index in 0..N {
-                (sum[index], high) = factor.carrying_mul_add(right[index], sum[index], high);
-            }
-
-            // The multiple of the modulus that makes the lowest limb 0, which the shift then drops.
-            let multiple = sum[0].wrapping_mul(self.negative_inverse);
-            let (_, mut carry) = multiple.carrying_mul_add(self.modulus[0], sum[0], 0);
-            for index in 1..N {
-                (sum[index - 1], carry) = multiple.carrying_mul_add(self.modulus[index], sum[index], carry);
-            }
-            (sum[N - 1], top) = high.carrying_add(carry, top);
-        }
-        self.subtract_modulus_once(&sum, top)
-    }
-
-    /// `number`, with `carry` as the bit above it, less the modulus once where it is not below it.
-    fn subtract_modulus_once(&self, number: &[u64; N], carry: bool) -> [u64; N] {
-        let (difference, borrow) = limbs::subtract(number, &self.modulus);
-        let is_below = borrow & !carry;
-        limbs::select(is_below, number, &difference)
+    /// The residue of `number`, which may be any number of `N` limbs.
+    fn residue_of(&self, number: &[u64; N]) -> Residue<M, N> {
+        let product = montgomery::multiply(&self.modulus, self.negative_inverse, number, &self.r_squared);
+        Residue::from_montgomery_form(product)
     }
 }
 
@@ -208,16 +173,6 @@ fn bit_length<const N: usize>(number: &[u64; N]) -> usize {
         Some(top) => 64 * top + 64 - number[top].leading_zeros() as usize,
         None => 0,
     }
-}
-
-/// -1/`odd` modulo 2^64 by Newton's iteration: `odd` is its own inverse modulo 8, and each step doubles
-/// the count of right bits, from 3 to 96.
-fn negative_inverse(odd: u64) -> u64 {
-    let mut inverse = odd;
-    for _ in 0..5 {
-        inverse = inverse.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inverse)));
-    }
-    inverse.wrapping_neg()
 }
 
 impl fmt::Display for ModulusError {

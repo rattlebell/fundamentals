@@ -1,0 +1,82 @@
+#![dialect(Rust)]
+
+//! Arithmetic modulo an odd number m of `N` limbs, on numbers in Montgomery form: each stands for itself
+//! divided by R = 2^(64 * `N`). No function here has a branch or an index that depends on the value of a
+//! limb; the exponent of `power` is public.
+//!
+//! The functions take the limbs of m and, for a product, -1/m modulo 2^64, so they serve a `Modulus` and
+//! the making of one alike.
+
+use crate::limbs;
+use crate::walk::sum_of_multiples;
+
+/// `left + right`, less the modulus once where the sum is not below it. With `left` below the modulus
+/// the answer is below R, and with `right` below it too the answer is below the modulus.
+pub(crate) fn add<const N: usize>(modulus: &[u64; N], left: &[u64; N], right: &[u64; N]) -> [u64; N] {
+    let (sum, carry) = limbs::add(left, right);
+    subtract_modulus_once(modulus, &sum, carry)
+}
+
+/// `left - right`, plus the modulus where `left` is below `right`.
+pub(crate) fn subtract<const N: usize>(modulus: &[u64; N], left: &[u64; N], right: &[u64; N]) -> [u64; N] {
+    let (difference, borrow) = limbs::subtract(left, right);
+    let (wrapped, _) = limbs::add(&difference, modulus);
+    limbs::select(borrow, &wrapped, &difference)
+}
+
+/// `left * right / R` modulo the modulus, for `right` below the modulus and any `left`: the
+/// Montgomery product, with one step of the reduction after each limb of `left`.
+pub(crate) fn multiply<const N: usize>(
+    modulus: &[u64; N],
+    negative_inverse: u64,
+    left: &[u64; N],
+    right: &[u64; N],
+) -> [u64; N] {
+    // `sum`, with `top` as the bit above it, stays below twice the modulus.
+    let mut sum = [0; N];
+    let mut top = false;
+    for &factor in left {
+        let mut high = 0;
+        for index in 0..N {
+            (sum[index], high) = factor.carrying_mul_add(right[index], sum[index], high);
+        }
+
+        // The multiple of the modulus that makes the lowest limb 0, which the shift then drops.
+        let multiple = sum[0].wrapping_mul(negative_inverse);
+        let (_, mut carry) = multiple.carrying_mul_add(modulus[0], sum[0], 0);
+        for index in 1..N {
+            (sum[index - 1], carry) = multiple.carrying_mul_add(modulus[index], sum[index], carry);
+        }
+        (sum[N - 1], top) = high.carrying_add(carry, top);
+    }
+    subtract_modulus_once(modulus, &sum, top)
+}
+
+/// `base` to the power of the number whose big-endian bytes are `exponent`, where `one` is the
+/// Montgomery form of 1. The steps depend on the exponent.
+pub(crate) fn power<const N: usize>(
+    modulus: &[u64; N],
+    negative_inverse: u64,
+    one: &[u64; N],
+    base: &[u64; N],
+    exponent: &[u8],
+) -> [u64; N] {
+    sum_of_multiples(*one, &[(*base, exponent)], |left, right| multiply(modulus, negative_inverse, left, right))
+}
+
+/// -1/`odd` modulo 2^64 by Newton's iteration: `odd` is its own inverse modulo 8, and each step doubles
+/// the count of right bits, from 3 to 96.
+pub(crate) fn negative_inverse(odd: u64) -> u64 {
+    let mut inverse = odd;
+    for _ in 0..5 {
+        inverse = inverse.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inverse)));
+    }
+    inverse.wrapping_neg()
+}
+
+/// `number`, with `carry` as the bit above it, less the modulus once where it is not below it.
+fn subtract_modulus_once<const N: usize>(modulus: &[u64; N], number: &[u64; N], carry: bool) -> [u64; N] {
+    let (difference, borrow) = limbs::subtract(number, modulus);
+    let is_below = borrow & !carry;
+    limbs::select(is_below, number, &difference)
+}
