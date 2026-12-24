@@ -7,7 +7,10 @@ forge bytes with a chosen checksum, so never use one to authenticate or to tell 
 gzip, PNG, and zip use. `Adler32` is the checksum of RFC 1950, section 8.2 (modulus 65521) that zlib streams carry.
 Each is a streaming state and a one-call function. No input panics, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+`bell check` proves every function total and each public one to answer what its contract says: `crc32` the bit-by-bit
+division of `specs/Crc32.antt`, `adler32` the two sums of `specs/Adler32.antt`. Each contract leaves one right result
+per input. A message given in parts answers the same as in one call, and two states with equal checksums are equal. Not
+proven: which changes of bytes a checksum catches.
 
 ## Example
 
