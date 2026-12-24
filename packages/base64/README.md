@@ -45,11 +45,15 @@ For both alphabets, with and without padding, and for all inputs:
 - `decode` takes a text only when it is the one `encode` writes for the bytes it returns.
 - Any other text gives the one `DecodeError` that "API" above names for it, with the index, the byte, and the counts it
   holds. The contract leaves no second answer for any text.
-- `Display` of a `DecodeError` writes the message `specs/Message.antt` holds for it.
+- `Display` of `DecodeError` writes exactly the text `shown` gives for the error for a plain `{}`, and fails only when
+  its writer does. A later version may word a text anew.
 
-The contracts stand beside the functions in `src/`, and `specs/Lib.antt` defines the words they use. For the proofs of
-your own package, `lemmas/Roundtrip.antt` holds the laws of these texts, such as `injective`: two lists of bytes never
-have the same text.
+The contracts stand beside the functions in `src/`, in the words of `specs/Lib.antt`. `lemmas/Laws.antt` holds what
+follows for the proofs of a caller, such as that two lists of bytes never have the same text. Import it from
+`Rattle.rattlebell__base64.specs.Lemmas.Laws`.
+
+Not proven: the text `Display` writes for a hole with options such as `{:>60}`, the text `Debug` writes, and that the
+memory suffices.
 
 ## Limits
 
