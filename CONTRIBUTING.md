@@ -1,16 +1,17 @@
 # Contributing
 
-Each package follows the rules below. They exist so that every package can later take its proofs without a change of
+Each package follows the rules below. They exist so that every package can take its proofs without a change of
 shape. `docs/GUIDE.md` of the Rattle repository and the README of its Rust dialect
 (`tests/dialect/README.md`) explain the terms.
 
 ## The rules of a package
 
 1. **A plain Rattle root, the code in dialect modules.** `src/lib.rt` is plain Rattle and holds only the crate doc,
-   `mod` lines, and `pub use` lines. Every other module starts with `#![dialect(Rust)]`. A plain root keeps the crate
-   confined, so it can do no IO; the dialect keeps overflow, index, and cast checked at run time, which leaves no proof
-   goal. No function is marked `#[unconfined]`. Every function is therefore partial, and the package README says so in
-   one line.
+   `mod` lines, `pub use` lines, and `#![total]` once every function of the package is proven total. Every other module
+   starts with `#![dialect(Rust)]`. A plain root keeps the crate confined, so it can do no IO; the dialect keeps
+   overflow, index, and cast checked at run time, which leaves no proof goal in a function that is not total. No
+   function is marked `#[unconfined]`. Without `#![total]` a function is partial, and the package README says in one
+   line which of the two its functions are.
 2. **Lawful traits on every public type.** In the dialect, the names `PartialEq`, `Eq`, `PartialOrd`, `Ord`, and
    `Hash` stand for the loose traits, which meet no lawful bound. `std::lang::rust::native` holds the lawful traits of
    the same names: import them from there, so that a derive gives the lawful ones, and write no impl of them by hand,
@@ -31,13 +32,32 @@ shape. `docs/GUIDE.md` of the Rattle repository and the README of its Rust diale
    value takes `holds_laws_of_one_value`. What takes its bytes in parts goes through `same_however_cut` of
    `tests/src/splits.rt`, or through `check_splits_and_forks` of it when it is a `Clone` that answers only at its end,
    such as a hash. A check of a tag refuses each of the `wrong_tags` of `tests/src/tags.rt`.
-5. **No `proof` key in a manifest.** The key declares what a package proves, and no function states a contract yet, as
-   "State" in the README says.
+5. **No `proof` key in a manifest**, also not in a package with proofs. The key is only the word of the publisher, which
+   the registry does not verify, while the platform checks each version itself, as "Using a version early" in the README
+   says. What a package proves stands in its README.
 6. **No `minimumReleaseAgeExclude` in any manifest.** bell reads it only in the root project of an install, so in a
    package it does nothing. The README shows the line a project of a user adds.
 
 Every public item has a doc comment. A package that depends on a sibling takes it by path and by version, such as
 `{ "path": "../sha2", "version": "^0.1.0" }`, since a publish needs the version.
+
+## Contracts and proofs
+
+A package may state contracts, and `bell check` then proves them. `packages/base64` is the example. Each part has its
+place:
+
+- `src/`: the contract of a function stands between its signature and its body, as `requires` and `ensures`, also in a
+  module of the Rust dialect. It is part of the public surface of the package, and so are the specs it names.
+- `specs/`: the words the contracts are written in. A spec stands apart from the code: it follows the RFC or the
+  standard of the format, and names no function and no constant of the package, since it would change along with a fault
+  there. `specs/Lib.antt` exports what a contract writes as `specs.<name>`.
+- `lemmas/`: laws of the specs that the proofs of other packages may import, listed in `specs/Lemmas.antt`.
+- `proofs/`: the loop invariants in `Invariants.antt`, and an answer to each goal the tactic leaves open. `Lib.antt`
+  names the default tactic, without which no contract of the dialect is proven. No other package names these files, so
+  they may change freely.
+
+No proof takes an axiom. Before a contract is merged, plant a fault in the code or in the contract and see that
+`bell check` accepts it no more: it says `refused`, or `undecided` where the fault breaks a written proof. The README of the package says what is proven, in words a caller reads without the specs.
 
 ## The verified build
 

@@ -6,9 +6,10 @@ program needs on day one and `std` lacks. Each folder of `packages/` is one pack
 
 ## State
 
-- **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
-  where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of
-  each package, and the README of each package says what that means for a caller today.
+- **Contracts and proofs come package by package.** A package that has them holds the folders `specs/` and `proofs/`,
+  and its README says what is proven. The functions of any other package state no contract, so no theorem covers what
+  they return, also where `bell check`, the verified build of bell, accepts the package; its README says what that
+  means for a caller.
 - **Versions start at 0.1.0.** Under 0.x a minor version may break the API.
 
 ## Using a version early
@@ -43,6 +44,9 @@ hold applies here.
 | Path                              | What it holds                                                                              |
 | --------------------------------- | ------------------------------------------------------------------------------------------ |
 | `packages/<name>`                 | a package: manifest, `LICENSE`, `README.md`, `src/`, `CHANGELOG.md` from its first release |
+| `packages/<name>/specs`           | what the contracts of the package say, in a package that states any                        |
+| `packages/<name>/lemmas`          | laws of its specs that the proofs of other packages may import                             |
+| `packages/<name>/proofs`          | the proofs of its contracts                                                                |
 | `tests`                           | `fundamentals_tests`, the one private test program of every package                        |
 | `tests/src/<name>.rt`             | the checks of one package against known answers                                            |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                           |
