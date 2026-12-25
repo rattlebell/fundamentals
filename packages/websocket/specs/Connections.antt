@@ -1,0 +1,156 @@
+-- What each call makes of a connection, over the record of its fields (RFC 6455, sections 1.4, 5.5, and 7).
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.core.specs.Traits.Iterator use Steps
+from Rattle.rattlebell__websocket.specs.Frames use close_payload, frame_of, is_control
+from Rattle.rattlebell__websocket.specs.Receiving use Answer, fails, fresh_reader, gives, most_bytes, next, waits
+from Rattle.rattlebell__websocket.types use
+    CloseDue, Closed, Closing, NotOpen, Open, close-CloseCode, close-CloseReason, connection-Connection,
+    connection-SendError, connection-State, frame-MessageKind, limits-Limits, message-Message,
+    receive_error-ReceiveError
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from RattleLanguage.Options use bind
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, not, ◌&&◌
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The code that tells the peer of an error (section 7.4.1).
+abbrev pub code_of : receive_error-ReceiveError → close-CloseCode
+code_of receive_error-ReceiveError.InvalidUtf8 = record { value = 1007 }
+code_of (receive_error-ReceiveError.FrameTooLong _) = record { value = 1009 }
+code_of (receive_error-ReceiveError.MessageTooLong _) = record { value = 1009 }
+code_of _ = record { value = 1002 }
+
+abbrev pub code_in : Option close-CloseReason → Option close-CloseCode
+code_in reason = bind reason λ it. some it.code
+
+abbrev pub is_reading : connection-State → Bool
+is_reading Open = true
+is_reading Closing = true
+is_reading CloseDue = false
+is_reading Closed = false
+
+-- Whether a connection in this state sends the message, but for its length.
+abbrev pub may_send : connection-State → message-Message → Bool
+may_send Open _ = true
+may_send Closing (message-Message.Ping _) = true
+may_send Closing (message-Message.Pong _) = true
+may_send Closing _ = false
+may_send CloseDue (message-Message.Close _) = true
+may_send CloseDue _ = false
+may_send Closed _ = false
+
+abbrev pub kind_and_payload : message-Message → frame-MessageKind × List ℕ
+kind_and_payload (message-Message.Text text) = (frame-MessageKind.Text, text)
+kind_and_payload (message-Message.Binary bytes) = (frame-MessageKind.Binary, bytes)
+kind_and_payload (message-Message.Ping bytes) = (frame-MessageKind.Ping, bytes)
+kind_and_payload (message-Message.Pong bytes) = (frame-MessageKind.Pong, bytes)
+kind_and_payload (message-Message.Close reason) = (frame-MessageKind.Close, close_payload reason)
+
+-- The payload of a control frame has at most 125 bytes (section 5.5).
+abbrev pub is_too_long : message-Message → Bool
+is_too_long message = is_control (kind_and_payload message).0 && ltb 125 (length (kind_and_payload message).1)
+
+abbrev pub can_send : connection-State → message-Message → Bool
+can_send state message = may_send state message && not (is_too_long message)
+
+-- That a reply that is due can be sent.
+abbrev pub IsSendable : connection-State → (reply : Option message-Message) → Type 0
+IsSendable state none = ⊤
+IsSendable state (some reply) = can_send state reply ≡ true
+
+-- That a message the peer sent is within the limits, or within 125 bytes if it is a control message.
+abbrev pub IsWithin : limits-Limits → message-Message → Type 0
+IsWithin limits message = length (kind_and_payload message).1 ≤ most_bytes limits (kind_and_payload message).0
+
+abbrev pub IsWithinAnswer : limits-Limits → Result (Option message-Message) receive_error-ReceiveError → Type 0
+IsWithinAnswer limits (Ok (some message)) = IsWithin limits message
+IsWithinAnswer _ _ = ⊤
+
+mod _ {R : Type 0} where
+  abbrev pub opened : limits-Limits → connection-Connection R
+  opened limits = record { state = Open; reader = fresh_reader limits; reply = none; role = record {} }
+
+  -- ---- Receiving.
+
+  -- The peer has sent all that is read of it. A Close of this side that is still due carries `code`.
+  abbrev pub ended : connection-Connection R → (code : Option close-CloseCode) → connection-Connection R
+  ended connection code = elim connection.state [
+    | Open ↦ record connection {
+        state = CloseDue;
+        reader = fresh_reader connection.reader.limits;
+        reply = some (message-Message.Close (bind code λ it. some (record { code = it; text = [] })));
+      }
+    | _ ↦ record connection { state = Closed; reader = fresh_reader connection.reader.limits; reply = none }
+  ]
+
+  -- The peer has sent `message`, which makes a reply due if it is a Ping or a Close.
+  abbrev pub told : message-Message → connection-Connection R → connection-Connection R
+  told (message-Message.Ping payload) connection = record connection { reply = some (message-Message.Pong payload) }
+  told (message-Message.Close reason) connection = ended connection (code_in reason)
+  told _ connection = connection
+
+  -- What `receive` answers for what the bytes say, and the connection after it.
+  abbrev pub taken : connection-Connection R → Answer
+      → Result (Option message-Message) receive_error-ReceiveError × connection-Connection R
+  taken connection (waits reader) = (Ok none, record connection { reader = reader })
+  taken connection (gives message reader) = (Ok (some message), told message (record connection { reader = reader }))
+  taken connection (fails error) = (Err error, ended connection (some (code_of error)))
+
+  abbrev pub received : (is_masked : Bool) → connection-Connection R → (input : List ℕ)
+      → Result (Option message-Message) receive_error-ReceiveError × connection-Connection R
+  received is_masked connection input =
+      cond (is_reading connection.state) (taken connection (next is_masked connection.reader input).0)
+        (Ok none, connection)
+
+  -- The bytes that a call which is no error leaves unread.
+  abbrev pub unread : (is_masked : Bool) → connection-Connection R → (input : List ℕ) → List ℕ
+  unread is_masked connection input =
+      cond (is_reading connection.state) (next is_masked connection.reader input).1 []
+
+  -- What `receive` leaves unread, which nothing says after an error.
+  abbrev pub LeavesUnread : (is_masked : Bool) → connection-Connection R → (input : List ℕ)
+      → Result (Option message-Message) receive_error-ReceiveError → (left : List ℕ) → Type 0
+  LeavesUnread is_masked connection input (Ok _) left = left ≡ unread is_masked connection input
+  LeavesUnread _ _ _ (Err _) _ = ⊤
+
+  -- ---- Sending.
+
+  -- A Pong that is due stays so while the peer may still read it.
+  abbrev pub having_sent_close : connection-Connection R → connection-Connection R
+  having_sent_close connection = elim connection.state [
+    | Open ↦ record connection { state = Closing }
+    | _ ↦ record connection { state = Closed; reply = none }
+  ]
+
+  abbrev pub having_sent : message-Message → connection-Connection R → connection-Connection R
+  having_sent (message-Message.Close _) connection = having_sent_close connection
+  having_sent _ connection = connection
+
+  -- The bytes that send `message` under the mask of `key`, and the connection after it.
+  abbrev pub sent : message-Message → (key : Option (List ℕ)) → connection-Connection R
+      → Result (List ℕ) connection-SendError × connection-Connection R
+  sent message key connection =
+      let kind = (kind_and_payload message).0 in
+      let payload = (kind_and_payload message).1 in
+      cond (may_send connection.state message)
+        (cond (is_too_long message) (Err (connection-SendError.ControlTooLong (length payload)), connection)
+          (Ok (frame_of kind payload key), having_sent message connection))
+        (Err (NotOpen connection.state), connection)
+
+  -- ---- One call of `receive` as a step of the iterators of `core`, whose `Yields` and `YieldsThen` speak of many.
+
+  -- An item is a message or an error. The state is the connection with the input that is left.
+  abbrev pub as_answer : Option (Result message-Message receive_error-ReceiveError)
+      → Result (Option message-Message) receive_error-ReceiveError
+  as_answer none = Ok none
+  as_answer (some (Ok message)) = Ok (some message)
+  as_answer (some (Err error)) = Err error
+
+  abbrev pub Receives : (is_masked : Bool)
+      → Steps {0} (connection-Connection R × List ℕ) (Result message-Message receive_error-ReceiveError)
+  Receives is_masked (before, input) item (after, left) =
+      ((as_answer item, after) ≡ received is_masked before input)
+      × LeavesUnread is_masked before input (as_answer item) left

@@ -3,6 +3,7 @@
 //! The bytes of a peer to messages, however the bytes are cut.
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::mem;
 
 use crate::frame::{append_masked, read_close_payload, read_header, Expected, Header, MessageKind, MAX_HEADER_BYTES};
 use crate::limits::Limits;
@@ -20,6 +21,8 @@ pub(crate) struct Reader {
     frame: Option<PartialFrame>,
     /// The message whose next fragment is due, between two of its frames.
     fragmented: Option<PartialMessage>,
+    ghost is_header_short: { length header < specs.header_size header },
+    ghost is_bounded: { specs.IsBounded limits frame fragmented },
 }
 
 /// A frame whose header is read.
@@ -30,6 +33,8 @@ struct PartialFrame {
     received: u64,
     /// The message the payload belongs to, with the bytes of the fragments before this one.
     message: PartialMessage,
+    ghost is_within: { received ≤ header.payload_length },
+    ghost is_whole: { specs.is_control message.kind ≡ true → header.is_final ≡ true },
 }
 
 /// A message of which a part has arrived.
@@ -41,22 +46,30 @@ struct PartialMessage {
     /// How many bytes of a text are whole characters. At most 3 follow them, so no byte is checked often.
     /// It stays 0 for every other kind.
     checked: usize,
+    ghost is_checked: { specs.IsChecked kind payload checked },
 }
 
 impl Reader {
     /// A reader at the start of a stream, which holds each message to `limits`.
-    pub fn new(limits: Limits) -> Reader {
+    pub fn new(limits: Limits) -> Reader
+        ensures { result ≡ specs.fresh_reader limits }
+    {
         Reader { limits, header: Vec::new(), frame: None, fragmented: None }
     }
 
     /// Lets go of the bytes of a message that is not whole, once no more are read.
-    pub fn clear(&mut self) {
+    pub fn clear(&mut self)
+        ensures { self.new ≡ specs.fresh_reader self.old.limits }
+    {
         *self = Reader::new(self.limits);
     }
 
     /// Takes bytes off the front of `input` until one message is whole. `None` says that `input` is used
     /// up before that. `is_masked` is whether the peer has to mask its frames.
-    pub fn read(&mut self, input: &mut &[u8], is_masked: bool) -> Result<Option<Message>, ReceiveError> {
+    pub fn read(&mut self, input: &mut &[u8], is_masked: bool) -> Result<Option<Message>, ReceiveError>
+        ensures { specs.Reads is_masked self.old input.old.now result self.new input.new.now }
+        ensures bounded { specs.IsWithinAnswer self.old.limits result }
+    {
         loop {
             let mut frame = match self.frame.take() {
                 Some(frame) => frame,
@@ -79,23 +92,26 @@ impl Reader {
 
     /// Takes the next header off the front of `input`, or all of `input` if the header is still not whole.
     fn read_header(&mut self, input: &mut &[u8], is_masked: bool) -> Result<Option<Header>, ReceiveError> {
-        // `header` was too short for a whole header, so it holds fewer than `MAX_HEADER_BYTES`, and a
+        // The bytes held were too few for a whole header, so they are fewer than `MAX_HEADER_BYTES`, and a
         // header that is whole now ends within `input`.
-        let held = self.header.len();
+        let mut bytes = mem::take(&mut self.header);
+        let held = bytes.len();
         let available = input.len().min(MAX_HEADER_BYTES - held);
-        self.header.extend_from_slice(&input[..available]);
+        bytes.extend_from_slice(&input[..available]);
         let expected = Expected { is_masked, is_continuation_due: self.fragmented.is_some() };
-        match read_header(&self.header, expected)? {
+        let header = match read_header(&bytes, expected)? {
             Some((header, length)) => {
-                self.header.clear();
+                bytes.clear();
                 *input = &input[length - held..];
-                Ok(Some(header))
+                Some(header)
             }
             None => {
                 *input = &input[available..];
-                Ok(None)
+                None
             }
-        }
+        };
+        self.header = bytes;
+        Ok(header)
     }
 
     /// The frame of `header`, with nothing of its payload yet, if the limits allow it.

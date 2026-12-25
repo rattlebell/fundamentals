@@ -1,0 +1,129 @@
+-- A list of header fields, as RFC 9110, section 5, reads it. A text is the list of its bytes.
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Text.Char use is_ascii_alphanumeric
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__websocket.types use Missing, MissingToken, Repeated, headers-HeaderError
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from RattleLanguage.Options use all, any, bind
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- The name and the value of each field, in order.
+abbrev pub Fields : Type 0
+Fields = List (List ℕ × List ℕ)
+
+abbrev pub contents : List (RefValue (List ℕ)) → List (List ℕ)
+contents = map λ it. it.now
+
+-- What an optional reference refers to.
+abbrev pub bare : {A : Type 0} → Option (RefValue A) → Option A
+bare reference = bind reference λ it. some it.now
+
+abbrev pub each_text : {A B Error : Type 0} (of : A → B) → Result A Error → Result B Error
+each_text of (Ok it) = Ok (of it)
+each_text _ (Err error) = Err error
+
+-- `text` is all that `as_ref` can answer for `it`, whose contract is a relation.
+abbrev pub ReadsAs : {A : Type 0} (gives : A → List ℕ → Type 0) (it : A) (text : List ℕ) → Type 0
+ReadsAs gives it text = (answer : List ℕ) → gives it answer → answer ≡ text
+
+abbrev pub AreFields : {N V : Type 0} (name_gives : N → List ℕ → Type 0) (value_gives : V → List ℕ → Type 0)
+    → List (N × V) → Fields → Type 0
+AreFields _ _ [] [] = ⊤
+AreFields name_gives value_gives ((name, value) ∷ rest) (field ∷ fields) =
+    ReadsAs name_gives name field.0 × ReadsAs value_gives value field.1 × AreFields name_gives value_gives rest fields
+AreFields _ _ _ _ = ⊥
+
+-- ---- Words on a text.
+
+abbrev pub same_but_case : (one other : List ℕ) → Bool
+same_but_case one other = text_eq (in_lowercase one) (in_lowercase other)
+
+-- The space and the tab are the only whitespace around a value (section 5.6.3).
+abbrev pub is_blank : (byte : ℕ) → Bool
+is_blank byte = eqb byte 32 || eqb byte 9
+
+abbrev pub without_blank_start : List ℕ → List ℕ
+without_blank_start [] = []
+without_blank_start (byte ∷ rest) = cond (is_blank byte) (without_blank_start rest) (byte ∷ rest)
+
+abbrev pub without_blank_end : List ℕ → List ℕ
+without_blank_end [] = []
+without_blank_end (byte ∷ rest) =
+    elim (without_blank_end rest) [ [] ↦ cond (is_blank byte) [] [ byte ] | next ∷ kept ↦ byte ∷ next ∷ kept ]
+
+abbrev pub trimmed : List ℕ → List ℕ
+trimmed text = without_blank_end (without_blank_start text)
+
+abbrev pub is_empty : List ℕ → Bool
+is_empty [] = true
+is_empty (_ ∷ _) = false
+
+abbrev pub onto_first : (byte : ℕ) (parts : List (List ℕ)) → List (List ℕ)
+onto_first byte [] = [ [ byte ] ]
+onto_first byte (part ∷ parts) = (byte ∷ part) ∷ parts
+
+-- The parts of a text between its commas, one more than there are commas.
+abbrev pub between_commas : List ℕ → List (List ℕ)
+between_commas [] = [ [] ]
+between_commas (byte ∷ rest) = cond (eqb byte 44) ([] ∷ between_commas rest) (onto_first byte (between_commas rest))
+
+-- A token (section 5.6.2).
+abbrev pub is_token_byte : (byte : ℕ) → Bool
+is_token_byte byte = is_ascii_alphanumeric byte || any (eqb byte) (bytes "!#$%&'*+-.^_`|~")
+
+abbrev pub is_token : List ℕ → Bool
+is_token text = not (is_empty text) && all is_token_byte text
+
+-- ---- What the fields of one name hold.
+
+-- The value of each field `name`, in order. Case does not count in a name, nor blanks around a value.
+abbrev pub values : Fields → (name : List ℕ) → List (List ℕ)
+values [] _ = []
+values ((field, value) ∷ rest) name =
+    cond (same_but_case field name) (trimmed value ∷ values rest name) (values rest name)
+
+abbrev pub without_empty : List (List ℕ) → List (List ℕ)
+without_empty [] = []
+without_empty (text ∷ rest) = cond (is_empty text) (without_empty rest) (text ∷ without_empty rest)
+
+abbrev pub elements_in : (values : List (List ℕ)) → List (List ℕ)
+elements_in [] = []
+elements_in (value ∷ rest) = without_empty (map trimmed (between_commas value)) ++ elements_in rest
+
+-- The elements of the list that all fields `name` hold together, but for empty ones (section 5.6.1.2).
+abbrev pub elements : Fields → (name : List ℕ) → List (List ℕ)
+elements fields name = elements_in (values fields name)
+
+-- The value of a field that may stand once.
+abbrev pub optional : Fields → (name : List ℕ) → Result (Option (List ℕ)) headers-HeaderError
+optional fields name = elim (values fields name) [
+  | [] ↦ Ok none
+  | value ∷ [] ↦ Ok (some value)
+  | _ ∷ _ ∷ _ ↦ Err (Repeated (record { now = name }))
+]
+
+-- The value of a field that has to stand once.
+abbrev pub required : Fields → (name : List ℕ) → Result (List ℕ) headers-HeaderError
+required fields name = elim (optional fields name) [
+  | Ok (some value) ↦ Ok value
+  | Ok none ↦ Err (Missing (record { now = name }))
+  | Err error ↦ Err error
+]
+
+-- Whether the list of the fields `name` holds `token`, whose case does not count.
+abbrev pub has_token : Fields → (name token : List ℕ) → Bool
+has_token fields name token = any (λ element. same_but_case element token) (elements fields name)
+
+abbrev pub token_checked : Fields → (name token : List ℕ) → Result ⊤ headers-HeaderError
+token_checked fields name token = cond (has_token fields name token) (Ok tt)
+    (elim (values fields name) [
+      | [] ↦ Err (Missing (record { now = name }))
+      | _ ∷ _ ↦ Err (MissingToken (record { now = name }) (record { now = token }))
+    ])
