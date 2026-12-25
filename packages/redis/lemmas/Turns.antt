@@ -1,0 +1,367 @@
+-- What a turn of the loop of `read_frame` leaves, and that it has less to do after it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.rattlebell__redis.specs.Decoding use
+    Answer, AreUnfilled, Comes, Decoder, FitsIn, Move, Moves, Step, close, concluded, fails, full_taken, gives, goes,
+    heard, holds, holds_error, is_line_break, is_push, most_bytes, next_move, past, placed, read_bytes, read_content,
+    read_element, read_header, settled, waits
+from Rattle.rattlebell__redis.specs.Lemmas.Decoding use
+    MayBeFull, by_innermost, innermost_ends, innermost_unfilled, pushed_may_be, taken_unfilled, unfilled_may_be
+from Rattle.rattlebell__redis.specs.Running use Runs, answers, goes_on
+from Rattle.rattlebell__redis.specs.Wire use
+    Element, Line, after_cr, aggregate, broken, element_of, failure, invalid, line_of, longer, parts, scalar, short,
+    string, text_of_kind, too_long, type_of, whole
+from Rattle.rattlebell__redis.types use
+    Gives, Holds, Opens, Waits, decode-Announced, decode-Move, decode-Open, decode-Type, error-ProtocolError,
+    limits-Limits
+from RattleGenerated.Prelude use Ok, Result, ThisTarget
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, lengths, take
+from std.Bool use ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub line_is : (room : ℕ) (text held rest : List ℕ) → line_of room text ≡ whole held rest → text ≡ held ++ 13 ∷ 10 ∷ rest
+line_is zero _ _ _ is = absurd (grind only is)
+line_is (suc _) [] _ _ is = absurd (grind only is)
+line_is (suc room) (first ∷ text) held rest is = by_bool (eqb first 13)
+    (λ cr. grind only (cr, cr_ends text held rest (grind only (is, cr))))
+    (λ no_cr. by_bool (eqb first 10)
+      (λ lf. absurd (grind only (is, no_cr, lf)))
+      (λ no_lf.
+        let (held', is', same) = held_after first (line_of room text) held rest (grind only (is, no_cr, no_lf)) in
+        grind only (same, line_is room text held' rest is')))
+  where
+    cr_ends : (text held rest : List ℕ) → after_cr text ≡ whole held rest → (held ≡ []) × (text ≡ 10 ∷ rest)
+    cr_ends [] _ _ is = absurd (grind only is)
+    cr_ends (byte ∷ text) held rest is = by_bool (eqb byte 10)
+        (λ lf. grind only (is, lf))
+        (λ no_lf. absurd (grind only (is, no_lf)))
+
+    held_after : (byte : ℕ) (it : Line) (held rest : List ℕ) → longer byte it ≡ whole held rest
+        → (held' : List ℕ) × (it ≡ whole held' rest) × (held ≡ byte ∷ held')
+    held_after byte (whole held' rest') held rest is = (held', grind only is, grind only is)
+    held_after byte (broken _) held rest is = absurd (grind only is)
+    held_after byte short held rest is = absurd (grind only is)
+    held_after byte too_long held rest is = absurd (grind only is)
+
+abbrev pub next_of : Move → Option Decoder
+next_of (goes next) = some next
+next_of (holds _ next) = some next
+next_of (holds_error _ next) = some next
+next_of (gives _ next) = some next
+next_of _ = none
+
+-- What a move leaves as it is.
+abbrev pub kept : Decoder → limits-Limits × Option error-ProtocolError
+kept it = (it.limits, it.fault)
+
+-- At most one aggregate more is open, and only within the limit.
+abbrev IsGrown : (most : ℕ) (before after : List decode-Open) → Type 0
+IsGrown most before after =
+    (after ≡ before)
+    ⊎ ((opened : decode-Open) × (after ≡ before ++ [ opened ]) × (opened.items ≡ []) × (length before < most))
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  heard_next : (element : Element) (offset : ℕ) (it next : Decoder) → next_of (heard element offset it) ≡ some next
+      → (next.inbox ≡ it.inbox) × (kept next ≡ kept it) × IsGrown it.limits.max_depth it.«open» next.«open»
+  heard_next (scalar _) offset it next is = (grind only is, grind only is, inl (grind only is))
+  heard_next (failure _) offset it next is = (grind only is, grind only is, inl (grind only is))
+  heard_next (string kind size) offset it next is = by_bool (leb (read_bytes it + size + 2) (most_bytes it.limits))
+      (λ fits. (grind only (is, fits), grind only (is, fits), inl (grind only (is, fits))))
+      (λ long. absurd (grind only (is, long)))
+  heard_next (aggregate kind count) offset it next is =
+      by_bool (is_push kind && ltb 0 (length it.«open»)) (λ e. absurd (grind only (is, e))) (λ e.
+        by_bool (leb it.limits.max_depth (length it.«open»)) (λ deep. absurd (grind only (is, e, deep))) (λ room.
+          by_bool (ltb it.limits.max_elements (it.elements + parts kind count))
+            (λ many. absurd (grind only (is, e, room, many)))
+            (λ few. (grind only (is, e, room, few), grind only (is, e, room, few),
+              inr (record { kind = kind; count = parts kind count; items = []; offset = offset },
+                grind only (is, e, room, few), refl, grind only room)))))
+  heard_next (invalid _) offset it next is = absurd (grind only is)
+
+  -- It read bytes, and opened at most one aggregate.
+  abbrev HasRead : (before after : Decoder) → Type 0
+  HasRead before after =
+      (length after.inbox.text + 2 ≤ length before.inbox.text) × (kept after ≡ kept before)
+      × IsGrown before.limits.max_depth before.«open» after.«open»
+
+  has_read : (count : ℕ) (it mid next : Decoder)
+      → 2 ≤ count → count ≤ length it.inbox.text
+      → (mid.inbox.text ≡ drop count it.inbox.text) × (kept mid ≡ kept it) × (mid.«open» ≡ it.«open»)
+      → (next.inbox ≡ mid.inbox) × (kept next ≡ kept mid) × IsGrown mid.limits.max_depth mid.«open» next.«open»
+      → HasRead it next
+  has_read count it mid next some_bytes inside (text, limits, opens) (text', limits', grown) =
+      (grind (lengths, text, text', some_bytes, inside), limits' ∙ limits,
+        subst (λ (it : ℕ × List decode-Open). IsGrown it.0 it.1 next.«open»)
+          (λ i. ((limits i).0.max_depth, opens i)) grown)
+
+  header_next : (it next : Decoder) → next_of (read_header it) ≡ some next → HasRead it next
+  header_next it next is = with_text it.inbox.text refl
+    where
+      with_line : (type_byte : ℕ) (text : List ℕ) (type : decode-Type) (line : Line)
+          → it.inbox.text ≡ type_byte ∷ text → type_of type_byte ≡ some type
+          → line_of (it.limits.max_line_bytes + 1) text ≡ line → HasRead it next
+      with_line type_byte text type short e t l = absurd (grind only (is, e, t, l))
+      with_line type_byte text type too_long e t l = absurd (grind only (is, e, t, l))
+      with_line type_byte text type (broken _) e t l = absurd (grind only (is, e, t, l))
+      with_line type_byte text type (whole held rest) e t l =
+          by_bool (leb (read_bytes it + (length held + 3)) it.limits.max_frame_bytes)
+            (λ fits.
+              has_read (length held + 3) it (past (length held + 3) it) next (grind)
+                (grind (e, line_is _ text held rest l, lengths)) (refl, refl, refl)
+                (heard_next (element_of type held) it.inbox.offset (past (length held + 3) it) next
+                  (grind only (is, e, t, l, fits))))
+            (λ long. absurd (grind only (is, e, t, l, long)))
+
+      with_type : (type_byte : ℕ) (text : List ℕ) (type : Option decode-Type)
+          → it.inbox.text ≡ type_byte ∷ text → type_of type_byte ≡ type → HasRead it next
+      with_type type_byte text none e t = absurd (grind only (is, e, t))
+      with_type type_byte text (some type) e t = with_line type_byte text type _ e t refl
+
+      with_text : (text : List ℕ) → it.inbox.text ≡ text → HasRead it next
+      with_text [] e = absurd (grind only (is, e))
+      with_text (type_byte ∷ text) e = with_type type_byte text _ e refl
+
+  content_next : (announced : decode-Announced) (it next : Decoder)
+      → next_of (read_content announced it) ≡ some next → HasRead it next
+  content_next announced it next is =
+      let size = announced.length in
+      let mid : Decoder = record (past (size + 2) it) { announced = none } in
+      by_bool (ltb (length it.inbox.text) (size + 2)) (λ less. absurd (grind only (is, less))) (λ enough.
+        by_bool (is_line_break (take 2 (drop size it.inbox.text)))
+          (λ ends.
+            has_read (size + 2) it mid next (grind) (grind only enough) (refl, refl, refl)
+              (heard_next (text_of_kind announced.kind (take size it.inbox.text)) announced.offset mid next
+                (grind only (is, enough, ends))))
+          (λ no_end. absurd (grind only (is, enough, no_end))))
+
+  read_next : (it next : Decoder) → next_of (read_element it) ≡ some next → HasRead it next
+  read_next it next = by_announced it.announced refl
+    where
+      by_announced : (announced : Option decode-Announced) → it.announced ≡ announced
+          → next_of (read_element it) ≡ some next → HasRead it next
+      by_announced none e is = header_next it next (grind only (is, e))
+      by_announced (some announced) e is = content_next announced it next (grind only (is, e))
+
+  -- It read bytes, or closed an aggregate that had all its elements.
+  abbrev HasGone : (before after : Decoder) → Type 0
+  HasGone before after =
+      HasRead before after
+      ⊎ (after.inbox ≡ before.inbox) × (kept after ≡ kept before)
+        × (length after.«open» + 1 ≡ length before.«open») × (AreUnfilled before.«open» → ⊥)
+
+  close_next : (full : decode-Open) (it next : Decoder) → next_of (close full it) ≡ some next
+      → (next.inbox ≡ it.inbox) × (kept next ≡ kept it) × (next.«open» ≡ it.«open»)
+  close_next full it next is = (grind only is, grind only is, grind only is)
+
+  move_next : (it next : Decoder) → next_of (next_move it) ≡ some next → HasGone it next
+  move_next it next is = by_innermost it.«open»
+      (λ e. inl (read_next it next (grind only (is, e.0))))
+      (λ around last e. by_bool (eqb (length last.items) last.count)
+        (λ full.
+          let ends = innermost_ends it.«open» around last e in
+          let (inbox, limits, opens) =
+            close_next last (record it { «open» = around }) next (grind only (is, e, full)) in
+          inr (inbox, limits, grind (lengths, opens, ends),
+            λ unfilled. grind only ((innermost_unfilled it.«open» around last e unfilled).1, full)))
+        (λ not_full. inl (read_next it next (grind only (is, e, not_full)))))
+
+  -- The two ways of a turn of `read_frame`, of which each makes the next move.
+  pub closes_on : (it after : Decoder) (result : Result decode-Move error-ProtocolError)
+      {around : List decode-Open} {taken : Option decode-Open} {full : decode-Open}
+      → (taken, around) ≡ full_taken it.«open» → taken ≡ some full
+      → let mid : Decoder = record it { «open» = around } in
+        Comes (close full mid) mid result after
+      → Comes (next_move it) it result after
+  closes_on it after result {around = around} {full = full} is_taken is_full came =
+      let mid : Decoder = record it { «open» = around } in
+      let same : close full mid ≡ next_move it = grind only (is_taken, is_full) in
+      subst (λ move. Comes move it result after) same (as_before (close full mid) (λ waiting. grind only waiting) came)
+    where
+      -- Only of a move that waits does `Comes` tell which aggregates were open before.
+      as_before : (move : Move) → (move ≡ waits → ⊥)
+          → Comes move (record it { «open» = around }) result after → Comes move it result after
+      as_before waits no_wait _ = absurd (no_wait refl)
+      as_before _ _ came = came
+
+  pub reads_on : (it after : Decoder) (result : Result decode-Move error-ProtocolError)
+      {left : List decode-Open} {taken : Option decode-Open}
+      → (taken, left) ≡ full_taken it.«open» → taken ≡ none
+      → let mid : Decoder = record it { «open» = left } in
+        Comes (read_element mid) mid result after
+      → Comes (next_move it) it result after
+  reads_on it after result {left = left} is_taken is_none came =
+      let taken : (none, left) ≡ full_taken it.«open» = grind only (is_taken, is_none) in
+      let same : read_element it ≡ next_move it = grind only taken in
+      subst (λ move. Comes move it result after) same
+        (subst (λ opens. let mid : Decoder = record it { «open» = opens } in Comes (read_element mid) mid result after)
+          (none_taken it.«open» left taken) came)
+    where
+      none_taken : (opens left : List decode-Open) → (none, left) ≡ full_taken opens → left ≡ opens
+      none_taken opens left taken = by_innermost opens
+          (λ is. grind only (taken, is.0))
+          (λ others last is. by_bool (eqb (length last.items) last.count)
+            (λ e. absurd (grind only (taken, is, e)))
+            (λ e. grind only (taken, is, e)))
+
+  -- What is concluded from what a function came to is the step.
+  stepped : (move : Move) (before after : Decoder) (result : Result decode-Move error-ProtocolError)
+      → Comes move before result after
+      → let (answer, next) = concluded result after in Moves move before answer next
+  stepped waits _ _ _ (is, same) = rw is (refl, same)
+  stepped (fails _ _) _ _ _ (is, same) = rw is (refl, same)
+  stepped (goes _) _ _ _ (_, is, going, same) = rw is (grind (going, same))
+  stepped (holds _ _) _ _ _ (is, same) = rw is (ap (placed _) same)
+  stepped (holds_error _ _) _ _ _ (error, decoded, is, same) = rw is (error, decoded, ap (placed _) same)
+  stepped (gives _ _) _ _ _ (is, same) = rw is (refl, same)
+
+  came_step : (it after : Decoder) (result : Result decode-Move error-ProtocolError)
+      {next : Decoder} {answer : Option Answer}
+      → Comes (next_move it) it result after → (answer, next) ≡ concluded result after → Step it answer next
+  came_step it after result came is =
+      subst (λ (it' : Option Answer × Decoder). Step it it'.0 it'.1) (sym is)
+        (stepped (next_move it) it after result came)
+
+  -- An aggregate that is yet to be opened holds nothing.
+  abbrev HoldsNothing : decode-Move → Type 0
+  HoldsNothing (Opens opened) = opened.items ≡ []
+  HoldsNothing _ = Unit {0}
+
+  comes_next : (move : Move) (before after : Decoder) (came_to : decode-Move)
+      → Comes move before (Ok came_to) after → (came_to ≡ Waits → ⊥)
+      → (next_of move ≡ some (settled came_to after)) × HoldsNothing came_to
+  comes_next waits _ _ _ (is, _) no_wait = absurd (no_wait (grind only is))
+  comes_next (fails _ _) _ _ _ (is, _) _ = absurd (grind only is)
+  comes_next (goes _) _ _ _ (_, is, going, same) _ = (grind only (is, same), grind (is, going))
+  comes_next (holds _ _) _ _ _ (is, same) _ = (grind only (is, same), grind only is)
+  comes_next (holds_error _ _) _ _ _ (_, _, is, same) _ = (grind only (is, same), grind only is)
+  comes_next (gives _ _) _ _ _ (is, same) _ = (grind only (is, same), grind only is)
+
+  abbrev pub measure : Decoder → ℕ
+  measure it = 2 * length it.inbox.text + length it.«open»
+
+  gone_is_less : (before after : Decoder) → HasGone before after → measure after < measure before
+  gone_is_less before after (inl (shorter, _, inl same)) = grind (shorter, same)
+  gone_is_less before after (inl (shorter, _, inr (_, more, _, _))) = grind (lengths, shorter, more)
+  gone_is_less before after (inr (same, _, fewer, _)) = grind (same, fewer)
+
+  still_nested : (it next : Decoder) → length it.«open» ≤ it.limits.max_depth → HasGone it next
+      → length next.«open» ≤ next.limits.max_depth
+  still_nested it next nested (inl (_, limits, inl same)) = grind only (nested, limits, same)
+  still_nested it next nested (inl (_, limits, inr (_, more, _, room))) = grind (lengths, limits, more, room)
+  still_nested it next nested (inr (_, limits, fewer, _)) = grind only (nested, limits, fewer)
+
+  -- The invariant of the type of a decoder.
+  abbrev pub IsSound : Decoder → Type 0
+  IsSound it = record {
+      is_counted : it.elements ≤ it.limits.max_elements;
+      is_nested : length it.«open» ≤ it.limits.max_depth;
+      is_unfilled : AreUnfilled it.«open»;
+      is_awaited : FitsIn (most_bytes it.limits) it.announced;
+    }
+
+  -- What holds of a decoder that `read_frame` has brought from `start` to `it`, before the next turn. A frame ends only
+  -- once bytes of it are read, since no aggregate is full when the loop starts.
+  pub record TurnsFrom (start it : Decoder) : Type 0 where
+    pub runs : (answer : Answer) (after : Decoder) → Runs Step it answer after → Runs Step start answer after
+    pub is_counted : it.elements ≤ it.limits.max_elements
+    pub is_nested : length it.«open» ≤ it.limits.max_depth
+    pub may_be_full : MayBeFull it.«open»
+    pub is_awaited : FitsIn (most_bytes it.limits) it.announced
+    pub is_shorter : AreUnfilled it.«open» ⊎ (length it.inbox.text < length start.inbox.text)
+    pub is_part : length it.inbox.text ≤ length start.inbox.text
+
+  pub no_turns : (it : Decoder) → IsSound it → TurnsFrom it it
+  no_turns it sound = record {
+      runs = λ _ _ rest. rest;
+      is_counted = sound.is_counted;
+      is_nested = sound.is_nested;
+      may_be_full = unfilled_may_be it.«open» sound.is_unfilled;
+      is_awaited = sound.is_awaited;
+      is_shorter = inl sound.is_unfilled;
+      is_part = grind;
+    }
+
+  -- The invariant holds again once the innermost aggregate is taken out if it is full.
+  pub sound_once_taken : {start it : Decoder} {taken : Option decode-Open} {left : List decode-Open}
+      → TurnsFrom start it → (taken, left) ≡ full_taken it.«open» → IsSound (record it { «open» = left })
+  sound_once_taken {it = it} {left = left} turns is_taken = record {
+      is_counted = turns.is_counted;
+      is_nested = by_innermost it.«open»
+        (λ is. grind only (is_taken, is.0, turns.is_nested))
+        (λ around last is. by_bool (eqb (length last.items) last.count)
+          (λ e. grind (lengths, is_taken, is, e, turns.is_nested, innermost_ends it.«open» around last is))
+          (λ e. grind only (is_taken, is, e, turns.is_nested)));
+      is_unfilled = subst AreUnfilled (sym (ap (λ it. it.1) is_taken)) (taken_unfilled it.«open» turns.may_be_full);
+      is_awaited = turns.is_awaited;
+    }
+
+  has_progressed : (start it next : Decoder) → TurnsFrom start it → HasGone it next
+      → length next.inbox.text < length start.inbox.text
+  has_progressed start it next turns (inl (shorter, _, _)) = grind only (shorter, turns.is_part)
+  has_progressed start it next turns (inr (same, _, _, full)) = elim turns.is_shorter [
+    | inl unfilled ↦ absurd (full unfilled)
+    | inr shorter ↦ grind only (same, shorter)
+  ]
+
+  pub frame_progresses : {start it after : Decoder} {came_to : decode-Move}
+      → TurnsFrom start it → Comes (next_move it) it (Ok came_to) after → (came_to ≡ Waits → ⊥)
+      → length after.inbox.text < length start.inbox.text
+  frame_progresses {start = start} {it = it} {after = after} {came_to = came_to} turns came no_wait =
+      let next = settled came_to after in
+      has_progressed start it next turns
+        (move_next it next (comes_next (next_move it) it after came_to came no_wait).0)
+
+  -- A turn that answers.
+  pub answered : {start it after last : Decoder} {result : Result decode-Move error-ProtocolError} {answer : Answer}
+      → TurnsFrom start it → Comes (next_move it) it result after → (some answer, last) ≡ concluded result after
+      → Runs Step start answer last
+  answered {it = it} {after = after} {result = result} turns came is =
+      turns.runs _ _ (answers (came_step it after result came is))
+
+  -- What came is put on the open aggregates, or into the innermost.
+  goes_into : (came_to : decode-Move) (after : Decoder) (opens : List decode-Open)
+      → HoldsNothing came_to → AreUnfilled after.«open»
+      → (none, record after { «open» = opens }) ≡ concluded (Ok came_to) after
+      → (length opens ≡ length (settled came_to after).«open») × MayBeFull opens
+  goes_into Waits after opens _ _ is = absurd (grind only is)
+  goes_into (Gives _) after opens _ _ is = absurd (grind only is)
+  goes_into decode-Move.Goes after opens _ unfilled is =
+      let same : after.«open» ≡ opens = grind only is in
+      (grind only same, subst MayBeFull same (unfilled_may_be after.«open» unfilled))
+  goes_into (Opens opened) after opens empty unfilled is =
+      let same : after.«open» ++ [ opened ] ≡ opens = grind only is in
+      (grind only same, subst MayBeFull same (pushed_may_be after.«open» opened unfilled (grind empty)))
+  goes_into (Holds reply) after opens _ unfilled is = by_innermost after.«open»
+      (λ nothing. absurd (grind only (is, nothing.0)))
+      (λ around last inner.
+        let (others, room) = innermost_unfilled after.«open» around last inner unfilled in
+        let filled : decode-Open = record last { items = last.items ++ [ reply ] } in
+        let same : around ++ [ filled ] ≡ opens = grind only (is, inner) in
+        (grind (lengths, same, innermost_ends after.«open» around last inner),
+          subst MayBeFull same (pushed_may_be around filled others (grind (lengths, room)))))
+
+  -- A turn that answers nothing leaves a decoder for the next one, with less to do.
+  pub next_turn : {start it after : Decoder} {came_to : decode-Move} {opens : List decode-Open}
+      → TurnsFrom start it → Comes (next_move it) it (Ok came_to) after → IsSound after
+      → let next : Decoder = record after { «open» = opens } in
+        (none, next) ≡ concluded (Ok came_to) after → TurnsFrom start next × (measure next < measure it)
+  next_turn {start = start} {it = it} {after = after} {came_to = came_to} {opens = opens} turns came sound is =
+      let moved = settled came_to after in
+      let (is_next, empty) =
+        comes_next (next_move it) it after came_to came (λ waiting. absurd (grind only (is, waiting))) in
+      let gone = move_next it moved is_next in
+      let shorter = has_progressed start it moved turns gone in
+      let (sizes, may_be_full) = goes_into came_to after opens empty sound.is_unfilled is in
+      (record {
+          runs = λ answer last rest. turns.runs answer last (goes_on (came_step it after (Ok came_to) came is) rest);
+          is_counted = sound.is_counted;
+          is_nested = grind only (still_nested it moved turns.is_nested gone, sizes);
+          may_be_full = may_be_full;
+          is_awaited = sound.is_awaited;
+          is_shorter = inr shorter;
+          is_part = grind only shorter;
+        }, grind only (gone_is_less it moved gone, sizes))
