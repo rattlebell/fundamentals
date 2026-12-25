@@ -1,0 +1,110 @@
+-- The packets of the stream: their headers, their numbers, and a payload in several parts.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.core.specs.Numbers.FloatText use begins
+from Rattle.rattlebell__mysql.specs.Lists use is_empty
+from Rattle.rattlebell__mysql.specs.Replies use closed_by, error_header
+from Rattle.rattlebell__mysql.specs.Running use until_answer
+from Rattle.rattlebell__mysql.specs.Wire use take_bytes
+from Rattle.rattlebell__mysql.types use OutOfOrder, PacketTooLarge, error-ConnectionError
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, ltb
+from native.List use drop, length, take
+from std.Bool use cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- Both directions of the stream, as a contract sees them.
+pub record Stream : Type 0 where
+  -- The most bytes a payload of the server may have.
+  pub limit : ℕ
+  -- The bytes received that no payload answered so far holds, but for those of `joined`.
+  pub unread : List ℕ
+  -- The parts read of a payload whose last part has not arrived.
+  pub joined : List ℕ
+  -- The number of the next packet, whichever side sends it.
+  pub number : ℕ
+  pub output : List ℕ
+
+abbrev pub fresh_stream : (limit : ℕ) → Stream
+fresh_stream limit = record { limit = limit; unread = []; joined = []; number = 0; output = [] }
+
+-- The length of a part that another one follows.
+abbrev pub full_part : ℕ
+full_part = 0xff_ffff
+
+abbrev pub next_number : ℕ → ℕ
+next_number number = (number + 1) % 256
+
+-- ---- Reading
+
+abbrev pub received : (bytes : List ℕ) → Stream → Stream
+received bytes it = record it { unread = it.unread ++ bytes }
+
+abbrev pub Payload : Type 0
+Payload = Result (Option (List ℕ)) error-ConnectionError
+
+-- A packet with another number than the one due. A server that gives a connection up sends an ERR unasked, with a
+-- number of its own, so the content is awaited where it may be one.
+abbrev pub unasked : (length number : ℕ) (rest : List ℕ) → Stream → Payload
+unasked size number rest it =
+    let fault : Payload = Err (error-ConnectionError.Protocol (OutOfOrder it.number number)) in
+    cond (ltb 0 size && is_empty it.joined && (is_empty rest || begins error_header rest))
+      (elim (take_bytes size rest) [ | none ↦ Ok none | some (payload, _) ↦ Err (closed_by payload.now) ])
+      fault
+
+-- The part of this content, whose header is read, and `after` behind it.
+abbrev pub take_part : (content after : List ℕ) → Stream → Option Payload × Stream
+take_part content after it =
+    let joined = it.joined ++ content in
+    let passed = record it { unread = after; number = next_number it.number } in
+    cond (ltb (length content) full_part) (some (Ok (some joined)), record passed { joined = [] })
+      (none, record passed { joined = joined })
+
+-- The next part, and the whole payload if that is its last one, or `none` until more of it arrives. A payload beyond the
+-- limit is refused at the header that announces it.
+abbrev pub packet_step : Stream → Option Payload × Stream
+packet_step it = elim it.unread [
+  | low ∷ middle ∷ high ∷ number ∷ rest ↦
+      let size = of_little_endian [ low, middle, high ] in
+      cond (ltb (it.limit - length it.joined) size)
+        (some (Err (error-ConnectionError.Protocol (PacketTooLarge it.limit))), it)
+        (cond (eqb number it.number)
+          (elim (take_bytes size rest) [
+            | none ↦ (some (Ok none), it)
+            | some (content, after) ↦ take_part content.now after it
+          ])
+          (some (unasked size number rest it), it))
+  | _ ↦ (some (Ok none), it)
+]
+
+-- The next whole payload, its parts joined. Each part takes the four bytes of its header, so there are never more parts
+-- than bytes.
+abbrev pub next_payload : Stream → Payload × Stream
+next_payload it = until_answer packet_step (Ok none) (suc (length it.unread)) it
+
+-- ---- Writing
+
+abbrev pub part : (number : ℕ) (content : List ℕ) → List ℕ
+part number content = little_endian 3 (length content) ++ (number ∷ content)
+
+abbrev pub part_written : (content : List ℕ) → Stream → Stream
+part_written content it =
+    record it { number = next_number it.number; output = it.output ++ part it.number content }
+
+-- A payload in `more` full parts and a last one, which is shorter and may be empty.
+abbrev pub parts : (more number : ℕ) (payload : List ℕ) → List ℕ
+parts zero number payload = part number payload
+parts (suc more) number payload =
+    part number (take full_part payload) ++ parts more (next_number number) (drop full_part payload)
+
+abbrev pub framed : (number : ℕ) (payload : List ℕ) → List ℕ
+framed number payload = parts (length payload / full_part) number payload
+
+-- The number after those of the parts of a payload.
+abbrev pub number_behind : (number : ℕ) (payload : List ℕ) → ℕ
+number_behind number payload = (number + length payload / full_part + 1) % 256
+
+abbrev pub written : (payload : List ℕ) → Stream → Stream
+written payload it =
+    record it { number = number_behind it.number payload; output = it.output ++ framed it.number payload }
