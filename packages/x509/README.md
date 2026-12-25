@@ -6,7 +6,8 @@ and a name you pass. `Certificate::from_der` parses a certificate once and stric
 name by RFC 9525, and answers a `VerifiedServer`, which nothing else makes. No input aborts, and no
 function does IO or reads a clock.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+Every function is proven total, and the contract of every public one says what it returns.
+[What is proven](#what-is-proven) tells how far that goes.
 
 ## Example
 
@@ -85,6 +86,44 @@ assert_eq!((error.depth, error.kind), (0, ChainErrorKind::NameMismatch));
   or `max_name_comparisons` ended the search. `ServerNameError` and `InvalidSignature` are the errors
   of the other functions. Each has `Display`.
 - Every type has `Clone`, `Debug`, and the lawful `Eq`, `Ord`, and `Hash`.
+
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- `Certificate::from_der` returns the certificate that `specs/Certificates.antt` reads from the bytes by the
+  grammar of RFC 5280, or the error of the first rule they break, with its offset. Only which value of
+  `rattlebell__rsa`, `rattlebell__ecdsa`, or `rattlebell__ed25519` holds the key is left as open as the
+  contracts of those packages leave it.
+- `PublicKey::verify` returns `Ok(())` exactly when the signature is one of the message under the key by the
+  algorithm, as those three packages define it, with the hash functions of `rattlebell__sha2`.
+- `ServerName::parse` returns exactly the address a text writes, or else its host name in lower case, or the
+  first rule the text breaks.
+- `verify_server_chain` returns exactly the result of the search that `specs/Paths.antt` defines: which
+  candidate it tries next, the rules of each certificate in their order, what each check takes from the
+  limits, and the fault it answers in the end.
+- Every other public function returns exactly the value its contract names, and `Display` of each error
+  writes exactly its text for a plain `{}`. A later version may word a text anew.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
+`Rattle.rattlebell__x509.specs.Lemmas.Laws`:
+
+- `accepted`: a chain that is accepted has a path from the certificate of the server to an anchor.
+  `IsPath` says what that is: each rule that the documentation of `verify_server_chain` lists holds, for the
+  time and the name asked for. The key of the `VerifiedServer` is that of the certificate of the server.
+- `refused`: a chain that is refused, but for `TooManySignatureChecks` and `TooManyNameComparisons`, has no
+  such path on which each certificate stands once.
+- `work`: a search that `specs/Paths.antt` defines makes at most `max_signature_checks` signature checks and
+  at most `max_name_comparisons` comparisons. The contract of the function that checks an issuer ties the
+  code to these counts.
+- `one_result`: no two results of `verify_server_chain` fit the same arguments.
+- `one_certificate`: no two results of `Certificate::from_der` fit the same bytes, but for the key, as above.
+- `slices`: the signed part of a certificate is the encoding of its TBSCertificate, its signature is the
+  contents of the BIT STRING, and both lie inside the bytes it was made from.
+
+Not proven: that the definitions in `specs/` say what the RFCs say, which a reader has to compare; the text
+`Debug` writes; how long a call takes; and that the memory suffices.
 
 ## Limits
 
