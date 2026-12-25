@@ -37,8 +37,8 @@ function does IO.
   of a body is one of those gone (`no_byte_lost`). A body of a declared length has that length (`declared_length`).
 - **Limits.** The bytes of a body, the interim responses, and the fields of a head and of the trailers stay within
   `Limits`, whatever a server sends (`stays_within`).
-- **Error and end stay.** Each later call answers them again, and `None` never comes after `receive_end`
-  (`error_stays`, `end_stays`, `waits_open`).
+- **Error and end stay.** After an error or the end no call answers another event, and each later `next_event` answers
+  the same error or the end again. `None` never comes after `receive_end` (`error_stays`, `end_stays`, `waits_open`).
 - **Sending in between.** `send_body` and `finish_body` change only what is still to be sent, and that changes neither
   what `next_event` answers nor what it reads (`sending_changes_no_event`).
 - **What goes out.** The chunks of a body read back as its parts joined, under limits they fit (`chunks_read_back`), and
