@@ -1,0 +1,214 @@
+-- One step of a decoder, over the record of its fields, and what the calls of a decoder do.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.rattlebell__redis.specs.Errors use IsServerError
+from Rattle.rattlebell__redis.specs.Running use Runs
+from Rattle.rattlebell__redis.specs.Wire use
+    Element, Unread, aggregate, broken, element_of, failure, gathered, invalid, line_of, nothing_unread, parts, scalar,
+    short, split_kind, string, text_of_kind, too_long, type_of, whole
+from Rattle.rattlebell__redis.types use
+    DepthLimit, ElementLimit, FrameLimit, InvalidLine, LineLimit, MissingTerminator, NestedPush, PushWithoutKind,
+    UnknownType, decode-Aggregate, decode-Announced, decode-Decoder, decode-Frame, decode-Open, decode-Text,
+    error-ProtocolError, error-ProtocolErrorKind, error-ServerError, limits-Limits, reply-Reply
+from RattleGenerated.Prelude use Err, Ok, Result, ThisTarget, usize_bits
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- The state
+
+abbrev pub Decoder : Type 0
+Decoder = decode-Decoder Unread
+
+abbrev pub fresh_decoder : limits-Limits → Decoder
+fresh_decoder limits = record {
+    limits = limits;
+    inbox = nothing_unread;
+    announced = none;
+    «open» = [];
+    elements = 0;
+    frame_offset = 0;
+    last_frame_offset = 0;
+    fault = none;
+  }
+
+-- A decoder that met a fault keeps no bytes and no elements.
+abbrev pub failed_decoder : error-ProtocolError → Decoder → Decoder
+failed_decoder error it = record it { inbox = nothing_unread; «open» = []; fault = some error }
+
+-- How many bytes of the open frame are read.
+abbrev pub read_bytes : Decoder → ℕ
+read_bytes it = (it.inbox.offset + 2 ^ 64 - it.frame_offset) % 2 ^ 64
+
+-- It has read `count` more bytes.
+abbrev pub past : (count : ℕ) → Decoder → Decoder
+past count it = record it {
+    inbox = record { text = drop count it.inbox.text; offset = (it.inbox.offset + count) % 2 ^ 64 };
+  }
+
+-- A frame ends here, and the next one starts.
+abbrev pub frame_ended : Decoder → Decoder
+frame_ended it = record it { elements = 0; frame_offset = it.inbox.offset; last_frame_offset = it.frame_offset }
+
+-- The open aggregates around the innermost, and that one.
+abbrev pub innermost : (open_ones : List decode-Open) → Option (List decode-Open × decode-Open)
+innermost [] = none
+innermost (first ∷ rest) = elim (innermost rest) [
+  | some (around, last) ↦ some (first ∷ around, last)
+  | none ↦ some ([], first)
+]
+
+-- ---- What it does next
+
+pub data Move : Type 0 where
+  -- Nothing, until more bytes arrive.
+  waits : Move
+  fails : error-ProtocolErrorKind → (offset : ℕ) → Move
+  -- It read a header, or dropped an attribute.
+  goes : Decoder → Move
+  -- It has a whole element, which has still to be put where it stands.
+  holds : reply-Reply → Decoder → Move
+  -- The same for an error, whose text is still as written.
+  holds_error : (written : List ℕ) → Decoder → Move
+  gives : decode-Frame → Decoder → Move
+
+abbrev pub is_push : decode-Aggregate → Bool
+is_push decode-Aggregate.Push = true
+is_push _ = false
+
+abbrev pub is_line_break : List ℕ → Bool
+is_line_break (cr ∷ lf ∷ []) = eqb cr 13 && eqb lf 10
+is_line_break _ = false
+
+-- It opens an aggregate, whose type byte is at `offset`, if the limits allow it.
+abbrev pub open_aggregate : decode-Aggregate → (count offset : ℕ) → Decoder → Move
+open_aggregate kind count offset it =
+    cond (is_push kind && ltb 0 (length it.«open»)) (fails NestedPush offset)
+      (cond (leb it.limits.max_depth (length it.«open»)) (fails DepthLimit offset)
+        (cond (ltb it.limits.max_elements (it.elements + parts kind count)) (fails ElementLimit offset)
+          (goes (record it {
+              elements = it.elements + parts kind count;
+              «open» = it.«open» ++ [ record { kind = kind; count = parts kind count; items = []; offset = offset } ];
+            }))))
+
+-- `it` no longer holds the aggregate, which has all its elements.
+abbrev pub close : decode-Open → Decoder → Move
+close full it = elim full.kind [
+  | decode-Aggregate.Attribute ↦ goes it
+  | decode-Aggregate.Push ↦ elim (split_kind full.items) [
+    | some (kind, others) ↦ gives (decode-Frame.Push kind others) (frame_ended it)
+    | none ↦ fails PushWithoutKind full.offset
+  ]
+  | kind ↦ elim (gathered kind full.items) [ some reply ↦ holds reply it | none ↦ goes it ]
+]
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  -- A `Vec` holds at most `isize::MAX` bytes, so no longer string can arrive.
+  abbrev pub most_bytes : limits-Limits → ℕ
+  most_bytes limits =
+      let most = 2 ^ (usize_bits - 1) - 1 in cond (leb limits.max_frame_bytes most) limits.max_frame_bytes most
+
+  -- It waits for the string whose header it has read, if the frame may grow by it.
+  abbrev pub announce : decode-Text → (size offset : ℕ) → Decoder → Move
+  announce kind size offset it =
+      cond (leb (read_bytes it + size + 2) (most_bytes it.limits))
+        (goes (record it { announced = some (record { kind = kind; length = size; offset = offset }) }))
+        (fails FrameLimit offset)
+
+  -- `it` has read what says this, and the type byte of the element is at `offset`.
+  abbrev pub heard : Element → (offset : ℕ) → Decoder → Move
+  heard (scalar reply) _ it = holds reply it
+  heard (failure written) _ it = holds_error written it
+  heard (string kind size) offset it = announce kind size offset it
+  heard (aggregate kind count) offset it = open_aggregate kind count offset it
+  heard (invalid kind) offset _ = fails kind offset
+
+  -- It reads the type byte and the line of the next element.
+  abbrev pub read_header : Decoder → Move
+  read_header it = elim it.inbox.text [
+    | [] ↦ waits
+    | type_byte ∷ text ↦ elim (type_of type_byte) [
+      | none ↦ fails UnknownType it.inbox.offset
+      | some type ↦ elim (line_of (it.limits.max_line_bytes + 1) text) [
+        | short ↦ waits
+        | too_long ↦ fails LineLimit it.inbox.offset
+        | broken index ↦ fails InvalidLine ((it.inbox.offset + 1 + index) % 2 ^ 64)
+        | whole held _ ↦
+            let size = length held + 3 in
+            cond (leb (read_bytes it + size) it.limits.max_frame_bytes)
+              (heard (element_of type held) it.inbox.offset (past size it)) (fails FrameLimit it.inbox.offset)
+      ]
+    ]
+  ]
+
+  -- It reads the content of the string whose header is read, once that and its CRLF have arrived.
+  abbrev pub read_content : decode-Announced → Decoder → Move
+  read_content announced it =
+      let size = announced.length in
+      let text = it.inbox.text in
+      cond (ltb (length text) (size + 2)) waits
+        (cond (is_line_break (take 2 (drop size text)))
+          (heard (text_of_kind announced.kind (take size text)) announced.offset
+            (record (past (size + 2) it) { announced = none }))
+          (fails MissingTerminator ((it.inbox.offset + size) % 2 ^ 64)))
+
+  abbrev pub read_element : Decoder → Move
+  read_element it = elim it.announced [ some announced ↦ read_content announced it | none ↦ read_header it ]
+
+  -- It closes the innermost aggregate if that has all its elements, and else reads one more.
+  abbrev pub next_move : Decoder → Move
+  next_move it = elim (innermost it.«open») [
+    | some (around, last) ↦
+        cond (eqb (length last.items) last.count) (close last (record it { «open» = around })) (read_element it)
+    | none ↦ read_element it
+  ]
+
+-- ---- A step
+
+abbrev pub Answer : Type 0
+Answer = Result (Option decode-Frame) error-ProtocolError
+
+-- A whole element goes into the innermost open aggregate, or else it is a frame.
+abbrev pub placed : reply-Reply → Decoder → Option Answer × Decoder
+placed reply it = elim (innermost it.«open») [
+  | some (around, last) ↦ (none, record it { «open» = around ++ [ record last { items = last.items ++ [ reply ] } ] })
+  | none ↦ (some (Ok (some (decode-Frame.Reply reply))), frame_ended it)
+]
+
+-- What a move of `before` answers, if it does, and what it leaves.
+abbrev pub Moves : Move → (before : Decoder) → Option Answer → (after : Decoder) → Type 0
+Moves waits before answer after = (answer ≡ some (Ok none)) × (after ≡ before)
+Moves (fails kind offset) before answer after =
+    let error : error-ProtocolError = record { kind = kind; offset = offset } in
+    (answer ≡ some (Err error)) × (after ≡ failed_decoder error before)
+Moves (goes next) _ answer after = (answer ≡ none) × (after ≡ next)
+Moves (holds reply next) _ answer after = (answer, after) ≡ placed reply next
+Moves (holds_error written next) _ answer after =
+    (error : error-ServerError) × IsServerError written error
+    × ((answer, after) ≡ placed (reply-Reply.Error error) next)
+Moves (gives frame next) _ answer after = (answer ≡ some (Ok (some frame))) × (after ≡ next)
+
+-- One step, which answers or goes on. `Lemmas.Decoding.step_once` shows that a state has only one.
+abbrev pub Step : ⦃this_target : ThisTarget⦄ → (before : Decoder) → Option Answer → (after : Decoder) → Type 0
+Step before answer after = Moves (next_move before) before answer after
+
+-- ---- The calls
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  abbrev pub ReadsAfter : (fault : Option error-ProtocolError)
+      → (before : Decoder) → Answer → (after : Decoder) → Type 0
+  ReadsAfter (some error) before answer after = (answer ≡ Err error) × (after ≡ before)
+  ReadsAfter none before answer after = Runs Step before answer after
+
+  -- `next_frame` takes steps until one answers. A decoder that met a fault answers it again.
+  abbrev pub Reads : (before : Decoder) → Answer → (after : Decoder) → Type 0
+  Reads before answer after = ReadsAfter before.fault before answer after
+
+-- What `receive` answers, and what it leaves.
+abbrev pub received : (bytes : List ℕ) → Decoder → Result (Unit {0}) error-ProtocolError × Decoder
+received bytes it = elim it.fault [
+  | some error ↦ (Err error, it)
+  | none ↦ (Ok tt, record it { inbox = record it.inbox { text = it.inbox.text ++ bytes } })
+]
