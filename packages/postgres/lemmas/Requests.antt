@@ -1,0 +1,685 @@
+-- What the proofs of this package know of the messages of the client, and the laws of them for a caller.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.core.specs.Sequences.Array use All
+from Rattle.rattlebell__datetime.specs.Checks use checked
+from Rattle.rattlebell__postgres.specs.Bytes use capped, framed, nullable
+from Rattle.rattlebell__postgres.specs.Lemmas.Scalars use big_read
+from Rattle.rattlebell__postgres.specs.Lemmas.Texts use by_answer
+from Rattle.rattlebell__postgres.specs.Requests use
+    Adds, Field, IsBounded, Setting, all_of, as_options_error, bind_message, cancel_message, close_message,
+    connection_checks, counted, describe_message, execute_message, format_bytes, has_zero, is_hash_or_none,
+    lent_settings, message, most_at_startup, most_behind_length, oid_bytes, options_checks, parameter_checks,
+    parse_message, password_message, plain, query_message, request, sasl_initial_message, sasl_message,
+    setting_fields, settings_of, startup, startup_fields, startup_message, target_byte, text, written_after,
+    written_count, written_field, written_fields
+from Rattle.rattlebell__postgres.specs.Texts use and_then
+from Rattle.rattlebell__postgres.specs.Types use code_of
+from Rattle.rattlebell__postgres.types use
+    Binary, ChannelBinding, Portal, Statement, Text, data_type-DataType, data_type-Format, data_type-Parameter,
+    frontend-MessageError, frontend-Target, options-Options, options-OptionsError, tls-TLS_REQUEST
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb
+from native.List use drop, drop_left, get_elem?, length, length-append, length-map, take, take_left
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], append-nil, append_assoc, foldl, map, map-append, map-id, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- For the proofs of the writers
+
+abbrev pub or_zero : Bool → (byte : ℕ) → Bool
+or_zero found byte = found || eqb byte 0
+
+zero_found_after : (found : Bool) (it : List ℕ) → foldl or_zero found it ≡ (found || has_zero it)
+zero_found_after found [] = grind
+zero_found_after found (byte ∷ rest) = grind only (zero_found_after (or_zero found byte) rest)
+
+-- The fold that looks at every byte of a text finds the same as one that stops.
+pub zero_found : (it : List ℕ) → foldl or_zero false it ≡ has_zero it
+zero_found = zero_found_after false
+
+-- A field that is written moves from what is left to what stands.
+pub field_added : (field : Field) (rest : List Field) (old new : List ℕ)
+    → Adds (written_field field) old (Ok tt) new
+    → written_after old (field ∷ rest) ≡ written_after new rest
+field_added field rest old new adds = added (written_field field) (written_fields rest) adds
+  where
+  added : (first others : Result (List ℕ) frontend-MessageError)
+      → Adds first old (Ok tt) new
+      → and_then (and_then first λ it. and_then others λ more. Ok (it ++ more)) (λ it. Ok (old ++ it))
+        ≡ and_then others λ more. Ok (new ++ more)
+  added (Ok it) (Ok more) (_, is) = grind only (is, append_assoc)
+  added (Ok it) (Err error) _ = refl
+  added (Err error) _ is = grind only is
+
+pub all_written : (fields : List Field) (body : List ℕ)
+    → written_after [] fields ≡ written_after body []
+    → written_fields fields ≡ Ok body
+all_written fields body same = sym (whole (written_fields fields)) ∙ same ∙ ap Ok (append-nil body)
+  where
+  whole : (written : Result (List ℕ) frontend-MessageError) → and_then written (λ it. Ok ([] ++ it)) ≡ written
+  whole (Ok _) = refl
+  whole (Err _) = refl
+
+-- So do values whose count is written first.
+pub values_added : (values : List (List ℕ)) (rest : List Field) (count : ℕ) (old counted_only new : List ℕ)
+    → count ≡ length values
+    → Adds (written_count count) old (Ok tt) counted_only
+    → new ≡ counted_only ++ all_of values
+    → written_after old (counted values ∷ rest) ≡ written_after new rest
+values_added values rest count old counted_only new long adds is =
+    field_added (counted values) rest old new (grind only (long, adds, is, append_assoc))
+
+-- What stands in a message that was written.
+pub in_message : (start : List ℕ) (most : ℕ) (fields : List Field) (written : List ℕ)
+    → message start most fields ≡ Ok written
+    → (body : List ℕ) × (written_fields fields ≡ Ok body) × (length body ≤ most) × (written ≡ framed start body)
+in_message start most fields written is = by_answer (written_fields fields)
+    (λ body same. by_bool (leb (length body) most)
+      (λ short. (body, same, grind only short, grind only (is, same, short)))
+      (λ long. absurd (grind only (is, same, long))))
+    (λ error refused. absurd (grind only (is, refused)))
+
+-- What the first field of several gives, and the rest of them.
+pub in_fields : (field : Field) (rest : List Field) (body : List ℕ)
+    → written_fields (field ∷ rest) ≡ Ok body
+    → (first others : List ℕ)
+      × (written_field field ≡ Ok first) × (written_fields rest ≡ Ok others) × (body ≡ first ++ others)
+in_fields field rest body is = by_answer (written_field field)
+    (λ first first_is. by_answer (written_fields rest)
+      (λ others others_are. (first, others, first_is, others_are, grind only (is, first_is, others_are)))
+      (λ error refused. absurd (grind only (is, first_is, refused))))
+    (λ error refused. absurd (grind only (is, refused)))
+
+pub in_text : (it written : List ℕ)
+    → written_field (text it) ≡ Ok written
+    → (has_zero it ≡ false) × (written ≡ it ++ [ 0 ])
+in_text it written is = by_bool (has_zero it)
+    (λ found. absurd (grind only (found, is)))
+    (λ free. (free, grind only (free, is)))
+
+-- What stands in a startup message, whose settings follow the version.
+in_startup : (settings : List Setting) (written : List ℕ)
+    → startup_message settings ≡ Ok written
+    → (body others : List ℕ)
+      × (written_fields (setting_fields settings) ≡ Ok others) × (length others ≤ length body)
+      × (length body ≤ most_at_startup) × (written ≡ framed [] body)
+in_startup settings written is =
+    let (body, body_is, short, framed_is) = in_message [] most_at_startup (startup_fields settings) written is in
+    let (_, others, _, others_are, whole) = in_fields (plain [ 0, 3, 0, 0 ]) (setting_fields settings) body body_is in
+    (body, others, others_are, grind only (whole, length-append), short, framed_is)
+
+-- ---- For the proofs of `Options`
+
+pub checked_parts : {A Error : Type 0} (first more : List (Bool × Error)) (value : A)
+    → checked (first ++ more) value ≡ and_then (checked first tt) λ _. checked more value
+checked_parts [] more value = refl
+checked_parts ((holds, error) ∷ first) more value = by_bool holds
+    (λ passes. grind only (passes, checked_parts first more value))
+    (λ fails. grind only fails)
+
+pub parameters_pass : (options : options-Options)
+    → checked (parameter_checks options.parameters) tt ≡ Ok tt
+    → startup options
+      ≡ and_then (checked (connection_checks options) tt) λ _. as_options_error (startup_message (settings_of options))
+parameters_pass options passes =
+    ap (λ it. and_then it λ _. as_options_error (startup_message (settings_of options)))
+      (checked_parts (parameter_checks options.parameters) (connection_checks options) tt
+        ∙ ap (λ it. and_then it λ _. checked (connection_checks options) tt) passes)
+
+pub parameter_fails : (options : options-Options) (error : options-OptionsError)
+    → checked (parameter_checks options.parameters) tt ≡ Err error
+    → startup options ≡ Err error
+parameter_fails options error fails =
+    ap (λ it. and_then it λ _. as_options_error (startup_message (settings_of options)))
+      (checked_parts (parameter_checks options.parameters) (connection_checks options) tt
+        ∙ ap (λ it. and_then it λ _. checked (connection_checks options) tt) fails)
+
+pub settings_behind : (settings more : List (RefValue (List ℕ) × RefValue (List ℕ)))
+    → lent_settings (settings ++ more) ≡ lent_settings settings ++ lent_settings more
+settings_behind settings more = map-append _ settings more
+
+settings_fit : (settings : List Setting) (body : List ℕ)
+    → written_fields (setting_fields settings) ≡ Ok body
+    → All (λ setting. length setting.0 ≤ length body × length setting.1 ≤ length body) settings
+settings_fit [] body _ index setting at = absurd (grind only at)
+settings_fit ((name, value) ∷ rest) body is index setting at =
+    let (first, others, name_is, others_are, whole) =
+      in_fields (text name) (text value ∷ setting_fields rest) body is in
+    let (second, last, value_is, last_are, whole_others) =
+      in_fields (text value) (setting_fields rest) others others_are in
+    let name_fits : length name ≤ length body = grind only (in_text name first name_is, whole, length-append) in
+    let value_fits : length value ≤ length body =
+      grind only (in_text value second value_is, whole, whole_others, length-append) in
+    let shorter : length last ≤ length body = grind only (whole, whole_others, length-append) in
+    each index at name_fits value_fits shorter (settings_fit rest last last_are)
+  where
+  each : {short long : ℕ} (place : ℕ)
+      → get_elem? ((name, value) ∷ rest) place ≡ some setting
+      → length name ≤ long → length value ≤ long → short ≤ long
+      → All (λ setting. length setting.0 ≤ short × length setting.1 ≤ short) rest
+      → length setting.0 ≤ long × length setting.1 ≤ long
+  each zero is_first name_fits value_fits _ _ =
+      (grind only (is_first, name_fits), grind only (is_first, value_fits))
+  each (suc place) later _ _ shorter fit =
+      let (one, other) = fit place setting later in (omega only (one, shorter), omega only (other, shorter))
+
+pub startup_bounded : (options : options-Options) (written : List ℕ)
+    → startup options ≡ Ok written
+    → IsBounded options
+startup_bounded options written is = by_answer (checked (options_checks options) tt)
+    (λ _ passes. by_answer (startup_message (settings_of options))
+      (λ message sent. bounded passes message sent)
+      (λ error refused. absurd (grind only (is, passes, refused))))
+    (λ error fails. absurd (grind only (is, fails)))
+  where
+  short_hash : (it : Option (List ℕ)) (hash : List ℕ) → is_hash_or_none it ≡ true → it ≡ some hash → length hash ≤ 64
+  short_hash none hash _ is_some = absurd (grind only is_some)
+  short_hash (some _) hash fits is_some = grind only (fits, is_some)
+  bound_hash : checked (options_checks options) tt ≡ Ok tt → is_hash_or_none options.channel_binding ≡ true
+  bound_hash passes = by_bool (is_hash_or_none options.channel_binding) (λ fits. fits) λ fails.
+      let refused : and_then (checked (parameter_checks options.parameters) tt) (λ _. Err ChannelBinding) ≡ Ok tt =
+        grind only (checked_parts (parameter_checks options.parameters) (connection_checks options) tt, passes, fails)
+      in
+      absurd (never (checked (parameter_checks options.parameters) tt) refused)
+    where
+    never : (it : Result Unit options-OptionsError) → and_then it (λ _. Err ChannelBinding) ≡ Ok tt → ⊥
+    never (Ok _) same = grind only same
+    never (Err _) same = grind only same
+  bounded : checked (options_checks options) tt ≡ Ok tt
+      → (message : List ℕ)
+      → startup_message (settings_of options) ≡ Ok message
+      → IsBounded options
+  bounded passes message sent =
+      let (_, others, others_are, fewer, short, _) = in_startup (settings_of options) message sent in
+      let settings :
+          All (λ setting. length setting.0 ≤ most_at_startup × length setting.1 ≤ most_at_startup)
+            (settings_of options) =
+        λ index setting at.
+          let (one, other) = settings_fit (settings_of options) others others_are index setting at in
+          (omega only (one, fewer, short), omega only (other, fewer, short))
+      in record {
+        settings = settings;
+        user = (settings 0 _ refl).1;
+        channel_binding = λ hash. short_hash options.channel_binding hash (bound_hash passes);
+      }
+
+-- ---- What a message refuses, for a caller
+
+pub zero_refused : (start : List ℕ) (most index : ℕ) (fields : List Field) (it written : List ℕ)
+    → get_elem? fields index ≡ some (text it)
+    → has_zero it ≡ true
+    → ¬ (message start most fields ≡ Ok written)
+zero_refused start most index fields it written at found is =
+    let (body, body_is, _, _) = in_message start most fields written is in
+    each index fields body at body_is
+  where
+  each : (index : ℕ) (fields : List Field) (body : List ℕ)
+      → get_elem? fields index ≡ some (text it)
+      → written_fields fields ≡ Ok body
+      → ⊥
+  each index [] body at _ = absurd (grind only at)
+  each zero (field ∷ rest) body at body_is =
+      let (first, _, first_is, _, _) = in_fields field rest body body_is in
+      let same : field ≡ text it = grind only at in
+      let (free, _) = in_text it first (ap written_field (sym same) ∙ first_is) in
+      grind only (found, free)
+  each (suc index) (field ∷ rest) body at body_is =
+      let (_, others, _, others_are, _) = in_fields field rest body body_is in
+      each index rest others at others_are
+
+pub setting_zero_refused : (index : ℕ) (settings : List Setting) (name value written : List ℕ)
+    → get_elem? settings index ≡ some (name, value)
+    → (has_zero name || has_zero value) ≡ true
+    → ¬ (startup_message settings ≡ Ok written)
+setting_zero_refused index settings name value written at found is =
+    let (_, others, others_are, _, _, _) = in_startup settings written is in
+    each index settings others at others_are
+  where
+  each : (index : ℕ) (settings : List Setting) (body : List ℕ)
+      → get_elem? settings index ≡ some (name, value)
+      → written_fields (setting_fields settings) ≡ Ok body
+      → ⊥
+  each index [] body at _ = absurd (grind only at)
+  each zero ((first, second) ∷ rest) body at body_is =
+      let (one, others, one_is, others_are, _) =
+        in_fields (text first) (text second ∷ setting_fields rest) body body_is in
+      let (two, _, two_is, _, _) = in_fields (text second) (setting_fields rest) others others_are in
+      grind only (at, found, in_text first one one_is, in_text second two two_is)
+  each (suc index) ((first, second) ∷ rest) body at body_is =
+      let (_, others, _, others_are, _) = in_fields (text first) (text second ∷ setting_fields rest) body body_is in
+      let (_, left, _, left_are, _) = in_fields (text second) (setting_fields rest) others others_are in
+      each index rest left at left_are
+
+pub startup_short : (settings : List Setting) (written : List ℕ)
+    → startup_message settings ≡ Ok written
+    → (body : List ℕ) × (written ≡ framed [] body) × (length body ≤ most_at_startup)
+startup_short settings written is =
+    let (body, _, _, _, short, whole) = in_startup settings written is in (body, whole, short)
+
+-- A request of its own code, which has the form of a message without a tag.
+pub tls_request_is : tls-TLS_REQUEST ≡ framed [] (big_endian 4 80877103)
+tls_request_is = refl
+
+-- What `Options` starts a connection with is the message of its settings.
+pub startup_sent : (options : options-Options) (written : List ℕ)
+    → startup options ≡ Ok written
+    → startup_message (settings_of options) ≡ Ok written
+startup_sent options written is = by_answer (checked (options_checks options) tt)
+    (λ _ passes. by_answer (startup_message (settings_of options))
+      (λ message sent. grind only (is, passes, sent))
+      (λ error refused. absurd (grind only (is, passes, refused))))
+    (λ error fails. absurd (grind only (is, fails)))
+
+-- ---- Two calls that write the same bytes. Each part of a message says where it ends, so it comes off in one way.
+
+-- What `append_inj` of `std.List` says, for the `length` of the contracts.
+fronts_same : {one other rest more : List ℕ}
+    → one ++ rest ≡ other ++ more
+    → length one ≡ length other
+    → (one ≡ other) × (rest ≡ more)
+fronts_same {one} {other} {rest} {more} same long =
+    (sym (take_left one rest) ∙ ap (take (length one)) same ∙ ap (λ it. take it (other ++ more)) long
+        ∙ take_left other more,
+      sym (drop_left one rest) ∙ ap (drop (length one)) same ∙ ap (λ it. drop it (other ++ more)) long
+        ∙ drop_left other more)
+
+texts_same : (one other rest more : List ℕ)
+    → has_zero one ≡ false
+    → has_zero other ≡ false
+    → one ++ 0 ∷ rest ≡ other ++ 0 ∷ more
+    → (one ≡ other) × (rest ≡ more)
+texts_same [] [] rest more _ _ same = (refl, grind only same)
+texts_same [] (_ ∷ _) rest more _ free same = absurd (grind only (free, same))
+texts_same (_ ∷ _) [] rest more free _ same = absurd (grind only (free, same))
+texts_same (first ∷ one) (second ∷ other) rest more free other_free same =
+    let (ones, rests) = texts_same one other rest more (grind only free) (grind only other_free) (grind only same) in
+    (grind only (same, ones), rests)
+
+number_same : (count one other : ℕ)
+    → one < 2 ^ (8 * count)
+    → other < 2 ^ (8 * count)
+    → big_endian count one ≡ big_endian count other
+    → one ≡ other
+number_same count one other small other_small same =
+    sym (big_read count one small) ∙ ap of_big_endian same ∙ big_read count other other_small
+
+bodies_same : (start one other : List ℕ) → framed start one ≡ framed start other → one ≡ other
+bodies_same start one other same =
+    let size = big_endian 4 (length one + 4) in
+    let other_size = big_endian 4 (length other + 4) in
+    let long : length (start ++ size) ≡ length (start ++ other_size) =
+      length-append start size ∙ sym (length-append start other_size) in
+    (fronts_same {one = start ++ size} {other = start ++ other_size} same long).1
+
+-- The bytes of the fields, which are the same, and no more than a message holds.
+fields_same : (start : List ℕ) (most : ℕ) (ones others : List Field) (written : List ℕ)
+    → message start most ones ≡ Ok written
+    → message start most others ≡ Ok written
+    → (body : List ℕ) × (written_fields ones ≡ Ok body) × (written_fields others ≡ Ok body) × (length body ≤ most)
+fields_same start most ones others written one_is other_is =
+    let (one, one_body, short, one_whole) = in_message start most ones written one_is in
+    let (other, other_body, _, other_whole) = in_message start most others written other_is in
+    let same = bodies_same start one other (sym one_whole ∙ other_whole) in
+    (one, one_body, other_body ∙ ap Ok (sym same), short)
+
+-- Two lists of fields start with the same value and have the same bytes behind it.
+abbrev Same : {A : Type 0} (one other : A) (rest more : List Field) (body : List ℕ) → Type 0
+Same one other rest more body =
+    (one ≡ other)
+    × (left : List ℕ)
+      × (written_fields rest ≡ Ok left) × (written_fields more ≡ Ok left) × (length left ≤ length body)
+
+text_first : (one other : List ℕ) (rest more : List Field) (body : List ℕ)
+    → written_fields (text one ∷ rest) ≡ Ok body
+    → written_fields (text other ∷ more) ≡ Ok body
+    → Same one other rest more body
+text_first one other rest more body one_is other_is =
+    let (first, behind, first_is, behind_is, whole) = in_fields (text one) rest body one_is in
+    let (second, after, second_is, after_is, other_whole) = in_fields (text other) more body other_is in
+    let (free, ends) = in_text one first first_is in
+    let (other_free, other_ends) = in_text other second second_is in
+    let (same, left) = texts_same one other behind after free other_free
+      (grind only (whole, other_whole, ends, other_ends, append_assoc)) in
+    (same, behind, behind_is, after_is ∙ ap Ok (sym left), grind only (whole, length-append))
+
+plain_first : (one other : List ℕ) (rest more : List Field) (body : List ℕ)
+    → length one ≡ length other
+    → written_fields (plain one ∷ rest) ≡ Ok body
+    → written_fields (plain other ∷ more) ≡ Ok body
+    → Same one other rest more body
+plain_first one other rest more body long one_is other_is =
+    let (first, behind, first_is, behind_is, whole) = in_fields (plain one) rest body one_is in
+    let (second, after, second_is, after_is, other_whole) = in_fields (plain other) more body other_is in
+    let both : one ++ behind ≡ other ++ after = grind only (whole, other_whole, first_is, second_is) in
+    let (same, left) = fronts_same {one = one} {other = other} both long in
+    (same, behind, behind_is, after_is ∙ ap Ok (sym left), grind only (whole, length-append))
+
+-- The bytes of a value say where it ends, within a message of a length that the protocol can say.
+abbrev EndsItself : {A B : Type 0} → (view : A → B) → (Fits : A → Type 0) → (write : A → List ℕ) → Type 0
+EndsItself {A} view Fits write =
+    (one other : A) (rest more : List ℕ)
+    → Fits one
+    → Fits other
+    → length (write one ++ rest) ≤ most_behind_length
+    → write one ++ rest ≡ write other ++ more
+    → (view one ≡ view other) × (rest ≡ more)
+
+mod _ {A B : Type 0} (view : A → B) (Fits : A → Type 0) (write : A → List ℕ) (ends : EndsItself view Fits write) where
+  values_same : (ones others : List A) (rest more : List ℕ)
+      → length ones ≡ length others
+      → All Fits ones
+      → All Fits others
+      → length (all_of (map write ones) ++ rest) ≤ most_behind_length
+      → all_of (map write ones) ++ rest ≡ all_of (map write others) ++ more
+      → (map view ones ≡ map view others) × (rest ≡ more)
+  values_same [] [] rest more _ _ _ _ same = (refl, same)
+  values_same [] (_ ∷ _) rest more long _ _ _ _ = absurd (grind only long)
+  values_same (_ ∷ _) [] rest more long _ _ _ _ = absurd (grind only long)
+  values_same (one ∷ ones) (other ∷ others) rest more long fit other_fit short same =
+      let whole = append_assoc (write one) (all_of (map write ones)) rest in
+      let other_whole = append_assoc (write other) (all_of (map write others)) more in
+      let short' : length (write one ++ (all_of (map write ones) ++ rest)) ≤ most_behind_length =
+        subst (λ it. length it ≤ most_behind_length) whole short in
+      let (first, behind) = ends one other _ _ (fit 0 one refl) (other_fit 0 other refl) short'
+        (sym whole ∙ same ∙ other_whole) in
+      let (later, left) = values_same ones others rest more (grind only long) (λ index. fit (suc index))
+        (λ index. other_fit (suc index)) (grind only (short', length-append)) behind in
+      (grind only (first, later), left)
+
+  counted_first : (ones others : List A) (rest more : List Field) (body : List ℕ)
+      → All Fits ones
+      → All Fits others
+      → length body ≤ most_behind_length
+      → written_fields (counted (map write ones) ∷ rest) ≡ Ok body
+      → written_fields (counted (map write others) ∷ more) ≡ Ok body
+      → Same (map view ones) (map view others) rest more body
+  counted_first ones others rest more body fit other_fit short one_is other_is =
+      let (first, behind, first_is, behind_is, whole) = in_fields (counted (map write ones)) rest body one_is in
+      let (second, after, second_is, after_is, other_whole) =
+        in_fields (counted (map write others)) more body other_is in
+      let (few, first_whole) = in_count (map write ones) first first_is in
+      let (other_few, second_whole) = in_count (map write others) second second_is in
+      let split : body ≡ big_endian 2 (length (map write ones)) ++ (all_of (map write ones) ++ behind) =
+        grind only (whole, first_whole, append_assoc) in
+      let other_split : body ≡ big_endian 2 (length (map write others)) ++ (all_of (map write others) ++ after) =
+        grind only (other_whole, second_whole, append_assoc) in
+      let (count, values) = fronts_same {one = big_endian 2 (length (map write ones))}
+        {other = big_endian 2 (length (map write others))} (sym split ∙ other_split) refl in
+      let long = number_same 2 _ _ (omega only few) (omega only other_few) count in
+      let (same, left) = values_same ones others behind after
+        (grind only (long, length-map)) fit other_fit
+        (grind only (short, split, length-append)) values in
+      (same, behind, behind_is, after_is ∙ ap Ok (sym left), grind only (whole, length-append))
+    where
+    in_count : (values : List (List ℕ)) (written : List ℕ)
+        → written_field (counted values) ≡ Ok written
+        → (length values ≤ 65535) × (written ≡ big_endian 2 (length values) ++ all_of values)
+    in_count values written is = by_bool (leb (length values) 65535)
+        (λ few. (grind only few, grind only (few, is)))
+        (λ many. absurd (grind only (many, is)))
+
+-- The empty name that ends the settings is the last field, so what has a value behind it is another one.
+no_value : (value : List ℕ) (others : List Setting) (body : List ℕ)
+    → written_fields [] ≡ Ok body
+    → written_fields (text value ∷ setting_fields others) ≡ Ok body
+    → ⊥
+no_value value others body nothing more =
+    let (first, behind, first_is, _, whole) = in_fields (text value) (setting_fields others) body more in
+    grind (nothing, whole, in_text value first first_is, length-append)
+
+settings_same : (ones others : List Setting) (body : List ℕ)
+    → written_fields (setting_fields ones) ≡ Ok body
+    → written_fields (setting_fields others) ≡ Ok body
+    → ones ≡ others
+settings_same [] [] body _ _ = refl
+settings_same [] ((name, value) ∷ others) body one_is other_is =
+    let (_, left, nothing, more, _) = text_first [] name [] (text value ∷ setting_fields others) body one_is other_is in
+    absurd (no_value value others left nothing more)
+settings_same ((name, value) ∷ ones) [] body one_is other_is =
+    let (_, left, nothing, more, _) = text_first [] name [] (text value ∷ setting_fields ones) body other_is one_is in
+    absurd (no_value value ones left nothing more)
+settings_same ((name, value) ∷ ones) ((other, second) ∷ others) body one_is other_is =
+    let (names, behind, one_behind, other_behind, _) =
+      text_first name other (text value ∷ setting_fields ones) (text second ∷ setting_fields others) body one_is
+        other_is in
+    let (values, left, one_left, other_left, _) =
+      text_first value second (setting_fields ones) (setting_fields others) behind one_behind other_behind in
+    grind only (names, values, settings_same ones others left one_left other_left)
+
+most_capped : (number : ℕ) → capped number ≤ 2 ^ 31 - 1
+most_capped number = grind
+
+-- So a number of four bytes is never the -1 of a NULL.
+below : (number : ℕ) → capped number < 2 ^ 32
+below number = omega only (most_capped number)
+
+nullable_ends : EndsItself (λ (value : Option (List ℕ)). value) (λ _. Unit {0}) nullable
+nullable_ends none none rest more _ _ _ same =
+    (refl, (fronts_same {one = big_endian 4 (2 ^ 32 - 1)} {other = big_endian 4 (2 ^ 32 - 1)} same refl).1)
+nullable_ends none (some value) rest more _ _ _ same =
+    let size = capped (length value) in
+    let (sizes, _) = fronts_same {one = big_endian 4 (2 ^ 32 - 1)} {other = big_endian 4 size} {rest = rest}
+      {more = value ++ more} (grind only (same, append_assoc)) refl in
+    let greatest = number_same 4 (2 ^ 32 - 1) size omega (below (length value)) sizes in
+    absurd (grind only (greatest, most_capped (length value)))
+nullable_ends (some value) none rest more _ _ _ same =
+    let size = capped (length value) in
+    let (sizes, _) = fronts_same {one = big_endian 4 size} {other = big_endian 4 (2 ^ 32 - 1)} {rest = value ++ rest}
+      {more = more} (grind only (same, append_assoc)) refl in
+    let greatest = number_same 4 size (2 ^ 32 - 1) (below (length value)) omega sizes in
+    absurd (grind only (greatest, most_capped (length value)))
+nullable_ends (some value) (some other) rest more _ _ short same =
+    let size = capped (length value) in
+    let other_size = capped (length other) in
+    let (sizes, behind) = fronts_same {one = big_endian 4 size} {other = big_endian 4 other_size} {rest = value ++ rest}
+      {more = other ++ more} (grind only (same, append_assoc)) refl in
+    let same_size = number_same 4 size other_size (below (length value)) (below (length other)) sizes in
+    let fits : length value ≤ 2 ^ 31 - 5 = grind only (short, length-append) in
+    let other_fits : length other ≤ 2 ^ 31 - 5 = grind only (short, same, length-append) in
+    let long : length value ≡ length other = grind only (same_size, fits, other_fits) in
+    let (values, left) = fronts_same {one = value} {other = other} behind long in
+    (ap some values, left)
+
+oid_ends : EndsItself (λ (it : data_type-DataType). it) (λ it. it.oid < 2 ^ 32) oid_bytes
+oid_ends one other rest more small other_small _ same =
+    let (oids, left) = fronts_same {one = oid_bytes one} {other = oid_bytes other} same refl in
+    (ap (λ oid. record { oid = oid }) (number_same 4 one.oid other.oid small other_small oids), left)
+
+codes_same : (one other : data_type-Format) → big_endian 2 (code_of one) ≡ big_endian 2 (code_of other) → one ≡ other
+codes_same Text Text _ = refl
+codes_same Binary Binary _ = refl
+codes_same Text Binary same = absurd (grind only (number_same 2 0 1 omega omega same))
+codes_same Binary Text same = absurd (grind only (number_same 2 1 0 omega omega same))
+
+format_ends : EndsItself (λ (it : data_type-Format). it) (λ _. Unit {0}) format_bytes
+format_ends one other rest more _ _ _ same =
+    let (codes, left) = fronts_same {one = format_bytes one} {other = format_bytes other} same refl in
+    (codes_same one other codes, left)
+
+-- ---- Each message, for a caller. Two of the same bytes had the same arguments.
+
+pub kind_once : (tag other : ℕ) (fields more : List Field) (written : List ℕ)
+    → request tag fields ≡ Ok written
+    → request other more ≡ Ok written
+    → tag ≡ other
+kind_once tag other fields more written one_is other_is =
+    let (_, _, _, whole) = in_message [ tag ] most_behind_length fields written one_is in
+    let (_, _, _, other_whole) = in_message [ other ] most_behind_length more written other_is in
+    grind only (whole, other_whole)
+
+pub startup_once : (settings others : List Setting) (written : List ℕ)
+    → startup_message settings ≡ Ok written
+    → startup_message others ≡ Ok written
+    → settings ≡ others
+startup_once settings others written one_is other_is =
+    let version = [ 0, 3, 0, 0 ] in
+    let (body, ones, more, _) =
+      fields_same [] most_at_startup (startup_fields settings) (startup_fields others) written one_is other_is in
+    let (_, left, one_left, other_left, _) =
+      plain_first version version (setting_fields settings) (setting_fields others) body refl ones more in
+    settings_same settings others left one_left other_left
+
+one_text : (tag : ℕ) (one other written : List ℕ)
+    → request tag [ text one ] ≡ Ok written
+    → request tag [ text other ] ≡ Ok written
+    → one ≡ other
+one_text tag one other written one_is other_is =
+    let (body, ones, more, _) =
+      fields_same [ tag ] most_behind_length [ text one ] [ text other ] written one_is other_is in
+    (text_first one other [] [] body ones more).0
+
+pub password_once : (password other written : List ℕ)
+    → password_message password ≡ Ok written
+    → password_message other ≡ Ok written
+    → password ≡ other
+password_once = one_text 112
+
+pub query_once : (sql other written : List ℕ)
+    → query_message sql ≡ Ok written
+    → query_message other ≡ Ok written
+    → sql ≡ other
+query_once = one_text 81
+
+-- An OID is a number of 32 bits.
+pub parse_once : (statement sql : List ℕ) (types : List data_type-DataType)
+    (other_statement other_sql : List ℕ) (other_types : List data_type-DataType) (written : List ℕ)
+    → All (λ it. it.oid < 2 ^ 32) types
+    → All (λ it. it.oid < 2 ^ 32) other_types
+    → parse_message statement sql types ≡ Ok written
+    → parse_message other_statement other_sql other_types ≡ Ok written
+    → (statement ≡ other_statement) × (sql ≡ other_sql) × (types ≡ other_types)
+parse_once statement sql types other_statement other_sql other_types written small other_small one_is other_is =
+    let last = [ counted (map oid_bytes types) ] in
+    let other_last = [ counted (map oid_bytes other_types) ] in
+    let (body, ones, more, short) =
+      fields_same [ 80 ] most_behind_length (text statement ∷ text sql ∷ last)
+        (text other_statement ∷ text other_sql ∷ other_last) written one_is other_is in
+    let (statements, left, ones1, more1, less1) =
+      text_first statement other_statement (text sql ∷ last) (text other_sql ∷ other_last) body ones more in
+    let (sqls, left2, ones2, more2, less2) = text_first sql other_sql last other_last left ones1 more1 in
+    let same = counted_first (λ it. it) (λ it. it.oid < 2 ^ 32) oid_bytes oid_ends types other_types [] [] left2
+      small other_small (omega only (short, less1, less2)) ones2 more2 in
+    (statements, sqls, sym (map-id types) ∙ same.0 ∙ map-id other_types)
+
+pub bind_once : (portal statement : List ℕ) (parameters : List data_type-Parameter) (formats : List data_type-Format)
+    (other_portal other_statement : List ℕ) (other_parameters : List data_type-Parameter)
+    (other_formats : List data_type-Format) (written : List ℕ)
+    → bind_message portal statement parameters formats ≡ Ok written
+    → bind_message other_portal other_statement other_parameters other_formats ≡ Ok written
+    → (portal ≡ other_portal) × (statement ≡ other_statement) × (parameters ≡ other_parameters)
+      × (formats ≡ other_formats)
+bind_once portal statement parameters formats other_portal other_statement other_parameters other_formats written
+    one_is other_is =
+    let last = [ counted (map format_bytes formats) ] in
+    let other_last = [ counted (map format_bytes other_formats) ] in
+    let values = values_of parameters ∷ last in
+    let other_values = values_of other_parameters ∷ other_last in
+    let kinds = kinds_of parameters ∷ values in
+    let other_kinds = kinds_of other_parameters ∷ other_values in
+    let (body, ones, more, short) =
+      fields_same [ 66 ] most_behind_length (text portal ∷ text statement ∷ kinds)
+        (text other_portal ∷ text other_statement ∷ other_kinds) written one_is other_is in
+    let (portals, left, ones1, more1, less1) =
+      text_first portal other_portal (text statement ∷ kinds) (text other_statement ∷ other_kinds) body ones more in
+    let (statements, left2, ones2, more2, less2) =
+      text_first statement other_statement kinds other_kinds left ones1 more1 in
+    let (kinds_same, left3, ones3, more3, less3) =
+      counted_first (λ it. it.format) (λ _. Unit {0}) (λ it. format_bytes it.format)
+        (λ one other. format_ends one.format other.format) parameters other_parameters values other_values left2
+        (λ _ _ _. tt) (λ _ _ _. tt) (omega only (short, less1, less2)) ones2 more2 in
+    let (all_same, left4, ones4, more4, less4) =
+      counted_first (λ it. it.bytes) (λ _. Unit {0}) (λ it. nullable it.bytes)
+        (λ one other. nullable_ends one.bytes other.bytes) parameters other_parameters last other_last left3
+        (λ _ _ _. tt) (λ _ _ _. tt) (omega only (short, less1, less2, less3)) ones3 more3 in
+    let same = counted_first (λ it. it) (λ _. Unit {0}) format_bytes format_ends formats other_formats [] [] left4
+      (λ _ _ _. tt) (λ _ _ _. tt) (omega only (short, less1, less2, less3, less4)) ones4 more4 in
+    (portals, statements, both parameters other_parameters kinds_same all_same,
+      sym (map-id formats) ∙ same.0 ∙ map-id other_formats)
+  where
+  kinds_of : List data_type-Parameter → Field
+  kinds_of it = counted (map (λ parameter. format_bytes parameter.format) it)
+  values_of : List data_type-Parameter → Field
+  values_of it = counted (map (λ parameter. nullable parameter.bytes) it)
+  both : (ones others : List data_type-Parameter)
+      → map (λ it. it.format) ones ≡ map (λ it. it.format) others
+      → map (λ it. it.bytes) ones ≡ map (λ it. it.bytes) others
+      → ones ≡ others
+  both [] [] _ _ = refl
+  both [] (_ ∷ _) kinds _ = absurd (grind only kinds)
+  both (_ ∷ _) [] kinds _ = absurd (grind only kinds)
+  both (one ∷ ones) (other ∷ others) kinds values =
+      grind only (kinds, values, both ones others (grind only kinds) (grind only values))
+
+one_target : (tag : ℕ) (target other_target : frontend-Target) (name other_name written : List ℕ)
+    → request tag [ plain [ target_byte target ], text name ] ≡ Ok written
+    → request tag [ plain [ target_byte other_target ], text other_name ] ≡ Ok written
+    → (target ≡ other_target) × (name ≡ other_name)
+one_target tag target other_target name other_name written one_is other_is =
+    let (body, ones, more, _) =
+      fields_same [ tag ] most_behind_length [ plain [ target_byte target ], text name ]
+        [ plain [ target_byte other_target ], text other_name ] written one_is other_is in
+    let (bytes_same, left, ones', more', _) =
+      plain_first [ target_byte target ] [ target_byte other_target ] [ text name ] [ text other_name ] body refl ones
+        more in
+    (each target other_target (grind only bytes_same), (text_first name other_name [] [] left ones' more').0)
+  where
+  each : (one other : frontend-Target) → target_byte one ≡ target_byte other → one ≡ other
+  each Statement Statement _ = refl
+  each Portal Portal _ = refl
+  each Statement Portal same = absurd (omega only same)
+  each Portal Statement same = absurd (omega only same)
+
+pub describe_once : (target other_target : frontend-Target) (name other_name written : List ℕ)
+    → describe_message target name ≡ Ok written
+    → describe_message other_target other_name ≡ Ok written
+    → (target ≡ other_target) × (name ≡ other_name)
+describe_once = one_target 68
+
+pub close_once : (target other_target : frontend-Target) (name other_name written : List ℕ)
+    → close_message target name ≡ Ok written
+    → close_message other_target other_name ≡ Ok written
+    → (target ≡ other_target) × (name ≡ other_name)
+close_once = one_target 67
+
+-- The greatest count of rows stands for each above it, so only the count that is sent is the same.
+pub execute_once : (portal other_portal : List ℕ) (rows other_rows : ℕ) (written : List ℕ)
+    → execute_message portal rows ≡ Ok written
+    → execute_message other_portal other_rows ≡ Ok written
+    → (portal ≡ other_portal) × (capped rows ≡ capped other_rows)
+execute_once portal other_portal rows other_rows written one_is other_is =
+    let count = big_endian 4 (capped rows) in
+    let other_count = big_endian 4 (capped other_rows) in
+    let (body, ones, more, _) =
+      fields_same [ 69 ] most_behind_length [ text portal, plain count ] [ text other_portal, plain other_count ]
+        written one_is other_is in
+    let (portals, left, ones', more', _) =
+      text_first portal other_portal [ plain count ] [ plain other_count ] body ones more in
+    let counts = plain_first count other_count [] [] left refl ones' more' in
+    (portals, number_same 4 (capped rows) (capped other_rows) (below rows) (below other_rows) counts.0)
+
+-- The name of a mechanism ends at a zero byte, as a text does.
+pub sasl_initial_once : (mechanism other_mechanism response other_response : List ℕ)
+    → has_zero mechanism ≡ false
+    → has_zero other_mechanism ≡ false
+    → sasl_initial_message mechanism response ≡ sasl_initial_message other_mechanism other_response
+    → (mechanism ≡ other_mechanism) × (response ≡ other_response)
+sasl_initial_once mechanism other_mechanism response other_response free other_free same =
+    let value = nullable (some response) in
+    let other_value = nullable (some other_response) in
+    let (mechanisms, values) = texts_same mechanism other_mechanism value other_value free other_free
+      (bodies_same [ 112 ] (mechanism ++ 0 ∷ value) (other_mechanism ++ 0 ∷ other_value) same) in
+    let (_, responses) = fronts_same {one = big_endian 4 (capped (length response))}
+      {other = big_endian 4 (capped (length other_response))} values refl in
+    (mechanisms, responses)
+
+pub sasl_once : (response other : List ℕ) → sasl_message response ≡ sasl_message other → response ≡ other
+sasl_once = bodies_same [ 112 ]
+
+pub cancel_once : (key other : List ℕ) → cancel_message key ≡ cancel_message other → key ≡ other
+cancel_once key other same =
+    let code = big_endian 4 80877102 in
+    (fronts_same {one = code} {other = code} (bodies_same [] (code ++ key) (code ++ other) same) refl).1

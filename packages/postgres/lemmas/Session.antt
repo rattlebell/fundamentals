@@ -1,0 +1,262 @@
+-- What a call gives and leaves, wherever the bytes of the server are cut.
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.core.specs.Sequences.Array use All
+from Rattle.core.specs.Sequences.Slice.Nested use flattened
+from Rattle.rattlebell__postgres.specs.Lemmas.Messages use IsMessage, Settled, message_was, stays_settled
+from Rattle.rattlebell__postgres.specs.Lemmas.Step use
+    IsReady, Led, Stepped, at_once, awaits, failed, goes_in_login, is_ended, led_inbox, led_keeps, left_by,
+    none_skipped, over_steps, ready_inbox, skipped, step_answers, step_goes_on, stepped, takes, waiting
+from Rattle.rattlebell__postgres.specs.Login use LoginStep
+from Rattle.rattlebell__postgres.specs.Messages use Answer, Event, Message, message, next_message
+from Rattle.rattlebell__postgres.specs.Session use
+    Connection, Outcome, Phase, Pipeline, Turn, answers, goes_on, next_event, on_event, on_message, on_request,
+    on_unread, received, session_step, take_skipped, with_unread
+from Rattle.rattlebell__postgres.types use
+    authentication-Step, backend-BackendMessage, connection-Phase, error-ConnectionError
+from RattleGenerated.Prelude use Err, Ok, Result
+from std.Bool use false
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Where the stream is cut
+
+-- The connection once `more` came too.
+abbrev pub with_more : (more : List ℕ) → Connection → Connection
+with_more more it = (received more it).1
+
+abbrev more_behind : (more : List ℕ) → Turn → Turn
+more_behind more (answers outcome after) = answers outcome (with_more more after)
+more_behind more (goes_on after) = goes_on (with_more more after)
+
+request_grows : (tag : ℕ) (more : List ℕ) (it : Connection) (answer : Result LoginStep error-ConnectionError)
+    → is_ended it.phase ≡ false
+    → on_request tag (with_more more it) answer ≡ more_behind more (on_request tag it answer)
+request_grows tag more it (Ok (authentication-Step.Next state reply)) open_still = grind only open_still
+request_grows tag more it (Ok authentication-Step.Done) open_still = grind only open_still
+request_grows tag more it (Err error) open_still = grind only open_still
+
+event_grows : (tag : ℕ) (more : List ℕ) (it : Connection) (event : Event) → is_ended it.phase ≡ false
+    → on_event tag event (with_more more it) ≡ more_behind more (on_event tag event it)
+event_grows tag more it event open_still = grind only open_still
+
+message_grows : (tag : ℕ) (more : List ℕ) (it : Connection) (message : Message) → is_ended it.phase ≡ false
+    → on_message tag message (with_more more it) ≡ more_behind more (on_message tag message it)
+message_grows tag more it (backend-BackendMessage.Authentication request) open_still =
+    grind only (open_still, request_grows)
+message_grows tag more it (backend-BackendMessage.CancelKey key) open_still = grind only open_still
+message_grows tag more it (backend-BackendMessage.Event event) open_still = event_grows tag more it event open_still
+
+-- What is read after `more` came, by what was read before it.
+abbrev pub resumed : (more : List ℕ) → Outcome × Connection → Outcome × Connection
+resumed more (Ok none, after) = next_event (with_more more after)
+resumed more (Ok (some event), after) = (Ok (some event), with_more more after)
+resumed more (Err error, after) = (Err error, with_more more after)
+
+skipped_once : (pipeline left : Pipeline) → take_skipped pipeline ≡ (none, left) → take_skipped left ≡ (none, left)
+skipped_once pipeline left is = grind (is)
+
+mod _ (more : List ℕ) where
+  -- A step that comes to an end gives the same with more behind the bytes.
+  unread_grows : (it : Connection) (turn : Turn) → is_ended it.phase ≡ false → on_unread it ≡ turn
+      → ((after : Connection) → turn ≡ answers (Ok none) after → ⊥)
+      → on_unread (with_more more it) ≡ more_behind more turn
+  unread_grows it turn open_still is never =
+      by_read (next_message it.inbox.most it.inbox.unread) refl (stays_settled it.inbox.most it.inbox.unread more)
+    where
+      by_read : (read : Answer × List ℕ) → next_message it.inbox.most it.inbox.unread ≡ read
+          → Settled it.inbox.most it.inbox.unread more read → on_unread (with_more more it) ≡ more_behind more turn
+      by_read (Ok none, left) read _ = absurd (never it (grind only (read, is)))
+      by_read (Ok (some (tag, message)), left) read settled =
+          grind only (open_still, settled, read, is, message_grows tag more (with_unread left it) message open_still)
+      by_read (Err error, left) read (_, settled) = grind only (open_still, settled, read, is)
+
+  step_grows : (it : Connection) (turn : Turn) → session_step it ≡ turn
+      → ((after : Connection) → turn ≡ answers (Ok none) after → ⊥)
+      → session_step (with_more more it) ≡ more_behind more turn
+  step_grows it turn is never = by_phase it.phase refl
+    where
+      by_skipped : (pipeline : Pipeline) (passed : Option Event × Pipeline) → it.phase ≡ connection-Phase.Open pipeline
+          → take_skipped pipeline ≡ passed → session_step (with_more more it) ≡ more_behind more turn
+      by_skipped pipeline (some event, left) same passed = grind only (same, passed, is)
+      by_skipped pipeline (none, left) same passed =
+          let grown = unread_grows (record it { phase = connection-Phase.Open left }) turn refl
+            (grind only (same, passed, is)) never in
+          grind only (same, passed, grown)
+      by_phase : (phase : Phase) → it.phase ≡ phase → session_step (with_more more it) ≡ more_behind more turn
+      by_phase (connection-Phase.Ended error) same = grind only (same, is)
+      by_phase (connection-Phase.Open pipeline) same = by_skipped pipeline (take_skipped pipeline) same refl
+      by_phase phase same =
+          grind only (same, unread_grows it turn (grind only same) (grind only (same, is)) never)
+
+  ready_resumes : (it ready : Connection) → IsReady it ready
+      → next_event (with_more more it) ≡ next_event (with_more more ready)
+  ready_resumes it ready (at_once _ same) = grind only same
+  ready_resumes it ready (none_skipped pipeline left same passed is) =
+      let again : take_skipped left ≡ (none, left) = skipped_once pipeline left passed in
+      let step : session_step (with_more more it) ≡ session_step (with_more more ready) =
+        grind only (same, passed, is, again) in
+      let long : waiting (with_more more it) ≡ waiting (with_more more ready) = grind only (same, is) in
+      grind only (step, long)
+
+  idle_resumes : (it after : Connection) → Stepped it (answers (Ok none) after)
+      → next_event (with_more more it) ≡ next_event (with_more more after)
+  idle_resumes it after (awaits ready is_ready is) =
+      let same : ready ≡ after = grind only is in
+      ready_resumes it ready is_ready ∙ ap (λ it. next_event (with_more more it)) same
+  idle_resumes it after (failed _ differs) = absurd (grind only differs)
+  idle_resumes it after (skipped _ _ _ _ _ differs) = absurd (grind only differs)
+  idle_resumes it after (takes _ _ _ _ _ _ led) = absurd (led_keeps _ _ _ led)
+
+  -- Where the bytes of the server are cut changes no event and no state: an event read before `more` came is the one
+  -- that the joined bytes give, and what is read after it goes on from the same state.
+  pub cut_anywhere : (it : Connection) → next_event (with_more more it) ≡ resumed more (next_event it)
+  cut_anywhere = over_steps (λ it read. next_event (with_more more it) ≡ resumed more read) last before
+    where
+      last : (it after : Connection) (outcome : Outcome) → session_step it ≡ answers outcome after
+          → next_event (with_more more it) ≡ resumed more (outcome, after)
+      last it after (Ok none) is = idle_resumes it after (stepped it (answers (Ok none) after) is)
+      last it after (Ok (some event)) is =
+          step_answers (with_more more it) (with_more more after) (Ok (some event))
+            (step_grows it (answers (Ok (some event)) after) is (λ _ same. grind only same))
+      last it after (Err error) is =
+          step_answers (with_more more it) (with_more more after) (Err error)
+            (step_grows it (answers (Err error) after) is (λ _ same. grind only same))
+      before : (it between : Connection) (read : Outcome × Connection) → session_step it ≡ goes_on between
+          → next_event (with_more more between) ≡ resumed more read → next_event (with_more more it) ≡ resumed more read
+      before it between read is rest =
+          step_goes_on (with_more more it) (with_more more between)
+            (step_grows it (goes_on between) is (λ _ same. grind only same)) ∙ rest
+
+-- Bytes received in two parts are those received at once.
+pub received_joined : (one other : List ℕ) (it : Connection)
+    → with_more other (with_more one it) ≡ with_more (one ++ other) it
+received_joined one other it = by_phase it.phase refl
+  where
+    by_phase : (phase : Phase) → it.phase ≡ phase → with_more other (with_more one it) ≡ with_more (one ++ other) it
+    by_phase phase same = grind only (same, append_assoc it.inbox.unread one other)
+
+-- ---- The bytes a call takes
+
+abbrev pub HoldsMessage : (most : ℕ) → (whole : List ℕ) → Type 0
+HoldsMessage most whole = (tag : ℕ) × (it : Message) × IsMessage most tag it whole
+
+-- `bytes` is the whole messages `taken`, one behind the other, then `left`. So no byte is lost, and none is read twice.
+abbrev pub AreTaken : (most : ℕ) → (taken : List (List ℕ)) → (bytes left : List ℕ) → Type 0
+AreTaken most taken bytes left = All (HoldsMessage most) taken × (bytes ≡ flattened taken ++ left)
+
+-- What was unread is messages that were taken, then what is unread now.
+abbrev pub Takes : (it after : Connection) → Type 0
+Takes it after =
+    (taken : List (List ℕ)) × AreTaken it.inbox.most taken it.inbox.unread after.inbox.unread
+    × (after.inbox.most ≡ it.inbox.most)
+
+-- `bytes` is messages that were taken, then what `it` has not read, and `Holds` says what those make of its phase.
+abbrev pub Accounts : (most : ℕ) → (Holds : (taken : List (List ℕ)) → Phase → Type 0) → (bytes : List ℕ)
+    → (it : Connection) → Type 0
+Accounts most Holds bytes it =
+    (taken : List (List ℕ)) × AreTaken most taken bytes it.inbox.unread × (it.inbox.most ≡ most)
+    × Holds taken it.phase
+
+takes_first : (most : ℕ) (whole : List ℕ) (taken : List (List ℕ)) → HoldsMessage most whole
+    → All (HoldsMessage most) taken → All (HoldsMessage most) (whole ∷ taken)
+takes_first most whole taken first others zero it found =
+    let same : whole ≡ it = grind only found in
+    subst (HoldsMessage most) same first
+takes_first most whole taken first others (suc index) it found = others index it found
+
+pub none_taken : (most : ℕ) (bytes : List ℕ) → AreTaken most [] bytes bytes
+none_taken most bytes = ((λ index whole found. absurd (grind only found)), refl)
+
+one_taken : (most : ℕ) (whole left : List ℕ) → HoldsMessage most whole → AreTaken most [ whole ] (whole ++ left) left
+one_taken most whole left holds =
+    (takes_first most whole [] holds (none_taken most left).0, grind only (append-nil whole))
+
+pub more_taken : (most : ℕ) (first later : List (List ℕ)) (bytes between left : List ℕ)
+    → AreTaken most first bytes between → AreTaken most later between left → AreTaken most (first ++ later) bytes left
+more_taken most first later bytes between left (wholes, parts) (others, rest) =
+    (both first wholes, parts ∙ ap (λ behind. flattened first ++ behind) rest ∙ joins first)
+  where
+    joins : (first : List (List ℕ))
+        → flattened first ++ (flattened later ++ left) ≡ flattened (first ++ later) ++ left
+    joins [] = refl
+    joins (whole ∷ first) = grind only (joins first, append_assoc)
+    both : (first : List (List ℕ)) → All (HoldsMessage most) first → All (HoldsMessage most) (first ++ later)
+    both [] _ = others
+    both (whole ∷ first) wholes =
+        takes_first most whole (first ++ later) (wholes 0 whole refl) (both first λ index. wholes (suc index))
+
+-- The induction over the messages of a call: `Holds` is what they say of the phase, `passes` keeps it where a request
+-- is passed over, and `leads` where a message is taken.
+mod _ (most : ℕ) (Holds : (taken : List (List ℕ)) → Phase → Type 0)
+    (passes : (taken : List (List ℕ)) (pipeline left : Pipeline) → Holds taken (connection-Phase.Open pipeline)
+      → Holds taken (connection-Phase.Open left))
+    (leads : (taken : List (List ℕ)) (tag : ℕ) (whole : List ℕ) (it : Connection) (message : Message) (turn : Turn)
+      → IsMessage most tag message whole → Led it message turn → Holds taken it.phase
+      → Holds (taken ++ [ whole ]) (left_by turn).phase) where
+  abbrev Behind : (before : List (List ℕ)) → (it after : Connection) → Type 0
+  Behind before it after = Accounts most (λ taken. Holds (before ++ taken)) it.inbox.unread after
+
+  as_held : (taken : List (List ℕ)) (phase other : Phase) → phase ≡ other → Holds taken other → Holds taken phase
+  as_held taken phase other same = subst (Holds taken) (sym same)
+
+  takes_none : (before : List (List ℕ)) (it after : Connection) → after.inbox ≡ it.inbox → it.inbox.most ≡ most
+      → Holds before after.phase → Behind before it after
+  takes_none before it after same limit holds =
+      ([], subst (AreTaken most [] it.inbox.unread) (sym (ap (λ inbox. inbox.unread) same))
+          (none_taken most it.inbox.unread),
+        grind only (same, limit), subst (λ taken. Holds taken after.phase) (sym (append-nil before)) holds)
+
+  ready_holds : (taken : List (List ℕ)) (it ready : Connection) → IsReady it ready → Holds taken it.phase
+      → Holds taken ready.phase
+  ready_holds taken it ready (at_once _ same) holds = as_held taken ready.phase it.phase (grind only same) holds
+  ready_holds taken it ready (none_skipped pipeline left same _ is) holds =
+      as_held taken ready.phase (connection-Phase.Open left) (grind only is)
+        (passes taken pipeline left (subst (Holds taken) same holds))
+
+  step_accounts : (before : List (List ℕ)) (it : Connection) (turn : Turn) → Stepped it turn → it.inbox.most ≡ most
+      → is_ended (left_by turn).phase ≡ false → Holds before it.phase → Behind before it (left_by turn)
+  step_accounts before it turn (failed _ is) _ open_still _ = absurd (grind only (is, open_still))
+  step_accounts before it turn (skipped pipeline left _ same _ is) limit _ holds =
+      takes_none before it (left_by turn) (grind only is) limit
+        (as_held before (left_by turn).phase (connection-Phase.Open left) (grind only is)
+          (passes before pipeline left (subst (Holds before) same holds)))
+  step_accounts before it turn (awaits ready is_ready is) limit _ holds =
+      takes_none before it (left_by turn) (grind only (is, ready_inbox it ready is_ready)) limit
+        (as_held before (left_by turn).phase ready.phase (grind only is) (ready_holds before it ready is_ready holds))
+  step_accounts before it turn (takes ready tag message left is_ready read led) limit open_still holds =
+      let (whole, is_message, parts) = message_was most tag it.inbox.unread left message
+        (ap (λ most. next_message most it.inbox.unread) (sym limit) ∙ read) in
+      let inbox = led_inbox (with_unread left ready) message turn led open_still in
+      let behind : left ≡ (left_by turn).inbox.unread = grind only inbox in
+      ([ whole ],
+        subst (AreTaken most [ whole ] it.inbox.unread) behind
+          (subst (λ bytes. AreTaken most [ whole ] bytes left) (sym parts)
+            (one_taken most whole left (tag, message, is_message))),
+        grind only (inbox, ready_inbox it ready is_ready, limit),
+        leads before tag whole (with_unread left ready) message turn is_message led
+          (ready_holds before it ready is_ready holds))
+
+  -- While the connection stands, what held before a call holds behind it, with the messages that it took.
+  pub call_accounts : (it : Connection) → (before : List (List ℕ)) → it.inbox.most ≡ most
+      → is_ended (next_event it).1.phase ≡ false → Holds before it.phase → Behind before it (next_event it).1
+  call_accounts = over_steps
+      (λ it read. (before : List (List ℕ)) → it.inbox.most ≡ most → is_ended read.1.phase ≡ false
+        → Holds before it.phase → Behind before it read.1)
+      (λ it after outcome is before.
+        step_accounts before it (answers outcome after) (stepped it (answers outcome after) is))
+      (λ it between read is rest before limit open_still holds.
+        let (first, taken, still, held) = step_accounts before it (goes_on between) (stepped it (goes_on between) is)
+          limit (goes_in_login it between is).1 holds in
+        let (later, others, last, end) = rest (before ++ first) still open_still held in
+        (first ++ later,
+          more_taken most first later it.inbox.unread between.inbox.unread read.1.inbox.unread taken others,
+          last, subst (λ taken. Holds taken read.1.phase) (append_assoc before first later) end))
+
+-- While the connection stands, a call takes whole messages and leaves each byte behind them.
+pub no_byte_lost : (it : Connection) → is_ended (next_event it).1.phase ≡ false → Takes it (next_event it).1
+no_byte_lost it open_still =
+    let (taken, are, most, _) =
+      call_accounts it.inbox.most (λ _ _. Unit) (λ _ _ _ _. tt) (λ _ _ _ _ _ _ _ _ _. tt) it [] refl open_still
+        tt in
+    (taken, are, most)

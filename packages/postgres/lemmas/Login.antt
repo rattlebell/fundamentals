@@ -1,0 +1,379 @@
+-- What the proofs of this package know of the login, and the laws of it for a caller.
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.core.specs.Text.Str.Split use Splitting, Text, searching
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.types use ops-range-RangeInclusive
+from Rattle.rattlebell__base64.specs use AllBytes, Decodes, encoded, group_of, pad, symbol
+from Rattle.rattlebell__base64.specs.Lemmas.Laws use decoded_once, length_encoded
+from Rattle.rattlebell__base64.types use Standard, error-DecodeError
+from Rattle.rattlebell__datetime.specs.Checks use checked
+from Rattle.rattlebell__hmac.specs.Lemmas.Laws use length-hmac
+from Rattle.rattlebell__pbkdf2.specs use outcome
+from Rattle.rattlebell__pbkdf2.types use ZeroIterations
+from Rattle.rattlebell__postgres.specs.Lemmas.Texts use Parts, SplitsAt, by_answer, by_found, left, steps_on
+from Rattle.rattlebell__postgres.specs.Login use
+    Client, Held, LoginState, LoginStep, ProvesServer, SendsPassword, SendsScram, ServerFirst, answer_checks,
+    answer_to, answered, auth_message, bytes_in_group, cbind_input, check_final, client_key, client_proof,
+    client_signature, digit_value, escaped, from_base64, in_login, is_short, is_within, login_step, on_continue,
+    read_digits, read_server_first, salted_password, server_text, sha256_mac
+from Rattle.rattlebell__postgres.specs.Requests use password_message
+from Rattle.rattlebell__postgres.specs.Texts use pieces
+from Rattle.rattlebell__postgres.types use
+    AwaitingOk, Done, FinalSent, FirstSent, Next, Sasl, SaslContinue, SaslFinal, Waiting,
+    backend-AuthenticationRequest, error-AuthenticationError
+from Rattle.rattlebell__sha2.specs use sha256
+from Rattle.rattlebell__sha2.specs.Lemmas.Digests use length-sha256
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use pair_up
+from native.Bool use eq_of_all_below, eqb, of_all_below
+from native.List use length, length-append, length-drop, length-zip_with, take
+from native.Nat use mod-lt
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], map, zip_with, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- Base64
+
+digit_back : (value : ℕ) → digit_value (symbol Standard (value % 64)) ≡ value % 64
+unfolding symbol
+digit_back value =
+    eq_of_all_below 64 (λ v. digit_value (symbol Standard v)) (λ v. v) refl (value % 64) (mod-lt _ grind)
+
+no_pad : (value : ℕ) → eqb (symbol Standard (value % 64)) pad ≡ false
+unfolding symbol
+no_pad value =
+    grind only (of_all_below 64 (λ v. not (eqb (symbol Standard v) pad)) refl (value % 64) (mod-lt _ grind))
+
+-- The three bytes of a group come back from its four digits.
+group_back : (a b c : ℕ)
+    → a < 256 → b < 256 → c < 256
+    → let group = group_of [ a, b, c ] in
+      (((group / 2 ^ 18 % 64) * 64 + group / 2 ^ 12 % 64) * 64 + group / 2 ^ 6 % 64) * 64 + group % 64 ≡ group
+group_back a b c a_small b_small c_small = omega
+
+bytes_of_group : (a b c : ℕ) → a < 256 → b < 256 → c < 256 → big_endian 3 (group_of [ a, b, c ]) ≡ [ a, b, c ]
+bytes_of_group a b c a_small b_small c_small =
+    let group = group_of [ a, b, c ] in
+    let first : group / 2 ^ 16 % 256 ≡ a = omega in
+    let second : group / 2 ^ 8 % 256 ≡ b = omega in
+    let third : group / 2 ^ 0 % 256 ≡ c = omega in
+    grind only (first, second, third)
+
+digits_back : (bytes : List ℕ) → AllBytes bytes → read_digits (encoded Standard true bytes) ≡ bytes
+unfolding encoded native.List.replicate
+digits_back [] _ = refl
+digits_back (a ∷ []) are =
+    let small = are 0 a refl in
+    let group = group_of [ a ] in
+    let whole : ((group / 2 ^ 18 % 64) * 64 + group / 2 ^ 12 % 64) * 64 * 64 ≡ group = omega in
+    grind only (digit_back (group / 2 ^ 18), digit_back (group / 2 ^ 12), whole, bytes_of_group a 0 0 small omega omega)
+digits_back (a ∷ b ∷ []) are =
+    let one = are 0 a refl in
+    let two = are 1 b refl in
+    let group = group_of [ a, b ] in
+    let whole : (((group / 2 ^ 18 % 64) * 64 + group / 2 ^ 12 % 64) * 64 + group / 2 ^ 6 % 64) * 64 ≡ group = omega in
+    grind only (digit_back (group / 2 ^ 18), digit_back (group / 2 ^ 12), digit_back (group / 2 ^ 6),
+      no_pad (group / 2 ^ 6), whole, bytes_of_group a b 0 one two omega)
+digits_back (a ∷ b ∷ c ∷ rest) are =
+    let one = are 0 a refl in
+    let two = are 1 b refl in
+    let three = are 2 c refl in
+    let group = group_of [ a, b, c ] in
+    grind only (digit_back (group / 2 ^ 18), digit_back (group / 2 ^ 12), digit_back (group / 2 ^ 6), digit_back group,
+      no_pad (group / 2 ^ 6), no_pad group, group_back a b c one two three, bytes_of_group a b c one two three,
+      digits_back rest (λ index item at. are (suc (suc (suc index))) item at))
+
+no_bytes : AllBytes []
+no_bytes index item at = absurd (grind only at)
+
+all_behind : (front back : List ℕ) → AllBytes front → AllBytes back → AllBytes (front ++ back)
+all_behind [] back _ small index item at = small index item at
+all_behind (first ∷ front) back are small zero item at = are zero item (grind only at)
+all_behind (first ∷ front) back are small (suc index) item at =
+    all_behind front back (λ place. are (suc place)) small index item at
+
+all_taken : (count : ℕ) (bytes : List ℕ) → AllBytes bytes → AllBytes (take count bytes)
+all_taken zero _ _ index item at = absurd (grind only at)
+all_taken (suc _) [] _ index item at = absurd (grind only at)
+all_taken (suc count) (first ∷ bytes) are zero item at = are zero item at
+all_taken (suc count) (first ∷ bytes) are (suc index) item at =
+    all_taken count bytes (λ place. are (suc place)) index item at
+
+three_bytes : (number : ℕ) → AllBytes (big_endian 3 number)
+three_bytes number zero item at = grind only at
+three_bytes number (suc zero) item at = grind only at
+three_bytes number (suc (suc zero)) item at = grind only at
+three_bytes number (suc (suc (suc index))) item at = absurd (grind only at)
+
+read_bytes_small : (it : List ℕ) → AllBytes (read_digits it)
+read_bytes_small (a ∷ b ∷ c ∷ d ∷ rest) =
+    all_behind _ (read_digits rest) (all_taken (bytes_in_group c d) _ (three_bytes _)) (read_bytes_small rest)
+read_bytes_small [] = no_bytes
+read_bytes_small (_ ∷ []) = no_bytes
+read_bytes_small (_ ∷ _ ∷ []) = no_bytes
+read_bytes_small (_ ∷ _ ∷ _ ∷ []) = no_bytes
+
+-- What `decode` of the package base64 answers is what the word says.
+pub decoded_is : (it : List ℕ) (result : Result (List ℕ) error-DecodeError)
+    → Decodes Standard true it result
+    → from_base64 it ≡ elim result [ Ok bytes ↦ some bytes | Err _ ↦ none ]
+decoded_is it (Ok bytes) (are, same) =
+    let back : read_digits it ≡ bytes = ap read_digits same ∙ digits_back bytes are in
+    let kept : it ≡ encoded Standard true (read_digits it) = same ∙ sym (ap (encoded Standard true) back) in
+    grind only (back, (text_eq-eq it (encoded Standard true (read_digits it))).1 kept)
+decoded_is it (Err error) refused = by_bool (text_eq it (encoded Standard true (read_digits it)))
+    (λ same.
+      let whole = (text_eq-eq it (encoded Standard true (read_digits it))).0 same in
+      absurd (grind only
+        (decoded_once Standard true it (Ok (read_digits it)) (Err error) (read_bytes_small it, whole) refused)))
+    (λ other. grind only other)
+
+-- ---- The fields of a message of the server
+
+-- What `split` gives a caller that asks for the next part, one call after the other.
+abbrev pub after_part : Option Text → List (List ℕ) → List (List ℕ)
+after_part none _ = []
+after_part (some part) others = part.now ∷ others
+
+part_behind {𝓁} : (before after : Splitting ℕ) (part : Option Text)
+    → SplitsAt 44 before
+    → Parts {𝓁} before part after
+    → SplitsAt 44 after × (left 44 before ≡ after_part part (left 44 after))
+part_behind before after part splits step =
+    let (still, parts) = steps_on 44 before after part omega splits step in
+    (still, parts ∙ by_part part)
+  where
+    by_part : (part : Option Text)
+        → elim part [ none ↦ [] | some it ↦ it.now ∷ left 44 after ] ≡ after_part part (left 44 after)
+    by_part none = refl
+    by_part (some _) = refl
+
+pub first_part {𝓁} : (text : List ℕ) (search after : Splitting ℕ) (part : Option Text)
+    → search ≡ some (searching text 44)
+    → Parts {𝓁} search part after
+    → SplitsAt 44 after × (pieces 44 text ≡ after_part part (left 44 after))
+first_part text search after part is step =
+    let begins : SplitsAt 44 search = subst (SplitsAt 44) (sym is) (refl, λ _ _ it. it) in
+    let (still, parts) = part_behind search after part begins step in
+    (still, sym (ap (left 44) is) ∙ parts)
+
+-- The same for the first two calls of `next`, and for the first three.
+pub two_parts {𝓁} : (text : List ℕ) (search one two : Splitting ℕ) (first second : Option Text)
+    → search ≡ some (searching text 44)
+    → Parts {𝓁} search first one
+    → Parts {𝓁} one second two
+    → SplitsAt 44 two × (pieces 44 text ≡ after_part first (left 44 one))
+      × (left 44 one ≡ after_part second (left 44 two))
+two_parts text search one two first second is step next =
+    let (splits, at_first) = first_part text search one first is step in
+    let (still, at_second) = part_behind one two second splits next in
+    (still, at_first, at_second)
+
+pub three_parts {𝓁} : (text : List ℕ) (search one two three : Splitting ℕ) (first second third : Option Text)
+    → search ≡ some (searching text 44)
+    → Parts {𝓁} search first one
+    → Parts {𝓁} one second two
+    → Parts {𝓁} two third three
+    → (pieces 44 text ≡ after_part first (left 44 one)) × (left 44 one ≡ after_part second (left 44 two))
+      × (left 44 two ≡ after_part third (left 44 three))
+three_parts text search one two three first second third is step next last =
+    let (splits, at_first, at_second) = two_parts text search one two first second is step next in
+    (at_first, at_second, (part_behind two three third splits last).1)
+
+pub answer_is : (client : Client) (counts : ops-range-RangeInclusive ℕ) (message text : List ℕ) (fields : ServerFirst)
+    → server_text message ≡ Ok text
+    → read_server_first text ≡ some fields
+    → answer_to client counts message ≡ checked (answer_checks client counts fields) (answered client text fields)
+answer_is client counts message text fields is_text is_read = rw (is_text, is_read) refl
+
+-- ---- The keys
+
+-- PBKDF2 refuses no other count for a key as long as a digest.
+pub outcome_is : (count : ℕ) → count < 2 ^ 32 → outcome 32 count 32 ≡ cond (eqb count 0) (Err ZeroIterations) (Ok tt)
+outcome_is zero _ = refl
+outcome_is (suc _) _ = grind
+
+pub xor_each : (left right : List ℕ)
+    → map (λ (pair : ℕ × ℕ). bit_xor pair.0 pair.1) (pair_up (λ x y. (x, y)) left right) ≡ zip_with bit_xor left right
+unfolding zip_with
+xor_each [] _ = refl
+xor_each (_ ∷ _) [] = refl
+xor_each (x ∷ left) (y ∷ right) = ap (bit_xor x y ∷◌) (xor_each left right)
+
+-- ---- The answer of the client is far below the greatest length
+
+pub length_mac : (key message : List ℕ) → length (sha256_mac key message) ≡ 32
+length_mac key message = length-hmac sha256 64 key message length-sha256
+
+first_fits : (text first : List ℕ) (others : List (List ℕ))
+    → pieces 44 text ≡ first ∷ others
+    → length first ≤ length text
+first_fits [] first others is = grind only is
+first_fits (byte ∷ text) first others is = by_bool (eqb byte 44)
+    (λ same. grind only (same, is))
+    (λ other. go (pieces 44 text) refl other (first_fits text))
+  where
+  go : (rest : List (List ℕ))
+      → pieces 44 text ≡ rest
+      → eqb byte 44 ≡ false
+      → ((before : List ℕ) (later : List (List ℕ)) → pieces 44 text ≡ before ∷ later → length before ≤ length text)
+      → length first ≤ length (byte ∷ text)
+  go [] none_is other _ = grind only (none_is, other, is)
+  go (before ∷ later) rest_is other fits = grind only (rest_is, other, is, fits before later rest_is)
+
+nonce_fits : (text nonce salt : List ℕ) (count : ℕ)
+    → read_server_first text ≡ some (nonce, salt, count)
+    → length nonce ≤ length text
+nonce_fits text nonce salt count is = go (pieces 44 text) refl
+  where
+  go : (fields : List (List ℕ)) → pieces 44 text ≡ fields → length nonce ≤ length text
+  go [] fields_are = absurd (grind only (fields_are, is))
+  go (_ ∷ []) fields_are = absurd (grind only (fields_are, is))
+  go (_ ∷ _ ∷ []) fields_are = absurd (grind only (fields_are, is))
+  go (first ∷ second ∷ third ∷ others) fields_are =
+      grind (fields_are, is, first_fits text first (second ∷ third ∷ others) fields_are, length-drop)
+
+length_bound : (binding : Option (List ℕ)) → is_short binding ≡ true → length (cbind_input binding) ≤ 88
+length_bound none _ = grind
+length_bound (some hash) short = grind (short, length-append)
+
+pub answer_fits : (client : Client) (counts : ops-range-RangeInclusive ℕ) (message : List ℕ)
+    (answer : List ℕ × List ℕ)
+    → is_short client.channel_binding ≡ true
+    → answer_to client counts message ≡ Ok answer
+    → length answer.0 ≤ 2 ^ 31 - 5
+answer_fits client counts message answer short is = by_answer (server_text message)
+    (λ text is_text. by_found (read_server_first text)
+      (λ unread. absurd (grind only (is, is_text, unread)))
+      (λ (nonce, salt, count) is_read. with_fields text nonce salt count is_text is_read))
+    (λ error no_text. absurd (grind only (is, no_text)))
+  where
+  with_fields : (text nonce salt : List ℕ) (count : ℕ)
+      → server_text message ≡ Ok text
+      → read_server_first text ≡ some (nonce, salt, count)
+      → length answer.0 ≤ 2 ^ 31 - 5
+  with_fields text nonce salt count is_text is_read =
+      let salted = salted_password client.password salt count in
+      let whole = auth_message client text nonce in
+      let bound = cbind_input client.channel_binding in
+      let long : length text ≤ 1024 = grind only is_text in
+      let proof : length (client_proof salted whole) ≤ 32 =
+        grind only (length-zip_with bit_xor (client_key salted) (client_signature salted whole),
+          length_mac salted (bytes "Client Key")) in
+      let passed : answer ≡ answered client text (nonce, salt, count) =
+        only_value (answer_checks client counts (nonce, salt, count)) _
+          (sym (answer_is client counts message text (nonce, salt, count) is_text is_read) ∙ is) in
+      grind (passed, long, proof, nonce_fits text nonce salt count is_read, length_bound client.channel_binding short,
+        length_encoded Standard true bound, length_encoded Standard true (client_proof salted whole), length-append)
+    where
+    only_value : (checks : List (Bool × error-AuthenticationError)) (value : List ℕ × List ℕ)
+        → checked checks value ≡ Ok answer
+        → answer ≡ value
+    only_value [] value same = grind only same
+    only_value ((holds, error) ∷ checks) value same = by_bool holds
+        (λ passes. only_value checks value (grind only (passes, same)))
+        (λ fails. absurd (grind only (fails, same)))
+
+-- ---- The steps of the login, for a caller
+
+in_login_ok : (step : Result LoginStep error-AuthenticationError) (after : LoginStep)
+    → in_login step ≡ Ok after
+    → step ≡ Ok after
+in_login_ok (Ok step) after is = grind only is
+in_login_ok (Err error) after is = absurd (grind only is)
+
+pub iterations_refused : (client : Client) (counts : ops-range-RangeInclusive ℕ) (server_first nonce salt : List ℕ)
+    (count : ℕ) (after : LoginStep)
+    → read_server_first server_first ≡ some (nonce, salt, count)
+    → is_within counts count ≡ false
+    → ¬ (login_step (FirstSent client counts) (SaslContinue server_first) ≡ Ok after)
+iterations_refused client counts server_first nonce salt count after is_read outside is =
+    let sent = in_login_ok (on_continue client counts server_first) after is in
+    by_answer (server_text server_first)
+      (λ text is_text.
+        let same_text : text ≡ server_first = grind only is_text in
+        let is_answer = answer_is client counts server_first text (nonce, salt, count) is_text
+          (ap read_server_first same_text ∙ is_read) in
+        grind only (is_answer, sent, outside))
+      (λ error no_text. grind only (no_text, sent))
+
+-- The two steps that lead to the wait for the `Ok` of the server, and what each needs.
+pub clear_text_sent : (held : Held) (after : LoginState) (sent : List ℕ)
+    → login_step (Waiting held) backend-AuthenticationRequest.ClearTextPassword ≡ Ok (Next after sent)
+    → (after ≡ AwaitingOk) × SendsPassword (Waiting held) backend-AuthenticationRequest.ClearTextPassword sent
+clear_text_sent held after sent is = go held.options.password held.options.channel_binding refl refl
+  where
+  go : (password binding : Option (List ℕ))
+      → held.options.password ≡ password
+      → held.options.channel_binding ≡ binding
+      → (after ≡ AwaitingOk) × SendsPassword (Waiting held) backend-AuthenticationRequest.ClearTextPassword sent
+  go none none is_none is_free = absurd (grind only (is_none, is_free, is))
+  go none (some _) _ is_bound = absurd (grind only (is_bound, is))
+  go (some _) (some _) _ is_bound = absurd (grind only (is_bound, is))
+  go (some password) none is_some is_free = by_bool held.options.is_clear_text_password_allowed
+      (λ allows. by_answer (password_message password)
+        (λ message is_message.
+          (grind only (is_some, is_free, allows, is_message, is),
+            (password, is_some, allows, is_free, grind only (is_some, is_free, allows, is_message, is))))
+        (λ error too_long. absurd (grind only (is_some, is_free, allows, too_long, is))))
+      (λ forbids. absurd (grind only (is_some, is_free, forbids, is)))
+
+pub final_sent : (expected server_final : List ℕ) (after : LoginState) (sent : List ℕ)
+    → login_step (FinalSent expected) (SaslFinal server_final) ≡ Ok (Next after sent)
+    → (after ≡ AwaitingOk) × (sent ≡ []) × (check_final expected server_final ≡ Ok tt)
+final_sent expected server_final after sent is = by_answer (check_final expected server_final)
+    (λ _ passes. (grind only (passes, is), grind only (passes, is), passes))
+    (λ error fails. absurd (grind only (fails, is)))
+
+pub login_awaits : (state : LoginState) (request : backend-AuthenticationRequest) (sent : List ℕ)
+    → login_step state request ≡ Ok (Next AwaitingOk sent)
+    → ProvesServer state request ⊎ SendsPassword state request sent
+login_awaits (Waiting held) backend-AuthenticationRequest.ClearTextPassword sent is =
+    inr (clear_text_sent held AwaitingOk sent is).1
+login_awaits (FinalSent expected) (SaslFinal server_final) sent is =
+    inl (final_sent expected server_final AwaitingOk sent is).2
+login_awaits (Waiting held) (Sasl has_scram has_scram_plus) sent is =
+    absurd (grind (is))
+login_awaits (FirstSent client counts) (SaslContinue server_first) sent is =
+    absurd (by_answer (answer_to client counts server_first)
+      (λ _ is_answer. grind only (is_answer, is))
+      (λ _ is_answer. grind only (is_answer, is)))
+login_awaits state request sent is = absurd (grind (is))
+
+pub login_done : (state : LoginState) (request : backend-AuthenticationRequest)
+    → login_step state request ≡ Ok Done
+    → (state ≡ AwaitingOk) ⊎ ((held : Held) × (state ≡ Waiting held) × (held.options.password ≡ none))
+login_done AwaitingOk _ _ = inl refl
+login_done (Waiting held) backend-AuthenticationRequest.Ok is =
+    inr (held, refl, by_found held.options.password (λ is_none. is_none)
+      (λ _ is_some. absurd (grind only (is_some, is))))
+login_done state request is = absurd (grind (is))
+
+pub login_sends : (state : LoginState) (request : backend-AuthenticationRequest) (after : LoginState) (sent : List ℕ)
+    → login_step state request ≡ Ok (Next after sent)
+    → (sent ≡ []) ⊎ (SendsScram state request sent ⊎ SendsPassword state request sent)
+login_sends (Waiting held) backend-AuthenticationRequest.ClearTextPassword after sent is =
+    inr (inr (clear_text_sent held after sent is).1)
+login_sends (Waiting held) (Sasl has_scram has_scram_plus) after sent is =
+    inr (inl (by_found held.options.password
+      (λ is_none. absurd (grind only (is_none, is)))
+      (λ password is_some. (password, grind only (is_some, is)))))
+login_sends (FirstSent client counts) (SaslContinue server_first) after sent is =
+    inr (inl (by_answer (answer_to client counts server_first)
+      (λ answer is_answer. (answer, is_answer, grind only (is_answer, is)))
+      (λ error is_answer. absurd (grind only (is_answer, is)))))
+login_sends (FinalSent expected) (SaslFinal server_final) after sent is =
+    inl (final_sent expected server_final after sent is).1
+login_sends state request after sent is = absurd (grind (is))
+
+-- ---- The name of the user
+
+pub length_escaped : (user : List ℕ) → length (escaped user) ≤ 3 * length user
+length_escaped [] = omega
+length_escaped (byte ∷ user) = grind (length_escaped user, length-append)

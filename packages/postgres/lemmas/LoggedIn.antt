@@ -1,0 +1,302 @@
+-- Why a connection comes past its login, over every call of its caller.
+from Prim.Native.Nat use ℕ
+from Rattle.core.types use ops-range-RangeInclusive
+from Rattle.rattlebell__postgres.specs.Lemmas.Ending use end_is_final
+from Rattle.rattlebell__postgres.specs.Lemmas.Login use clear_text_sent, final_sent, login_done
+from Rattle.rattlebell__postgres.specs.Lemmas.Messages use IsMessage
+from Rattle.rattlebell__postgres.specs.Lemmas.Session use Accounts, AreTaken, call_accounts, more_taken, none_taken
+from Rattle.rattlebell__postgres.specs.Lemmas.Step use
+    Led, broken, closed, is_ended, keyed, left_by, logged, opened, passed_on, replied, told
+from Rattle.rattlebell__postgres.specs.Lemmas.Texts use by_answer, by_found
+from Rattle.rattlebell__postgres.specs.Login use
+    Client, Held, LoginState, answer_to, check_final, first_state, login_step, new_client
+from Rattle.rattlebell__postgres.specs.Messages use Message
+from Rattle.rattlebell__postgres.specs.Requests use iterations_of, startup
+from Rattle.rattlebell__postgres.specs.Session use
+    Connection, Phase, Request, Turn, new_connection, next_event, no_requests, received, requested, terminated,
+    with_unread
+from Rattle.rattlebell__postgres.types use
+    Authenticating, AwaitingOk, Closed, Done, FinalSent, FirstSent, Next, Sasl, SaslContinue, SaslFinal, Starting,
+    Waiting, backend-AuthenticationRequest, backend-BackendMessage, connection-Phase, frontend-MessageError,
+    options-Options
+from RattleGenerated.Prelude use Ok, Result, inl, inr
+from std.Bool use false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- ---- What the law says
+
+-- What the calls of a caller make of a new connection, and the bytes it received by then, in their order.
+pub data Reached (options : options-Options) (nonce : List ℕ) : (bytes : List ℕ) → Connection → Type 0 where
+  begun : (it : Connection) → new_connection options nonce ≡ Ok it → Reached options nonce [] it
+  was_read : (bytes : List ℕ) (it : Connection) → Reached options nonce bytes it
+    → Reached options nonce bytes (next_event it).1
+  has_received : (more bytes : List ℕ) (it : Connection) → Reached options nonce bytes it
+    → Reached options nonce (bytes ++ more) (received more it).1
+  was_asked : (message : Result (List ℕ) frontend-MessageError) (waits : List Request) (bytes : List ℕ)
+    (it : Connection) → Reached options nonce bytes it → Reached options nonce bytes (requested message waits it).1
+  was_emptied : (bytes : List ℕ) (it : Connection) → Reached options nonce bytes it
+    → Reached options nonce bytes (record it { output = [] })
+  was_ended : (bytes : List ℕ) (it : Connection) → Reached options nonce bytes it
+    → Reached options nonce bytes (terminated it).1
+
+-- One of the messages `taken` is this request of the server, and those `before` stand before it.
+abbrev pub Came : (options : options-Options) → (request : backend-AuthenticationRequest)
+    → (before taken : List (List ℕ)) → Type 0
+Came options request before taken =
+    (tag : ℕ) × (whole : List ℕ) × (behind : List (List ℕ)) × (taken ≡ before ++ (whole ∷ behind))
+    × IsMessage options.max_message_length tag (backend-BackendMessage.Authentication request) whole
+
+-- The client of SCRAM that the options and the nonce give.
+abbrev pub IsClient : (options : options-Options) (nonce : List ℕ) → Client → ops-range-RangeInclusive ℕ → Type 0
+IsClient options nonce client counts =
+    (password : List ℕ) × (options.password ≡ some password)
+    × (client ≡ new_client options.user password nonce options.channel_binding) × (counts ≡ iterations_of options)
+
+-- `expected` is the signature that the client asks for, once it answered the message `server_first`: the one of a
+-- server that knows the password.
+abbrev pub IsExpected : (options : options-Options) (nonce : List ℕ) (taken : List (List ℕ)) (expected : List ℕ)
+    → Type 0
+IsExpected options nonce taken expected =
+    (client : Client) × (counts : ops-range-RangeInclusive ℕ) × (server_first sent : List ℕ)
+    × (before : List (List ℕ)) × Came options (SaslContinue server_first) before taken
+    × IsClient options nonce client counts × (answer_to client counts server_first ≡ Ok (sent, expected))
+
+-- Why a client takes it from the server that the login is done, by the messages `taken` from that server.
+pub data LoggedIn (options : options-Options) (nonce : List ℕ) (taken : List (List ℕ)) : Type 0 where
+  -- There was no password to prove.
+  needs_none : options.password ≡ none → LoggedIn options nonce taken
+  -- The server proved that it knows the password, by a message behind the one that the client answered.
+  proven : (expected server_final : List ℕ) (before : List (List ℕ)) → IsExpected options nonce before expected
+    → Came options (SaslFinal server_final) before taken → check_final expected server_final ≡ Ok tt
+    → LoggedIn options nonce taken
+  -- The server asked for the password in clear text, the caller allowed that, and nothing binds the login to a channel.
+  allowed : (before : List (List ℕ)) → Came options backend-AuthenticationRequest.ClearTextPassword before taken
+    → options.is_clear_text_password_allowed ≡ true → options.channel_binding ≡ none → LoggedIn options nonce taken
+
+-- What the messages `taken` account for in each state of the login.
+abbrev pub Follows : (options : options-Options) (nonce : List ℕ) (taken : List (List ℕ)) → LoginState → Type 0
+Follows options nonce taken (Waiting held) = held ≡ record { options = options; nonce = nonce }
+Follows options nonce taken (FirstSent client counts) = IsClient options nonce client counts
+Follows options nonce taken (FinalSent expected) = IsExpected options nonce taken expected
+Follows options nonce taken AwaitingOk = LoggedIn options nonce taken
+
+-- Past the login, the server said that it is done, and the messages before gave the client a reason to take that.
+abbrev pub IsTrusted : (options : options-Options) (nonce : List ℕ) (taken : List (List ℕ)) → Phase → Type 0
+IsTrusted options nonce taken (Authenticating state) = Follows options nonce taken state
+IsTrusted options nonce taken (connection-Phase.Ended _) = Unit
+IsTrusted options nonce taken _ =
+    (before : List (List ℕ)) × Came options backend-AuthenticationRequest.Ok before taken
+    × LoggedIn options nonce before
+
+-- ---- What a message leads to
+
+done_by_ok : (state : LoginState) (request : backend-AuthenticationRequest) → login_step state request ≡ Ok Done
+    → request ≡ backend-AuthenticationRequest.Ok
+done_by_ok state request is = grind (is)
+
+mod _ (options : options-Options) (nonce : List ℕ) where
+  abbrev Trusts : (taken : List (List ℕ)) → Phase → Type 0
+  Trusts = IsTrusted options nonce
+
+  abbrev Goes : (taken : List (List ℕ)) → LoginState → Type 0
+  Goes = Follows options nonce
+
+  abbrev IsRequest : (tag : ℕ) → backend-AuthenticationRequest → (whole : List ℕ) → Type 0
+  IsRequest tag request = IsMessage options.max_message_length tag (backend-BackendMessage.Authentication request)
+
+  came_last : (tag : ℕ) (request : backend-AuthenticationRequest) (taken : List (List ℕ)) (whole : List ℕ)
+      → IsRequest tag request whole → Came options request taken (taken ++ [ whole ])
+  came_last tag request taken whole is = (tag, whole, [], refl, is)
+
+  step_follows : (state after : LoginState) (tag : ℕ) (request : backend-AuthenticationRequest) (sent : List ℕ)
+      (taken : List (List ℕ)) (whole : List ℕ) → IsRequest tag request whole → Goes taken state
+      → login_step state request ≡ Ok (Next after sent) → Goes (taken ++ [ whole ]) after
+  step_follows (Waiting held) after tag backend-AuthenticationRequest.ClearTextPassword sent taken whole came same is =
+      let (waits, (_, _, allows, free, _)) = clear_text_sent held after sent is in
+      subst (Goes (taken ++ [ whole ])) (sym waits)
+        (allowed taken (came_last tag backend-AuthenticationRequest.ClearTextPassword taken whole came)
+          (grind only (same, allows)) (grind only (same, free)))
+  step_follows (Waiting held) after tag (Sasl has_scram has_scram_plus) sent taken whole _ same is =
+      by_found options.password (λ has. absurd (grind only (same, has, is)))
+        (λ password has.
+          let client = new_client options.user password nonce options.channel_binding in
+          let first : after ≡ FirstSent client (iterations_of options) = grind only (same, has, is) in
+          let from : IsClient options nonce client (iterations_of options) = (password, has, refl, refl) in
+          subst (Goes (taken ++ [ whole ])) (sym first) from)
+  step_follows (FirstSent client counts) after tag (SaslContinue server_first) sent taken whole came is_client is =
+      by_answer (answer_to client counts server_first)
+        (λ (written, expected) answer.
+          let next : after ≡ FinalSent expected = grind only (answer, is) in
+          let from : IsExpected options nonce (taken ++ [ whole ]) expected =
+            (client, counts, server_first, written, taken,
+              came_last tag (SaslContinue server_first) taken whole came, is_client, answer) in
+          subst (Goes (taken ++ [ whole ])) (sym next) from)
+        (λ error answer. absurd (grind only (answer, is)))
+  step_follows (FinalSent expected) after tag (SaslFinal server_final) sent taken whole came is_expected is =
+      let (waits, _, passes) = final_sent expected server_final after sent is in
+      subst (Goes (taken ++ [ whole ])) (sym waits)
+        (proven expected server_final taken is_expected (came_last tag (SaslFinal server_final) taken whole came)
+          passes)
+  step_follows state after tag request sent _ _ _ _ is = absurd (grind (is))
+
+  step_trusts : (state : LoginState) (request : backend-AuthenticationRequest) (taken : List (List ℕ))
+      → Goes taken state → login_step state request ≡ Ok Done → LoggedIn options nonce taken
+  step_trusts state request taken follows is = elim (login_done state request is) [
+    | inl waits ↦ subst (Goes taken) waits follows
+    | inr (held, waits, without) ↦
+        let same : Goes taken (Waiting held) = subst (Goes taken) waits follows in
+        needs_none (grind only (same, without))
+  ]
+
+  -- A message stays a reason with others behind it.
+  came_grows : (request : backend-AuthenticationRequest) (before taken more : List (List ℕ))
+      → Came options request before taken → Came options request before (taken ++ more)
+  came_grows request before taken more (tag, whole, behind, is, came) =
+      (tag, whole, behind ++ more, grind only (is, append_assoc before (whole ∷ behind) more), came)
+
+  reason_grows : (taken more : List (List ℕ)) → LoggedIn options nonce taken → LoggedIn options nonce (taken ++ more)
+  reason_grows taken more (needs_none without) = needs_none without
+  reason_grows taken more (proven expected server_final before is_expected came passes) =
+      proven expected server_final before is_expected (came_grows (SaslFinal server_final) before taken more came)
+        passes
+  reason_grows taken more (allowed before came allows free) =
+      allowed before (came_grows backend-AuthenticationRequest.ClearTextPassword before taken more came) allows free
+
+  trust_grows : (phase : Phase) (taken more : List (List ℕ)) → Trusts taken phase → Trusts (taken ++ more) phase
+  trust_grows (Authenticating (Waiting _)) taken more same = same
+  trust_grows (Authenticating (FirstSent _ _)) taken more is_client = is_client
+  trust_grows (Authenticating (FinalSent _)) taken more
+      (client, counts, server_first, sent, before, came, is_client, answer) =
+      (client, counts, server_first, sent, before, came_grows (SaslContinue server_first) before taken more came,
+        is_client, answer)
+  trust_grows (Authenticating AwaitingOk) taken more reason = reason_grows taken more reason
+  trust_grows Starting taken more (before, came, reason) =
+      (before, came_grows backend-AuthenticationRequest.Ok before taken more came, reason)
+  trust_grows (connection-Phase.Open _) taken more (before, came, reason) =
+      (before, came_grows backend-AuthenticationRequest.Ok before taken more came, reason)
+  trust_grows (connection-Phase.Ended _) taken more _ = tt
+
+  led_trusts : (taken : List (List ℕ)) (tag : ℕ) (whole : List ℕ) (it : Connection) (message : Message) (turn : Turn)
+      → IsMessage options.max_message_length tag message whole → Led it message turn → Trusts taken it.phase
+      → Trusts (taken ++ [ whole ]) (left_by turn).phase
+  led_trusts taken tag whole it message turn came led trusts = by_way led
+    where
+      left : (phase : Phase) → (left_by turn).phase ≡ phase → Trusts (taken ++ [ whole ]) phase
+          → Trusts (taken ++ [ whole ]) (left_by turn).phase
+      left phase same = subst (Trusts (taken ++ [ whole ])) (sym same)
+      stays : (phase : Phase) → it.phase ≡ phase → Trusts (taken ++ [ whole ]) phase
+      stays phase same = trust_grows phase taken [ whole ] (subst (Trusts taken) same trusts)
+      asks : (request : backend-AuthenticationRequest) → message ≡ backend-BackendMessage.Authentication request
+          → IsRequest tag request whole
+      asks request asked = subst (λ message. IsMessage options.max_message_length tag message whole) asked came
+      by_way : Led it message turn → Trusts (taken ++ [ whole ]) (left_by turn).phase
+      by_way (replied state after request reply asked same step is) =
+          left (Authenticating after) (grind only is)
+            (step_follows state after tag request reply taken whole (asks request asked)
+              (subst (Trusts taken) same trusts) step)
+      by_way (logged state request asked same step is) =
+          left Starting (grind only is)
+            (taken,
+              came_last tag backend-AuthenticationRequest.Ok taken whole
+                (subst (λ request. IsRequest tag request whole) (done_by_ok state request step) (asks request asked)),
+              step_trusts state request taken (subst (Trusts taken) same trusts) step)
+      by_way (keyed _ _ is) = left it.phase (grind only is) (stays it.phase refl)
+      by_way (opened _ same is) = left (connection-Phase.Open no_requests) (grind only is) (stays Starting same)
+      by_way (passed_on pipeline behind _ _ same _ is) =
+          left (connection-Phase.Open behind) (grind only is) (stays (connection-Phase.Open pipeline) same)
+      by_way (told _ _ is) = left it.phase (grind only is) (stays it.phase refl)
+      by_way (closed _ is) = left (connection-Phase.Ended Closed) (grind only is) tt
+      by_way (broken error is) = left (connection-Phase.Ended error) (grind only is) tt
+
+  -- ---- What each call keeps, as long as the connection stands
+
+  abbrev IsReason : (bytes : List ℕ) (it : Connection) → Type 0
+  IsReason = Accounts options.max_message_length Trusts
+
+  begins : (it : Connection) → new_connection options nonce ≡ Ok it → IsReason [] it
+  begins it is = by_answer (startup options)
+      (λ output started. by_answer (first_state options nonce)
+        (λ state is_state.
+          let held : Held = record { options = options; nonce = nonce } in
+          let first : state ≡ Waiting held = grind (is_state) in
+          let phase : it.phase ≡ Authenticating (Waiting held) = grind only (is, started, is_state, first) in
+          let inbox : it.inbox ≡ record { unread = []; most = options.max_message_length } =
+            grind only (is, started, is_state) in
+          let trusts : Trusts [] (Authenticating (Waiting held)) = refl in
+          ([], subst (λ inbox. AreTaken options.max_message_length [] [] inbox.unread) (sym inbox)
+              (none_taken options.max_message_length []),
+            grind only inbox, subst (Trusts []) (sym phase) trusts))
+        (λ error refused. absurd (grind only (is, started, refused))))
+      (λ error refused. absurd (grind only (is, refused)))
+
+  read_reason : (bytes : List ℕ) (it : Connection) → is_ended (next_event it).1.phase ≡ false
+      → (is_ended it.phase ≡ false → IsReason bytes it) → IsReason bytes (next_event it).1
+  read_reason bytes it open_still before =
+      let most = options.max_message_length in
+      let (taken, are, limit, trusts) = before (stood it.phase refl) in
+      let (more, others, still, end) =
+        call_accounts most Trusts (λ _ _ _ trusts. trusts) led_trusts it taken limit open_still trusts in
+      (taken ++ more,
+        more_taken most taken more bytes it.inbox.unread (next_event it).1.inbox.unread are others, still, end)
+    where
+      stood : (phase : Phase) → it.phase ≡ phase → is_ended it.phase ≡ false
+      stood (connection-Phase.Ended error) same =
+          absurd (grind only ((end_is_final it error same).gives_no_event, open_still))
+      stood phase same = grind only same
+
+  received_reason : (more bytes : List ℕ) (it : Connection) → is_ended (received more it).1.phase ≡ false
+      → (is_ended it.phase ≡ false → IsReason bytes it) → IsReason (bytes ++ more) (received more it).1
+  received_reason more bytes it open_still before = by_phase it.phase refl
+    where
+      stored : is_ended it.phase ≡ false → (received more it).1 ≡ with_unread (it.inbox.unread ++ more) it
+          → IsReason (bytes ++ more) (received more it).1
+      stored stood same =
+          let (taken, (wholes, parts), limit, trusts) = before stood in
+          subst (IsReason (bytes ++ more)) (sym same)
+            (taken, (wholes, grind only (parts, append_assoc)), limit, trusts)
+      by_phase : (phase : Phase) → it.phase ≡ phase → IsReason (bytes ++ more) (received more it).1
+      by_phase (connection-Phase.Ended error) same = absurd (grind only (same, open_still))
+      by_phase phase same = stored (grind only same) (grind only same)
+
+  asked_reason : (message : Result (List ℕ) frontend-MessageError) (waits : List Request) (bytes : List ℕ)
+      (it : Connection) → is_ended (requested message waits it).1.phase ≡ false
+      → (is_ended it.phase ≡ false → IsReason bytes it) → IsReason bytes (requested message waits it).1
+  asked_reason message waits bytes it open_still before = by_phase it.phase refl message refl
+    where
+      by_phase : (phase : Phase) → it.phase ≡ phase → (asked : Result (List ℕ) frontend-MessageError)
+          → message ≡ asked → IsReason bytes (requested message waits it).1
+      by_phase (connection-Phase.Open pipeline) same (Ok written) asked =
+          let (taken, are, limit, trusts) = before (grind only same) in
+          let next : (requested message waits it).1 ≡ record it {
+              phase = connection-Phase.Open (record pipeline { requests = pipeline.requests ++ waits });
+              output = it.output ++ written;
+            } = grind only (same, asked) in
+          subst (IsReason bytes) (sym next) (taken, are, limit, subst (Trusts taken) same trusts)
+      by_phase phase same asked is_asked =
+          let kept : (requested message waits it).1 ≡ it = grind only (same, is_asked) in
+          subst (IsReason bytes) (sym kept) (before (grind only (kept, open_still)))
+
+  ended_reason : (bytes : List ℕ) (it : Connection) → is_ended (terminated it).1.phase ≡ false
+      → (is_ended it.phase ≡ false → IsReason bytes it) → IsReason bytes (terminated it).1
+  ended_reason bytes it open_still before = by_phase it.phase refl
+    where
+      by_phase : (phase : Phase) → it.phase ≡ phase → IsReason bytes (terminated it).1
+      by_phase (connection-Phase.Open pipeline) same = absurd (grind only (same, open_still))
+      by_phase phase same =
+          let kept : (terminated it).1 ≡ it = grind only same in
+          subst (IsReason bytes) (sym kept) (before (grind only (kept, open_still)))
+
+  -- While a connection stands, the bytes it received are the whole messages it took and those it has not read. Past the
+  -- login, the `Ok` of the server is among them, and before that what `LoggedIn` asks for.
+  pub logged_in : (bytes : List ℕ) (it : Connection) → Reached options nonce bytes it → is_ended it.phase ≡ false
+      → Accounts options.max_message_length (IsTrusted options nonce) bytes it
+  logged_in _ _ (begun it is) _ = begins it is
+  logged_in _ _ (was_read bytes it before) open_still = read_reason bytes it open_still (logged_in bytes it before)
+  logged_in _ _ (has_received more bytes it before) open_still =
+      received_reason more bytes it open_still (logged_in bytes it before)
+  logged_in _ _ (was_asked message waits bytes it before) open_still =
+      asked_reason message waits bytes it open_still (logged_in bytes it before)
+  logged_in _ _ (was_emptied bytes it before) open_still = logged_in bytes it before open_still
+  logged_in _ _ (was_ended bytes it before) open_still = ended_reason bytes it open_still (logged_in bytes it before)

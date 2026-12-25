@@ -1,0 +1,225 @@
+-- What the server says of an error or a notice, and the texts this package shows of its own errors.
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Numbers.Decimal use of_integer, of_natural
+from Rattle.core.specs.Text.Char use is_ascii_digit, is_ascii_uppercase
+from Rattle.core.specs.Text.Escape use of_byte
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__postgres.specs.Bytes use lent
+from Rattle.rattlebell__postgres.specs.Texts use behind_last, natural_of
+from Rattle.rattlebell__postgres.types use
+    diagnostic-Diagnostic, diagnostic-Severity, error-AuthenticationError, error-ConnectionError, error-ProtocolError,
+    error-ProtocolErrorKind
+from RattleLanguage.Options use all, bind, find, only_if
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- A text that may be no UTF-8
+
+-- U+FFFD, which stands for bytes that are no UTF-8.
+abbrev pub replacement : List ℕ
+replacement = [ 0xef, 0xbf, 0xbd ]
+
+abbrev pub Range : Type 0
+Range = ℕ × ℕ
+
+abbrev pub within : Range → (byte : ℕ) → Bool
+within (low, high) byte = leb low byte && leb byte high
+
+abbrev pub following : Range
+following = (0x80, 0xbf)
+
+-- What may stand behind the first byte of a character, by table 3-7 of the Unicode standard, or nothing for a byte
+-- that begins none.
+abbrev pub behind_first : (first : ℕ) → Option (List Range)
+behind_first first =
+    cond (ltb first 0x80) (some []) (
+      cond (ltb first 0xc2) none (
+        cond (ltb first 0xe0) (some [ following ]) (
+          cond (eqb first 0xe0) (some [ (0xa0, 0xbf), following ]) (
+            cond (eqb first 0xed) (some [ (0x80, 0x9f), following ]) (
+              cond (ltb first 0xf0) (some [ following, following ]) (
+                cond (eqb first 0xf0) (some [ (0x90, 0xbf), following, following ]) (
+                  cond (ltb first 0xf4) (some [ following, following, following ]) (
+                    cond (eqb first 0xf4) (some [ (0x80, 0x8f), following, following ]) none))))))))
+
+-- How a character goes on at its first byte. `later` reads on, given the bytes read of a character and what may follow.
+abbrev pub lossy_first : (later : List ℕ → List Range → List ℕ) → (first : ℕ) → List ℕ
+lossy_first later first = elim (behind_first first) [
+  | none ↦ replacement ++ later [] []
+  | some [] ↦ first ∷ later [] []
+  | some (range ∷ awaited) ↦ later [ first ] (range ∷ awaited)
+]
+
+abbrev pub lossy_from : List ℕ → (begun : List ℕ) → (awaited : List Range) → List ℕ
+lossy_from [] _ [] = []
+lossy_from [] _ (_ ∷ _) = replacement
+lossy_from (byte ∷ rest) _ [] = lossy_first (lossy_from rest) byte
+lossy_from (byte ∷ rest) begun (range ∷ awaited) =
+    cond (within range byte)
+      (elim awaited [
+        | [] ↦ begun ++ byte ∷ lossy_from rest [] []
+        | next ∷ others ↦ lossy_from rest (begun ++ [ byte ]) (next ∷ others)
+      ])
+      (replacement ++ lossy_first (lossy_from rest) byte)
+
+-- A text as it is, but with one U+FFFD for each longest part that could have begun a character, as the Unicode
+-- standard recommends.
+abbrev pub lossy : List ℕ → List ℕ
+lossy text = lossy_from text [] []
+
+-- ---- What a diagnostic says
+
+-- The rows a command tag counts, by its last word.
+abbrev pub rows_of : (tag : List ℕ) → Option ℕ
+rows_of tag = bind (behind_last 32 tag) (natural_of (2 ^ 64 - 1))
+
+abbrev pub name_of : diagnostic-Severity → List ℕ
+name_of diagnostic-Severity.Debug = bytes "DEBUG"
+name_of diagnostic-Severity.Log = bytes "LOG"
+name_of diagnostic-Severity.Info = bytes "INFO"
+name_of diagnostic-Severity.Notice = bytes "NOTICE"
+name_of diagnostic-Severity.Warning = bytes "WARNING"
+name_of diagnostic-Severity.Error = bytes "ERROR"
+name_of diagnostic-Severity.Fatal = bytes "FATAL"
+name_of diagnostic-Severity.Panic = bytes "PANIC"
+
+abbrev pub severities : List diagnostic-Severity
+severities = [
+    diagnostic-Severity.Debug,
+    diagnostic-Severity.Log,
+    diagnostic-Severity.Info,
+    diagnostic-Severity.Notice,
+    diagnostic-Severity.Warning,
+    diagnostic-Severity.Error,
+    diagnostic-Severity.Fatal,
+    diagnostic-Severity.Panic
+]
+
+abbrev pub severity_of : (name : List ℕ) → Option diagnostic-Severity
+severity_of name = find (λ severity. text_eq (name_of severity) name) severities
+
+abbrev pub is_code_byte : (byte : ℕ) → Bool
+is_code_byte byte = is_ascii_digit byte || is_ascii_uppercase byte
+
+-- Five digits or upper-case letters.
+abbrev pub is_state : List ℕ → Bool
+is_state code = eqb (length code) 5 && all is_code_byte code
+
+abbrev pub state_of : (code : List ℕ) → Option (List ℕ)
+state_of code = only_if (is_state code) code
+
+-- A diagnostic, whose SQLSTATE a contract sees as its five bytes.
+abbrev pub Diagnostic : Type 0
+Diagnostic = diagnostic-Diagnostic (List ℕ)
+
+abbrev pub shown_diagnostic : Diagnostic → List ℕ
+shown_diagnostic it =
+    name_of it.severity ++ bytes ": " ++ it.message ++ bytes " (SQLSTATE " ++ it.code ++ bytes ")"
+
+abbrev pub Fields : Type 0
+Fields = List (ℕ × List ℕ)
+
+-- The field that `name` stands before. Of one sent twice the last counts.
+abbrev pub field : Fields → (name : ℕ) → Option (List ℕ)
+field [] _ = none
+field ((other, text) ∷ rest) name =
+    elim (field rest name) [ none ↦ only_if (eqb other name) text | some later ↦ some later ]
+
+-- What stands behind each name, or nothing.
+abbrev pub Said : Type 0
+Said = (name : ℕ) → Option (List ℕ)
+
+abbrev pub text_field : Said → (name : ℕ) → Option (List ℕ)
+text_field said name = bind (said name) λ text. some (lossy text)
+
+abbrev pub number_field : Said → (name : ℕ) → Option ℕ
+number_field said name = bind (said name) (natural_of (2 ^ 32 - 1))
+
+abbrev pub severity_field : Said → (name : ℕ) → Option diagnostic-Severity
+severity_field said name = bind (said name) severity_of
+
+-- `V` is the severity in English, which a server since 9.6 sends too, and `S` the one in its language.
+abbrev pub severity_in : Said → Option diagnostic-Severity
+severity_in said = elim (severity_field said 86) [ none ↦ severity_field said 83 | some it ↦ some it ]
+
+-- The fields by the letters of the section "Error and Notice Message Fields" of the PostgreSQL manual. Nothing where
+-- one of the first three is missing or says nothing.
+abbrev pub diagnostic_of : Said → Option Diagnostic
+diagnostic_of said =
+    bind (severity_in said) λ severity.
+    bind (bind (said 67) state_of) λ code.
+    bind (text_field said 77) λ message.
+    some (record {
+      severity = severity;
+      code = code;
+      message = message;
+      detail = text_field said 68;
+      hint = text_field said 72;
+      position = number_field said 80;
+      internal_position = number_field said 112;
+      internal_query = text_field said 113;
+      context = text_field said 87;
+      schema = text_field said 115;
+      table = text_field said 116;
+      column = text_field said 99;
+      data_type = text_field said 100;
+      constraint = text_field said 110;
+      file = text_field said 70;
+      line = number_field said 76;
+      routine = text_field said 82;
+    })
+
+-- The code keeps the fields in a table by their names.
+abbrev pub said_in : List (Option (RefValue (List ℕ))) → Said
+said_in by_name name = lent (get_or by_name name none)
+
+abbrev pub Holds : List (Option (RefValue (List ℕ))) → Fields → Type 0
+Holds by_name fields = (name : ℕ) → name < 256 → said_in by_name name ≡ field fields name
+
+-- ---- What an error shows
+
+abbrev pub shown_protocol_kind : error-ProtocolErrorKind → List ℕ
+shown_protocol_kind error-ProtocolErrorKind.InvalidLength = bytes "invalid length"
+shown_protocol_kind error-ProtocolErrorKind.TooLong = bytes "longer than the limit"
+shown_protocol_kind error-ProtocolErrorKind.Unknown = bytes "unknown"
+shown_protocol_kind error-ProtocolErrorKind.Unexpected = bytes "unexpected"
+shown_protocol_kind error-ProtocolErrorKind.Malformed = bytes "malformed"
+shown_protocol_kind error-ProtocolErrorKind.Copy = bytes "COPY is not supported"
+shown_protocol_kind error-ProtocolErrorKind.ClientEncoding = bytes "client_encoding is no longer UTF8"
+
+abbrev pub shown_protocol_error : error-ProtocolError → List ℕ
+shown_protocol_error error =
+    bytes "message '" ++ of_byte error.tag ++ bytes "' of the server: " ++ shown_protocol_kind error.kind
+
+abbrev pub shown_authentication_error : error-AuthenticationError → List ℕ
+shown_authentication_error (error-AuthenticationError.UnsupportedMethod code) =
+    bytes "authentication method " ++ of_integer code ++ bytes " is not supported"
+shown_authentication_error error-AuthenticationError.UnsupportedMechanism =
+    bytes "server offers no SASL mechanism of the client"
+shown_authentication_error error-AuthenticationError.UnboundChannel =
+    bytes "server asks for a login that is not bound to the channel"
+shown_authentication_error error-AuthenticationError.ClearTextPassword =
+    bytes "server asks for a clear text password, which is not allowed"
+shown_authentication_error error-AuthenticationError.MissingPassword =
+    bytes "server asks for a password, and none is set"
+shown_authentication_error error-AuthenticationError.UnprovenServer =
+    bytes "server took the login without a proof that it knows the password"
+shown_authentication_error error-AuthenticationError.MalformedMessage = bytes "malformed SCRAM message of the server"
+shown_authentication_error error-AuthenticationError.WrongNonce =
+    bytes "server nonce does not continue the client nonce"
+shown_authentication_error (error-AuthenticationError.Iterations count) =
+    bytes "server asks for " ++ of_natural count ++ bytes " iterations, outside the bounds"
+shown_authentication_error error-AuthenticationError.RefusedProof = bytes "server refused the SCRAM exchange"
+shown_authentication_error error-AuthenticationError.WrongServerSignature =
+    bytes "wrong SCRAM signature of the server"
+
+abbrev pub shown_connection_error : error-ConnectionError → List ℕ
+shown_connection_error error-ConnectionError.Closed = bytes "session ended"
+shown_connection_error (error-ConnectionError.Protocol error) = shown_protocol_error error
+shown_connection_error (error-ConnectionError.Authentication error) = shown_authentication_error error

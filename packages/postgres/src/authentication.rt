@@ -1,5 +1,6 @@
 #![dialect(Rust)]
 
+use std::marker::Model;
 use std::ops::RangeInclusive;
 
 use crate::backend::AuthenticationRequest;
@@ -28,6 +29,15 @@ pub(crate) struct Credentials {
     nonce: [u8; 15],
     /// The message that holds the password in clear text, if there is one and that is allowed.
     clear_text: Option<Vec<u8>>,
+    ghost is_allowed: { clear_text ≡ specs.clear_text_of options },
+    ghost is_bounded: { specs.IsBounded options },
+}
+
+/// A clause sees the options and the nonce. The message in clear text follows from the options.
+impl Model for Credentials {
+    ghost Value = { specs.Held };
+    ghost Credentials = { λ options nonce clear_text. record { options = options; nonce = nonce } };
+    ghost facts = { λ it. specs.IsBounded it.options };
 }
 
 /// What a message of the server leads to.
@@ -40,19 +50,24 @@ pub(crate) enum Step {
 
 impl Authentication {
     /// The state at the start, if the password of `options` fits a message.
-    pub(crate) fn new(options: Options, nonce: [u8; 15]) -> Result<Authentication, OptionsError> {
+    pub(crate) fn new(options: Options, nonce: [u8; 15]) -> Result<Authentication, OptionsError>
+        requires { specs.IsBounded options }
+        ensures { result ≡ specs.first_state options nonce }
+    {
         let clear_text = match &options.password {
             None => None,
             Some(password) => {
-                let message = frontend::password(password).map_err(OptionsError::Message)?;
-                options.is_clear_text_password_allowed.then_some(message)
+                let message = frontend::password(password).map_err(|error| OptionsError::Message(error))?;
+                if options.is_clear_text_password_allowed { Some(message) } else { None }
             }
         };
         Ok(Authentication::Waiting(Credentials { options, nonce, clear_text }))
     }
 
     /// Takes what the server asks for or says.
-    pub(crate) fn step(self, request: AuthenticationRequest) -> Result<Step, ConnectionError> {
+    pub(crate) fn step(self, request: AuthenticationRequest) -> Result<Step, ConnectionError>
+        ensures { result ≡ specs.login_step self request }
+    {
         let step = match (self, request) {
             (Authentication::Waiting(credentials), AuthenticationRequest::Ok) => credentials.accept_trust(),
             (Authentication::Waiting(credentials), AuthenticationRequest::ClearTextPassword) => {
@@ -84,20 +99,24 @@ impl Authentication {
                 return Err(ConnectionError::Protocol(ProtocolError { tag: b'R', kind }));
             }
         };
-        step.map_err(ConnectionError::Authentication)
+        step.map_err(|error| ConnectionError::Authentication(error))
     }
 }
 
 impl Credentials {
     /// Takes that the server asks for nothing, which only a client without a password does.
-    fn accept_trust(self) -> Result<Step, AuthenticationError> {
+    fn accept_trust(self) -> Result<Step, AuthenticationError>
+        ensures { result ≡ specs.on_trust self }
+    {
         match self.options.password {
             None => Ok(Step::Done),
             Some(_) => Err(AuthenticationError::UnprovenServer),
         }
     }
 
-    fn send_clear_text(self) -> Result<Step, AuthenticationError> {
+    fn send_clear_text(self) -> Result<Step, AuthenticationError>
+        ensures { result ≡ specs.on_clear_text self }
+    {
         if self.options.channel_binding.is_some() {
             return Err(AuthenticationError::UnboundChannel);
         }
@@ -110,7 +129,9 @@ impl Credentials {
 
     /// Starts SCRAM, bound to the channel if there is data for that. An offer without the mechanism that
     /// binds is refused then, since whoever stands between the two sides could have taken it out.
-    fn start_scram(self, has_scram: bool, has_scram_plus: bool) -> Result<Step, AuthenticationError> {
+    fn start_scram(self, has_scram: bool, has_scram_plus: bool) -> Result<Step, AuthenticationError>
+        ensures { result ≡ specs.on_sasl self has_scram has_scram_plus }
+    {
         let iterations = self.options.iterations();
         let Options { user, password, channel_binding, .. } = self.options;
         match channel_binding {

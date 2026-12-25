@@ -1,0 +1,186 @@
+-- What the proofs of this package know of the words in `specs/Messages.antt`.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__postgres.specs.Bytes use Read, Reads, framed, fully_read, read_bytes, read_signed, read_text
+from Rattle.rattlebell__postgres.specs.Lemmas.Bytes use reads_into, whole_read
+from Rattle.rattlebell__postgres.specs.Lemmas.Scalars use size_read
+from Rattle.rattlebell__postgres.specs.Lemmas.Texts use by_answer, by_found
+from Rattle.rattlebell__postgres.specs.Messages use
+    Answer, Event, Message, body_length, event, has, is_copy, message, next_message, read_mechanism, reader_in, readers
+from Rattle.rattlebell__postgres.specs.Texts use ok_or
+from Rattle.rattlebell__postgres.types use Malformed, TooLong, Unknown, backend-BackendMessage, error-ProtocolErrorKind
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, ltb
+from native.List use
+    drop-append_of_le, drop_left, length, lengths, take, take-append, take-append-drop, take-append_of_le, take_left
+from std.Bool use cond, false, true, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ---- The names of the mechanisms
+
+pub has_on : (mechanism : List ℕ) (names : List (List ℕ)) (name : List ℕ)
+    → has mechanism (names ++ [ name ]) ≡ (has mechanism names || text_eq name mechanism)
+has_on mechanism [] name = by_bool (text_eq name mechanism) (λ is. grind only is) (λ is. grind only is)
+has_on mechanism (first ∷ names) name =
+    let later = has_on mechanism names name in
+    by_bool (text_eq first mechanism) (λ is. grind only (later, is)) (λ is. grind only (later, is))
+
+pub mechanism_is : (text name left : List ℕ)
+    → read_text text ≡ some (name, left) → eqb (length name) 0 ≡ false → read_mechanism text ≡ some (some name, left)
+mechanism_is text [] left _ some_byte = absurd (grind only some_byte)
+mechanism_is text (first ∷ rest) left is _ = grind only is
+
+-- ---- A message by its tag
+
+no_copy : (tag : ℕ) (read : List ℕ → Read Message) → reader_in readers tag ≡ some read → is_copy tag ≡ false
+no_copy tag read is = by_bool (is_copy tag) (λ copy. absurd (grind only (is, copy))) (λ no. no)
+
+mod _ (tag : ℕ) (body : List ℕ) where
+  -- The code gives `found` and leaves `left`, as the word that the table has for the tag says.
+  abbrev pub Told : Option Message → List ℕ → Type 0
+  Told found left = (read : List ℕ → Read Message) × (reader_in readers tag ≡ some read) × Reads (read body) found left
+
+  abbrev pub ToldEvent : Option Event → List ℕ → Type 0
+  ToldEvent found left =
+      (read : List ℕ → Read Event) × (reader_in readers tag ≡ some (event read)) × Reads (read body) found left
+
+  pub event_told : (found : Option Event) (made : Option Message) (left : List ℕ)
+      → ToldEvent found left → made ≡ elim found [ none ↦ none | some it ↦ some (backend-BackendMessage.Event it) ]
+      → Told made left
+  event_told found made left (read, is, reads) made_is =
+      (event read, is, reads_into (read body) backend-BackendMessage.Event found made left reads made_is)
+
+  pub message_is : (found : Option Message) (left : List ℕ)
+      → Told found left → eqb (length left) 0 ≡ true → message tag body ≡ ok_or Malformed found
+  message_is found left (read, is, reads) empty =
+      ap (λ it. cond it (Err error-ProtocolErrorKind.Copy) (elim (reader_in readers tag) [
+        | none ↦ Err Unknown
+        | some read ↦ ok_or Malformed (fully_read (read body))
+      ])) (no_copy tag read is)
+      ∙ ap (λ it. elim it [ none ↦ Err Unknown | some read ↦ ok_or Malformed (fully_read (read body)) ]) is
+      ∙ ap (ok_or Malformed) (whole_read (read body) found left reads empty)
+
+-- ---- The front of the stream
+
+whole_body : (body rest : List ℕ) → read_bytes (length body) (body ++ rest) ≡ some (body, rest)
+whole_body body rest = grind (take_left body rest, drop_left body rest, lengths)
+
+within : (most size : ℕ) → size + 4 ≤ most → body_length most (pos (size + 4)) ≡ Ok size
+within most size fits = grind fits
+
+-- What a message of a length within the limit gives: its tag and its body alone say it, and the bytes behind it stay.
+-- One that is refused stays too.
+abbrev pub given_by : (tag : ℕ) (whole rest : List ℕ) → Result Message error-ProtocolErrorKind → Answer × List ℕ
+given_by tag whole rest (Ok it) = (Ok (some (tag, it)), rest)
+given_by tag whole rest (Err kind) = (Err (record { tag = tag; kind = kind }), whole ++ rest)
+
+pub message_taken : (most tag : ℕ) (body rest : List ℕ) → length body + 4 ≤ most → length body + 4 < 2 ^ 31
+    → next_message most (framed [ tag ] body ++ rest) ≡ given_by tag (framed [ tag ] body) rest (message tag body)
+message_taken most tag body rest fits small = by_answer (message tag body)
+    (λ it is.
+      grind only (is, size_read (length body + 4) (body ++ rest) small, within most (length body) fits,
+        whole_body body rest, append_assoc (big_endian 4 (length body + 4)) body rest))
+    (λ kind is.
+      grind only (is, size_read (length body + 4) (body ++ rest) small, within most (length body) fits,
+        whole_body body rest, append_assoc (big_endian 4 (length body + 4)) body rest))
+
+-- A length over the limit is refused as soon as it is there, whatever is behind it.
+pub too_long_refused : (most tag size : ℕ) (rest : List ℕ) → 4 ≤ size → most < size → size < 2 ^ 31
+    → next_message most (tag ∷ big_endian 4 size ++ rest)
+      ≡ (Err (record { tag = tag; kind = TooLong }), tag ∷ big_endian 4 size ++ rest)
+too_long_refused most tag size rest whole over small =
+    let refused : body_length most (pos size) ≡ Err TooLong = grind (whole, over) in
+    grind only (size_read size rest small, refused)
+
+-- No part of a message is taken for one.
+pub part_waits : (most tag : ℕ) (body : List ℕ) (count : ℕ) → length body + 4 ≤ most → length body + 4 < 2 ^ 31
+    → count < length (framed [ tag ] body)
+    → next_message most (take count (framed [ tag ] body)) ≡ (Ok none, take count (framed [ tag ] body))
+part_waits most tag body zero fits small part = refl
+part_waits most tag body (suc count) fits small part = by_bool (ltb count 4)
+    (λ short.
+      let missing : length (take count (big_endian 4 (length body + 4) ++ body)) < 4 = grind (lengths, short) in
+      grind only missing)
+    (λ long.
+      let size = big_endian 4 (length body + 4) in
+      let cut : take count (size ++ body) ≡ size ++ take (count - 4) body = grind (take-append, long, lengths) in
+      let missing : length (take (count - 4) body) < length body = grind (lengths, part) in
+      grind only (cut, missing, size_read (length body + 4) (take (count - 4) body) small,
+        within most (length body) fits))
+
+read_on : (count : ℕ) (text found left more : List ℕ) → read_bytes count text ≡ some (found, left)
+    → read_bytes count (text ++ more) ≡ some (found, left ++ more)
+read_on count text found left more is =
+    grind (is, take-append_of_le, drop-append_of_le, lengths)
+
+-- What is settled by the bytes received stays so whatever comes behind them.
+abbrev pub Settled : (most : ℕ) (unread more : List ℕ) → Answer × List ℕ → Type 0
+Settled _ unread _ (Ok none, left) = left ≡ unread
+Settled most unread more (Ok (some it), left) = next_message most (unread ++ more) ≡ (Ok (some it), left ++ more)
+Settled most unread more (Err error, left) =
+    (left ≡ unread) × (next_message most (unread ++ more) ≡ (Err error, left ++ more))
+
+pub stays_settled : (most : ℕ) (unread more : List ℕ) → Settled most unread more (next_message most unread)
+stays_settled most [] more = refl
+stays_settled most (tag ∷ rest) more = by_found (read_signed 4 32 rest)
+    (λ short. grind only short)
+    (λ (size, behind) sized.
+      let sized_on : read_signed 4 32 (rest ++ more) ≡ some (size, behind ++ more) =
+        signed_on rest behind more size sized in
+      by_answer (body_length most size)
+        (λ length fits. by_found (read_bytes length behind)
+          (λ short. grind only (sized, fits, short))
+          (λ (body, left) whole.
+            let whole_on = read_on length behind body left more whole in
+            by_answer (message tag body)
+              (λ it is. grind only (sized, sized_on, fits, whole, whole_on, is))
+              (λ kind is. grind only (sized, sized_on, fits, whole, whole_on, is))))
+        (λ kind wrong. grind only (sized, sized_on, wrong)))
+  where
+    signed_on : (text left more : List ℕ) (size : ℤ) → read_signed 4 32 text ≡ some (size, left)
+        → read_signed 4 32 (text ++ more) ≡ some (size, left ++ more)
+    signed_on text left more size is = by_found (read_bytes 4 text)
+        (λ short. absurd (grind only (is, short)))
+        (λ (header, left') found. grind only (is, found, read_on 4 text header left' more found))
+
+-- `whole` is all the bytes of the message `it`: the tag, the length in four bytes, which counts itself, and as many
+-- bytes behind it as that says.
+abbrev pub IsMessage : (most tag : ℕ) → (it : Message) → (whole : List ℕ) → Type 0
+IsMessage most tag it whole =
+    (header body : List ℕ) × (whole ≡ tag ∷ header ++ body) × (length header ≡ 4)
+    × (signed 32 (of_big_endian header) ≡ pos (length body + 4)) × (length body + 4 ≤ most)
+    × (message tag body ≡ Ok it)
+
+-- A message that is given was in front of the bytes received, whole and with nothing between it and those left.
+pub message_was : (most tag : ℕ) (unread left : List ℕ) (it : Message)
+    → next_message most unread ≡ (Ok (some (tag, it)), left)
+    → (whole : List ℕ) × IsMessage most tag it whole × (unread ≡ whole ++ left)
+message_was most tag [] left it is = absurd (grind only is)
+message_was most tag (first ∷ rest) left it is = by_found (read_bytes 4 rest)
+    (λ short. absurd (grind only (is, short)))
+    (λ (header, behind) sized. by_answer (body_length most (signed 32 (of_big_endian header)))
+      (λ size fits. by_found (read_bytes size behind)
+        (λ short. absurd (grind only (is, sized, fits, short)))
+        (λ (body, left') whole. by_answer (message first body)
+          (λ it' told.
+            let same : (first ≡ tag) × (it' ≡ it) × (left' ≡ left) = grind only (is, sized, fits, whole, told) in
+            (tag ∷ header ++ body,
+              (header, body, refl, grind only (sized, lengths), grind only (is_size size header fits, whole, lengths),
+                grind only (is_size size header fits, whole, lengths), grind only (told, same)),
+              grind only (same, sized, whole, take-append-drop, append_assoc header body left)))
+          (λ kind told. absurd (grind only (is, sized, fits, whole, told)))))
+      (λ kind wrong. absurd (grind only (is, sized, wrong))))
+  where
+    is_size : (size : ℕ) (header : List ℕ) → body_length most (signed 32 (of_big_endian header)) ≡ Ok size
+        → (signed 32 (of_big_endian header) ≡ pos (size + 4)) × size + 4 ≤ most
+    is_size size header fits = of_length (signed 32 (of_big_endian header)) fits
+      where
+        of_length : (it : ℤ) → body_length most it ≡ Ok size → (it ≡ pos (size + 4)) × size + 4 ≤ most
+        of_length (pos it) fits = grind fits
+        of_length (negsuc _) fits = absurd (grind only fits)

@@ -1,0 +1,212 @@
+-- The messages of the server, as the front of a stream spells them, by the section "Message Formats" of the PostgreSQL
+-- manual.
+from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__datetime.specs.Checks use checked
+from Rattle.rattlebell__postgres.specs.Bytes use
+    Read, fully_read, read_bytes, read_into, read_list, read_many, read_nullable, read_signed, read_text, read_then,
+    read_unsigned
+from Rattle.rattlebell__postgres.specs.Diagnostics use Diagnostic, diagnostic_of, field, lossy
+from Rattle.rattlebell__postgres.specs.Texts use ok_or
+from Rattle.rattlebell__postgres.specs.Types use format_of, type_of
+from Rattle.rattlebell__postgres.types use
+    BindComplete, ClearTextPassword, CloseComplete, Columns, Complete, EmptyQuery, Failed, Idle, InvalidLength,
+    Malformed, NoData, Open, ParameterStatus, ParameterTypes, ParseComplete, PortalSuspended, Ready, Sasl, SaslContinue,
+    SaslFinal, TooLong, Unknown, backend-AuthenticationRequest, backend-BackendMessage, data_type-DataType,
+    error-ProtocolError, error-ProtocolErrorKind, event-Column, event-Event, event-TransactionStatus
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use eqb_ℤ, negsuc, pos, ℤ
+from RattleLanguage.Options use any, bind
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+-- The two types of the package that hold a SQLSTATE, whose five bytes a contract sees.
+abbrev pub Event : Type 0
+Event = event-Event (List ℕ)
+
+abbrev pub Message : Type 0
+Message = backend-BackendMessage (List ℕ)
+
+abbrev pub read_lossy : List ℕ → Read (List ℕ)
+read_lossy text = read_into (read_text text) lossy
+
+-- ---- The login
+
+-- The name of a mechanism. An empty one ends the list.
+abbrev pub read_mechanism : List ℕ → Read (Option (List ℕ))
+read_mechanism text = read_into (read_text text) λ name. elim name [ [] ↦ none | first ∷ rest ↦ some (first ∷ rest) ]
+
+abbrev pub has : (mechanism : List ℕ) → (names : List (List ℕ)) → Bool
+has mechanism = any λ name. text_eq name mechanism
+
+-- The two mechanisms of the package. The second binds the login to the channel.
+abbrev pub scram_sha_256 : List ℕ
+scram_sha_256 = bytes "SCRAM-SHA-256"
+
+abbrev pub scram_sha_256_plus : List ℕ
+scram_sha_256_plus = bytes "SCRAM-SHA-256-PLUS"
+
+abbrev pub offered : (names : List (List ℕ)) → backend-AuthenticationRequest
+offered names = Sasl (has scram_sha_256 names) (has scram_sha_256_plus names)
+
+abbrev pub read_authentication : List ℕ → Read backend-AuthenticationRequest
+read_authentication text = read_then (read_signed 4 32 text) λ method rest.
+    cond (eqb_ℤ method (pos 0)) (some (backend-AuthenticationRequest.Ok, rest)) (
+      cond (eqb_ℤ method (pos 3)) (some (ClearTextPassword, rest)) (
+        cond (eqb_ℤ method (pos 10)) (read_into (read_list read_mechanism rest) offered) (
+          cond (eqb_ℤ method (pos 11)) (some (SaslContinue rest, [])) (
+            cond (eqb_ℤ method (pos 12)) (some (SaslFinal rest, []))
+              (some (backend-AuthenticationRequest.Other method, []))))))
+
+-- ---- The events
+
+abbrev pub read_parameter_status : List ℕ → Read Event
+read_parameter_status text =
+    read_then (read_lossy text) λ name rest. read_into (read_lossy rest) (ParameterStatus name)
+
+abbrev pub status_of : (byte : ℕ) → Option event-TransactionStatus
+status_of byte = cond (eqb byte 73) (some Idle) (cond (eqb byte 84) (some Open) (cond (eqb byte 69) (some Failed) none))
+
+abbrev pub read_ready : List ℕ → Read Event
+read_ready text =
+    read_then (read_unsigned 1 text) λ byte rest. bind (status_of byte) λ status. some (Ready status, rest)
+
+abbrev pub read_type : List ℕ → Read data_type-DataType
+read_type text = read_into (read_unsigned 4 text) type_of
+
+abbrev pub read_parameter_types : List ℕ → Read Event
+read_parameter_types text =
+    read_then (read_unsigned 2 text) λ count rest. read_into (read_many count read_type rest) ParameterTypes
+
+abbrev pub read_column : List ℕ → Read event-Column
+read_column text =
+    read_then (read_lossy text) λ name rest.
+    read_then (read_unsigned 4 rest) λ table_oid rest.
+    read_then (read_signed 2 16 rest) λ table_column rest.
+    read_then (read_unsigned 4 rest) λ type_oid rest.
+    read_then (read_signed 2 16 rest) λ type_length rest.
+    read_then (read_signed 4 32 rest) λ type_modifier rest.
+    read_then (read_unsigned 2 rest) λ code rest.
+    bind (format_of code) λ format.
+    some (record {
+      name = name;
+      table_oid = table_oid;
+      table_column = table_column;
+      data_type = type_of type_oid;
+      type_length = type_length;
+      type_modifier = type_modifier;
+      format = some format;
+    }, rest)
+
+abbrev pub read_columns : List ℕ → Read Event
+read_columns text =
+    read_then (read_unsigned 2 text) λ count rest. read_into (read_many count read_column rest) Columns
+
+abbrev pub read_row : List ℕ → Read Event
+read_row text = read_then (read_unsigned 2 text) λ count rest.
+    read_into (read_many count read_nullable rest) λ values. event-Event.Row (record { values = values })
+
+-- A field of an error or a notice, with the byte that names it. A zero byte ends the list.
+abbrev pub read_field : List ℕ → Read (Option (ℕ × List ℕ))
+read_field text = read_then (read_unsigned 1 text) λ name rest.
+    cond (eqb name 0) (some (none, rest)) (read_into (read_text rest) λ field. some (name, field))
+
+abbrev pub read_diagnostic : List ℕ → Read Diagnostic
+read_diagnostic text =
+    read_then (read_list read_field text) λ fields rest. bind (diagnostic_of (field fields)) λ it. some (it, rest)
+
+abbrev pub read_notification : List ℕ → Read Event
+read_notification text =
+    read_then (read_signed 4 32 text) λ process_id rest.
+    read_then (read_lossy rest) λ channel rest.
+    read_into (read_lossy rest) λ payload.
+      event-Event.Notification (record { process_id = process_id; channel = channel; payload = payload })
+
+abbrev pub read_complete : List ℕ → Read Event
+read_complete text = read_into (read_lossy text) λ tag. Complete (record { tag = tag })
+
+abbrev pub read_error : List ℕ → Read Event
+read_error text = read_into (read_diagnostic text) event-Event.Error
+
+abbrev pub read_notice : List ℕ → Read Event
+read_notice text = read_into (read_diagnostic text) event-Event.Notice
+
+-- An event that has no body.
+abbrev pub just : Event → List ℕ → Read Event
+just it text = some (it, text)
+
+-- ---- A message by its tag
+
+abbrev pub event : (List ℕ → Read Event) → List ℕ → Read Message
+event read body = read_into (read body) backend-BackendMessage.Event
+
+-- What the body of a message says, by the letter that is its tag.
+abbrev pub readers : List (ℕ × (List ℕ → Read Message))
+readers = [
+    (82, λ body. read_into (read_authentication body) backend-BackendMessage.Authentication), -- R
+    (75, λ body. read_into (read_bytes 8 body) λ key. backend-BackendMessage.CancelKey (record { field-0 = key })), -- K
+    (83, event read_parameter_status), -- S
+    (90, event read_ready), -- Z
+    (49, event (just ParseComplete)), -- 1
+    (50, event (just BindComplete)), -- 2
+    (51, event (just CloseComplete)), -- 3
+    (116, event read_parameter_types), -- t
+    (84, event read_columns), -- T
+    (110, event (just NoData)), -- n
+    (68, event read_row), -- D
+    (67, event read_complete), -- C
+    (73, event (just EmptyQuery)), -- I
+    (115, event (just PortalSuspended)), -- s
+    (69, event read_error), -- E
+    (78, event read_notice), -- N
+    (65, event read_notification) -- A
+]
+
+abbrev pub reader_in : List (ℕ × (List ℕ → Read Message)) → (tag : ℕ) → Option (List ℕ → Read Message)
+reader_in [] _ = none
+reader_in ((letter, read) ∷ rest) tag = cond (eqb tag letter) (some read) (reader_in rest tag)
+
+-- The server answers a `COPY` by G, H, or W.
+abbrev pub is_copy : (tag : ℕ) → Bool
+is_copy tag = eqb tag 71 || eqb tag 72 || eqb tag 87
+
+abbrev pub message : (tag : ℕ) → (body : List ℕ) → Result Message error-ProtocolErrorKind
+message tag body = cond (is_copy tag) (Err error-ProtocolErrorKind.Copy) (
+    elim (reader_in readers tag) [ none ↦ Err Unknown | some read ↦ ok_or Malformed (fully_read (read body)) ])
+
+-- ---- The front of the stream
+
+-- The bytes of a body, by the length in front of it, which counts its own four bytes.
+abbrev pub body_length : (most : ℕ) → (size : ℤ) → Result ℕ error-ProtocolErrorKind
+body_length _ (negsuc _) = Err InvalidLength
+body_length most (pos size) = checked [ (leb 4 size, InvalidLength), (leb size most, TooLong) ] (size - 4)
+
+-- What a stream begins with, and the bytes behind it: nothing whole yet, a fault, or a message with its tag. A length
+-- over the limit is a fault before the message is there. What gives no message stays unread.
+abbrev pub Answer : Type 0
+Answer = Result (Option (ℕ × Message)) error-ProtocolError
+
+abbrev pub next_message : (most : ℕ) → (unread : List ℕ) → Answer × List ℕ
+next_message _ [] = (Ok none, [])
+next_message most (tag ∷ rest) = elim (read_signed 4 32 rest) [
+  | none ↦ (Ok none, tag ∷ rest)
+  | some (size, behind) ↦ elim (body_length most size) [
+      | Err kind ↦ (Err (record { tag = tag; kind = kind }), tag ∷ rest)
+      | Ok length ↦ elim (read_bytes length behind) [
+          | none ↦ (Ok none, tag ∷ rest)
+          | some (body, left) ↦ elim (message tag body) [
+              | Err kind ↦ (Err (record { tag = tag; kind = kind }), tag ∷ rest)
+              | Ok it ↦ (Ok (some (tag, it)), left)
+            ]
+        ]
+    ]
+]
+
+-- What a connection has received and not read, and how long a message may be.
+pub record Received : Type 0 where
+  pub unread : List ℕ
+  pub most : ℕ

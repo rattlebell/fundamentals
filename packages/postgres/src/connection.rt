@@ -13,6 +13,8 @@ use crate::frontend::{self, MessageError, Target};
 use crate::options::{Options, OptionsError};
 use crate::pipeline::{Pipeline, Request};
 
+ghost { from Rattle.rattlebell__postgres.types use Parse };
+
 /// The client side of one session with a server, without its socket.
 ///
 /// The caller moves the bytes, in a loop of three steps: call `next_event` until it answers `None`, write
@@ -62,7 +64,8 @@ pub enum SendError {
 }
 
 impl fmt::Display for SendError {
-    #[partial]
+    ghost shows = { λ it. Some (specs.exactly (specs.shown_send_error it)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SendError::NotReady => write!(f, "session is not ready yet"),
@@ -77,7 +80,9 @@ impl Connection {
     ///
     /// `nonce` is 15 random bytes no one can guess, new for each connection, from the source of random
     /// bytes of the system. SCRAM rests on them.
-    pub fn new(options: Options, nonce: [u8; 15]) -> Result<Connection, OptionsError> {
+    pub fn new(options: Options, nonce: [u8; 15]) -> Result<Connection, OptionsError>
+        ensures { result ≡ specs.new_connection options nonce }
+    {
         let output = options.startup()?;
         let inbox = Inbox::new(options.max_message_length);
         let phase = Phase::Authenticating(Authentication::new(options, nonce)?);
@@ -86,14 +91,18 @@ impl Connection {
 
     /// The bytes to write to the socket, each answered once. Call it after `new`, after each request, and
     /// after `next_event` answered `None`, since the login answers the server by itself.
-    pub fn take_output(&mut self) -> Vec<u8> {
+    pub fn take_output(&mut self) -> Vec<u8>
+        ensures taken { result ≡ self.old.output }
+        ensures left { self.new ≡ record self.old { output = [] } }
+    {
         std::mem::take(&mut self.output)
     }
 
     /// Takes `bytes` as the next part of what the socket received, cut anywhere. They are only stored;
     /// `next_event` reads them, so call it until it answers `None` before you take more from the socket.
-    #[partial]
-    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), ConnectionError> {
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), ConnectionError>
+        ensures { (result, self.new) ≡ specs.received bytes.now self.old }
+    {
         if let Phase::Ended(error) = self.phase {
             return Err(error);
         }
@@ -103,8 +112,9 @@ impl Connection {
 
     /// The next event, or `None` until more bytes of the server arrive. Call `take_output` after the
     /// `None`, since the connection may have more to send then, and read from the socket only after both.
-    #[partial]
-    pub fn next_event(&mut self) -> Result<Option<Event>, ConnectionError> {
+    pub fn next_event(&mut self) -> Result<Option<Event>, ConnectionError>
+        ensures { (result, self.new) ≡ specs.next_event self.old }
+    {
         let read = self.read_event();
         if let Err(error) = read {
             self.end(error);
@@ -117,7 +127,9 @@ impl Connection {
     /// answers rows, and `Complete`, or `EmptyQuery` if `sql` holds no statement.
     ///
     /// The values come as text. A value of yours has no place in `sql`: give it to `bind`.
-    pub fn simple_query(&mut self, sql: &str) -> Result<(), SendError> {
+    pub fn simple_query(&mut self, sql: &str) -> Result<(), SendError>
+        ensures { (result, self.new) ≡ specs.requested (specs.query_message sql.now) [ types.Query false ] self.old }
+    {
         self.request(frontend::query(sql), Request::Query { has_columns: false })
     }
 
@@ -127,7 +139,12 @@ impl Connection {
     /// The empty name is that of the unnamed statement, which the next one replaces; any other stays until
     /// it is closed. `types` are those of the first parameters, and the server infers each that is missing
     /// or `DataType::UNSPECIFIED`.
-    pub fn parse(&mut self, statement: &str, sql: &str, types: &[DataType]) -> Result<(), SendError> {
+    pub fn parse(&mut self, statement: &str, sql: &str, types: &[DataType]) -> Result<(), SendError>
+        ensures {
+            (result, self.new)
+              ≡ specs.requested (specs.parse_message statement.now sql.now «types».now) [ Parse ] self.old
+        }
+    {
         self.request(frontend::parse(statement, sql, types), Request::Parse)
     }
 
@@ -137,51 +154,82 @@ impl Connection {
     /// The empty name is that of the unnamed portal, which the next one replaces; any other stays until it
     /// is closed or the transaction ends. `result_formats` holds one format for each column, or one for
     /// all of them, or none for text.
-    #[partial]
     pub fn bind(
         &mut self,
         portal: &str,
         statement: &str,
         parameters: &[Parameter],
         result_formats: &[Format],
-    ) -> Result<(), SendError> {
+    ) -> Result<(), SendError>
+        ensures {
+            (result, self.new)
+              ≡ specs.requested (specs.bind_message portal.now statement.now parameters.now result_formats.now)
+                  [ types.Bind ] self.old
+        }
+    {
         self.request(frontend::bind(portal, statement, parameters, result_formats), Request::Bind)
     }
 
     /// Asks what `statement` takes and answers. `Event::ParameterTypes` comes first, and it closes with
     /// `Event::Columns` or `Event::NoData`.
-    pub fn describe_statement(&mut self, statement: &str) -> Result<(), SendError> {
+    pub fn describe_statement(&mut self, statement: &str) -> Result<(), SendError>
+        ensures {
+            (result, self.new)
+              ≡ specs.requested (specs.describe_message types.Statement statement.now)
+                  [ types.DescribeStatement false ] self.old
+        }
+    {
         let request = Request::DescribeStatement { has_types: false };
         self.request(frontend::describe(Target::Statement, statement), request)
     }
 
     /// Asks what `portal` answers. It closes with `Event::Columns` or `Event::NoData`.
-    pub fn describe_portal(&mut self, portal: &str) -> Result<(), SendError> {
+    pub fn describe_portal(&mut self, portal: &str) -> Result<(), SendError>
+        ensures {
+            (result, self.new)
+              ≡ specs.requested (specs.describe_message types.Portal portal.now) [ types.DescribePortal ] self.old
+        }
+    {
         self.request(frontend::describe(Target::Portal, portal), Request::DescribePortal)
     }
 
     /// Runs `portal` for at most `max_rows` rows, or for all of them if that is 0. After each `Event::Row`
     /// it closes with `Event::Complete`, with `Event::EmptyQuery` for a statement without a text, or with
     /// `Event::PortalSuspended` if there are more rows.
-    pub fn execute(&mut self, portal: &str, max_rows: u32) -> Result<(), SendError> {
+    pub fn execute(&mut self, portal: &str, max_rows: u32) -> Result<(), SendError>
+        ensures {
+            (result, self.new) ≡ specs.requested (specs.execute_message portal.now max_rows) [ types.Execute ] self.old
+        }
+    {
         self.request(frontend::execute(portal, max_rows), Request::Execute)
     }
 
     /// Ends the prepared `statement` and its portals. It closes with `Event::CloseComplete`.
-    pub fn close_statement(&mut self, statement: &str) -> Result<(), SendError> {
+    pub fn close_statement(&mut self, statement: &str) -> Result<(), SendError>
+        ensures {
+            (result, self.new)
+              ≡ specs.requested (specs.close_message types.Statement statement.now) [ types.Close ] self.old
+        }
+    {
         self.request(frontend::close(Target::Statement, statement), Request::Close)
     }
 
     /// Ends `portal`. It closes with `Event::CloseComplete`.
-    pub fn close_portal(&mut self, portal: &str) -> Result<(), SendError> {
+    pub fn close_portal(&mut self, portal: &str) -> Result<(), SendError>
+        ensures {
+            (result, self.new) ≡ specs.requested (specs.close_message types.Portal portal.now) [ types.Close ] self.old
+        }
+    {
         self.request(frontend::close(Target::Portal, portal), Request::Close)
     }
 
     /// Asks the server to send what it has answered so far, for a caller that reads it before the next
     /// `sync`. It gets no event.
-    pub fn flush(&mut self) -> Result<(), SendError> {
+    pub fn flush(&mut self) -> Result<(), SendError>
+        ensures { (result, self.new) ≡ specs.requested (Ok specs.flush_message) [] self.old }
+    {
         self.open_pipeline()?;
-        self.output.extend(frontend::flush());
+        self.output.extend_from_slice(&frontend::flush());
         Ok(())
     }
 
@@ -190,23 +238,29 @@ impl Connection {
     /// also after an `Event::Error` of the commit.
     ///
     /// The server holds its answers back until then, so nothing arrives without a `sync` or a `flush`.
-    pub fn sync(&mut self) -> Result<(), SendError> {
+    pub fn sync(&mut self) -> Result<(), SendError>
+        ensures { (result, self.new) ≡ specs.requested (Ok specs.sync_message) [ types.Sync ] self.old }
+    {
         self.request(Ok(frontend::sync()), Request::Sync)
     }
 
     /// Ends the session. The connection takes no further use but one `take_output`, whose bytes tell the
     /// server; write them and close the socket.
-    pub fn terminate(&mut self) -> Result<(), SendError> {
+    pub fn terminate(&mut self) -> Result<(), SendError>
+        ensures { (result, self.new) ≡ specs.terminated self.old }
+    {
         self.open_pipeline()?;
         let mut output = self.take_output();
-        output.extend(frontend::terminate());
+        output.extend_from_slice(&frontend::terminate());
         self.end(ConnectionError::Closed);
         self.output = output;
         Ok(())
     }
 
     /// How many requests have no closing event yet. A connection that ended has none.
-    pub fn pending(&self) -> usize {
+    pub fn pending(&self) -> usize
+        ensures { result ≡ specs.pending self.now.phase }
+    {
         match &self.phase {
             Phase::Open(pipeline) => pipeline.len(),
             Phase::Authenticating(_) | Phase::Starting | Phase::Ended(_) => 0,
@@ -219,21 +273,33 @@ impl Connection {
     /// Send them as the whole of a second connection to the same server, within TLS if this one is, and
     /// close it. The server does not answer there. A statement it does cancel ends in an `Event::Error`
     /// with `SqlState::QUERY_CANCELED`, and the request may as well come too late or meet the next one.
-    pub fn cancel_request(&self) -> Option<Vec<u8>> {
+    pub fn cancel_request(&self) -> Option<Vec<u8>>
+        ensures { result ≡ specs.cancel_bytes self.now.cancel_key }
+    {
         self.cancel_key.as_ref().map(frontend::cancel_request)
     }
 
     /// Queues `message`, which `request` waits for the answer of.
-    fn request(&mut self, message: Result<Vec<u8>, MessageError>, request: Request) -> Result<(), SendError> {
+    fn request(&mut self, message: Result<Vec<u8>, MessageError>, request: Request) -> Result<(), SendError>
+        ensures { (result, self.new) ≡ specs.requested message [ request ] self.old }
+    {
         let pipeline = self.open_pipeline()?;
-        let message = message.map_err(SendError::Message)?;
+        let message = message.map_err(|error| SendError::Message(error))?;
         pipeline.push(request);
-        self.output.extend(message);
+        self.output.extend_from_slice(&message);
         Ok(())
     }
 
     /// The pipeline, if the connection takes requests.
-    fn open_pipeline(&mut self) -> Result<&mut Pipeline, SendError> {
+    fn open_pipeline(&mut self) -> Result<&mut Pipeline, SendError>
+        ensures {
+            elim result [
+              | Ok pipeline ↦ (specs.open_pipeline self.old.phase ≡ Ok pipeline.old)
+                  × (self.new ≡ record self.old { phase = types.connection-Phase.Open pipeline.new })
+              | Err error ↦ (specs.open_pipeline self.old.phase ≡ Err error) × (self.new ≡ self.old)
+            ]
+        }
+    {
         match &mut self.phase {
             Phase::Open(pipeline) => Ok(pipeline),
             Phase::Authenticating(_) | Phase::Starting => Err(SendError::NotReady),
@@ -242,7 +308,9 @@ impl Connection {
     }
 
     /// Ends the connection, which answers `error` to every later call, and drops all that it holds.
-    fn end(&mut self, error: ConnectionError) {
+    fn end(&mut self, error: ConnectionError)
+        ensures { self.new ≡ specs.ended error self.old }
+    {
         self.phase = Phase::Ended(error);
         self.inbox.clear();
         self.output = Vec::new();
@@ -250,8 +318,9 @@ impl Connection {
     }
 
     /// Reads messages until one of them is an event.
-    #[partial]
-    fn read_event(&mut self) -> Result<Option<Event>, ConnectionError> {
+    fn read_event(&mut self) -> Result<Option<Event>, ConnectionError>
+        ensures { (result, specs.after_fault result self.new) ≡ specs.next_event self.old }
+    {
         loop {
             match &mut self.phase {
                 Phase::Ended(error) => return Err(*error),
@@ -262,7 +331,7 @@ impl Connection {
                 }
                 Phase::Authenticating(_) | Phase::Starting => {}
             }
-            let message = self.inbox.next_message().map_err(ConnectionError::Protocol)?;
+            let message = self.inbox.next_message().map_err(|error| ConnectionError::Protocol(error))?;
             let Some((tag, message)) = message else { return Ok(None) };
             let fault = |kind| ConnectionError::Protocol(ProtocolError { tag, kind });
             let unexpected = fault(ProtocolErrorKind::Unexpected);
@@ -273,7 +342,7 @@ impl Connection {
                     let Phase::Authenticating(authentication) = phase else { return Err(unexpected) };
                     self.phase = match authentication.step(request)? {
                         Step::Next(authentication, reply) => {
-                            self.output.extend(reply);
+                            self.output.extend_from_slice(&reply);
                             Phase::Authenticating(authentication)
                         }
                         Step::Done => Phase::Starting,
@@ -289,25 +358,30 @@ impl Connection {
                     if matches!(self.phase, Phase::Authenticating(_)) {
                         return Err(unexpected);
                     }
-                    if name == "client_encoding" && !is_utf8(&value) {
+                    if PartialEq::eq(name.as_str(), "client_encoding") && !is_utf8(&value) {
                         return Err(fault(ProtocolErrorKind::ClientEncoding));
                     }
                     return Ok(Some(Event::ParameterStatus { name, value }));
                 }
-                BackendMessage::Event(event) => return self.take_event(event).ok_or(unexpected).map(Some),
+                BackendMessage::Event(event) => {
+                    let event = self.take_event(event).ok_or(unexpected)?;
+                    return Ok(Some(event));
+                }
             }
         }
     }
 
     /// Gives an event of the server to the phase, which answers it as the caller sees it, or `None` if it
     /// has no place there.
-    fn take_event(&mut self, event: Event) -> Option<Event> {
+    fn take_event(&mut self, event: Event) -> Option<Event>
+        ensures { (result, self.new) ≡ specs.take_event self.old.phase event self.old }
+    {
         match (&mut self.phase, event) {
             (_, event @ Event::Notice(_)) => Some(event),
             // What runs at the login, such as an event trigger, may notify before the first `Ready`.
             (Phase::Starting | Phase::Open(_), event @ Event::Notification(_)) => Some(event),
             (Phase::Open(pipeline), event) => match &event {
-                Event::Error(diagnostic) if diagnostic.severity >= Severity::Fatal => {
+                Event::Error(diagnostic) if matches!(diagnostic.severity, Severity::Fatal | Severity::Panic) => {
                     self.end(ConnectionError::Closed);
                     Some(event)
                 }
@@ -328,7 +402,11 @@ impl Connection {
 }
 
 /// Whether the server names UTF-8 so. It takes a name in any case and with any signs between.
-fn is_utf8(encoding: &str) -> bool {
-    let name: String = encoding.chars().filter(|sign| sign.is_ascii_alphanumeric()).collect();
-    matches!(name.to_ascii_lowercase().as_str(), "utf8" | "unicode")
+fn is_utf8(encoding: &str) -> bool
+    ensures { result ≡ specs.is_utf8_name encoding.now }
+{
+    let signs: Vec<u8> =
+        encoding.as_bytes().iter().copied().filter(|byte| byte.is_ascii_alphanumeric()).collect();
+    let name = signs.to_ascii_lowercase();
+    PartialEq::eq(name.as_slice(), b"utf8".as_slice()) || PartialEq::eq(name.as_slice(), b"unicode".as_slice())
 }
