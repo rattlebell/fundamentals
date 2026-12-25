@@ -6,9 +6,38 @@ beside it. `hash` makes a hash from a password and a salt, `verify` checks a pas
 `$argon2id$v=19$m=19456,t=2,p=1$<salt>$<tag>`, read strictly and under limits, so a forged string asks for no unbounded
 memory. No input aborts, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
-
 The code is not audited.
+
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`: `Rfc9106.antt` is a
+definition of Argon2 written from the RFC, `Phc.antt` one of the PHC string.
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- `derive` returns exactly the output RFC 9106 defines for the algorithm, the parameters, the password, the salt, the
+  secret, and the associated data, with as many bytes as asked for.
+- `hash` returns its algorithm, its parameters, the salt, and exactly the tag of 32 bytes that the RFC defines for them.
+- `verify` compares the stored tag with exactly the one that the RFC defines for the password: `Ok(())` says that they
+  are equal, `Mismatch` that they differ. So it never answers `Mismatch` to what `hash` made with the same password and
+  the same secret.
+- `needs_rehash` returns true exactly for another algorithm, less memory, fewer passes, or a tag of less than 32 bytes.
+- `to_phc_string` writes exactly the string of the hash, 198 bytes at most, and no two hashes have the same string.
+- `parse` and `parse_with` take exactly the strings that `to_phc_string` writes, up to the limits, and read back the hash
+  that was written. For any other text the error is the first fault from left to right.
+- Every `Params` has 1 to 255 lanes, at least 8 KiB of memory for each of them, and at least 1 pass. `Params::new` takes
+  exactly those, and names the first fault of any others: the lanes, then the memory, then the passes.
+- The other refusals are exact too, with the length in the error: a salt outside of 8 to 48 bytes in `hash`, an output
+  outside of 4 to 2^32 - 1 bytes in `derive`, a secret outside of 1 to 2^32 - 1 bytes in `with_secret`, and an input of
+  more than 2^32 - 1 bytes.
+- `Display` of the errors writes exactly their text for a plain `{}`, and fails only when its writer does.
+
+In a contract, an `Argon2` is its algorithm, its parameters, and its secret, and a `PasswordHash` is what its string
+stores. `lemmas/Laws.antt` holds what follows from the contracts for the proofs of a caller, who imports it from
+`Rattle.rattlebell__argon2.specs.Lemmas.Laws`.
+
+Not proven: that the specs say what the RFC says, which a reader has to compare; that the memory suffices, or that the
+allocator did refuse it when a function answers `OutOfMemory`, whose contract says only which number of bytes the error
+names; anything about timing; and the text `Display` writes for a hole with options such as `{:>60}`, or `Debug` writes.
 
 ## Example
 

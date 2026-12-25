@@ -1,0 +1,111 @@
+-- The words that the contracts of this package are written in, beside those of `Rfc9106`, `Phc`, and `Shown`.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.core.specs.Sequences.Array use All
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.rattlebell__argon2.specs.Phc use IsSaltLength, Stored
+from Rattle.rattlebell__argon2.specs.Rfc9106 use Params, argon2, block_count, segment_length, zeros
+from Rattle.rattlebell__argon2.types use
+    Compute, InputTooLong, Mismatch, OutOfMemory, OutputLength, SaltLength, algorithm-Algorithm, error-ComputeError,
+    error-DeriveError, error-HashError, error-VerifyError, memory-Memory
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from native.List use length
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Path use ◌≡◌
+
+pub mod Lemmas
+pub mod Phc
+pub mod Rfc9106
+pub mod Shown
+
+-- How passwords are hashed: the algorithm, its parameters, and the secret, `[]` for none.
+pub record Hashing : Type 0 where
+  pub algorithm : algorithm-Algorithm
+  pub params : Params
+  pub secret : List ℕ
+
+-- Argon2 takes an input of less than 2^32 bytes.
+abbrev pub AreInputs : List (List ℕ) → Type 0
+AreInputs = All λ input. length input < 2 ^ 32
+
+-- `refused` is the length of the first of `inputs` that is longer.
+unfoldable pub FirstTooLong : (inputs : List (List ℕ)) (refused : ℕ) → Type 0
+FirstTooLong [] refused = ⊥
+FirstTooLong (input ∷ others) refused =
+    (2 ^ 32 ≤ length input × (refused ≡ length input)) ⊎ (length input < 2 ^ 32 × FirstTooLong others refused)
+
+-- Why Argon2 cannot compute over the password, the salt, and the associated data in `inputs`: one is too long, or the
+-- allocator did not give the bytes named, for the whole memory or for one block of it.
+abbrev pub ComputeFault : Params → (inputs : List (List ℕ)) → error-ComputeError → Type 0
+ComputeFault params inputs error =
+    elim error [
+    | InputTooLong refused ↦ FirstTooLong inputs refused
+    | OutOfMemory bytes ↦ AreInputs inputs × ((bytes ≡ block_count params * 1024) ⊎ (bytes ≡ 1024))
+    ]
+
+-- What `hash` gives: the first fault, or the password hash with a tag of 32 bytes.
+abbrev pub Hashes : Hashing → (password salt : List ℕ) → Result Stored error-HashError → Type 0
+Hashes hashing password salt (Ok stored) =
+    AreInputs [ password, salt, [] ]
+    × (stored ≡ record {
+      algorithm = hashing.algorithm;
+      params = hashing.params;
+      salt = salt;
+      tag = argon2 hashing.algorithm hashing.params 32 password salt hashing.secret [];
+    })
+Hashes hashing password salt (Err (SaltLength refused)) = (refused ≡ length salt) × ¬ IsSaltLength (length salt)
+Hashes hashing password salt (Err (Compute error)) =
+    IsSaltLength (length salt) × ComputeFault hashing.params [ password, salt, [] ] error
+
+-- What `verify` gives: whether the tag of `stored` is that of `password` under its algorithm, parameters, and salt.
+abbrev pub Verifies : Hashing → (password : List ℕ) → Stored → Result ⊤ error-VerifyError → Type 0
+Verifies hashing password stored result =
+    let tag = argon2 stored.algorithm stored.params (length stored.tag) password stored.salt hashing.secret [] in
+    let inputs = [ password, stored.salt, [] ] in
+    elim result [
+    | Ok _ ↦ AreInputs inputs × (stored.tag ≡ tag)
+    | Err Mismatch ↦ AreInputs inputs × (stored.tag ≢ tag)
+    | Err (Compute error) ↦ ComputeFault stored.params inputs error
+    ]
+
+-- What `derive` gives: the first fault, or the output of `output_length` bytes.
+abbrev pub Derives :
+    Hashing → (password salt associated_data : List ℕ) (output_length : ℕ) → Result (List ℕ) error-DeriveError → Type 0
+Derives hashing password salt associated_data output_length result =
+    let is_length = 4 ≤ output_length × output_length < 2 ^ 32 in
+    let inputs = [ password, salt, associated_data ] in
+    elim result [
+    | Ok output ↦
+      is_length × AreInputs inputs
+      × (output
+        ≡ argon2 hashing.algorithm hashing.params output_length password salt hashing.secret associated_data)
+    | Err (OutputLength refused) ↦ (refused ≡ output_length) × ¬ is_length
+    | Err (Compute error) ↦
+      is_length
+      × (ComputeFault hashing.params inputs error ⊎ (AreInputs inputs × (error ≡ OutOfMemory output_length)))
+    ]
+
+-- ---- The contracts of private functions alone write the words from here on, so they can change with them
+
+-- The allocator refused the whole memory, or the output of a hash of one block.
+abbrev pub LacksMemory : Params → error-ComputeError → Type 0
+LacksMemory params error = (error ≡ OutOfMemory (block_count params * 1024)) ⊎ (error ≡ OutOfMemory 1024)
+
+-- `memory` is cut as `params` ask for.
+abbrev pub IsMemoryOf : Params → memory-Memory → Type 0
+IsMemoryOf params memory = (memory.lanes ≡ params.lanes) × (memory.segment_length ≡ segment_length params)
+
+-- In the first pass, no block is filled yet that comes after `index` blocks of the segment of `slice` and `lane`.
+abbrev pub IsUnfilled : Params → (pass slice lane index : ℕ) → List (List ℕ) → Type 0
+IsUnfilled params pass slice lane index blocks =
+    let segment = segment_length params in
+    pass ≡ 0
+    → (other column : ℕ)
+    → other < params.lanes
+    → 2 ≤ column
+    → column < 4 * segment
+    → (other < lane → (slice + 1) * segment ≤ column)
+    → (other ≡ lane → slice * segment + index ≤ column)
+    → (lane < other → slice * segment ≤ column)
+    → HasAt blocks (other * (4 * segment) + column) zeros

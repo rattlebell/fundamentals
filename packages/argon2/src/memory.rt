@@ -9,13 +9,24 @@ use crate::params::Params;
 use crate::scheme::Scheme;
 use crate::variable_hash::variable_hash;
 
+ghost { use Rattle.rattlebell__argon2.specs as specs };
+ghost { use Rattle.rattlebell__argon2.specs.Rfc9106 as rfc };
+ghost { from native.List use get_or, length, set };
+
 /// The slices of a pass. A lane reads another lane only in the slices that are finished, so the lanes may run one
 /// after another.
 const SLICES: usize = 4;
 
 /// Fills the memory `scheme` asks for from the initial hash `H_0` and answers the final block: the XOR of the last
 /// block of every lane.
-pub(crate) fn final_block(scheme: Scheme, initial_hash: &[u8]) -> Result<[u8; BLOCK_BYTES], ComputeError> {
+pub(crate) fn final_block(scheme: Scheme, initial_hash: &[u8]) -> Result<[u8; BLOCK_BYTES], ComputeError>
+    ensures {
+        elim result [
+        | Ok bytes ↦ bytes ≡ rfc.final_block scheme.algorithm scheme.params initial_hash.now
+        | Err error ↦ specs.LacksMemory scheme.params error
+        ]
+    }
+{
     let mut memory = Memory::new(scheme.params, initial_hash)?;
     for pass in 0..scheme.params.passes() {
         for slice in 0..SLICES {
@@ -37,7 +48,9 @@ struct Segment {
 
 impl Segment {
     /// Whether this is the segment that starts a lane: nothing but its own blocks stands in the lane yet.
-    fn is_first(self) -> bool {
+    fn is_first(self) -> bool
+        ensures { result ≡ rfc.is_first_segment self.pass self.slice }
+    {
         self.pass == 0 && self.slice == 0
     }
 }
@@ -47,11 +60,22 @@ struct Memory {
     blocks: Vec<Block>,
     lanes: usize,
     segment_length: usize,
+    ghost shaped: {
+        0 < lanes × 2 ≤ segment_length × lanes * (4 * segment_length) < 2 ^ 32
+        × (length blocks ≡ lanes * (4 * segment_length))
+    },
 }
 
 impl Memory {
     /// The memory with the first two blocks of every lane filled from the initial hash and zeros everywhere else.
-    fn new(params: Params, initial_hash: &[u8]) -> Result<Memory, ComputeError> {
+    fn new(params: Params, initial_hash: &[u8]) -> Result<Memory, ComputeError>
+        ensures {
+            elim result [
+            | Ok memory ↦ specs.IsMemoryOf params memory × (memory.blocks ≡ rfc.first_blocks params initial_hash.now)
+            | Err error ↦ specs.LacksMemory params error
+            ]
+        }
+    {
         let lanes = params.lanes() as usize;
         let segment_length = params.memory_kib() as usize / (SLICES * lanes);
         let lane_length = SLICES * segment_length;
@@ -70,13 +94,29 @@ impl Memory {
         Ok(Memory { blocks, lanes, segment_length })
     }
 
-    fn lane_length(&self) -> usize {
+    fn lane_length(&self) -> usize
+        ensures { result ≡ 4 * self.now.segment_length }
+    {
         SLICES * self.segment_length
     }
 
     /// Fills the blocks of `segment`, each from the block before it in its lane and one that a pseudo-random value
     /// chooses. The first pass meets zeros, so the XOR that the later passes ask for changes nothing in it.
-    fn fill_segment(&mut self, scheme: Scheme, segment: Segment) {
+    fn fill_segment(&mut self, scheme: Scheme, segment: Segment)
+        requires { segment.slice < 4 × segment.lane < self.old.lanes }
+        requires sized { specs.IsMemoryOf scheme.params self.old }
+        requires unfilled {
+            specs.IsUnfilled scheme.params segment.pass segment.slice segment.lane 0 self.old.blocks
+        }
+        ensures {
+            self.new.blocks
+            ≡ rfc.fill_segment scheme.algorithm scheme.params segment.pass segment.slice segment.lane self.old.blocks
+        }
+        ensures sized { specs.IsMemoryOf scheme.params self.new }
+        ensures unfilled {
+            specs.IsUnfilled scheme.params segment.pass segment.slice (segment.lane + 1) 0 self.new.blocks
+        }
+    {
         let lane_length = self.lane_length();
         let lane_start = segment.lane * lane_length;
         let mut addresses = if is_data_independent(scheme.algorithm, segment) {
@@ -103,7 +143,16 @@ impl Memory {
     /// Its upper half chooses the lane, its lower half one of the blocks that lane may be read at, the later ones more
     /// often. Those are the blocks of the finished slices, of the last three at most, and in the lane of the segment
     /// also those the segment filled so far, without the one just before, which is read anyway.
-    fn reference(&self, segment: Segment, index: usize, pseudo_random: u64) -> usize {
+    fn reference(&self, segment: Segment, index: usize, pseudo_random: u64) -> usize
+        requires { segment.slice < 4 × segment.lane < self.now.lanes × index < self.now.segment_length }
+        requires started { rfc.is_first_segment segment.pass segment.slice ≡ true → 2 ≤ index }
+        ensures {
+            result
+            ≡ rfc.reference self.now.lanes self.now.segment_length segment.pass segment.slice segment.lane index
+                pseudo_random
+        }
+        ensures inside { result < length self.now.blocks }
+    {
         let lane = if segment.is_first() {
             segment.lane
         } else {
@@ -126,7 +175,9 @@ impl Memory {
     }
 
     /// The XOR of the last block of every lane, as bytes.
-    fn last_column(&self) -> [u8; BLOCK_BYTES] {
+    fn last_column(&self) -> [u8; BLOCK_BYTES]
+        ensures { result ≡ rfc.bytes (rfc.last_column self.now.lanes self.now.segment_length self.now.blocks) }
+    {
         let lane_length = self.lane_length();
         let mut sum = ZERO;
         for lane in 0..self.lanes {
@@ -141,7 +192,14 @@ impl Memory {
 }
 
 /// The block at `column`, 0 or 1, of `lane` before the first pass: H' of the initial hash and both numbers.
-fn first_block(initial_hash: &[u8], column: u32, lane: u32) -> Result<Block, ComputeError> {
+fn first_block(initial_hash: &[u8], column: u32, lane: u32) -> Result<Block, ComputeError>
+    ensures {
+        elim result [
+        | Ok block ↦ block ≡ rfc.first_block initial_hash.now column lane
+        | Err error ↦ error ≡ types.OutOfMemory 1024
+        ]
+    }
+{
     let mut input = initial_hash.to_vec();
     input.extend_from_slice(&column.to_le_bytes());
     input.extend_from_slice(&lane.to_le_bytes());
@@ -155,7 +213,9 @@ fn first_block(initial_hash: &[u8], column: u32, lane: u32) -> Result<Block, Com
 }
 
 /// Whether `algorithm` chooses the blocks that `segment` reads without looking at the memory: section 3.4.1.
-fn is_data_independent(algorithm: Algorithm, segment: Segment) -> bool {
+fn is_data_independent(algorithm: Algorithm, segment: Segment) -> bool
+    ensures { result ≡ rfc.is_independent algorithm segment.pass segment.slice }
+{
     match algorithm {
         Algorithm::Argon2d => false,
         Algorithm::Argon2i => true,
@@ -169,13 +229,20 @@ struct Addresses {
     /// What the values are made from, with the number of the block of values, from 1, in its word `COUNTER`.
     input: Block,
     values: Block,
+    ghost computed: { 0 < get_or input 6 0 → values ≡ rfc.address_block input },
 }
 
 /// The word of the input of `Addresses` that counts the blocks of values.
 const COUNTER: usize = 6;
 
 impl Addresses {
-    fn new(scheme: Scheme, segment: Segment, block_count: usize) -> Addresses {
+    fn new(scheme: Scheme, segment: Segment, block_count: usize) -> Addresses
+        ensures {
+            result.input
+            ≡ rfc.address_input segment.pass segment.lane segment.slice block_count scheme.params.passes
+                (rfc.type_number scheme.algorithm) 0
+        }
+    {
         let mut input = ZERO;
         input[0] = segment.pass as u64;
         input[1] = segment.lane as u64;
@@ -187,11 +254,15 @@ impl Addresses {
     }
 
     /// The value for the block `index` of the segment. The indices are asked for in order.
-    fn value(&mut self, index: usize) -> u64 {
+    fn value(&mut self, index: usize) -> u64
+        ensures { self.new.input ≡ set self.old.input 6 (index / 128 + 1) }
+        ensures at_index { result ≡ get_or (rfc.address_block self.new.input) (index % 128) 0 }
+    {
         let counter = (index / BLOCK_WORDS + 1) as u64;
         if self.input[COUNTER] != counter {
-            self.input[COUNTER] = counter;
-            self.values = compress(&ZERO, &compress(&ZERO, &self.input));
+            let mut input = self.input;
+            input[COUNTER] = counter;
+            *self = Addresses { input, values: compress(&ZERO, &compress(&ZERO, &input)) };
         }
         self.values[index % BLOCK_WORDS]
     }

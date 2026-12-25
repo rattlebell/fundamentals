@@ -1,0 +1,216 @@
+-- What a caller builds on: how long an output and a string are, that `verify` accepts what `hash` made, that a string
+-- that was written is read back as the same hash, and that a text has one result.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.rattlebell__argon2.specs use Derives, Hashes, Hashing, Verifies
+from Rattle.rattlebell__argon2.specs.Lemmas.Fields use
+    fields_of_string, length_name, length_number, one_name, one_params
+from Rattle.rattlebell__argon2.specs.Phc use
+    FirstFault, FirstFieldFault, FirstParamsFault, IsParams, IsStored, Limits, Reads, Stored, fields, name,
+    params_field, string
+from Rattle.rattlebell__argon2.specs.Rfc9106 use Params, argon2, final_block, initial_hash, links_after, variable_hash
+from Rattle.rattlebell__argon2.types use
+    FieldCount, InvalidParams, InvalidSalt, InvalidTag, Lanes, Memory, MemoryLimit, Mismatch, ParamsOutOfRange,
+    Passes, PassesLimit, TooLong, UnknownAlgorithm, UnsupportedVersion, algorithm-Algorithm, error-ParamsError,
+    error-ParseError
+from Rattle.rattlebell__base64.specs use encoded
+from Rattle.rattlebell__base64.specs.Lemmas.Laws use injective, length_encoded
+from Rattle.rattlebell__base64.types use Standard
+from Rattle.rattlebell__blake2.specs.Lemmas.Length use length-blake2b
+from Rattle.rattlebell__blake2.specs.Rfc7693 use blake2b
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.List use get_or, length, lengths
+from std.Bool use false
+from std.List use List, [], ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- The length of an output
+
+length-links_after : (links due : ℕ) (link : List ℕ)
+    → 32 * links ≤ due
+    → due ≤ 32 * links + 64
+    → length (links_after links due link) ≡ due
+unfolding links_after
+length-links_after zero due link _ few = length-blake2b due [] link few
+length-links_after (suc links) due link enough few =
+    omega (lengths, length-blake2b 64 [] link omega,
+      length-links_after links (due - 32) (blake2b 64 [] link) omega omega)
+
+pub length-variable_hash : (output_length : ℕ) (input : List ℕ)
+    → length (variable_hash output_length input) ≡ output_length
+unfolding variable_hash
+length-variable_hash output_length input =
+    let first = little_endian 4 output_length ++ input in
+    length-links_after ((output_length + 31) / 32 - 2) output_length first omega omega
+
+pub length-argon2 :
+    (algorithm : algorithm-Algorithm) (params : Params) (output_length : ℕ)
+    (password salt secret associated_data : List ℕ)
+    → length (argon2 algorithm params output_length password salt secret associated_data) ≡ output_length
+unfolding argon2
+length-argon2 algorithm params output_length password salt secret associated_data =
+    let h_0 = initial_hash algorithm params output_length password salt secret associated_data in
+    length-variable_hash output_length (final_block algorithm params h_0)
+
+-- `derive` gives as many bytes as it is asked for.
+pub length_derived :
+    (hashing : Hashing) (password salt associated_data : List ℕ) (output_length : ℕ) (output : List ℕ)
+    → Derives hashing password salt associated_data output_length (Ok output)
+    → length output ≡ output_length
+length_derived hashing password salt associated_data output_length output (_, _, is) =
+    ap length is
+    ∙ length-argon2 hashing.algorithm hashing.params output_length password salt hashing.secret associated_data
+
+-- The tag that `hash` stores has 32 bytes.
+pub length_hashed : (hashing : Hashing) (password salt : List ℕ) (stored : Stored)
+    → Hashes hashing password salt (Ok stored)
+    → length stored.tag ≡ 32
+length_hashed hashing password salt stored (_, is) =
+    ap (λ it. length it.tag) is
+    ∙ length-argon2 hashing.algorithm hashing.params 32 password salt hashing.secret []
+
+-- ---- `verify` after `hash`
+
+-- `verify` never finds a mismatch for the password and the secret that a hash was made with.
+pub no_mismatch : (hashing : Hashing) (password salt : List ℕ) (stored : Stored)
+    → Hashes hashing password salt (Ok stored)
+    → ¬ Verifies hashing password stored (Err Mismatch)
+no_mismatch hashing password salt stored hashed (_, differs) =
+    differs (grind only (hashed.1, length_hashed hashing password salt stored hashed))
+
+-- ---- Writing and reading a string
+
+pub length_string : (stored : Stored) → IsStored stored → length (string stored) ≤ 198
+unfolding string
+length_string stored ((lanes, memory, passes), (salt, _), (tag, _)) =
+    omega (lengths, lanes, salt, tag, length_name stored.algorithm, length_number 9 stored.params.memory_kib omega,
+      length_number 9 stored.params.passes omega, length_number 2 stored.params.lanes omega,
+      length_encoded Standard false stored.salt, length_encoded Standard false stored.tag)
+
+-- Two stored hashes never have one string.
+pub one_string : (stored other : Stored)
+    → IsStored stored
+    → IsStored other
+    → string stored ≡ string other
+    → stored ≡ other
+one_string stored other is other_is same =
+    let parts = sym (fields_of_string stored) ∙ ap (fields 36) same ∙ fields_of_string other in
+    let algorithm = one_name stored.algorithm other.algorithm (grind only parts) in
+    let params = one_params stored.params other.params (grind only parts) in
+    let salt = injective Standard false stored.salt other.salt is.1.1 other_is.1.1 (grind only parts) in
+    let tag = injective Standard false stored.tag other.tag is.2.1 other_is.2.1 (grind only parts) in
+    λ i. record { algorithm = algorithm i; params = params i; salt = salt i; tag = tag i; }
+
+no_params_fault : (params : Params) (error : error-ParamsError) → IsParams params → ¬ FirstParamsFault params error
+no_params_fault params (Lanes _) is fault = fault.1 is.0
+no_params_fault params (Memory _ _) is fault = omega
+no_params_fault params Passes is fault = omega
+
+no_field_fault :
+    (limits : Limits) (stored : Stored) (algorithm version params salt tag : List ℕ) (error : error-ParseError)
+    → IsStored stored
+    → stored.params.memory_kib ≤ limits.max_memory_kib
+    → stored.params.passes ≤ limits.max_passes
+    → algorithm ≡ name stored.algorithm
+    → version ≡ bytes "v=19"
+    → params ≡ params_field stored.params
+    → salt ≡ encoded Standard false stored.salt
+    → tag ≡ encoded Standard false stored.tag
+    → ¬ FirstFieldFault limits algorithm version params salt tag error
+no_field_fault limits stored algorithm version params salt tag error is memory passes named nineteen written salted
+    tagged =
+    elim error as (λ it. ¬ FirstFieldFault limits algorithm version params salt tag it) [
+    | TooLong _ ↦ λ fault. fault
+    | FieldCount ↦ λ fault. fault
+    | UnknownAlgorithm ↦ λ fault. fault (stored.algorithm, named)
+    | UnsupportedVersion ↦ λ fault. fault.1 nineteen
+    | InvalidParams ↦ λ fault. fault.1 stored.params (written, omega)
+    | ParamsOutOfRange error ↦ λ (_, read, holds, fault).
+      no_params_fault stored.params error is.0 (subst (λ it. FirstParamsFault it error) (same read holds.0) fault)
+    | MemoryLimit _ _ ↦ λ (read, (_, holds, _), above, _, _).
+      omega only (memory, above, ap (λ it. it.memory_kib) (same read holds.0))
+    | PassesLimit _ _ ↦ λ (read, (_, holds, _), _, above, _, _).
+      omega only (passes, above, ap (λ it. it.passes) (same read holds.0))
+    | InvalidSalt ↦ λ fault. fault.1 (stored.salt, is.1.1, is.1.0, salted)
+    | InvalidTag ↦ λ fault. fault.2 (stored.tag, is.2.1, is.2.0, tagged)
+    ]
+  where
+  same : (read : Params) → params ≡ params_field read → read ≡ stored.params
+  same read holds = one_params read stored.params (sym holds ∙ written)
+
+-- Reading a string that was written gives the same hash, under limits that allow it.
+pub read_back : (limits : Limits) (stored : Stored) (result : Result Stored error-ParseError)
+    → IsStored stored
+    → stored.params.memory_kib ≤ limits.max_memory_kib
+    → stored.params.passes ≤ limits.max_passes
+    → Reads limits (string stored) result
+    → result ≡ Ok stored
+read_back limits stored (Ok other) is _ _ (other_is, same, _, _) =
+    ap Ok (sym (one_string stored other is other_is same))
+read_back limits stored (Err error) is _ _ (inl (_, long)) = absurd (omega only (long, length_string stored is))
+read_back limits stored (Err error) is _ _ (inr (inl (_, _, none))) = absurd (none _ _ _ _ _ (fields_of_string stored))
+read_back limits stored (Err error) is memory passes
+    (inr (inr (_, algorithm, version, params, salt, tag, are, fault))) =
+    let parts = sym are ∙ fields_of_string stored in
+    absurd (no_field_fault limits stored algorithm version params salt tag error is memory passes
+      (grind only parts) (grind only parts) (grind only parts) (grind only parts) (grind only parts) fault)
+
+one_params_fault : (params : Params) (error other : error-ParamsError)
+    → FirstParamsFault params error
+    → FirstParamsFault params other
+    → error ≡ other
+one_params_fault params (Lanes _) (Lanes _) fault other = ap Lanes (fault.0 ∙ sym other.0)
+one_params_fault params (Lanes _) (Memory _ _) fault other = absurd (fault.1 other.2)
+one_params_fault params (Lanes _) Passes fault other = absurd (fault.1 other.0)
+one_params_fault params (Memory _ _) (Lanes _) fault other = absurd (other.1 fault.2)
+one_params_fault params (Memory _ _) (Memory _ _) fault other =
+    λ i. Memory ((fault.0 ∙ sym other.0) i) ((fault.1 ∙ sym other.1) i)
+one_params_fault params (Memory _ _) Passes fault other = absurd omega
+one_params_fault params Passes (Lanes _) fault other = absurd (other.1 fault.0)
+one_params_fault params Passes (Memory _ _) fault other = absurd omega
+one_params_fault params Passes Passes _ _ = refl
+
+one_field_fault : (limits : Limits) (algorithm version params salt tag : List ℕ) (error other : error-ParseError)
+    → FirstFieldFault limits algorithm version params salt tag error
+    → FirstFieldFault limits algorithm version params salt tag other
+    → error ≡ other
+one_field_fault limits algorithm version params salt tag error other fault other_fault =
+    grind (fault, other_fault, one_params, one_params_fault)
+
+one_fault : (limits : Limits) (text : List ℕ) (error other : error-ParseError)
+    → FirstFault limits text error
+    → FirstFault limits text other
+    → error ≡ other
+one_fault limits text error other (inl (is, _)) (inl (other_is, _)) = is ∙ sym other_is
+one_fault limits text error other (inl (_, long)) (inr (inl none)) = absurd (omega only (long, none.0))
+one_fault limits text error other (inl (_, long)) (inr (inr some)) = absurd (omega only (long, some.0))
+one_fault limits text error other (inr (inl none)) (inl (_, long)) = absurd (omega only (long, none.0))
+one_fault limits text error other (inr (inl none)) (inr (inl other_none)) = none.1 ∙ sym other_none.1
+one_fault limits text error other (inr (inl (_, _, none))) (inr (inr (_, _, _, _, _, _, are, _))) =
+    absurd (none _ _ _ _ _ are)
+one_fault limits text error other (inr (inr some)) (inl (_, long)) = absurd (omega only (long, some.0))
+one_fault limits text error other (inr (inr (_, _, _, _, _, _, are, _))) (inr (inl (_, _, none))) =
+    absurd (none _ _ _ _ _ are)
+one_fault limits text error other (inr (inr (_, algorithm, version, params, salt, tag, are, fault)))
+    (inr (inr (_, _, _, _, _, _, other_are, other_fault))) =
+    let IsFault : List (List ℕ) → Type 0 =
+          λ parts.
+            FirstFieldFault limits (get_or parts 1 []) (get_or parts 2 []) (get_or parts 3 []) (get_or parts 4 [])
+              (get_or parts 5 []) other in
+    one_field_fault limits algorithm version params salt tag error other fault
+      (subst IsFault (sym other_are ∙ are) other_fault)
+
+-- A text has one result, the hash or the first fault, so the contract of `parse_with` leaves no other.
+pub read_once : (limits : Limits) (text : List ℕ) (result other : Result Stored error-ParseError)
+    → Reads limits text result
+    → Reads limits text other
+    → result ≡ other
+read_once limits text (Ok stored) other (is, same, memory, passes) other_reads =
+    sym (read_back limits stored other is memory passes (subst (λ it. Reads limits it other) same other_reads))
+read_once limits text (Err error) (Ok stored) fault (is, same, memory, passes) =
+    read_back limits stored (Err error) is memory passes (subst (λ it. Reads limits it (Err error)) same fault)
+read_once limits text (Err error) (Err other) fault other_fault =
+    ap Err (one_fault limits text error other fault other_fault)

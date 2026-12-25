@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 use rattlebell__blake2::{Blake2b, OutputLength};
+use std::marker::Model;
 
 use crate::algorithm::{Algorithm, VERSION};
 use crate::block::BLOCK_BYTES;
@@ -12,6 +13,10 @@ use crate::salt::Salt;
 use crate::scheme::Scheme;
 use crate::tag::Tag;
 use crate::variable_hash::variable_hash;
+
+ghost { use Rattle.rattlebell__argon2.specs as specs };
+ghost { use Rattle.rattlebell__argon2.specs.Rfc9106 as rfc };
+ghost { from native.List use length };
 
 /// The shortest output of Argon2 in bytes.
 const MIN_OUTPUT_BYTES: u32 = 4;
@@ -25,11 +30,22 @@ pub struct Argon2 {
     scheme: Scheme,
     /// The secret, empty for none.
     secret: Vec<u8>,
+    ghost sized: { length secret < 2 ^ 32 },
+}
+
+/// In a contract this is the algorithm, its parameters, and the secret, `[]` for none.
+impl Model for Argon2 {
+    ghost Value = { specs.Hashing };
+    ghost Argon2 = {
+        λ scheme secret. record { algorithm = scheme.algorithm; params = scheme.params; secret = secret; }
+    };
 }
 
 impl Argon2 {
     /// Hashing with `algorithm` under `params`, without a secret.
-    pub fn new(algorithm: Algorithm, params: Params) -> Argon2 {
+    pub fn new(algorithm: Algorithm, params: Params) -> Argon2
+        ensures { result ≡ record { algorithm = algorithm; params = params; secret = []; } }
+    {
         Argon2 { scheme: Scheme { algorithm, params }, secret: Vec::new() }
     }
 
@@ -39,7 +55,17 @@ impl Argon2 {
     /// The secret has 1 to 2^32 - 1 bytes. RFC 9106 defines Argon2 under an empty secret as Argon2 without one, so an
     /// empty secret is an `Err`. A stored hash does not say that a secret was used: `verify` under another secret, or
     /// under none, is a `VerifyError::Mismatch`.
-    pub fn with_secret(self, secret: &[u8]) -> Result<Argon2, SecretLengthError> {
+    pub fn with_secret(self, secret: &[u8]) -> Result<Argon2, SecretLengthError>
+        ensures {
+            let is_length = 0 < length «secret».now × length «secret».now < 2 ^ 32 in
+            elim result [
+            | Ok argon2 ↦
+              is_length
+              × (argon2 ≡ record { algorithm = self.algorithm; params = self.params; secret = «secret».now; })
+            | Err error ↦ (error.length ≡ length «secret».now) × ¬ is_length
+            ]
+        }
+    {
         if secret.is_empty() || u32::try_from(secret.len()).is_err() {
             return Err(SecretLengthError { length: secret.len() });
         }
@@ -52,11 +78,14 @@ impl Argon2 {
     ///
     /// The salt has 8 to 48 bytes and is drawn at random by the caller for each hash; 16 bytes are the advice of
     /// RFC 9106.
-    pub fn hash(&self, password: &[u8], salt: &[u8]) -> Result<PasswordHash, HashError> {
+    pub fn hash(&self, password: &[u8], salt: &[u8]) -> Result<PasswordHash, HashError>
+        ensures { specs.Hashes self.now password.now «salt».now result }
+    {
         let salt = Salt::new(salt).ok_or(HashError::SaltLength { length: salt.len() })?;
+        // Here and below a closure makes the error, because the bare constructor says nothing to a proof.
         let final_block = self
-            .final_block(self.scheme, password, salt.bytes(), b"", Tag::LENGTH.bytes() as u32)
-            .map_err(HashError::Compute)?;
+            .final_block(self.scheme, password, salt.bytes(), b"", Tag::computed_length().bytes() as u32)
+            .map_err(|error| HashError::Compute(error))?;
         Ok(PasswordHash { scheme: self.scheme, salt, tag: Tag::compute(&final_block) })
     }
 
@@ -65,10 +94,12 @@ impl Argon2 {
     /// The algorithm, the parameters, and the salt are those of `stored`, so hashes made with other parameters stay
     /// valid; `needs_rehash` says when to replace one. The time and the memory are those of `stored` too, which
     /// `PasswordHash::parse` bounds. The tags are compared in full, whatever their bytes are.
-    pub fn verify(&self, password: &[u8], stored: &PasswordHash) -> Result<(), VerifyError> {
+    pub fn verify(&self, password: &[u8], stored: &PasswordHash) -> Result<(), VerifyError>
+        ensures { specs.Verifies self.now password.now stored.now result }
+    {
         let final_block = self
             .final_block(stored.scheme, password, stored.salt.bytes(), b"", stored.tag.length().bytes() as u32)
-            .map_err(VerifyError::Compute)?;
+            .map_err(|error| VerifyError::Compute(error))?;
         stored.tag.verify(&final_block).map_err(|_| VerifyError::Mismatch)
     }
 
@@ -78,11 +109,19 @@ impl Argon2 {
     /// Ask after a login whose `verify` was `Ok`, and hash the password anew when it answers true. The lanes do not
     /// count, since they change how the memory is cut and not the work. A stored hash does not say which secret it was
     /// made under, so neither does this.
-    pub fn needs_rehash(&self, stored: &PasswordHash) -> bool {
-        stored.scheme.algorithm != self.scheme.algorithm
+    pub fn needs_rehash(&self, stored: &PasswordHash) -> bool
+        ensures {
+            (result ≡ true)
+            ↔ ((stored.now.algorithm ≢ self.now.algorithm)
+              ⊎ stored.now.params.memory_kib < self.now.params.memory_kib
+              ⊎ stored.now.params.passes < self.now.params.passes
+              ⊎ length stored.now.tag < 32)
+        }
+    {
+        stored.scheme.algorithm.number() != self.scheme.algorithm.number()
             || stored.scheme.params.memory_kib() < self.scheme.params.memory_kib()
             || stored.scheme.params.passes() < self.scheme.params.passes()
-            || stored.tag.length() < Tag::LENGTH
+            || stored.tag.length().bytes() < Tag::computed_length().bytes()
     }
 
     /// The raw output of Argon2 for `output_len` bytes, 4 to 2^32 - 1: a key from a password, or a value another
@@ -96,7 +135,9 @@ impl Argon2 {
         salt: &[u8],
         associated_data: &[u8],
         output_len: usize,
-    ) -> Result<Vec<u8>, DeriveError> {
+    ) -> Result<Vec<u8>, DeriveError>
+        ensures { specs.Derives self.now password.now salt.now associated_data.now output_len result }
+    {
         let refused = DeriveError::OutputLength { length: output_len };
         let output_len = u32::try_from(output_len).map_err(|_| refused)?;
         if output_len < MIN_OUTPUT_BYTES {
@@ -104,8 +145,8 @@ impl Argon2 {
         }
         let final_block = self
             .final_block(self.scheme, password, salt, associated_data, output_len)
-            .map_err(DeriveError::Compute)?;
-        variable_hash(output_len, &final_block).map_err(DeriveError::Compute)
+            .map_err(|error| DeriveError::Compute(error))?;
+        variable_hash(output_len, &final_block).map_err(|error| DeriveError::Compute(error))
     }
 
     /// The final block of the memory, from which an output of `output_len` bytes is hashed. `hash` and `derive` give
@@ -117,7 +158,19 @@ impl Argon2 {
         salt: &[u8],
         associated_data: &[u8],
         output_len: u32,
-    ) -> Result<[u8; BLOCK_BYTES], ComputeError> {
+    ) -> Result<[u8; BLOCK_BYTES], ComputeError>
+        ensures {
+            elim result [
+            | Ok block ↦
+              specs.AreInputs [ password.now, salt.now, associated_data.now ]
+              × (block
+                ≡ rfc.final_block scheme.algorithm scheme.params
+                    (rfc.initial_hash scheme.algorithm scheme.params output_len password.now salt.now self.now.secret
+                      associated_data.now))
+            | Err error ↦ specs.ComputeFault scheme.params [ password.now, salt.now, associated_data.now ] error
+            ]
+        }
+    {
         let Scheme { algorithm, params } = scheme;
         // The initial hash H_0 of section 3.2.
         let mut state = Blake2b::new(OutputLength::BYTES_64);
@@ -138,6 +191,14 @@ impl Argon2 {
 
 /// Argon2id with 19 MiB of memory, 2 passes, 1 lane, and no secret, the minimum OWASP recommends.
 impl Default for Argon2 {
+    ghost is_default = {
+        λ argon2. argon2 ≡ record {
+            algorithm = types.Argon2id;
+            params = record { memory_kib = 19456; passes = 2; lanes = 1; };
+            secret = [];
+        }
+    };
+
     fn default() -> Argon2 {
         Argon2::new(Algorithm::Argon2id, Params::OWASP_ARGON2ID)
     }

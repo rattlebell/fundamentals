@@ -1,0 +1,250 @@
+from RattleGenerated.Prelude use None, Some, ThisTarget
+mod Fill ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleLanguage.Target use address_space
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other
+use Rattle.rattlebell__argon2.crate.needs as needs
+from Rattle.rattlebell__argon2.crate.proofs.Lists use read_at
+from Rattle.rattlebell__argon2.crate.proofs.Places use apart, inside
+from Rattle.rattlebell__argon2.specs use IsUnfilled
+from Rattle.rattlebell__argon2.specs.Rfc9106 use
+    Params, address_block, address_input, block_count, compress, fill_block, fill_segment, first_index, in_order,
+    is_independent, reference, segment_length, type_number, xor, zeros
+from Rattle.rattlebell__argon2.types use algorithm-Algorithm
+from native.Bits use zero-bit_xor
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length, length-set, replicate, set
+from native.Nat use mod-lt, suc-mul
+from std.Bool use cond, false, true
+from std.List use List, [], zip_with, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- One block
+
+xor_zeros : (n : ℕ) (block : List ℕ) → length block ≡ n → zip_with bit_xor (replicate n 0) block ≡ block
+unfolding replicate zip_with
+xor_zeros zero [] _ = refl
+xor_zeros zero (_ ∷ _) long = absurd omega
+xor_zeros (suc _) [] short = absurd omega
+xor_zeros (suc n) (word ∷ block) same = grind only (zero-bit_xor word, xor_zeros n block omega)
+
+-- What one round of the loop writes is what the RFC defines. The code takes the XOR in the first pass too, where it
+-- meets zeros.
+fills :
+    (algorithm : algorithm-Algorithm) (params : Params) (pass slice lane index : ℕ) (blocks : List (List ℕ))
+    (previous chosen old : List ℕ) (random : ℕ)
+    → let segment = segment_length params in
+      let q = 4 * segment in
+      let column = slice * segment + index in
+      let input = address_input pass lane slice (block_count params) params.passes (type_number algorithm) in
+      get_elem? blocks (lane * q + (column + q - 1) % q) ≡ some previous
+    → random
+      ≡ cond (is_independent algorithm pass slice)
+          (get_or (address_block (input (index / 128 + 1))) (index % 128) 0)
+          (get_or previous 0 0)
+    → get_elem? blocks (reference params.lanes segment pass slice lane index random) ≡ some chosen
+    → get_elem? blocks (lane * q + column) ≡ some old
+    → (pass ≡ 0 → old ≡ zeros)
+    → length (compress previous chosen) ≡ 128
+    → fill_block algorithm params pass slice lane index blocks
+      ≡ set blocks (lane * q + column) (xor old (compress previous chosen))
+unfolding fill_block
+fills algorithm params pass slice lane index blocks previous chosen old random is_previous is_random is_chosen is_old
+    empty long =
+    let previous-is = read_at blocks _ [] previous is_previous in
+    let chosen-is = read_at blocks _ [] chosen is_chosen in
+    let old-is = read_at blocks _ [] old is_old in
+    rw (previous-is, sym is_random, chosen-is, old-is) (ap (set blocks _) (onto pass empty))
+  where
+  onto : (pass : ℕ) → (pass ≡ 0 → old ≡ zeros)
+      → cond (eqb pass 0) (compress previous chosen) (xor old (compress previous chosen))
+        ≡ xor old (compress previous chosen)
+  onto zero empty = rw (empty refl, xor_zeros 128 (compress previous chosen) long) refl
+  onto (suc _) _ = grind_qf
+
+-- ---- The blocks that are still zeros in the first pass
+
+still_unfilled : (params : Params) (pass slice lane index : ℕ) (blocks : List (List ℕ)) (new : List ℕ)
+    → slice * segment_length params + index < 4 * segment_length params
+    → IsUnfilled params pass slice lane index blocks
+    → IsUnfilled params pass slice lane (suc index)
+        (set blocks (lane * (4 * segment_length params) + (slice * segment_length params + index)) new)
+still_unfilled params pass slice lane index blocks new small unfilled =
+    λ first other column below two fits before here after.
+      let q = 4 * segment_length params in
+      let at = slice * segment_length params + index in
+      at_set_other blocks (lane * q + at) (other * q + column) new
+        (apart other lane q column at fits small (λ same e. omega (here same, e)))
+      ∙ unfilled first other column below two fits before (λ same. omega (here same)) after
+
+at_most_two : (pass slice : ℕ) → first_index pass slice ≤ 2
+at_most_two zero zero = omega
+at_most_two zero (suc _) = grind_qf
+at_most_two (suc _) _ = grind_qf
+
+-- The first pass fills no block below column 2.
+after_two : (slice segment index : ℕ) → 2 ≤ segment → first_index 0 slice ≤ index → 2 ≤ slice * segment + index
+after_two zero segment index _ started = omega started
+after_two (suc slice) segment index some_blocks _ = omega (suc-mul slice segment, some_blocks)
+
+-- ---- Every index is inside the memory
+
+in_memory : (lanes lane slice segment index : ℕ) → lane < lanes → slice < 4 → index < segment
+    → lane * (4 * segment) + (slice * segment + index) < lanes * (4 * segment)
+in_memory lanes lane slice segment index below fits small =
+    inside lane lanes (4 * segment) (slice * segment + index) below (inside slice 4 segment index fits small)
+
+before_in_memory : (lanes lane segment column : ℕ) → lane < lanes → 0 < segment
+    → lane * (4 * segment) + (column + 4 * segment - 1) % (4 * segment) < lanes * (4 * segment)
+before_in_memory lanes lane segment column below some_blocks =
+    inside lane lanes (4 * segment) _ below (mod-lt (column + 4 * segment - 1) {m = 4 * segment} omega)
+
+pub memory-impl-Memory-fill_segment-check_bound-allowed {𝓁} :
+    needs.memory-impl-Memory-fill_segment-check_bound-allowed-goal {𝓁}
+memory-impl-Memory-fill_segment-check_bound-allowed known =
+    let memory = known.args.self.old in
+    let lane = known.args.segment.lane in
+    grind_qf (before_in_memory memory.lanes lane memory.segment_length known.column.result omega omega)
+
+pub memory-impl-Memory-fill_segment-check_bound-4-allowed {𝓁} :
+    needs.memory-impl-Memory-fill_segment-check_bound-4-allowed-goal {𝓁}
+memory-impl-Memory-fill_segment-check_bound-4-allowed known =
+    let memory = known.args.self.old in
+    let segment = known.args.segment in
+    let index = known.loop-index.index in
+    grind_qf (in_memory memory.lanes segment.lane segment.slice memory.segment_length index omega omega omega)
+
+-- ---- The loop
+
+pub memory-impl-Memory-fill_segment-loop-index-init {𝓁} : needs.memory-impl-Memory-fill_segment-loop-index-init-goal {𝓁}
+unfolding in_order
+memory-impl-Memory-fill_segment-loop-index-init known =
+    let algorithm = known.args.scheme.algorithm in
+    let params = known.args.scheme.params in
+    let pass = known.args.segment.pass in
+    let slice = known.args.segment.slice in
+    let lane = known.args.segment.lane in
+    let first : known.if-is_first.first_index ≡ first_index pass slice =
+      elim known.if-is_first.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] in
+    let none : first_index pass slice - first_index pass slice ≡ 0 = omega in
+    let count : length known.args.self.old.blocks ≡ block_count params = grind_qf in
+    let some_blocks : 2 ≤ segment_length params = grind_qf in
+    let independent = sym known.is_data_independent.ensures.value in
+    let input : ℕ → List ℕ =
+      λ blocks. address_input pass lane slice blocks params.passes (type_number algorithm) 0 in
+    rw (first, none) (count, (omega, omega (at_most_two pass slice, some_blocks)), refl,
+      (λ zero other column below two fits before here after.
+        known.requires.unfilled zero other column below two fits before (λ same. omega (here same)) after),
+      elim known.if-is_data_independent.branch [
+      | inl way ↦ rw way.addresses-is (
+          independent ∙ way.if-is_data_independent.is, 0,
+          way.new.ensures.value ∙ ap input (way.len.ensures.value ∙ count))
+      | inr way ↦ rw way.addresses-is (independent ∙ way.if-is_data_independent.is)
+      ])
+
+pub memory-impl-Memory-fill_segment-invariant_of-self {𝓁} :
+    needs.memory-impl-Memory-fill_segment-invariant_of-self-goal {𝓁}
+memory-impl-Memory-fill_segment-invariant_of-self known = record { shaped = grind_qf }
+
+pub memory-impl-Memory-fill_segment-loop-index-preserved {𝓁} :
+    needs.memory-impl-Memory-fill_segment-loop-index-preserved-goal {𝓁}
+unfolding in_order
+memory-impl-Memory-fill_segment-loop-index-preserved known =
+    let algorithm = known.args.scheme.algorithm in
+    let params = known.args.scheme.params in
+    let pass = known.args.segment.pass in
+    let slice = known.args.segment.slice in
+    let lane = known.args.segment.lane in
+    let index = known.loop-index.index in
+    let blocks = known.loop-index.self-blocks in
+    let invariant = known.loop-index.invariant in
+    let segment = segment_length params in
+    let q = 4 * segment in
+    let column = slice * segment + index in
+    let input = address_input pass lane slice (block_count params) params.passes (type_number algorithm) in
+    let number = index / 128 + 1 in
+    let previous = known.element-value.value in
+    let chosen = known.element-value-2.value in
+    let old = known.element-value-3.value in
+    let random = known.match-addresses.pseudo_random in
+    let first = first_index pass slice in
+    let next : (index + 1) % address_space known.target ≡ suc index = grind_qf in
+    let more : suc index - first ≡ suc (index - first) = omega (invariant.1.0) in
+    let at : first + (index - first) ≡ index = omega (invariant.1.0) in
+    let place : known.lane_start.result + known.column.result ≡ lane * q + column = grind_qf in
+    let some_blocks : 2 ≤ segment = grind_qf in
+    let small : column < q = inside slice 4 segment index omega grind_qf in
+    let is_previous : get_elem? blocks (lane * q + (column + q - 1) % q) ≡ some previous =
+      grind_qf known.element-value.is in
+    let is_chosen : get_elem? blocks (reference params.lanes segment pass slice lane index random) ≡ some chosen =
+      grind_qf known.element-value-2.is in
+    let is_old : get_elem? blocks (lane * q + column) ≡ some old = grind_qf (place, known.element-value-3.is) in
+    let written : known.borrow-deref_mut.new ≡ set blocks (lane * q + column) (xor old known.compress-mixed.result) =
+      grind_qf in
+    let (is_random, kept) :
+        (random
+          ≡ cond (is_independent algorithm pass slice)
+              (get_or (address_block (input number)) (index % 128) 0)
+              (get_or previous 0 0))
+        × elim known.borrow-addresses.new [
+          | Some addresses ↦
+            (is_independent algorithm pass slice ≡ true) × (number : ℕ) × (addresses.input ≡ input number)
+          | None ↦ is_independent algorithm pass slice ≡ false
+          ] =
+      elim known.match-addresses.branch [
+      | inl way ↦
+        let given = rw way.in-Some.is at invariant.4 in
+        let made = way.value-pseudo_random.ensures.value ∙ ap (λ list. set list 6 number) given.2 in
+        (rw given.0 (
+          way.pseudo_random-is ∙ way.value-pseudo_random.ensures.at_index
+          ∙ ap (λ list. get_or (address_block list) (index % 128) 0) made),
+        rw way.end-value (given.0, number, made))
+      | inr way ↦
+        let given = rw way.in-None.is at invariant.4 in
+        (rw given (grind (read_at {A = ℕ})), rw (way.end-value, way.in-None.is) given)
+      ] in
+    let empty : pass ≡ 0 → old ≡ zeros = λ zero.
+      let two = after_two slice segment index some_blocks (rw zero at invariant.1.0) in
+      grind_qf (is_old, invariant.3 zero lane column grind_qf two small (λ less. absurd omega) (λ _. omega)
+        (λ less. absurd omega)) in
+    let long = ap length (sym known.compress-mixed.ensures.value) ∙ known.compress-mixed.range-length in
+    let filled : known.borrow-deref_mut.new ≡ fill_block algorithm params pass slice lane index blocks =
+      written
+      ∙ ap (λ mixed. set blocks (lane * q + column) (xor old mixed)) known.compress-mixed.ensures.value
+      ∙ sym (fills algorithm params pass slice lane index blocks previous chosen old random is_previous is_random
+        is_chosen is_old empty long) in
+    rw (next, more, at) (
+      ap length written ∙ length-set blocks _ _ ∙ invariant.0,
+      (omega (invariant.1.0), grind_qf),
+      filled ∙ ap (fill_block algorithm params pass slice lane index) invariant.2,
+      rw written (still_unfilled params pass slice lane index blocks _ small invariant.3),
+      kept)
+
+-- ---- The end
+
+pub memory-impl-Memory-fill_segment-invariant_of-self-2 {𝓁} :
+    needs.memory-impl-Memory-fill_segment-invariant_of-self-2-goal {𝓁}
+memory-impl-Memory-fill_segment-invariant_of-self-2 known = record { shaped = grind_qf }
+
+pub memory-impl-Memory-fill_segment-returns {𝓁} : needs.memory-impl-Memory-fill_segment-returns-goal {𝓁}
+unfolding fill_segment
+memory-impl-Memory-fill_segment-returns known =
+    let ends : known.loop-index.index ≡ segment_length known.args.scheme.params = grind_qf in
+    ap (λ memory. memory.blocks) known.end-self ∙ rw ends at known.loop-index.invariant.2
+
+pub memory-impl-Memory-fill_segment-returns-clause-unfilled {𝓁} :
+    needs.memory-impl-Memory-fill_segment-returns-clause-unfilled-goal {𝓁}
+memory-impl-Memory-fill_segment-returns-clause-unfilled known =
+    let segment = segment_length known.args.scheme.params in
+    let slice = known.args.segment.slice in
+    let ends : known.loop-index.index ≡ segment = grind_qf in
+    let blocks : known.args.self.new.blocks ≡ known.loop-index.self-blocks =
+      ap (λ memory. memory.blocks) known.end-self in
+    let all : (slice + 1) * segment ≡ slice * segment + segment = grind_qf in
+    λ zero other column below two fits before here after.
+      rw blocks (
+        known.loop-index.invariant.3 zero other column below two fits (λ less. before omega)
+          (λ same. omega (ends, all, before (omega same))) (λ less. grind_qf))

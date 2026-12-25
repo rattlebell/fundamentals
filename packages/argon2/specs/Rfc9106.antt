@@ -1,0 +1,252 @@
+-- Argon2 as RFC 9106 defines it, over lists of numbers. It is written from the RFC and takes nothing from `src/` but
+-- the type `Algorithm`.
+--
+-- A block of 1024 bytes stands here as its 128 words of 64 bits, the lowest byte of a word first. The memory is the
+-- list of its blocks, one lane after the other, so B[i][j] stands at `i * q + j`.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian, rotate_right
+from Rattle.core.specs.Sequences.Slice.Nested use flattened, rows
+from Rattle.rattlebell__argon2.types use Argon2d, Argon2i, Argon2id, algorithm-Algorithm
+from Rattle.rattlebell__blake2.specs.Rfc7693 use blake2b
+from native.Bool use eqb, ltb
+from native.List use get_or, length, replicate, set, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, zip_with, ◌++◌, ◌∷◌
+
+-- The parameters m, t, and p: the memory in KiB, the number of passes, and the number of lanes.
+pub record Params : Type 0 where
+  pub memory_kib : ℕ
+  pub passes : ℕ
+  pub lanes : ℕ
+
+-- `step 0`, `step 1`, and so on, `count` steps in this order.
+unfoldable pub in_order : {A : Type 0} → (count : ℕ) (step : ℕ → A → A) (start : A) → A
+in_order zero step start = start
+in_order (suc count) step start = step count (in_order count step start)
+
+-- ---- Section 3.6: the permutation P
+
+-- The addition of GB.
+abbrev pub plus : (x y : ℕ) → ℕ
+plus x y = (x + y + 2 * (x % 2 ^ 32) * (y % 2 ^ 32)) % 2 ^ 64
+
+-- GB, on the words of `v` at the four places.
+unfoldable pub mix : (v : List ℕ) (at_a at_b at_c at_d : ℕ) → List ℕ
+mix v at_a at_b at_c at_d =
+  let a = get_or v at_a 0 in
+  let b = get_or v at_b 0 in
+  let c = get_or v at_c 0 in
+  let d = get_or v at_d 0 in
+  let a = plus a b in
+  let d = rotate_right 64 (bit_xor d a) 32 in
+  let c = plus c d in
+  let b = rotate_right 64 (bit_xor b c) 24 in
+  let a = plus a b in
+  let d = rotate_right 64 (bit_xor d a) 16 in
+  let c = plus c d in
+  let b = rotate_right 64 (bit_xor b c) 63 in
+  set (set (set (set v at_a a) at_b b) at_c c) at_d d
+
+-- P, on the eight registers S_0 to S_7 that stand at the places `register 0` to `register 7` of `v`. A register is two
+-- words, the lower one first: v_(2 * i) and v_(2 * i + 1) are those of S_i.
+unfoldable pub permute : (register : ℕ → ℕ) (v : List ℕ) → List ℕ
+permute register v =
+  let word : ℕ → ℕ = λ i. 2 * register (i / 2) + i % 2 in
+  let v = mix v (word 0) (word 4) (word 8) (word 12) in
+  let v = mix v (word 1) (word 5) (word 9) (word 13) in
+  let v = mix v (word 2) (word 6) (word 10) (word 14) in
+  let v = mix v (word 3) (word 7) (word 11) (word 15) in
+  let v = mix v (word 0) (word 5) (word 10) (word 15) in
+  let v = mix v (word 1) (word 6) (word 11) (word 12) in
+  let v = mix v (word 2) (word 7) (word 8) (word 13) in
+  mix v (word 3) (word 4) (word 9) (word 14)
+
+-- ---- Section 3.5: the compression function G
+
+abbrev pub zeros : List ℕ
+zeros = replicate 128 0
+
+abbrev pub xor : (x y : List ℕ) → List ℕ
+xor = zip_with bit_xor
+
+-- The block R is a matrix of eight rows of eight registers. P takes its rows first, then its columns.
+unfoldable pub over_rows : (r : List ℕ) → List ℕ
+over_rows = in_order 8 λ row. permute λ i. 8 * row + i
+
+unfoldable pub over_columns : (q : List ℕ) → List ℕ
+over_columns = in_order 8 λ column. permute λ i. 8 * i + column
+
+unfoldable pub compress : (x y : List ℕ) → List ℕ
+compress x y = let r = xor x y in xor (over_columns (over_rows r)) r
+
+-- ---- Section 3.3: the variable-length hash function H'
+
+-- What is left of the output after `link`, the input of the first BLAKE2b or a V_i: `links` halves W_i of 32 bytes,
+-- then the last hash whole.
+unfoldable pub links_after : (links due : ℕ) (link : List ℕ) → List ℕ
+links_after zero due link = blake2b due [] link
+links_after (suc links) due link = let v = blake2b 64 [] link in take 32 v ++ links_after links (due - 32) v
+
+-- `r` of the RFC is `(output_length + 31) / 32 - 2`, which is 0 up to 64 bytes.
+unfoldable pub variable_hash : (output_length : ℕ) (input : List ℕ) → List ℕ
+variable_hash output_length input =
+    links_after ((output_length + 31) / 32 - 2) output_length (little_endian 4 output_length ++ input)
+
+-- ---- Section 3.4: which block is read back
+--
+-- A pass r fills the slices 0 to 3 in order, a segment being what a lane i has of a slice. `segment` is the number of
+-- blocks of a segment, so a lane has q = 4 * segment of them, and `index` counts those of the segment being filled.
+
+-- Section 3.1: the type y.
+abbrev pub type_number : algorithm-Algorithm → ℕ
+type_number Argon2d = 0
+type_number Argon2i = 1
+type_number Argon2id = 2
+
+abbrev pub is_first_segment : (pass slice : ℕ) → Bool
+is_first_segment pass slice = eqb pass 0 && eqb slice 0
+
+-- Sections 3.4.1.1 to 3.4.1.3: whether J_1 and J_2 come from the place of the block alone.
+abbrev pub is_independent : algorithm-Algorithm → (pass slice : ℕ) → Bool
+is_independent Argon2d _ _ = false
+is_independent Argon2i _ _ = true
+is_independent Argon2id pass slice = eqb pass 0 && ltb slice 2
+
+-- Section 3.4.1.2: what the addresses of a segment are made from. `blocks` is m', and `number` counts from 1.
+abbrev pub address_input : (pass lane slice blocks passes type number : ℕ) → List ℕ
+address_input pass lane slice blocks passes type number =
+    [ pass, lane, slice, blocks, passes, type, number ] ++ replicate 121 0
+
+abbrev pub address_block : (input : List ℕ) → List ℕ
+address_block input = compress zeros (compress zeros input)
+
+-- Section 3.4.2: the lane l of the block that J_1 and J_2 choose. They are the lower and the upper half of `random`.
+abbrev pub reference_lane : (lanes pass slice lane random : ℕ) → ℕ
+reference_lane lanes pass slice lane random =
+    cond (is_first_segment pass slice) lane (random / 2 ^ 32 % lanes)
+
+-- The set W holds the blocks of the finished segments of lane l, the last three at most, and in the lane being filled
+-- also those of the current segment, without the one just before. For the first block of a segment, W in another lane
+-- goes without its last block.
+abbrev pub window_size : (segment pass slice index : ℕ) (is_own_lane : Bool) → ℕ
+window_size segment pass slice index is_own_lane =
+    let finished = cond (eqb pass 0) slice 3 * segment in
+    cond is_own_lane (finished + index - 1) (cond (eqb index 0) (finished - 1) finished)
+
+-- The column of the oldest block of W.
+abbrev pub oldest : (segment pass slice : ℕ) → ℕ
+oldest segment pass slice = cond (eqb pass 0) 0 ((slice + 1) * segment)
+
+-- The place zz of the chosen block in W, counted from the oldest.
+abbrev pub chosen : (size random : ℕ) → ℕ
+chosen size random =
+    let j_1 = random % 2 ^ 32 in
+    let x = j_1 * j_1 / 2 ^ 32 in
+    let y = size * x / 2 ^ 32 in
+    size - 1 - y
+
+-- The place of B[l][z] in the memory.
+unfoldable pub reference : (lanes segment pass slice lane index random : ℕ) → ℕ
+reference lanes segment pass slice lane index random =
+    let q = 4 * segment in
+    let l = reference_lane lanes pass slice lane random in
+    let size = window_size segment pass slice index (eqb l lane) in
+    l * q + (oldest segment pass slice + chosen size random) % q
+
+-- ---- Section 3.2: Argon2
+
+-- Step 3: the memory is rounded down to m' = 4 * p * floor(m / 4p) blocks in p lanes.
+abbrev pub segment_length : Params → ℕ
+segment_length params = params.memory_kib / (4 * params.lanes)
+
+abbrev pub block_count : Params → ℕ
+block_count params = params.lanes * (4 * segment_length params)
+
+-- An input after its length.
+abbrev pub with_length : (input : List ℕ) → List ℕ
+with_length input = little_endian 4 (length input) ++ input
+
+-- Step 1: H_0, the initial hash. The version is 0x13.
+unfoldable pub initial_hash :
+    algorithm-Algorithm → Params → (output_length : ℕ) (password salt secret associated_data : List ℕ) → List ℕ
+initial_hash algorithm params output_length password salt secret associated_data =
+    blake2b 64 [] (
+      flattened (map (little_endian 4)
+        [ params.lanes, output_length, params.memory_kib, params.passes, 0x13, type_number algorithm ])
+      ++ flattened (map with_length [ password, salt, secret, associated_data ]))
+
+-- The words of a block, and the bytes of its words.
+abbrev pub words : (bytes : List ℕ) → List ℕ
+words bytes = map of_little_endian (rows 8 128 bytes)
+
+abbrev pub bytes : (words : List ℕ) → List ℕ
+bytes words = flattened (map (little_endian 8) words)
+
+-- Steps 3 and 4: B[i][0] and B[i][1].
+unfoldable pub first_block : (h_0 : List ℕ) (column lane : ℕ) → List ℕ
+first_block h_0 column lane = words (variable_hash 1024 (h_0 ++ little_endian 4 column ++ little_endian 4 lane))
+
+abbrev pub set_first_block : Params → (h_0 : List ℕ) (lane column : ℕ) → List (List ℕ) → List (List ℕ)
+set_first_block params h_0 lane column memory =
+    set memory (lane * (4 * segment_length params) + column) (first_block h_0 column lane)
+
+-- The memory with the first two blocks of every lane. The others stand as zeros until they are filled.
+unfoldable pub first_blocks : Params → (h_0 : List ℕ) → List (List ℕ)
+first_blocks params h_0 =
+    let memory = replicate (block_count params) zeros in
+    in_order params.lanes (λ lane. in_order 2 (set_first_block params h_0 lane)) memory
+
+-- Steps 5 and 6: one block B[i][j], over the block of the pass before by XOR if there is one.
+unfoldable pub fill_block :
+    algorithm-Algorithm → Params → (pass slice lane index : ℕ) → List (List ℕ) → List (List ℕ)
+fill_block algorithm params pass slice lane index memory =
+    let segment = segment_length params in
+    let q = 4 * segment in
+    let column = slice * segment + index in
+    let previous = get_or memory (lane * q + (column + q - 1) % q) [] in
+    let input = address_input pass lane slice (block_count params) params.passes (type_number algorithm) in
+    let random =
+      cond (is_independent algorithm pass slice)
+        (get_or (address_block (input (index / 128 + 1))) (index % 128) 0)
+        (get_or previous 0 0) in
+    let mixed = compress previous (get_or memory (reference params.lanes segment pass slice lane index random) []) in
+    let at = lane * q + column in
+    set memory at (cond (eqb pass 0) mixed (xor (get_or memory at []) mixed))
+
+-- The first segment of a lane starts after the two first blocks.
+abbrev pub first_index : (pass slice : ℕ) → ℕ
+first_index pass slice = cond (is_first_segment pass slice) 2 0
+
+unfoldable pub fill_segment :
+    algorithm-Algorithm → Params → (pass slice lane : ℕ) → List (List ℕ) → List (List ℕ)
+fill_segment algorithm params pass slice lane =
+    let first = first_index pass slice in
+    in_order (segment_length params - first) λ count. fill_block algorithm params pass slice lane (first + count)
+
+unfoldable pub fill_slice : algorithm-Algorithm → Params → (pass slice : ℕ) → List (List ℕ) → List (List ℕ)
+fill_slice algorithm params pass slice = in_order params.lanes (fill_segment algorithm params pass slice)
+
+unfoldable pub fill_pass : algorithm-Algorithm → Params → (pass : ℕ) → List (List ℕ) → List (List ℕ)
+fill_pass algorithm params pass = in_order 4 (fill_slice algorithm params pass)
+
+unfoldable pub fill : algorithm-Algorithm → Params → List (List ℕ) → List (List ℕ)
+fill algorithm params = in_order params.passes (fill_pass algorithm params)
+
+-- Step 7: C, the XOR of the last block of every lane.
+abbrev pub add_last : (segment : ℕ) → List (List ℕ) → (lane : ℕ) → List ℕ → List ℕ
+add_last segment memory lane sum = xor sum (get_or memory (lane * (4 * segment) + 4 * segment - 1) [])
+
+unfoldable pub last_column : (lanes segment : ℕ) → List (List ℕ) → List ℕ
+last_column lanes segment memory = in_order lanes (add_last segment memory) zeros
+
+unfoldable pub final_block : algorithm-Algorithm → Params → (h_0 : List ℕ) → List ℕ
+final_block algorithm params h_0 =
+    bytes (last_column params.lanes (segment_length params) (fill algorithm params (first_blocks params h_0)))
+
+-- Step 8: the tag of `output_length` bytes.
+unfoldable pub argon2 :
+    algorithm-Algorithm → Params → (output_length : ℕ) (password salt secret associated_data : List ℕ) → List ℕ
+argon2 algorithm params output_length password salt secret associated_data =
+    variable_hash output_length (
+      final_block algorithm params (initial_hash algorithm params output_length password salt secret associated_data))

@@ -1,0 +1,151 @@
+-- The PHC string of Argon2, such as `$argon2id$v=19$m=19456,t=2,p=1$<salt>$<tag>`, and what it stores.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.rattlebell__argon2.specs.Rfc9106 use Params
+from Rattle.rattlebell__argon2.types use
+    Argon2d, Argon2i, Argon2id, FieldCount, InvalidParams, InvalidSalt, InvalidTag, Lanes, Memory, MemoryLimit,
+    ParamsOutOfRange, Passes, PassesLimit, TooLong, UnknownAlgorithm, UnsupportedVersion, algorithm-Algorithm,
+    error-ParamsError, error-ParseError
+from Rattle.rattlebell__base64.specs use AllBytes, encoded
+from Rattle.rattlebell__base64.types use Standard
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond, false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- The parameters that a PHC string takes: 1 to 255 lanes, at least 8 KiB for each of them, and at least one pass. The
+-- memory and the passes are numbers of 32 bits.
+abbrev pub IsParams : Params → Type 0
+IsParams params =
+    (0 < params.lanes × params.lanes ≤ 255) × (8 * params.lanes ≤ params.memory_kib × params.memory_kib < 2 ^ 32)
+    × (0 < params.passes × params.passes < 2 ^ 32)
+
+-- Why three numbers are no parameters: the lanes come first, then the memory, then the passes.
+abbrev pub FirstParamsFault : Params → error-ParamsError → Type 0
+FirstParamsFault params error =
+    let are_lanes = 0 < params.lanes × params.lanes ≤ 255 in
+    let least = 8 * params.lanes in
+    elim error [
+    | Lanes refused ↦ (refused ≡ params.lanes) × ¬ are_lanes
+    | Memory refused minimum ↦
+      (refused ≡ params.memory_kib) × (minimum ≡ least) × are_lanes × params.memory_kib < least
+    | Passes ↦ are_lanes × least ≤ params.memory_kib × (params.passes ≡ 0)
+    ]
+
+-- The most work that a string may ask for.
+pub record Limits : Type 0 where
+  pub max_memory_kib : ℕ
+  pub max_passes : ℕ
+
+-- The hash of a password with everything a check of a password needs beside the password and the secret.
+pub record Stored : Type 0 where
+  pub algorithm : algorithm-Algorithm
+  pub params : Params
+  pub salt : List ℕ
+  pub tag : List ℕ
+
+abbrev pub IsSaltLength : ℕ → Type 0
+IsSaltLength count = 8 ≤ count × count ≤ 48
+
+abbrev pub IsTagLength : ℕ → Type 0
+IsTagLength count = 12 ≤ count × count ≤ 64
+
+-- What a stored hash holds: parameters in their ranges, a salt of 8 to 48 bytes, and a tag of 12 to 64 bytes.
+abbrev pub IsStored : Stored → Type 0
+IsStored stored =
+    IsParams stored.params
+    × (IsSaltLength (length stored.salt) × AllBytes stored.salt)
+    × (IsTagLength (length stored.tag) × AllBytes stored.tag)
+
+-- ---- Writing
+
+unfoldable pub name : algorithm-Algorithm → List ℕ
+name Argon2d = bytes "argon2d"
+name Argon2i = bytes "argon2i"
+name Argon2id = bytes "argon2id"
+
+abbrev pub params_field : Params → List ℕ
+params_field params =
+    bytes "m=" ++ of_natural params.memory_kib ++ bytes ",t=" ++ of_natural params.passes
+    ++ bytes ",p=" ++ of_natural params.lanes
+
+unfoldable pub string : Stored → List ℕ
+string stored =
+    bytes "$" ++ name stored.algorithm ++ bytes "$v=19$"
+    ++ params_field stored.params
+    ++ bytes "$" ++ encoded Standard false stored.salt ++ bytes "$" ++ encoded Standard false stored.tag
+
+-- ---- Reading
+
+abbrev pub into_first : (byte : ℕ) → List (List ℕ) → List (List ℕ)
+into_first byte [] = [ [ byte ] ]
+into_first byte (field ∷ others) = (byte ∷ field) ∷ others
+
+-- The parts of a text before, between, and after the bytes `separator`.
+unfoldable pub fields : (separator : ℕ) (text : List ℕ) → List (List ℕ)
+fields separator [] = [ [] ]
+fields separator (byte ∷ text) =
+    cond (eqb byte separator) ([] ∷ fields separator text) (into_first byte (fields separator text))
+
+-- `field` is the base64 of bytes whose length `IsLength` takes.
+abbrev pub IsEncoded : (IsLength : ℕ → Type 0) (field : List ℕ) → Type 0
+IsEncoded IsLength field =
+    (decoded : List ℕ) × AllBytes decoded × IsLength (length decoded) × (field ≡ encoded Standard false decoded)
+
+-- `field` holds these parameters, each a number of 32 bits.
+abbrev pub HoldsParams : (field : List ℕ) → Params → Type 0
+HoldsParams field params =
+    (field ≡ params_field params)
+    × (params.memory_kib < 2 ^ 32 × params.passes < 2 ^ 32 × params.lanes < 2 ^ 32)
+
+-- What is wrong first with the five fields of a string, from left to right. Each fault says that what comes before it
+-- is right.
+abbrev pub FirstFieldFault : Limits → (algorithm version params salt tag : List ℕ) → error-ParseError → Type 0
+FirstFieldFault limits algorithm version params salt tag error =
+    let named = (known : algorithm-Algorithm) × (algorithm ≡ name known) in
+    let versioned = named × (version ≡ bytes "v=19") in
+    let AreParams : Params → Type 0 = λ read. versioned × HoldsParams params read × IsParams read in
+    let AreWithin : Params → Type 0 =
+      λ read. AreParams read × read.memory_kib ≤ limits.max_memory_kib × read.passes ≤ limits.max_passes in
+    let limited = (read : Params) × AreWithin read in
+    elim error [
+    | TooLong _ ↦ ⊥
+    | FieldCount ↦ ⊥
+    | UnknownAlgorithm ↦ ¬ named
+    | UnsupportedVersion ↦ named × (version ≢ bytes "v=19")
+    | InvalidParams ↦ versioned × ((read : Params) → ¬ HoldsParams params read)
+    | ParamsOutOfRange fault ↦ versioned × (read : Params) × HoldsParams params read × FirstParamsFault read fault
+    | MemoryLimit memory_kib limit ↦
+      (read : Params) × AreParams read × limits.max_memory_kib < read.memory_kib
+      × (memory_kib ≡ read.memory_kib) × (limit ≡ limits.max_memory_kib)
+    | PassesLimit passes limit ↦
+      (read : Params) × AreParams read × read.memory_kib ≤ limits.max_memory_kib × limits.max_passes < read.passes
+      × (passes ≡ read.passes) × (limit ≡ limits.max_passes)
+    | InvalidSalt ↦ limited × ¬ IsEncoded IsSaltLength salt
+    | InvalidTag ↦ limited × IsEncoded IsSaltLength salt × ¬ IsEncoded IsTagLength tag
+    ]
+
+-- What is wrong first with a text. No string has more than 198 bytes, and 36 is the byte of a $.
+abbrev pub FirstFault : Limits → (text : List ℕ) → error-ParseError → Type 0
+FirstFault limits text error =
+    let AreFields : (algorithm version params salt tag : List ℕ) → Type 0 =
+      λ algorithm version params salt tag. fields 36 text ≡ [ [], algorithm, version, params, salt, tag ] in
+    ((error ≡ TooLong (length text)) × 198 < length text)
+    ⊎ (length text ≤ 198 × (error ≡ FieldCount)
+      × ((algorithm version params salt tag : List ℕ) → ¬ AreFields algorithm version params salt tag))
+    ⊎ (length text ≤ 198
+      × (algorithm : List ℕ) × (version : List ℕ) × (params : List ℕ) × (salt : List ℕ) × (tag : List ℕ)
+      × AreFields algorithm version params salt tag
+      × FirstFieldFault limits algorithm version params salt tag error)
+
+-- What reading a text gives: the hash whose string it is and that the limits allow, or the first fault.
+abbrev pub Reads : Limits → (text : List ℕ) → Result Stored error-ParseError → Type 0
+Reads limits text (Ok stored) =
+    IsStored stored × (text ≡ string stored)
+    × stored.params.memory_kib ≤ limits.max_memory_kib × stored.params.passes ≤ limits.max_passes
+Reads limits text (Err error) = FirstFault limits text error

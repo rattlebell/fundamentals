@@ -2,6 +2,8 @@
 
 //! Reading a PHC string. The parser takes exactly the strings `to_phc_string` writes, each in its one form.
 
+use std::lang::rust::native::PartialEq;
+
 use crate::algorithm::Algorithm;
 use crate::error::ParseError;
 use crate::limits::Limits;
@@ -11,6 +13,15 @@ use crate::salt::Salt;
 use crate::scheme::Scheme;
 use crate::tag::Tag;
 
+ghost { use Rattle.rattlebell__argon2.specs.Phc as phc };
+ghost { use Rattle.rattlebell__argon2.specs.Rfc9106 as rfc };
+ghost { from Rattle.core.specs.Numbers.Decimal use of_natural };
+ghost { from Rattle.rattlebell__argon2.types use InvalidParams, InvalidSalt, InvalidTag, ParamsOutOfRange };
+ghost { from Rattle.rattlebell__base64.specs use encoded };
+ghost { from Rattle.rattlebell__base64.types use Standard };
+ghost { from std.Bool use false };
+ghost { from std.List use map };
+
 /// The length in bytes of the longest string `to_phc_string` writes: Argon2id, the greatest numbers, a salt of 48
 /// bytes, and a tag of 64 bytes.
 const MAX_TEXT_BYTES: usize = 198;
@@ -18,7 +29,9 @@ const MAX_TEXT_BYTES: usize = 198;
 impl PasswordHash {
     /// The hash a PHC string holds, under the default `Limits`: 128 MiB of memory and 10 passes. For hashes made with
     /// more, take `parse_with`.
-    pub fn parse(text: &str) -> Result<PasswordHash, ParseError> {
+    pub fn parse(text: &str) -> Result<PasswordHash, ParseError>
+        ensures { phc.Reads (record { max_memory_kib = 131072; max_passes = 10; }) text.now result }
+    {
         PasswordHash::parse_with(text, Limits::default())
     }
 
@@ -29,17 +42,20 @@ impl PasswordHash {
     /// and the tag of 12 to 64 bytes are base64 without padding. Any other text is an `Err`, also one that some other
     /// library takes: one without its version or of version 16, and one with a `keyid` or `data` beside the numbers.
     /// The first fault is reported.
-    pub fn parse_with(text: &str, limits: Limits) -> Result<PasswordHash, ParseError> {
+    pub fn parse_with(text: &str, limits: Limits) -> Result<PasswordHash, ParseError>
+        ensures { phc.Reads limits text.now result }
+    {
         if text.len() > MAX_TEXT_BYTES {
             return Err(ParseError::TooLong { length: text.len() });
         }
-        let fields: Vec<&str> = text.split('$').collect();
+        let fields = fields(text, '$');
         // The empty field stands before the first `$`.
         let ["", algorithm, version, params, salt, tag] = fields[..] else {
             return Err(ParseError::FieldCount);
         };
         let algorithm = Algorithm::from_identifier(algorithm).ok_or(ParseError::UnknownAlgorithm)?;
-        if version != version_field() {
+        // `ne` has a contract, which the operator `!=` of this dialect lacks.
+        if version.ne(version_field().as_str()) {
             return Err(ParseError::UnsupportedVersion);
         }
         let params = parse_params(params)?;
@@ -49,34 +65,81 @@ impl PasswordHash {
         if params.passes() > limits.max_passes() {
             return Err(ParseError::PassesLimit { passes: params.passes(), limit: limits.max_passes() });
         }
-        let salt_bytes = encoding().decode(salt).map_err(|_| ParseError::InvalidSalt)?;
-        let salt = Salt::new(&salt_bytes).ok_or(ParseError::InvalidSalt)?;
-        let tag_bytes = encoding().decode(tag).map_err(|_| ParseError::InvalidTag)?;
-        let tag = Tag::new(tag_bytes).ok_or(ParseError::InvalidTag)?;
+        let salt = parse_salt(salt)?;
+        let tag = parse_tag(tag)?;
         Ok(PasswordHash { scheme: Scheme { algorithm, params }, salt, tag })
     }
+}
+
+/// The parts of `text` between the separators, and the whole text where it holds none.
+fn fields(text: &str, separator: char) -> Vec<&str>
+    requires { separator < 128 }
+    ensures { map (λ part. part.now) result ≡ phc.fields separator text.now }
+{
+    text.split(separator).collect()
 }
 
 /// The parameters of the field `m=<memory>,t=<passes>,p=<lanes>`.
 ///
 /// The number parser of `std` takes a sign and leading zeros, so the field is compared with the one form its numbers
 /// are written in.
-fn parse_params(field: &str) -> Result<Params, ParseError> {
-    let parts: Vec<&str> = field.split(',').collect();
+fn parse_params(field: &str) -> Result<Params, ParseError>
+    ensures {
+        elim result [
+        | Ok params ↦ phc.HoldsParams field.now params
+        | Err error ↦
+          ((error ≡ InvalidParams) × ((read : rfc.Params) → ¬ phc.HoldsParams field.now read))
+          ⊎ ((fault : types.error-ParamsError) × (error ≡ ParamsOutOfRange fault)
+            × (read : rfc.Params) × phc.HoldsParams field.now read × phc.FirstParamsFault read fault)
+        ]
+    }
+{
+    let parts = fields(field, ',');
     let [memory, passes, lanes] = parts[..] else {
         return Err(ParseError::InvalidParams);
     };
     let memory_kib = parse_number(memory, "m=")?;
     let passes = parse_number(passes, "t=")?;
     let lanes = parse_number(lanes, "p=")?;
-    if params_field(memory_kib, passes, lanes) != field {
+    if field.ne(params_field(memory_kib, passes, lanes).as_str()) {
         return Err(ParseError::InvalidParams);
     }
-    Params::new(memory_kib, passes, lanes).map_err(ParseError::ParamsOutOfRange)
+    Params::new(memory_kib, passes, lanes).map_err(|error| ParseError::ParamsOutOfRange(error))
 }
 
 /// The number after `name` in `part`.
-fn parse_number(part: &str, name: &str) -> Result<u32, ParseError> {
+fn parse_number(part: &str, name: &str) -> Result<u32, ParseError>
+    ensures {
+        (number : ℕ) → number < 2 ^ 32 → part.now ≡ «name».now ++ of_natural number → result ≡ Ok number
+    }
+    ensures refused { (error : types.error-ParseError) → result ≡ Err error → error ≡ InvalidParams }
+{
     let digits = part.strip_prefix(name).ok_or(ParseError::InvalidParams)?;
     digits.parse::<u32>().map_err(|_| ParseError::InvalidParams)
+}
+
+/// The salt whose base64 is `field`.
+fn parse_salt(field: &str) -> Result<Salt, ParseError>
+    ensures {
+        elim result [
+        | Ok salt ↦ field.now ≡ encoded Standard false salt.bytes
+        | Err error ↦ (error ≡ InvalidSalt) × ¬ phc.IsEncoded phc.IsSaltLength field.now
+        ]
+    }
+{
+    let bytes = encoding().decode(field).map_err(|_| ParseError::InvalidSalt)?;
+    Salt::new(&bytes).ok_or(ParseError::InvalidSalt)
+}
+
+/// The tag whose base64 is `field`.
+fn parse_tag(field: &str) -> Result<Tag, ParseError>
+    ensures {
+        elim result [
+        | Ok tag ↦ field.now ≡ encoded Standard false tag.bytes
+        | Err error ↦ (error ≡ InvalidTag) × ¬ phc.IsEncoded phc.IsTagLength field.now
+        ]
+    }
+{
+    let bytes = encoding().decode(field).map_err(|_| ParseError::InvalidTag)?;
+    Tag::new(bytes).ok_or(ParseError::InvalidTag)
 }
