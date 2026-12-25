@@ -17,16 +17,17 @@ input is an `Err`, never a panic, and no function does IO.
   in order, and `insert` sets the one member and answers the value that its key had.
 - `==` holds exactly for the same value, equal values hash alike, and a clone is the same value.
 
-`lemmas/` holds what follows for the proofs of a caller. Import a module from `Rattle.rattlebell__json.specs.Lemmas`:
+`lemmas/Laws.antt` holds what follows for the proofs of a caller. Import it from
+`Rattle.rattlebell__json.specs.Lemmas.Laws`:
 
-- `RoundTrip`: compact and indented text of a valid value parses back to that value, if the limit allows its depth.
-- `Valid`: a parsed value is valid and nests no deeper than the limit. A value that `from`, `from_f64`, and `insert`
-  build of valid parts is valid too. A valid value holds numbers within their form, and no object in it repeats a key.
-- `Faults`: the offset of an error lies inside the text or at its end, and its line counts the line feeds before it.
-- `Kinds`: texts that give a kind of error, and where: a text that ends early, a missing value or key, content after
-  the value, a leading zero, a raw control byte, a lone surrogate, a repeated key, and a nesting past the limit. The
-  other five kinds have no law here.
-- `Members`: what a lookup finds after an `insert`.
+- Compact and indented text of a valid value parses back to that value, if the limit allows its depth.
+- A parsed value is valid and nests no deeper than the limit. A value that `from`, `from_f64`, and `insert` build of
+  valid parts is valid too. A valid value holds numbers within their form, and no object in it repeats a key.
+- After an `insert` a lookup finds the new value under its key and what it found before under every other.
+- The offset of an error lies inside the text or at its end, and its line counts the line feeds before it.
+- Which texts give a kind of error, and where: a text that ends early, a missing value or key, content after the value,
+  a leading zero, a raw control byte, a lone surrogate, a repeated key, and a nesting past the limit. The other five
+  kinds have no law here.
 
 Not proven: that `specs/Reading.antt` says what the RFC says, which a reader has to compare; the text that `Debug`
 writes for a `Value` or an `Object`; any text for a hole with options such as `{:>60}`; and that the memory and the
