@@ -2,17 +2,18 @@ pub mod Fips186
 pub mod Hashes
 pub mod Lemmas
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.rattlebell__der.specs use integer_pair_of
 from Rattle.rattlebell__ecdsa.types use
     CoordinateNotReduced, NotOnCurve, P256, P384, UnsupportedForm, WrongLength, curve-Curve, curve-Group,
     key_error-KeyError, public_key-PublicKey, weierstrass-Parameters, weierstrass-Point, weierstrass-Weierstrass
 from Rattle.rattlebell__modular.types use modulus-Modulus, residue-Residue
-from RattleGenerated.Prelude use Err, Ok, Result
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
 from RattleOwnership.References use RefValue
 from native.List use drop, get_elem?, length, take
-from std.List use List, ◌∷◌
-from std.Logic use ◌≢◌, ◌⊎◌
+from std.Bool use Bool, true
+from std.List use [], List, ◌∷◌
+from std.Logic use ◌↔◌, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 from text.TextBytes use bytes
@@ -31,6 +32,10 @@ abbrev pub domain : curve-Curve → Domain
 domain P256 = p256
 domain P384 = p384
 
+-- The bytes of a point without compression, whose first byte marks the form.
+abbrev pub uncompressed : (coordinates : List ℕ) → List ℕ
+uncompressed coordinates = 0x04 ∷ coordinates
+
 -- The numbers x and y that bytes hold as SEC 1, 2.3.4 encodes a point without compression: after the first byte x, then
 -- y.
 abbrev pub x_of : (domain : Domain) → (encoding : List ℕ) → ℕ
@@ -42,35 +47,40 @@ y_of domain encoding = of_big_endian (drop domain.length (drop 1 encoding))
 abbrev pub point_of : (domain : Domain) → (encoding : List ℕ) → Point
 point_of domain encoding = at (x_of domain encoding) (y_of domain encoding)
 
-abbrev pub IsUncompressed : (domain : Domain) → (encoding : List ℕ) → Type 0
-IsUncompressed domain encoding =
-    (get_elem? encoding 0 ≡ some 0x04) × (length encoding ≡ 1 + 2 * domain.length)
+-- What bytes have to meet to encode a point of the curve, in this order, and the error of each rule.
+abbrev pub rules : (domain : Domain) → (encoding : List ℕ) → List (key_error-KeyError × Type 0)
+rules domain encoding = [
+    (UnsupportedForm, get_elem? encoding 0 ≡ some 0x04),
+    (WrongLength, length encoding ≡ 1 + 2 * domain.length),
+    (CoordinateNotReduced, (x_of domain encoding < domain.prime) × (y_of domain encoding < domain.prime)),
+    (NotOnCurve, IsOnCurve domain (point_of domain encoding))
+]
 
+abbrev pub AllHold : {E : Type 0} → List (E × Type 0) → Type 0
+AllHold [] = ⊤
+AllHold ((_, rule) ∷ rest) = rule × AllHold rest
+
+-- The error is that of the first rule that does not hold.
+abbrev pub IsFirstBroken : {E : Type 0} → List (E × Type 0) → E → Type 0
+IsFirstBroken [] _ = ⊥
+IsFirstBroken ((its_error, rule) ∷ rest) error = ((rule → ⊥) × (error ≡ its_error)) ⊎ (rule × IsFirstBroken rest error)
+
+-- Whether bytes encode a point of the curve, and why they encode none.
 abbrev pub IsEncoding : (domain : Domain) → (encoding : List ℕ) → Type 0
-IsEncoding domain encoding = IsUncompressed domain encoding × IsOnCurve domain (point_of domain encoding)
+IsEncoding domain encoding = AllHold (rules domain encoding)
+
+abbrev pub IsRefused : (domain : Domain) → (encoding : List ℕ) → key_error-KeyError → Type 0
+IsRefused domain encoding = IsFirstBroken (rules domain encoding)
 
 -- The curve of a key, its encoding, and its point.
 abbrev pub curve : public_key-PublicKey → curve-Curve
 curve key = key.curve
 
 abbrev pub encoding : public_key-PublicKey → List ℕ
-encoding key = 0x04 ∷ key.coordinates
+encoding key = uncompressed key.coordinates
 
 abbrev pub point : public_key-PublicKey → Point
 point key = point_of (domain (curve key)) (encoding key)
-
--- Why bytes encode no point of a curve: the first rule they break.
-abbrev pub IsRefused : (domain : Domain) → (encoding : List ℕ) → key_error-KeyError → Type 0
-IsRefused _ encoding UnsupportedForm = get_elem? encoding 0 ≢ some 0x04
-IsRefused domain encoding WrongLength =
-    (get_elem? encoding 0 ≡ some 0x04) × (length encoding ≢ 1 + 2 * domain.length)
-IsRefused domain encoding CoordinateNotReduced =
-    IsUncompressed domain encoding × ((domain.prime ≤ x_of domain encoding) ⊎ (domain.prime ≤ y_of domain encoding))
-IsRefused domain encoding NotOnCurve =
-    IsUncompressed domain encoding
-    × (x_of domain encoding < domain.prime)
-    × (y_of domain encoding < domain.prime)
-    × (IsOnCurve domain (point_of domain encoding) → ⊥)
 
 -- What `from_sec1` returns. No bytes have two such results, as `Lemmas.Laws.decoded_once` shows.
 abbrev pub Decodes : curve-Curve → (encoding : List ℕ) → Result public_key-PublicKey key_error-KeyError → Type 0
@@ -124,12 +134,30 @@ domain_of_group (P384 group) = domain_of 6 group
 abbrev pub IsKnown : Domain → Type 0
 IsKnown numbers = (of_curve : curve-Curve) × (domain of_curve ≡ numbers)
 
+-- X, Y, and Z are homogeneous coordinates of the point: (X/Z, Y/Z), and Z is 0 for infinity.
+abbrev pub AreCoordinates : (domain : Domain) → Point → (X Y Z : ℕ) → Type 0
+AreCoordinates domain infinity X Y Z = (X % domain.prime ≡ 0) × (0 < Y % domain.prime) × (Z % domain.prime ≡ 0)
+AreCoordinates domain (at x y) X Y Z =
+    (X % domain.prime ≡ x * Z % domain.prime) × (Y % domain.prime ≡ y * Z % domain.prime) × (0 < Z % domain.prime)
+
 -- The residues are homogeneous coordinates of a point of the curve.
 abbrev pub Represents : {F : Type 0} → (domain : Domain) → modulus-Modulus F → weierstrass-Point → Point → Type 0
 Represents domain field residues point =
     IsOnCurve domain point
     × (IsReduced field residues.x × IsReduced field residues.y × IsReduced field residues.z)
     × AreCoordinates domain point (number field residues.x) (number field residues.y) (number field residues.z)
+
+-- What `check_coordinates` returns: whether the bytes after the mark make an encoding, and else the rule they break.
+abbrev pub Checks : (domain : Domain) → (coordinates : List ℕ) → Result ⊤ key_error-KeyError → Type 0
+Checks domain coordinates (Ok _) = IsEncoding domain (uncompressed coordinates)
+Checks domain coordinates (Err error) = IsRefused domain (uncompressed coordinates) error
+
+-- What `is_signature` returns: whether the numbers of the bytes `r` and `s` are a signature under the key with these
+-- coordinates.
+abbrev pub Accepts : (domain : Domain) → (coordinates digest r s : List ℕ) → Bool → Type 0
+Accepts domain coordinates digest r s result =
+    (result ≡ true)
+    ↔ IsSignatureOf domain (point_of domain (uncompressed coordinates)) digest (of_big_endian r) (of_big_endian s)
 
 -- What `signature_number` returns: the number that the bytes hold, where it is at least 1 and below the order.
 abbrev pub IsSignatureNumber : {O R : Type 0} → modulus-Modulus O → (n : ℕ) → Option (residue-Residue R) → Type 0
