@@ -4,13 +4,16 @@
 //! a literal of the template, or from one of the two booleans.
 
 use std::cmp::Ordering;
+use std::lang::rust::native::{BTreeMap, PartialEq};
+use std::marker::Model;
+use std::rc::Rc;
 
 use rattlebell__json::Number;
 
-use crate::by_name::ByName;
 use crate::error::RenderErrorKind;
 use crate::meter::Meter;
-use crate::tree::{Comparison, Expression, ExpressionKind, Step, StepKind};
+use crate::nesting::Nesting;
+use crate::tree::{Comparison, Expression, ExpressionKind, Operator, Step, StepKind};
 use crate::value::{Value, ValueKind};
 
 /// A fault of a render and its offset in the template that is being rendered.
@@ -33,12 +36,12 @@ impl Fault {
 }
 
 /// The names an expression can use.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Scope<'a> {
     /// The names outside every loop: the values of the caller, or the arguments of a component.
-    pub names: &'a ByName<&'a str, &'a Value>,
+    pub names: &'a BTreeMap<&'a str, &'a Value>,
     /// The innermost open loop.
-    pub binding: Option<&'a Binding<'a>>,
+    pub binding: Option<Rc<Binding<'a>>>,
 }
 
 /// The names of one pass of a loop, and the loop around it.
@@ -46,12 +49,19 @@ pub struct Binding<'a> {
     /// The index or the name of the field, when the loop asks for it.
     pub key: Option<(&'a str, Value)>,
     pub item: (&'a str, &'a Value),
-    pub outside: Option<&'a Binding<'a>>,
+    pub outside: Option<Rc<Binding<'a>>>,
 }
 
-impl<'a> Scope<'a> {
-    fn find(&self, name: &str) -> Option<&'a Value> {
-        let mut binding = self.binding;
+/// To a proof, a pass is the list of the passes that are open, the innermost first.
+impl<'a> Model for Binding<'a> {
+    ghost Value = { List specs.Pass };
+    ghost any = { [] };
+    ghost Binding = { λ key item outside. specs.pass_of key item outside };
+}
+
+impl Scope<'_> {
+    fn find(&self, name: &str) -> Option<&Value> {
+        let mut binding = &self.binding;
         while let Some(pass) = binding {
             if pass.item.0 == name {
                 return Some(pass.item.1);
@@ -60,14 +70,19 @@ impl<'a> Scope<'a> {
                 Some((key, value)) if *key == name => return Some(value),
                 _ => {}
             }
-            binding = pass.outside;
+            binding = &pass.outside;
         }
         self.names.get(name).copied()
     }
 }
 
 /// The value of `expression` with the names of `scope`.
-pub fn evaluate<'a>(expression: &'a Expression, scope: Scope<'a>, meter: &mut Meter) -> Result<&'a Value, Fault> {
+pub fn evaluate<'a>(
+    expression: &'a Expression,
+    scope: &'a Scope<'_>,
+    nesting: Nesting,
+    meter: &mut Meter,
+) -> Result<&'a Value, Fault> {
     let fault = |kind: RenderErrorKind| Fault { offset: expression.offset, kind };
     meter.step().map_err(fault)?;
     match &expression.kind {
@@ -77,25 +92,25 @@ pub fn evaluate<'a>(expression: &'a Expression, scope: Scope<'a>, meter: &mut Me
             None => Err(fault(RenderErrorKind::UnknownName { name: name.clone() })),
         },
         ExpressionKind::Path { start, steps } => {
-            let mut value = evaluate_nested(start, scope, meter)?;
+            let mut value = evaluate_nested(start, scope, nesting, meter)?;
             for step in steps {
-                value = look_up(value, step, scope, meter)?;
+                value = look_up(value, step, scope, nesting, meter)?;
             }
             Ok(value)
         }
-        ExpressionKind::Not(operand) => Ok(boolean(!is_true(evaluate_nested(operand, scope, meter)?))),
+        ExpressionKind::Not(operand) => Ok(boolean(!is_true(evaluate_nested(operand, scope, nesting, meter)?))),
         ExpressionKind::Compare { left, comparison, right } => {
-            let left = evaluate_nested(left, scope, meter)?;
-            let right = evaluate_nested(right, scope, meter)?;
+            let left = evaluate_nested(left, scope, nesting, meter)?;
+            let right = evaluate_nested(right, scope, nesting, meter)?;
             match holds(*comparison, left, right) {
                 Some(answer) => Ok(boolean(answer)),
                 None => Err(fault(RenderErrorKind::NotComparable { left: left.kind(), right: right.kind() })),
             }
         }
-        ExpressionKind::Fallback(operands) => {
+        ExpressionKind::Chain { operator: Operator::Fallback, operands } => {
             let mut last = Ok(&Value::Null);
             for operand in operands {
-                last = evaluate_nested(operand, scope, meter);
+                last = evaluate_nested(operand, scope, nesting, meter);
                 let is_absent = match &last {
                     Ok(value) => matches!(value, Value::Null),
                     Err(fault) => fault.is_absence(),
@@ -106,11 +121,11 @@ pub fn evaluate<'a>(expression: &'a Expression, scope: Scope<'a>, meter: &mut Me
             }
             last
         }
-        ExpressionKind::And(operands) | ExpressionKind::Or(operands) => {
+        ExpressionKind::Chain { operator, operands } => {
             // The truth of one operand that settles the whole: true for an `or`, false for an `and`.
-            let settling = matches!(expression.kind, ExpressionKind::Or(_));
+            let settling = matches!(operator, Operator::Or);
             for operand in operands {
-                if is_true(evaluate_nested(operand, scope, meter)?) == settling {
+                if is_true(evaluate_nested(operand, scope, nesting, meter)?) == settling {
                     return Ok(boolean(settling));
                 }
             }
@@ -132,20 +147,30 @@ pub fn is_true(value: &Value) -> bool {
     }
 }
 
-/// The value of an expression inside another one. What it opened is closed also after a fault, since a
-/// `??` goes on after one.
-fn evaluate_nested<'a>(expression: &'a Expression, scope: Scope<'a>, meter: &mut Meter) -> Result<&'a Value, Fault> {
-    meter.enter().map_err(|kind| Fault { offset: expression.offset, kind })?;
-    let value = evaluate(expression, scope, meter);
-    meter.leave();
-    value
+/// The value of an expression inside another one, whose own nesting is `nesting`.
+fn evaluate_nested<'a>(
+    expression: &'a Expression,
+    scope: &'a Scope<'_>,
+    nesting: Nesting,
+    meter: &mut Meter,
+) -> Result<&'a Value, Fault> {
+    match nesting.deeper() {
+        Some(inside) => evaluate(expression, scope, inside, meter),
+        None => Err(Fault { offset: expression.offset, kind: RenderErrorKind::DepthLimit }),
+    }
 }
 
 /// The field or the item of `value` that `step` names.
-fn look_up<'a>(value: &'a Value, step: &'a Step, scope: Scope<'a>, meter: &mut Meter) -> Result<&'a Value, Fault> {
+fn look_up<'a>(
+    value: &'a Value,
+    step: &'a Step,
+    scope: &'a Scope<'_>,
+    nesting: Nesting,
+    meter: &mut Meter,
+) -> Result<&'a Value, Fault> {
     let found = match &step.kind {
         StepKind::Field(name) => field(value, name),
-        StepKind::Index(index) => item(value, evaluate_nested(index, scope, meter)?),
+        StepKind::Index(index) => item(value, evaluate_nested(index, scope, nesting, meter)?),
     };
     found.map_err(|kind| Fault { offset: step.offset, kind })
 }

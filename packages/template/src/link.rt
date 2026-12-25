@@ -3,75 +3,151 @@
 //! What only the parsed texts of a set decide together: no circle of layouts, and for each fill a hole
 //! of its name that can hold it.
 
-use std::collections::BTreeMap;
-use std::iter;
-use std::lang::rust::native::{Eq, Hash, PartialEq};
+use std::lang::rust::native::{BTreeMap, Ord};
 
 use crate::error::{ParseError, ParseErrorKind, Position};
 use crate::limits::Limits;
 use crate::markup::TextPlace;
+use crate::nesting::Nesting;
 use crate::tree::{Call, Content, Extension, Fill, Fills, Hole, Node, NodeKind, Parsed, TemplateIndex};
 
 /// A set of templates that a render can take: each layout, include, and component leads to a template of
 /// the set, each fill to a hole, and no layout back to itself.
-#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Linked {
     /// Each template at the position of its index.
     templates: Vec<Parsed>,
+    /// The limits the set was checked under.
+    limits: Limits,
+    ghost fit: { specs.AllFit templates },
+    ghost layouts_end: { specs.LayoutsEnd limits.max_depth templates },
 }
 
 impl Linked {
+    /// The limits the set was checked under.
+    pub fn limits(&self) -> Limits
+        ensures { result ≡ self.now.limits }
+    {
+        self.limits
+    }
+
     /// The template at `index`.
-    pub fn template(&self, index: TemplateIndex) -> &Parsed {
+    pub fn template(&self, index: TemplateIndex) -> &Parsed
+        requires { specs.IsOf self.now index }
+        ensures { specs.template_at self.now index ≡ Some result.now }
+    {
         &self.templates[index.position()]
     }
 
     /// The layout and the fills of the template at `index`, or `None` when it has no layout.
-    pub fn extension(&self, index: TemplateIndex) -> Option<&Extension> {
-        match &self.template(index).content {
-            Content::Page(_) => None,
-            Content::Extension(extension) => Some(extension),
-        }
+    pub fn extension(&self, index: TemplateIndex) -> Option<&Extension>
+        requires { specs.IsOf self.now index }
+        ensures { specs.seen result ≡ specs.extension_at self.now.templates index }
+    {
+        extension_of(&self.templates, index)
     }
 
     /// The template at `start`, then its layout, and so on to the outermost one.
-    pub fn layouts_from(&self, start: TemplateIndex) -> impl Iterator<Item = TemplateIndex> + '_ {
-        iter::successors(Some(start), |index| self.extension(*index).map(|extension| extension.layout))
+    pub fn layouts_from(&self, start: TemplateIndex) -> Layouts<'_>
+        requires { specs.IsOf self.now start }
+        ensures { (result.set.now ≡ self.now) × (result.next ≡ Some start) }
+    {
+        Layouts { set: self, next: Some(start) }
+    }
+
+    /// The name and the text of each template, in the order they were given.
+    pub fn sources(&self) -> Vec<(&str, &str)>
+        ensures { specs.sources_given result ≡ specs.sources_of self.now.templates }
+    {
+        let mut sources = Vec::with_capacity(self.templates.len());
+        for template in &self.templates {
+            sources.push((template.name.as_str(), template.text.as_str()));
+        }
+        sources
     }
 }
 
-/// Checks the templates of a set against each other. Each index they hold is one of `templates`.
-pub fn link(templates: Vec<Parsed>, limits: Limits) -> Result<Linked, ParseError> {
-    let set = Linked { templates };
-    check_layouts(&set, limits)?;
-    let outlines: Vec<Outline<'_>> = set.templates.iter().map(Outline::of).collect();
-    for (template, outline) in set.templates.iter().zip(outlines.iter()) {
-        if let Some((offset, kind)) = first_unfit_fill(template, outline, &set, &outlines) {
-            return Err(fault(template, offset, kind));
-        }
+/// The iterator of `Linked::layouts_from`.
+pub struct Layouts<'a> {
+    set: &'a Linked,
+    /// The template to answer next.
+    next: Option<TemplateIndex>,
+    ghost in_set: { specs.OnSome (specs.IsOf set.now) next },
+}
+
+impl Iterator for Layouts<'_> {
+    type Item = TemplateIndex;
+
+    ghost next_gives = { specs.iter.Lifted specs.GivesLayout };
+    ghost remaining = { specs.layouts_left };
+
+    fn next(&mut self) -> Option<TemplateIndex> {
+        let index = self.next?;
+        self.next = match self.set.extension(index) {
+            Some(extension) => Some(extension.layout),
+            None => None,
+        };
+        Some(index)
     }
+}
+
+/// Checks the `templates` of a set against each other. Each index they hold is one of them.
+pub fn link(templates: Vec<Parsed>, limits: Limits) -> Result<Linked, ParseError>
+    requires { specs.AllFit templates }
+    ensures { specs.OnOk (λ it. (it.templates ≡ templates) × (it.limits ≡ limits)) result }
+{
+    check_layouts(&templates, limits)?;
+    let set = Linked { templates, limits };
+    check_fills(&set)?;
     Ok(set)
 }
 
 /// Follows the layouts of each template to their end.
-fn check_layouts(set: &Linked, limits: Limits) -> Result<(), ParseError> {
+fn check_layouts(templates: &[Parsed], limits: Limits) -> Result<(), ParseError>
+    requires { specs.AllFit templates.now }
+    ensures { specs.OnOk (λ _. specs.LayoutsEnd limits.max_depth templates.now) result }
+{
     // For each template, the position of the last one whose layouts led to it.
-    let mut reached_from: Vec<Option<usize>> = vec![None; set.templates.len()];
-    for start in 0..set.templates.len() {
+    let mut reached_from: Vec<Option<usize>> = vec![None; templates.len()];
+    for start in 0..templates.len() {
         let mut current = TemplateIndex::new(start);
-        let mut count = 0;
+        let mut nesting = Nesting::new(limits);
         reached_from[start] = Some(start);
-        while let Some(extension) = set.extension(current) {
-            let refused = |kind: ParseErrorKind| fault(set.template(current), extension.offset, kind);
+        while let Some(extension) = extension_of(templates, current) {
+            let template = &templates[current.position()];
             if reached_from[extension.layout.position()] == Some(start) {
-                return Err(refused(ParseErrorKind::CircularLayout));
+                return Err(fault(template, extension.offset, ParseErrorKind::CircularLayout));
             }
-            if count >= limits.max_depth() {
-                return Err(refused(ParseErrorKind::DepthLimit));
-            }
-            count += 1;
+            nesting = match nesting.deeper() {
+                Some(deeper) => deeper,
+                None => return Err(fault(template, extension.offset, ParseErrorKind::DepthLimit)),
+            };
             current = extension.layout;
             reached_from[current.position()] = Some(start);
+        }
+    }
+    Ok(())
+}
+
+/// The layout and the fills of the template at `index` of `templates`, or `None` when it has no layout.
+fn extension_of(templates: &[Parsed], index: TemplateIndex) -> Option<&Extension>
+    requires { index.position < length templates.now }
+    ensures { specs.seen result ≡ specs.extension_at templates.now index }
+{
+    match &templates[index.position()].content {
+        Content::Page(_) => None,
+        Content::Extension(extension) => Some(extension),
+    }
+}
+
+/// Checks that each fill of `set` has a hole that can hold it.
+fn check_fills(set: &Linked) -> Result<(), ParseError> {
+    let mut outlines = Vec::with_capacity(set.templates.len());
+    for template in &set.templates {
+        outlines.push(Outline::of(template));
+    }
+    for (template, outline) in set.templates.iter().zip(outlines.iter()) {
+        if let Some((offset, kind)) = first_unfit_fill(template, outline, set, &outlines) {
+            return Err(fault(template, offset, kind));
         }
     }
     Ok(())
@@ -83,39 +159,76 @@ fn first_unfit_fill(
     outline: &Outline<'_>,
     set: &Linked,
     outlines: &[Outline<'_>],
-) -> Option<(usize, ParseErrorKind)> {
-    let mut unfit = Vec::new();
-    let mut check = |fill: &Fill, place: Option<TextPlace>, unknown: ParseErrorKind| match place {
-        None => unfit.push((fill.offset, unknown)),
-        Some(TextPlace::Plain) if !is_plain(&fill.body) => unfit.push((fill.offset, ParseErrorKind::MarkupInText)),
-        Some(_) => {}
-    };
+) -> Option<(usize, ParseErrorKind)>
+    requires { specs.Fits (length set.now.templates) template.now }
+    requires calls { specs.CallsFit (length set.now.templates) outline.now }
+    requires whole { length outlines.now ≡ length set.now.templates }
+{
+    let mut first = None;
     if let Content::Extension(extension) = &template.content {
         for (name, fill) in extension.fills.entries() {
-            let blocks = set.layouts_from(extension.layout).filter_map(|index| outlines[index.position()].block(name));
-            check(fill, blocks.max(), ParseErrorKind::UnknownBlock { name: name.clone() });
+            let mut place = None;
+            for index in set.layouts_from(extension.layout) {
+                place = place.max(outlines[index.position()].block(name));
+            }
+            first = earlier(first, refusal(fill, place, ParseErrorKind::UnknownBlock { name: name.clone() }));
         }
     }
     for call in &outline.calls {
         for (name, fill) in call.fills.entries() {
-            let slots = set.layouts_from(call.template).filter_map(|index| outlines[index.position()].slot(name));
-            check(fill, slots.max(), ParseErrorKind::UnknownSlot { name: name.clone() });
+            let mut place = None;
+            for index in set.layouts_from(call.template) {
+                place = place.max(outlines[index.position()].slot(name));
+            }
+            first = earlier(first, refusal(fill, place, ParseErrorKind::UnknownSlot { name: name.clone() }));
         }
     }
-    unfit.into_iter().min_by_key(|fault| fault.0)
+    first
+}
+
+/// The offset of `fill` and why it cannot go to holes that can hold `place`: it holds markup where only
+/// text can stand, or with no `place` it is `unknown`. `None` where it can.
+fn refusal(fill: &Fill, place: Option<TextPlace>, unknown: ParseErrorKind) -> Option<(usize, ParseErrorKind)> {
+    match place {
+        None => Some((fill.offset, unknown)),
+        Some(TextPlace::Plain) if !is_plain(&fill.body) => Some((fill.offset, ParseErrorKind::MarkupInText)),
+        Some(_) => None,
+    }
+}
+
+/// The one of two faults of a text that stands first in it.
+fn earlier(
+    one: Option<(usize, ParseErrorKind)>,
+    other: Option<(usize, ParseErrorKind)>,
+) -> Option<(usize, ParseErrorKind)> {
+    match (one, other) {
+        (Some(one), Some(other)) => Some(if other.0 < one.0 { other } else { one }),
+        (Some(one), None) => Some(one),
+        (None, other) => other,
+    }
 }
 
 /// Whether a body can stand where only text can, as in `title`.
 fn is_plain(body: &[Node]) -> bool {
-    body.iter().all(|node| match &node.kind {
-        NodeKind::Static { traits, .. } => !traits.has_markup,
-        NodeKind::Value { .. } => true,
-        NodeKind::If { branches, otherwise } => {
-            branches.iter().all(|branch| is_plain(&branch.body)) && is_plain(otherwise)
+    for node in body {
+        let stands = match &node.kind {
+            NodeKind::Static { traits, .. } => !traits.has_markup,
+            NodeKind::Value { .. } => true,
+            NodeKind::If { branches, otherwise } => {
+                let mut stands = is_plain(otherwise);
+                for branch in branches {
+                    stands = stands && is_plain(&branch.body);
+                }
+                stands
+            }
+            NodeKind::For(pass) => is_plain(&pass.body) && is_plain(&pass.otherwise),
+            NodeKind::Block(_) | NodeKind::Slot(_) | NodeKind::Include { .. } | NodeKind::Component(_) => false,
+        };
+        if !stands {
+            return false;
         }
-        NodeKind::For(pass) => is_plain(&pass.body) && is_plain(&pass.otherwise),
-        NodeKind::Block(_) | NodeKind::Slot(_) | NodeKind::Include { .. } | NodeKind::Component(_) => false,
-    })
+    }
+    true
 }
 
 /// The holes and the components of one template, wherever they stand in it.
@@ -128,7 +241,9 @@ struct Outline<'a> {
 }
 
 impl<'a> Outline<'a> {
-    fn of(template: &'a Parsed) -> Outline<'a> {
+    fn of(template: &'a Parsed) -> Outline<'a>
+        ensures { (count : ℕ) → specs.Fits count template.now → specs.CallsFit count result }
+    {
         let mut outline = Outline { blocks: BTreeMap::new(), slots: BTreeMap::new(), calls: Vec::new() };
         match &template.content {
             Content::Page(body) => outline.add(body),
@@ -145,7 +260,14 @@ impl<'a> Outline<'a> {
         self.slots.get(name).copied()
     }
 
-    fn add(&mut self, body: &'a [Node]) {
+    fn add(&mut self, body: &'a [Node])
+        ensures {
+            (count : ℕ) (text : List ℕ)
+            → specs.FitNodes text count body.now
+            → specs.CallsFit count self.old
+            → specs.CallsFit count self.new
+        }
+    {
         for node in body {
             match &node.kind {
                 NodeKind::Static { .. } | NodeKind::Value { .. } | NodeKind::Include { .. } => {}
@@ -175,7 +297,14 @@ impl<'a> Outline<'a> {
         }
     }
 
-    fn add_fills(&mut self, fills: &'a Fills) {
+    fn add_fills(&mut self, fills: &'a Fills)
+        ensures {
+            (count : ℕ) (text : List ℕ)
+            → specs.FitFills text count fills.now
+            → specs.CallsFit count self.old
+            → specs.CallsFit count self.new
+        }
+    {
         for (_, fill) in fills.entries() {
             self.add(&fill.body);
         }
