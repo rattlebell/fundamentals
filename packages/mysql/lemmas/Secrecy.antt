@@ -1,15 +1,14 @@
 -- What a connection that demands TLS sends before TLS stands tells nothing of the user, the password, and the name of the
 -- database.
 from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Traits.Hash use both
 from Rattle.rattlebell__mysql.specs.Connecting use
-    Connection, EventAnswer, check_idle, connection_step, new_connection, next_event, quit, read_event, take_next,
-    take_payload, waits_for_tls
+    Connection, EventAnswer, check_idle, connection_step, new_connection, next_event, quit, read_event, take_payload
 from Rattle.rattlebell__mysql.specs.Lemmas.Calls use
     Call, Command, after_call, after_calls, establishing_tls, not_idle, reading, receiving, sending, sent, taking_output
-from Rattle.rattlebell__mysql.specs.Lemmas.Connecting use goes_on, payload_read
+from Rattle.rattlebell__mysql.specs.Lemmas.Connecting use by_step, goes_on, payload_read
 from Rattle.rattlebell__mysql.specs.Lemmas.Running use by_steps
 from Rattle.rattlebell__mysql.specs.Login use login_start
-from Rattle.rattlebell__mysql.specs.Packets use Payload
 from Rattle.rattlebell__mysql.types use
     Acceptance, Busy, Exchanging, Greeted, Idle, LoggingIn, Ungreeted, Verdict, connection-Phase, error-ConnectionError,
     error-SendError, login-Due, login-Login, login-State, options-Options
@@ -28,14 +27,15 @@ AreAlike one other =
     (one.demands_tls ≡ true) × (other.demands_tls ≡ true) × (one.limits ≡ other.limits)
       × (names_database one ≡ names_database other)
 
+-- Whether TLS may still be to come after the call, which all but the word that it stands leave so.
+abbrev pub leaves_tls_open : Call → Bool
+leaves_tls_open establishing_tls = false
+leaves_tls_open _ = true
+
 -- No call says that TLS stands.
 abbrev pub is_before_tls : List Call → Bool
 is_before_tls [] = true
-is_before_tls (establishing_tls ∷ _) = false
-is_before_tls (taking_output ∷ rest) = is_before_tls rest
-is_before_tls (receiving _ ∷ rest) = is_before_tls rest
-is_before_tls (reading ∷ rest) = is_before_tls rest
-is_before_tls (sending _ ∷ rest) = is_before_tls rest
+is_before_tls (call ∷ rest) = leaves_tls_open call && is_before_tls rest
 
 same_start : (one other : options-Options) → AreAlike one other → login_start one ≡ login_start other
 same_start one other (demands, demands_too, limits, named) =
@@ -76,26 +76,31 @@ mod _ (one other : options-Options) (alike : AreAlike one other) where
   abbrev IsAlike : {A : Type 0} → (Connection → A × Connection) → Connection → Type 0
   IsAlike call it = (call (twin it) ≡ ((call it).0, twin (call it).1)) × WaitsForTls (call it).1
 
-  payload_alike : (payload : List ℕ) (it : Connection) → WaitsForTls it → IsAlike (take_payload payload) it
-  payload_alike payload it waits = at it.phase refl
+  -- Before TLS a connection logs in or has failed.
+  by_waiting : {P : Type 0} (it : Connection) → WaitsForTls it
+      → ((login : login-Login) → it.phase ≡ LoggingIn login → P)
+      → ((error : error-ConnectionError) → it.phase ≡ connection-Phase.Failed error → P) → P
+  by_waiting {P} it waits on_login on_failed = at it.phase refl
     where
-      at : (phase : connection-Phase) → it.phase ≡ phase → IsAlike (take_payload payload) it
-      at (LoggingIn login) is = grind (is, waits, alike, same_start one other alike)
+      at : (phase : connection-Phase) → it.phase ≡ phase → P
+      at (LoggingIn login) is = on_login login is
       at Idle is = absurd (grind only (is, waits))
       at (Exchanging _) is = absurd (grind only (is, waits))
-      at (connection-Phase.Failed _) is = grind only is
+      at (connection-Phase.Failed error) is = on_failed error is
+
+  payload_alike : (payload : List ℕ) (it : Connection) → WaitsForTls it → IsAlike (take_payload payload) it
+  payload_alike payload it waits = by_waiting it waits
+      (λ login is. grind (is, waits, alike, same_start one other alike))
+      (λ error is. grind only is)
 
   step_alike : (it : Connection) → WaitsForTls it → IsAlike connection_step it
-  step_alike it waits = at (waits_for_tls it) refl (take_next it) refl
-    where
-      at : (waiting : Bool) → waits_for_tls it ≡ waiting → (read : Payload × Connection) → take_next it ≡ read
-          → IsAlike connection_step it
-      at true waiting _ _ = grind (waiting, waits)
-      at false goes (Err _, _) taken = grind (goes, taken, waits)
-      at false goes (Ok none, _) taken = grind (goes, taken, waits)
-      at false goes (Ok (some payload), behind) taken =
-          let still : WaitsForTls behind = grind (taken, waits) in
-          grind (goes, taken, waits, payload_alike payload behind still)
+  step_alike it waits = by_step it
+      (λ waiting. grind (waiting, waits))
+      (λ error behind goes taken. grind (goes, taken, waits))
+      (λ behind goes taken. grind (goes, taken, waits))
+      (λ payload behind goes taken.
+        let still : WaitsForTls behind = grind (taken, waits) in
+        grind (goes, taken, waits, payload_alike payload behind still))
 
   read_alike : (it : Connection) → WaitsForTls it → IsAlike read_event it
   read_alike = by_steps {otherwise = Ok none} payload_read
@@ -107,31 +112,22 @@ mod _ (one other : options-Options) (alike : AreAlike one other) where
       (λ it after answer step waits. grind only (step, step_alike it waits))
 
   event_alike : (it : Connection) → WaitsForTls it → IsAlike next_event it
-  event_alike it waits = at it.phase refl
-    where
-      at : (phase : connection-Phase) → it.phase ≡ phase → IsAlike next_event it
-      at (LoggingIn _) is = grind only (is, read_alike it waits)
-      at Idle is = absurd (grind only (is, waits))
-      at (Exchanging _) is = absurd (grind only (is, waits))
-      at (connection-Phase.Failed _) is = grind only is
+  event_alike it waits = by_waiting it waits
+      (λ login is. grind only (is, read_alike it waits))
+      (λ error is. grind only is)
 
   -- Before the end of the login no command is taken.
   command_alike : (command : Command) (it : Connection) → WaitsForTls it → IsAlike (sent command) it
-  command_alike command it waits = at it.phase refl
+  command_alike command it waits = by_waiting it waits
+      (λ login is. refused Busy (grind only is) (grind only is))
+      (λ error is. refused (error-SendError.Failed error) (grind only is) (grind only is))
     where
       refused : (error : error-SendError) → check_idle it ≡ Err error → check_idle (twin it) ≡ Err error
           → IsAlike (sent command) it
       refused error busy busy_too =
           grind only (waits, not_idle command it error busy, not_idle command (twin it) error busy_too)
 
-      at : (phase : connection-Phase) → it.phase ≡ phase → IsAlike (sent command) it
-      at (LoggingIn _) is = refused Busy (grind only is) (grind only is)
-      at Idle is = absurd (grind only (is, waits))
-      at (Exchanging _) is = absurd (grind only (is, waits))
-      at (connection-Phase.Failed error) is =
-          refused (error-SendError.Failed error) (grind only is) (grind only is)
-
-  call_alike : (call : Call) (it : Connection) → is_before_tls [ call ] ≡ true → WaitsForTls it
+  call_alike : (call : Call) (it : Connection) → leaves_tls_open call ≡ true → WaitsForTls it
       → (after_call call (twin it) ≡ twin (after_call call it)) × WaitsForTls (after_call call it)
   call_alike taking_output it _ waits = grind (waits)
   call_alike (receiving _) it _ waits = grind (waits)
@@ -144,23 +140,10 @@ mod _ (one other : options-Options) (alike : AreAlike one other) where
       → (after_calls done (twin it) ≡ twin (after_calls done it)) × WaitsForTls (after_calls done it)
   calls_alike [] it _ waits = (refl, waits)
   calls_alike (call ∷ rest) it before waits =
-      let (same, still) = call_alike call it (first call rest before) waits in
-      let (all, last) = calls_alike rest (after_call call it) (others call rest before) still in
+      let (leaves, others) = both (leaves_tls_open call) (is_before_tls rest) before in
+      let (same, still) = call_alike call it leaves waits in
+      let (all, last) = calls_alike rest (after_call call it) others still in
       (ap (after_calls rest) same ∙ all, last)
-    where
-      first : (call : Call) (rest : List Call) → is_before_tls (call ∷ rest) ≡ true → is_before_tls [ call ] ≡ true
-      first establishing_tls _ is = absurd (grind only is)
-      first taking_output _ _ = refl
-      first (receiving _) _ _ = refl
-      first reading _ _ = refl
-      first (sending _) _ _ = refl
-
-      others : (call : Call) (rest : List Call) → is_before_tls (call ∷ rest) ≡ true → is_before_tls rest ≡ true
-      others establishing_tls _ is = absurd (grind only is)
-      others taking_output _ is = is
-      others (receiving _) _ is = is
-      others reading _ is = is
-      others (sending _) _ is = is
 
 -- Whatever the server sends and the caller calls, but for the word that TLS stands: the bytes to write are the same for
 -- every user, every password, and every name of a database.
@@ -178,11 +161,6 @@ password_waits_for_tls one other alike done before =
   where
     at : (it twin' : Connection) → WaitsForTls one other alike it → twin' ≡ twin one other alike it
         → (it.packets.output ≡ twin'.packets.output) × (quit it ≡ quit twin')
-    at it twin' waits same = by_phase it.phase refl
-      where
-        by_phase : (phase : connection-Phase) → it.phase ≡ phase
-            → (it.packets.output ≡ twin'.packets.output) × (quit it ≡ quit twin')
-        by_phase (LoggingIn _) is = grind only (is, same)
-        by_phase Idle is = absurd (grind only (is, waits))
-        by_phase (Exchanging _) is = absurd (grind only (is, waits))
-        by_phase (connection-Phase.Failed _) is = grind only (is, same)
+    at it twin' waits same = by_waiting one other alike it waits
+        (λ login is. grind only (is, same))
+        (λ error is. grind only (is, same))

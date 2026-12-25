@@ -6,7 +6,7 @@ from Rattle.rattlebell__mysql.specs.Packets use full_part
 from Rattle.rattlebell__mysql.specs.Replies use error_header, read_error, read_ok
 from Rattle.rattlebell__mysql.specs.Values use read_binary_row, read_text_row
 from Rattle.rattlebell__mysql.specs.Wire use
-    Reading, give, length_encoded_integer, malformed, take_byte, take_bytes, take_number, then, whole
+    Reading, and_then, give, length_encoded_integer, malformed, outcome, take_byte, take_bytes, take_number, then, whole
 from Rattle.rattlebell__mysql.types use
     Definitions, Execute, LocalInfile, PacketTooLarge, Ping, Pong, Preparation, Prepare, Prepared, Query, Rows,
     UnexpectedPacket, Unknown, column-Column, error-ProtocolError, event-Event, event-TransactionState, exchange-Command,
@@ -51,31 +51,20 @@ abbrev pub only_event : event-Event → exchange-Step
 only_event event = record { event = event; transaction = none }
 
 abbrev pub complete : (payload : List ℕ) → Result (Option exchange-Step) error-ProtocolError
-complete payload = elim (read_ok payload) [
-  | Ok (completion, transaction) ↦
-      Ok (some (record { event = event-Event.Completed completion; transaction = some transaction }))
-  | Err error ↦ Err error
-]
-
--- The end of a result, and the command in the state that is due behind it.
-abbrev pub completed : (payload : List ℕ) → exchange-Exchange → ExchangeStep
-completed payload after = elim (complete payload) [ | Ok step ↦ Ok (step, after) | Err error ↦ Err error ]
+complete payload = and_then (read_ok payload) λ (completion, transaction).
+    Ok (some (record { event = event-Event.Completed completion; transaction = some transaction }))
 
 abbrev pub read_column_count : (payload : List ℕ) → Result ℕ error-ProtocolError
-read_column_count payload = elim (whole (bytes "column count") length_encoded_integer payload) [
-  | Ok count ↦ cond (eqb count 0) (Err (malformed (record { now = bytes "column count" }))) (Ok count)
-  | Err error ↦ Err error
-]
+read_column_count payload = and_then (whole (bytes "column count") length_encoded_integer payload) λ count.
+    cond (eqb count 0) (Err (malformed (record { now = bytes "column count" }))) (Ok count)
 
 -- 251 asks for a file of the client.
 abbrev pub take_result_start : exchange-Protocol → (payload : List ℕ) → exchange-Exchange → ExchangeStep
 take_result_start protocol payload it =
-    cond (begins 0 payload) (completed payload it)
+    cond (begins 0 payload) (outcome (complete payload) it)
       (cond (begins 0xfb payload) (Err LocalInfile)
-        (elim (read_column_count payload) [
-          | Ok left ↦ Ok (none, record it { state = exchange-State.Columns protocol left [] 0 })
-          | Err error ↦ Err error
-        ]))
+        (and_then (read_column_count payload) λ left.
+          Ok (none, record it { state = exchange-State.Columns protocol left [] 0 })))
 
 -- The definitions of one result are held to the limit together, each with its header of four bytes.
 abbrev pub take_column :
@@ -84,14 +73,11 @@ abbrev pub take_column :
 take_column protocol left columns taken payload it =
     let all_taken = taken + 4 + length payload in
     cond (ltb it.max_packet_bytes all_taken) (Err (PacketTooLarge it.max_packet_bytes))
-      (elim (parse_column payload) [
-        | Err error ↦ Err error
-        | Ok column ↦
-            let columns = columns ++ [ column ] in
-            cond (ltb 1 left)
-              (Ok (none, record it { state = exchange-State.Columns protocol (left - 1) columns all_taken }))
-              (Ok (some (only_event (event-Event.Columns columns)), record it { state = Rows protocol columns }))
-      ])
+      (and_then (parse_column payload) λ column.
+        let columns = columns ++ [ column ] in
+        cond (ltb 1 left)
+          (Ok (none, record it { state = exchange-State.Columns protocol (left - 1) columns all_taken }))
+          (Ok (some (only_event (event-Event.Columns columns)), record it { state = Rows protocol columns })))
 
 abbrev pub read_row :
     exchange-Protocol → (payload : List ℕ) → List column-Column → Result (List value-Value) error-ProtocolError
@@ -103,11 +89,8 @@ abbrev pub take_row :
     exchange-Protocol → List column-Column → (payload : List ℕ) → exchange-Exchange → ExchangeStep
 take_row protocol columns payload it =
     cond (begins 0xfe payload && ltb (length payload) full_part)
-      (completed payload (record it { state = exchange-State.Result protocol }))
-      (elim (read_row protocol payload columns) [
-        | Ok row ↦ Ok (some (only_event (event-Event.Row row)), it)
-        | Err error ↦ Err error
-      ])
+      (outcome (complete payload) (record it { state = exchange-State.Result protocol }))
+      (and_then (read_row protocol payload columns) λ row. Ok (some (only_event (event-Event.Row row)), it))
 
 -- The number of the statement, and how many columns and parameters it has. A filler and the warnings follow.
 abbrev pub preparation : Reading (ℕ × ℕ × ℕ)
@@ -122,18 +105,14 @@ preparation =
 -- The statement, and how many definitions follow.
 abbrev pub read_preparation :
     (payload nonce : List ℕ) → Result (statement-Statement × ℕ) error-ProtocolError
-read_preparation payload nonce = elim (whole (bytes "answer to a prepare") preparation payload) [
-  | Ok (id, column_count, parameter_count) ↦
+read_preparation payload nonce =
+    and_then (whole (bytes "answer to a prepare") preparation payload) λ (id, column_count, parameter_count).
       Ok (record { nonce = nonce; id = id; parameter_count = parameter_count }, column_count + parameter_count)
-  | Err error ↦ Err error
-]
 
 abbrev pub take_preparation : (payload : List ℕ) → exchange-Exchange → ExchangeStep
-take_preparation payload it = elim (read_preparation payload it.nonce) [
-  | Ok (statement, left) ↦ cond (eqb left 0) (Ok (some (only_event (Prepared statement)), it))
+take_preparation payload it = and_then (read_preparation payload it.nonce) λ (statement, left).
+    cond (eqb left 0) (Ok (some (only_event (Prepared statement)), it))
       (Ok (none, record it { state = Definitions statement left }))
-  | Err error ↦ Err error
-]
 
 -- What the definitions say is not read.
 abbrev pub take_definition : statement-Statement → (left : ℕ) → exchange-Exchange → ExchangeStep
@@ -145,15 +124,13 @@ take_definition statement left it =
 abbrev pub exchange_step : (payload : List ℕ) → exchange-Exchange → ExchangeStep
 exchange_step payload it =
     cond (begins error_header payload)
-      (elim (read_error payload) [
-        | Ok error ↦ Ok (some (record { event = event-Event.Failed error; transaction = some Unknown }), it)
-        | Err error ↦ Err error
-      ])
+      (and_then (read_error payload) λ error.
+        Ok (some (record { event = event-Event.Failed error; transaction = some Unknown }), it))
       (elim it.state [
         | exchange-State.Result protocol ↦ take_result_start protocol payload it
         | exchange-State.Columns protocol left columns taken ↦ take_column protocol left columns taken payload it
         | Rows protocol columns ↦ take_row protocol columns payload it
-        | Pong ↦ cond (begins 0 payload) (completed payload it) (Err UnexpectedPacket)
+        | Pong ↦ cond (begins 0 payload) (outcome (complete payload) it) (Err UnexpectedPacket)
         | Preparation ↦ cond (begins 0 payload) (take_preparation payload it) (Err UnexpectedPacket)
         | Definitions statement left ↦ take_definition statement left it
       ])
