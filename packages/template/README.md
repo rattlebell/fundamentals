@@ -30,7 +30,8 @@ brings the text of each template and sends the page.
 - After an `insert` or a `with`, `get` finds the new value under its name and what it found before under every other.
 - A collected record holds what its pairs leave, set one after the other, so of a repeated name the last value stays.
 - A set that was parsed holds its texts as they were given. Each is found by its name, and no other name finds one.
-  Nothing in it is nested deeper than `max_depth`. A `ParseError` stands in one of the templates that were given.
+  Nothing in it is nested deeper than `max_depth`, by the count of `templates_depth` in `specs/Depths.antt`, which leaves
+  out a `fill` tag and parentheses. A `ParseError` stands in one of the templates that were given.
 - The text of a value that is no `Html` holds no `<`, `>`, `"`, or `'` once it is escaped for HTML, and the JSON of a
   value holds no `<`, `>`, or `&`.
 - A value that is a whole URL has one of the four schemes or none, or it leads nowhere. After the start of a URL it is
