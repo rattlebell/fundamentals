@@ -1,0 +1,140 @@
+-- The identifier octets and the length octets (X.690, 8.1.2, 8.1.3, and 10.1). Each of these reads from the
+-- start of a list that may go on, and gives what it read and the count of octets that took.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.rattlebell__der.specs.Octets use base128, first_run, is_complete, is_padded
+from Rattle.rattlebell__der.types use Application, ContextSpecific, IndefiniteLength, InvalidForm, LengthTooLarge,
+  NonMinimalLength, NonMinimalTag, Private, ReservedTag, TagNumberTooLarge, Truncated, Universal,
+  error-DerErrorKind, tag-Tag, tag-TagClass
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb, ltb
+from native.List use length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- ---- Tags
+
+abbrev pub is_same_class : tag-TagClass → tag-TagClass → Bool
+is_same_class Universal Universal = true
+is_same_class Application Application = true
+is_same_class ContextSpecific ContextSpecific = true
+is_same_class Private Private = true
+is_same_class _ _ = false
+
+abbrev pub is_same_tag : tag-Tag → tag-Tag → Bool
+is_same_tag x y =
+    is_same_class x.class y.class
+    && cond x.is_constructed y.is_constructed (not y.is_constructed)
+    && eqb x.number y.number
+
+abbrev pub universal_tag : (is_constructed : Bool) (number : ℕ) → tag-Tag
+universal_tag is_constructed number = record {
+  class = Universal;
+  is_constructed = is_constructed;
+  number = number
+}
+
+abbrev pub boolean_tag : tag-Tag
+boolean_tag = universal_tag false 1
+
+abbrev pub integer_tag : tag-Tag
+integer_tag = universal_tag false 2
+
+abbrev pub bit_string_tag : tag-Tag
+bit_string_tag = universal_tag false 3
+
+abbrev pub octet_string_tag : tag-Tag
+octet_string_tag = universal_tag false 4
+
+abbrev pub null_tag : tag-Tag
+null_tag = universal_tag false 5
+
+abbrev pub object_identifier_tag : tag-Tag
+object_identifier_tag = universal_tag false 6
+
+abbrev pub enumerated_tag : tag-Tag
+enumerated_tag = universal_tag false 10
+
+abbrev pub sequence_tag : tag-Tag
+sequence_tag = universal_tag true 16
+
+abbrev pub set_tag : tag-Tag
+set_tag = universal_tag true 17
+
+abbrev pub context_tag : (is_constructed : Bool) (number : ℕ) → tag-Tag
+context_tag is_constructed number = record {
+  class = ContextSpecific;
+  is_constructed = is_constructed;
+  number = number
+}
+
+-- The class that the two high bits of the first octet name.
+abbrev pub class_of : (bits : ℕ) → tag-TagClass
+class_of bits =
+    cond (eqb bits 0) Universal (cond (eqb bits 1) Application (cond (eqb bits 2) ContextSpecific Private))
+
+abbrev pub is_between : (low high number : ℕ) → Bool
+is_between low high number = leb low number && leb number high
+
+-- The universal types that DER encodes in constructed form, and those in primitive form.
+abbrev pub is_constructed_type : (number : ℕ) → Bool
+is_constructed_type number =
+    eqb number 8 || eqb number 11 || eqb number 16 || eqb number 17 || eqb number 29
+
+abbrev pub is_primitive_type : (number : ℕ) → Bool
+is_primitive_type number =
+    is_between 1 36 number && not (is_constructed_type number) && not (eqb number 15)
+
+abbrev pub has_valid_form : tag-Tag → Bool
+has_valid_form tag = cond (is_same_class tag.class Universal)
+    (cond tag.is_constructed (not (is_primitive_type tag.number)) (not (is_constructed_type tag.number)))
+    true
+
+-- A number from 31 on, in the octets behind the first.
+abbrev pub high_number_of : List ℕ → Result (ℕ × ℕ) error-DerErrorKind
+high_number_of octets =
+    let run = first_run octets in
+    cond (is_padded run) (Err NonMinimalTag)
+      (cond (leb 4294967296 (base128 run)) (Err TagNumberTooLarge)
+        (cond (is_complete run)
+          (cond (ltb (base128 run) 31) (Err NonMinimalTag) (Ok (base128 run, length run)))
+          (Err Truncated)))
+
+abbrev pub checked_tag : tag-Tag → (size : ℕ) → Result (tag-Tag × ℕ) error-DerErrorKind
+checked_tag tag size =
+    cond (is_same_class tag.class Universal && eqb tag.number 0) (Err ReservedTag)
+      (cond (has_valid_form tag) (Ok (tag, size)) (Err InvalidForm))
+
+abbrev pub tag_of : List ℕ → Result (tag-Tag × ℕ) error-DerErrorKind
+tag_of [] = Err Truncated
+tag_of (first ∷ rest) =
+    let tag : (number : ℕ) → tag-Tag = λ number. record {
+      class = class_of (first / 64);
+      is_constructed = eqb (first / 32 % 2) 1;
+      number = number
+    } in
+    cond (eqb (first % 32) 31)
+      (elim (high_number_of rest) [
+        | Err kind ↦ Err kind
+        | Ok (number, size) ↦ checked_tag (tag number) (1 + size)
+      ])
+      (checked_tag (tag (first % 32)) 1)
+
+-- ---- Lengths
+
+-- The length in the long form, whose first octet counts these.
+abbrev pub long_length_of : (count : ℕ) → List ℕ → Result (ℕ × ℕ) error-DerErrorKind
+long_length_of count [] = Err Truncated
+long_length_of count (first ∷ rest) =
+    let octets : List ℕ = first ∷ rest in
+    let value : ℕ = of_big_endian (take count octets) in
+    cond (eqb first 0) (Err NonMinimalLength)
+      (cond (ltb 8 count) (Err LengthTooLarge)
+        (cond (ltb (length octets) count) (Err Truncated)
+          (cond (ltb value 128) (Err NonMinimalLength) (Ok (value, 1 + count)))))
+
+abbrev pub length_of : List ℕ → Result (ℕ × ℕ) error-DerErrorKind
+length_of [] = Err Truncated
+length_of (first ∷ rest) =
+    cond (ltb first 128) (Ok (first, 1))
+      (cond (eqb first 128) (Err IndefiniteLength) (long_length_of (first - 128) rest))

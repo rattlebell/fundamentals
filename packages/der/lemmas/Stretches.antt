@@ -1,0 +1,379 @@
+-- Every slice that a read hands out is a stretch of the outermost input, and every offset is an index of that input
+-- or its end.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.rattlebell__der.specs.Contents use bit_string_of, contents_fault, identifier_of, is_bit_string,
+  is_identifier, is_minimal, is_negative, magnitude_of, octets_of, without_sign
+from Rattle.rattlebell__der.specs.Elements use Fault, element_of, expected_of, header_size, unexpected
+from Rattle.rattlebell__der.specs.Header use integer_tag, sequence_tag, set_tag
+from Rattle.rattlebell__der.specs.Lemmas.Parts use parts_of
+from Rattle.rattlebell__der.specs.Lemmas.Sizes use element_fits, tag_fits
+from Rattle.rattlebell__der.specs.Reading use Read, and_then, ascending, ascending_from, conclude, error_of, finish,
+  if_ascending, inside, integer_pair_of, is_next, left, offset_at, open_element, optional, outermost, past, peek_tag,
+  present, read_constructed, read_element, read_magnitude, read_nested, read_set, read_value, refuse
+from Rattle.rattlebell__der.types use InvalidBitString, InvalidInteger, InvalidObjectIdentifier, NegativeInteger,
+  TooDeep, bit_string-BitString, error-DerError, error-DerErrorKind, object_identifier-ObjectIdentifier,
+  reader-Element, reader-Reader, tag-Tag
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from native.List use drop, drop-drop, drop-take, length, lengths, take, take-length, take-take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌≡◌
+
+-- The octets stand in the input at this index.
+pub record StandsAt (input : List ℕ) (start : ℕ) (octets : List ℕ) : Type 0 where
+  pub fits : start + length octets ≤ length input
+  pub is_there : octets ≡ take (length octets) (drop start input)
+
+abbrev pub IsStretch : (input octets : List ℕ) → Type 0
+IsStretch input octets = (start : ℕ) × StandsAt input start octets
+
+-- The reader reads the octets that stand in the input at its offset.
+pub record Reads (input : List ℕ) (reader : reader-Reader) : Type 0 where
+  pub bytes_stand : StandsAt input reader.base reader.bytes.now
+  pub within : reader.position ≤ length reader.bytes.now
+
+pub record ElementStands (input : List ℕ) (reader : reader-Reader) (element : reader-Element) : Type 0 where
+  pub encoding_stands : StandsAt input (offset_at reader 0) element.encoding.now
+  pub contents_stand : StandsAt input (offset_at reader (header_size element)) element.contents.now
+
+-- The value is as `IsFine` says, and the offset of an error is an index of the input or its end.
+abbrev pub Answers : (input : List ℕ) {T : Type 0} (IsFine : T → Type 0) → Result T error-DerError → Type 0
+Answers input IsFine (Ok value) = IsFine value
+Answers input IsFine (Err error) = error.offset ≤ length input
+
+-- The reader behind the answer still reads the input.
+abbrev pub Keeps : (input : List ℕ) {T : Type 0} (IsFine : T → Type 0) → Read T → Type 0
+Keeps input IsFine read = Answers input IsFine read.0 × Reads input read.1
+
+abbrev pub IfFound : {T : Type 0} (IsFine : T → Type 0) → Option T → Type 0
+IfFound IsFine none = ⊤
+IfFound IsFine (some value) = IsFine value
+
+abbrev pub IfRead : {T : Type 0} (IsFine : T → Type 0) → Result T error-DerErrorKind → Type 0
+IfRead IsFine (Ok value) = IsFine value
+IfRead IsFine (Err _) = ⊤
+
+abbrev pub Anything : {T : Type 0} → T → Type 0
+Anything _ = ⊤
+
+by_error : (input : List ℕ) {T : Type 0} (answer : Result T error-DerError)
+    → ((error : error-DerError) → answer ≡ Err error → error.offset ≤ length input)
+    → Answers input Anything answer
+by_error input (Ok value) fits = tt
+by_error input (Err error) fits = fits error refl
+
+-- ---- Stretches
+
+pub stands_within : (input octets : List ℕ) (start index size : ℕ)
+    → StandsAt input start octets
+    → index + size ≤ length octets
+    → StandsAt input (start + index) (take size (drop index octets))
+stands_within input octets start index size stands fits = record {
+  fits = grind (stands.fits, lengths);
+  is_there = grind (stands.is_there, drop-drop, drop-take, take-take, lengths)
+}
+
+pub outermost_reads : (bytes : RefValue (List ℕ)) (max_depth : ℕ) → Reads bytes.now (outermost bytes max_depth)
+outermost_reads bytes max_depth = record {
+  bytes_stand = record { fits = grind_qf; is_there = sym (take-length bytes.now) };
+  within = grind_qf
+}
+
+if_valid : {T : Type 0} (IsFine : T → Type 0) (value : T) (kind : error-DerErrorKind) (is_valid : Bool)
+    → IsFine value
+    → IfRead IsFine (cond is_valid (Ok value) (Err kind))
+if_valid IsFine value kind true is_fine = is_fine
+if_valid IsFine value kind false is_fine = tt
+
+-- The slices in the values of the contents.
+mod _ (input : List ℕ) (start : ℕ) where
+  behind_first : (first : ℕ) (rest : List ℕ) → StandsAt input start (first ∷ rest) → StandsAt input (start + 1) rest
+  behind_first first rest stands =
+      rw (take-length rest) at (stands_within input (first ∷ rest) start 1 (length rest) stands grind_qf)
+
+  pub octets_stand : (contents : List ℕ)
+      → StandsAt input start contents
+      → IfRead (λ octets. IsStretch input octets.now) (octets_of contents)
+  octets_stand contents stands = (start, stands)
+
+  pub bit_string_stands : (contents : List ℕ)
+      → StandsAt input start contents
+      → IfRead (λ value. IsStretch input value.bytes.now) (bit_string_of contents)
+  bit_string_stands [] stands = tt
+  bit_string_stands (unused ∷ bytes) stands =
+      if_valid (λ (value : bit_string-BitString). IsStretch input value.bytes.now)
+        (record { bytes = record { now = bytes }; unused_bits = unused }) InvalidBitString (is_bit_string unused bytes)
+        (start + 1, behind_first unused bytes stands)
+
+  pub identifier_stands : (contents : List ℕ)
+      → StandsAt input start contents
+      → IfRead (λ value. IsStretch input value.bytes.now) (identifier_of contents)
+  identifier_stands contents stands =
+      if_valid (λ (value : object_identifier-ObjectIdentifier). IsStretch input value.bytes.now)
+        (record { bytes = record { now = contents } }) InvalidObjectIdentifier (is_identifier contents) (start, stands)
+
+  without_sign_stands : (contents : List ℕ) → StandsAt input start contents → IsStretch input (without_sign contents)
+  without_sign_stands [] stands = (start, stands)
+  without_sign_stands [ octet ] stands = (start, stands)
+  without_sign_stands (first ∷ second ∷ rest) stands = go (eqb first 0) where
+    go : (is_sign : Bool) → IsStretch input (cond is_sign (second ∷ rest) (first ∷ second ∷ rest))
+    go true = (start + 1, behind_first first (second ∷ rest) stands)
+    go false = (start, stands)
+
+  pub magnitude_stands : (contents : List ℕ)
+      → StandsAt input start contents
+      → IfRead (λ magnitude. IsStretch input magnitude.now) (magnitude_of contents)
+  magnitude_stands contents stands = go (is_minimal contents) (is_negative contents) where
+    go : (is_shortest is_below_zero : Bool)
+        → IfRead (λ (magnitude : RefValue (List ℕ)). IsStretch input magnitude.now)
+            (cond is_shortest
+              (cond is_below_zero (Err NegativeInteger) (Ok (record { now = without_sign contents })))
+              (Err InvalidInteger))
+    go true true = tt
+    go true false = without_sign_stands contents stands
+    go false _ = tt
+
+-- ---- The next element
+
+mod _ (input : List ℕ) (reader : reader-Reader) (element : reader-Element)
+    (reads : Reads input reader) (is : element_of (left reader) ≡ Ok element) where
+  pub element_stands : ElementStands input reader element
+  element_stands =
+      let parts = parts_of (left reader) element is in
+      let sizes = element_fits (left reader) element is in
+      let header = parts.tag_size + parts.length_size in
+      let size = length element.contents.now in
+      let whole : StandsAt input (reader.base + reader.position) (take (header + size) (left reader)) =
+            stands_within input reader.bytes.now reader.base reader.position (header + size) reads.bytes_stand
+              (grind (parts.fits, lengths)) in
+      let inner : StandsAt input (reader.base + (reader.position + header))
+                    (take size (drop (reader.position + header) reader.bytes.now)) =
+            stands_within input reader.bytes.now reader.base (reader.position + header) size reads.bytes_stand
+              (grind (parts.fits, lengths)) in
+      let is_header : header_size element ≡ header = grind (parts.is_encoding, parts.fits, lengths) in
+      record {
+        encoding_stands = grind (whole, parts.is_encoding);
+        contents_stand = grind (inner, is_header, parts.is_contents, drop-drop)
+      }
+
+  pub past_reads : Reads input (past reader element)
+  past_reads = record {
+    bytes_stand = reads.bytes_stand;
+    within = grind (element_fits (left reader) element is, reads.within, lengths)
+  }
+
+  pub inside_reads : Reads input (inside reader element)
+  inside_reads = record { bytes_stand = element_stands.contents_stand; within = grind_qf }
+
+element_fault_fits : (octets : List ℕ) (fault : Fault) → element_of octets ≡ Err fault → fault.1 ≤ length octets
+element_fault_fits [] fault is = grind_qf
+element_fault_fits (first ∷ rest) fault is = grind (tag_fits (first ∷ rest))
+
+expected_is_element : (tag : tag-Tag) (octets : List ℕ) (element : reader-Element)
+    → expected_of tag octets ≡ Ok element
+    → element_of octets ≡ Ok element
+expected_is_element tag octets element is = grind_qf
+
+expected_fault_fits : (tag : tag-Tag) (octets : List ℕ) (fault : Fault)
+    → expected_of tag octets ≡ Err fault
+    → fault.1 ≤ length octets
+expected_fault_fits tag octets fault is = grind (element_fault_fits octets fault)
+
+-- ---- The reads
+
+mod _ (input : List ℕ) (reader : reader-Reader) (reads : Reads input reader) where
+  pub fault_fits : (fault : Fault) → fault.1 ≤ length (left reader) → (error_of reader fault).offset ≤ length input
+  fault_fits fault fits = grind (reads.bytes_stand.fits, reads.within, lengths)
+
+  mod _ (element : reader-Element) (is : element_of (left reader) ≡ Ok element) where
+    contents_fault_fits : (kind : error-DerErrorKind)
+        → (error_of reader (kind, header_size element)).offset ≤ length input
+    contents_fault_fits kind = fault_fits (kind, header_size element) (grind (element_fits (left reader) element is))
+
+    conclude_keeps : {T : Type 0} (IsFine : T → Type 0) (answer : Result T error-DerErrorKind)
+        → IfRead IsFine answer
+        → Keeps input IsFine (conclude reader element answer)
+    conclude_keeps IsFine (Err kind) _ = (contents_fault_fits kind, reads)
+    conclude_keeps IsFine (Ok value) is_fine = (is_fine, past_reads input reader element reads is)
+
+    open_keeps : Keeps input (Reads input) (open_element reader element)
+    open_keeps = go (eqb reader.levels_left 0) refl where
+      go : (is_deepest : Bool)
+          → eqb reader.levels_left 0 ≡ is_deepest
+          → Keeps input (Reads input) (open_element reader element)
+      go true is_deepest = rw is_deepest (fault_fits (TooDeep, 0) omega, reads)
+      go false is_deepest =
+          rw is_deepest (inside_reads input reader element reads is, past_reads input reader element reads is)
+
+    checked_keeps : (fault : Option error-DerErrorKind)
+        → contents_fault element.tag element.contents.now ≡ fault
+        → Keeps input (ElementStands input reader) (read_element reader)
+    checked_keeps (some kind) is_fault = rw (is, is_fault) (contents_fault_fits kind, reads)
+    checked_keeps none is_fault =
+        rw (is, is_fault) (element_stands input reader element reads is, past_reads input reader element reads is)
+
+  pub read_element_keeps : Keeps input (ElementStands input reader) (read_element reader)
+  read_element_keeps = go (element_of (left reader)) refl where
+    go : (answer : Result reader-Element Fault)
+        → element_of (left reader) ≡ answer
+        → Keeps input (ElementStands input reader) (read_element reader)
+    go (Err fault) is = rw is (fault_fits fault (element_fault_fits (left reader) fault is), reads)
+    go (Ok element) is = checked_keeps element is (contents_fault element.tag element.contents.now) refl
+
+  mod _ (tag : tag-Tag) where
+    expected_keeps : {T : Type 0} (IsFine : T → Type 0) (read : reader-Element → Read T)
+        → ((element : reader-Element) → expected_of tag (left reader) ≡ Ok element → Keeps input IsFine (read element))
+        → Keeps input IsFine
+            (elim (expected_of tag (left reader)) [ Err fault ↦ refuse reader fault | Ok element ↦ read element ])
+    expected_keeps {T} IsFine read keeps = go (expected_of tag (left reader)) refl where
+      go : (answer : Result reader-Element Fault)
+          → expected_of tag (left reader) ≡ answer
+          → Keeps input IsFine (elim answer [ Err fault ↦ refuse reader fault | Ok element ↦ read element ])
+      go (Err fault) is = (fault_fits fault (expected_fault_fits tag (left reader) fault is), reads)
+      go (Ok element) is = keeps element is
+
+    -- A value is fine if it is for all contents that stand in the input.
+    pub read_value_keeps : {T : Type 0} (IsFine : T → Type 0) (value_of : List ℕ → Result T error-DerErrorKind)
+        → ((start : ℕ) (contents : List ℕ) → StandsAt input start contents → IfRead IsFine (value_of contents))
+        → Keeps input IsFine (read_value tag value_of reader)
+    read_value_keeps IsFine value_of is_fine =
+        expected_keeps IsFine (λ element. conclude reader element (value_of element.contents.now)) λ element is.
+        let is_element = expected_is_element tag (left reader) element is in
+        conclude_keeps element is_element IsFine (value_of element.contents.now)
+          (is_fine (offset_at reader (header_size element)) element.contents.now
+            (element_stands input reader element reads is_element).contents_stand)
+
+    pub read_nested_keeps : Keeps input (Reads input) (read_nested tag reader)
+    read_nested_keeps =
+        expected_keeps (Reads input) (open_element reader) λ element is.
+        open_keeps element (expected_is_element tag (left reader) element is)
+
+    pub read_constructed_keeps : Keeps input (Reads input) (read_constructed tag reader)
+    read_constructed_keeps =
+        expected_keeps (Reads input)
+          (λ element. cond tag.is_constructed (open_element reader element) (refuse reader (unexpected tag element)))
+          λ element is. go element is tag.is_constructed
+      where
+      go : (element : reader-Element)
+          → expected_of tag (left reader) ≡ Ok element
+          → (is_constructed : Bool)
+          → Keeps input (Reads input)
+              (cond is_constructed (open_element reader element) (refuse reader (unexpected tag element)))
+      go element is true = open_keeps element (expected_is_element tag (left reader) element is)
+      go element is false = (fault_fits (unexpected tag element) omega, reads)
+
+  -- Every error of these points to the next octet.
+  start_fits : offset_at reader 0 ≤ length input
+  start_fits = grind (reads.bytes_stand.fits, reads.within)
+
+  is_next_answers : (tag : tag-Tag) → Answers input Anything (is_next tag reader)
+  is_next_answers tag = by_error input (is_next tag reader) λ error is_error. grind_qf start_fits
+
+  pub peek_tag_answers : Answers input Anything (peek_tag reader)
+  peek_tag_answers = by_error input (peek_tag reader) λ error is_error. grind_qf start_fits
+
+  pub finish_answers : Answers input Anything (finish reader)
+  finish_answers = by_error input (finish reader) λ error is_error. grind_qf start_fits
+
+  -- What holds for the value of a read holds for the one that the optional read finds.
+  pub optional_keeps : {T : Type 0} (IsFine : T → Type 0) (tag : tag-Tag) (read : reader-Reader → Read T)
+      → Keeps input IsFine (read reader)
+      → Keeps input (IfFound IsFine) (optional tag read reader)
+  optional_keeps {T} IsFine tag read keeps = go (is_next tag reader) (is_next_answers tag) (read reader) keeps where
+    go : (is_here : Result Bool error-DerError)
+        → Answers input Anything is_here
+        → (answer : Read T)
+        → Keeps input IsFine answer
+        → Keeps input (IfFound IsFine) (elim is_here [
+          | Err error ↦ (Err error, reader)
+          | Ok is_here ↦ cond is_here (present answer) (Ok none, reader)
+        ])
+    go (Err error) fits _ _ = (fits, reads)
+    go (Ok false) _ _ _ = (tt, reads)
+    go (Ok true) _ (Err error, after) keeps = keeps
+    go (Ok true) _ (Ok value, after) keeps = keeps
+
+-- ---- A SET OF
+
+ascending_error_fits : (input : List ℕ) (most : ℕ) (previous : List ℕ) (reader : reader-Reader)
+    → Reads input reader
+    → (error : error-DerError)
+    → ascending_from most previous reader ≡ Err error
+    → error.offset ≤ length input
+ascending_error_fits input zero previous reader reads error is = absurd grind_qf
+ascending_error_fits input (suc most) previous reader reads error is =
+    go (read_element reader) (read_element_keeps input reader reads) refl
+      λ element is_read. ascending_error_fits input most element.encoding.now (past reader element) is_read error
+  where
+  go : (answer : Read reader-Element)
+      → Keeps input (ElementStands input reader) answer
+      → read_element reader ≡ answer
+      → ((element : reader-Element)
+        → Reads input (past reader element)
+        → ascending_from most element.encoding.now (past reader element) ≡ Err error
+        → error.offset ≤ length input)
+      → error.offset ≤ length input
+  go (Err found, _) keeps is_answer behind = grind_qf keeps
+  go (Ok element, after) keeps is_answer behind =
+      let is_past : after ≡ past reader element = grind_qf in
+      grind_qf (start_fits input reader reads, behind element (rw is_past at keeps.1))
+
+pub read_set_keeps : (input : List ℕ) (reader : reader-Reader)
+    → Reads input reader
+    → Keeps input (Reads input) (read_set reader)
+read_set_keeps input reader reads =
+    go (read_constructed set_tag reader) (read_constructed_keeps input reader reads set_tag)
+  where
+  go : (answer : Read reader-Reader)
+      → Keeps input (Reads input) answer
+      → Keeps input (Reads input) (if_ascending reader answer)
+  go (Err error, after) keeps = keeps
+  go (Ok elements, after) keeps =
+      judged (ascending elements)
+        (by_error input (ascending elements) (ascending_error_fits input (length (left elements)) [] elements keeps.0))
+    where
+    judged : (order : Result (Unit {0}) error-DerError)
+        → Answers input Anything order
+        → Keeps input (Reads input)
+            (elim order [ Err error ↦ (Err error, reader) | Ok _ ↦ (Ok elements, after) ])
+    judged (Ok _) _ = keeps
+    judged (Err error) fits = (fits, reads)
+
+-- ---- A SEQUENCE of two INTEGERs
+
+and_then_answers : (input : List ℕ) {T U : Type 0} (IsFine : T → Type 0) (IsFineThen : U → Type 0)
+    (answer : Result T error-DerError) (next : T → Result U error-DerError)
+    → Answers input IsFine answer
+    → ((value : T) → IsFine value → Answers input IsFineThen (next value))
+    → Answers input IsFineThen (and_then answer next)
+and_then_answers input IsFine IsFineThen (Err error) next fits then_fits = fits
+and_then_answers input IsFine IsFineThen (Ok value) next is_fine then_fits = then_fits value is_fine
+
+pub integer_pair_answers : (bytes : RefValue (List ℕ))
+    → Answers bytes.now
+        (λ (pair : RefValue (List ℕ) × RefValue (List ℕ)).
+          IsStretch bytes.now pair.0.now × IsStretch bytes.now pair.1.now)
+        (integer_pair_of bytes)
+integer_pair_answers bytes =
+    let input = bytes.now in
+    let whole = outermost bytes 32 in
+    let IsNumber : RefValue (List ℕ) → Type 0 = λ number. IsStretch input number.now in
+    let IsPair : RefValue (List ℕ) × RefValue (List ℕ) → Type 0 = λ pair. IsNumber pair.0 × IsNumber pair.1 in
+    let magnitude_keeps : (reader : reader-Reader) → Reads input reader → Keeps input IsNumber (read_magnitude reader) =
+          λ reader reads.
+          read_value_keeps input reader reads integer_tag IsNumber magnitude_of (magnitude_stands input) in
+    let sequence = read_constructed_keeps input whole (outermost_reads bytes 32) sequence_tag in
+    and_then_answers input (Reads input) IsPair (read_constructed sequence_tag whole).0 _ sequence.0 λ numbers reads.
+    and_then_answers input Anything IsPair (finish (read_constructed sequence_tag whole).1) _
+      (finish_answers input (read_constructed sequence_tag whole).1 sequence.1) λ _ _.
+    let first = magnitude_keeps numbers reads in
+    let behind_first = (read_magnitude numbers).1 in
+    and_then_answers input IsNumber IsPair (read_magnitude numbers).0 _ first.0 λ first_number is_first.
+    let second = magnitude_keeps behind_first first.1 in
+    let behind_second = (read_magnitude behind_first).1 in
+    and_then_answers input IsNumber IsPair (read_magnitude behind_first).0 _ second.0 λ second_number is_second.
+    and_then_answers input Anything IsPair (finish behind_second) _ (finish_answers input behind_second second.1) λ _ _.
+    (is_first, is_second)

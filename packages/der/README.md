@@ -5,7 +5,19 @@ one encoding DER allows for each value and refuses every other form of BER. It b
 allocates nothing, recurses nowhere, and says what is wrong and at which byte. No input aborts, and
 no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+Its functions are total: `bell check` proves that none panics and that each ends, so a `#[total]`
+caller can call them. It also proves what each public function answers: the value or the error with
+its offset, the position a read moves to, and the text of each `Display`, all as the definitions in
+`specs/` say. From these definitions the lemmas in `lemmas/` prove that
+
+- an element and what is left after it make up the input,
+- every slice handed out lies in the outermost input, and every offset is an index of it or its end,
+- the octets of an element are the one encoding DER has for its tag and contents, and this encoding is
+  read back as that element whatever follows it,
+- the order `read_set` checks is the order of X.690, 11.6.
+
+Not proven, only read in the code: that no function allocates, and that the rules in `specs/` for the
+contents of each type are those of X.690.
 
 ## Example
 

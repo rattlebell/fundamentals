@@ -1,0 +1,120 @@
+-- What the contents of the universal types say, and the fault of contents that DER refuses.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.rattlebell__der.specs.Header use bit_string_tag, boolean_tag, enumerated_tag, integer_tag, is_same_tag,
+  null_tag, object_identifier_tag
+from Rattle.rattlebell__der.specs.Octets use ends_run, is_complete, last_octet
+from Rattle.rattlebell__der.types use IntegerTooLarge, InvalidBitString, InvalidBoolean, InvalidInteger, InvalidNull,
+  InvalidObjectIdentifier, NegativeInteger, bit_string-BitString, error-DerErrorKind,
+  object_identifier-ObjectIdentifier, tag-Tag
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- What a BOOLEAN says (X.690, 11.1).
+abbrev pub boolean_of : List ℕ → Result Bool error-DerErrorKind
+boolean_of [ octet ] = cond (eqb octet 0) (Ok false) (cond (eqb octet 255) (Ok true) (Err InvalidBoolean))
+boolean_of _ = Err InvalidBoolean
+
+abbrev pub null_of : List ℕ → Result (Unit {0}) error-DerErrorKind
+null_of [] = Ok tt
+null_of (_ ∷ _) = Err InvalidNull
+
+-- ---- INTEGER and ENUMERATED, a number in two's complement
+
+-- The shortest form: one octet at least, and the first nine bits not all alike (X.690, 8.3.2).
+abbrev pub is_minimal : List ℕ → Bool
+is_minimal [] = false
+is_minimal [ _ ] = true
+is_minimal (first ∷ second ∷ _) =
+    not (eqb first 0 && ltb second 128) && not (eqb first 255 && leb 128 second)
+
+-- The octets without the zero octet that only holds the sign.
+abbrev pub without_sign : List ℕ → List ℕ
+without_sign [] = []
+without_sign [ octet ] = [ octet ]
+without_sign (first ∷ second ∷ rest) = cond (eqb first 0) (second ∷ rest) (first ∷ second ∷ rest)
+
+abbrev pub is_negative : List ℕ → Bool
+is_negative [] = false
+is_negative (first ∷ _) = leb 128 first
+
+abbrev pub magnitude_of : List ℕ → Result (RefValue (List ℕ)) error-DerErrorKind
+magnitude_of contents =
+    cond (is_minimal contents)
+      (cond (is_negative contents) (Err NegativeInteger) (Ok (record { now = without_sign contents })))
+      (Err InvalidInteger)
+
+abbrev pub small_integer_of : List ℕ → Result ℕ error-DerErrorKind
+small_integer_of contents = elim (magnitude_of contents) [
+  | Err kind ↦ Err kind
+  | Ok magnitude ↦
+      let number = of_big_endian magnitude.now in
+      cond (ltb number (2 ^ 64)) (Ok number) (Err IntegerTooLarge)
+]
+
+-- ---- OCTET STRING, which holds any octets
+
+abbrev pub octets_of : List ℕ → Result (RefValue (List ℕ)) error-DerErrorKind
+octets_of contents = Ok (record { now = contents })
+
+-- ---- BIT STRING
+
+-- Whether so many bits at the end of the octets may belong to no value: at most 7, none without an octet, and
+-- all of them zero (X.690, 8.6.2 and 11.2.1).
+abbrev pub is_bit_string : (unused : ℕ) → List ℕ → Bool
+is_bit_string unused bytes =
+    ltb unused 8 && elim (last_octet bytes) [ none ↦ eqb unused 0 | some octet ↦ eqb (octet % 2 ^ unused) 0 ]
+
+-- The first octet counts the unused bits.
+abbrev pub bit_string_of : List ℕ → Result bit_string-BitString error-DerErrorKind
+bit_string_of [] = Err InvalidBitString
+bit_string_of (unused ∷ bytes) =
+    cond (is_bit_string unused bytes)
+      (Ok (record { bytes = record { now = bytes }; unused_bits = unused }))
+      (Err InvalidBitString)
+
+-- Whether a bit is one, where bit 0 is the most significant of the first octet. No bit past the end is.
+abbrev pub is_bit_set : List ℕ → (index : ℕ) → Bool
+is_bit_set bytes index = elim (get_elem? bytes (index / 8)) [
+  | none ↦ false
+  | some octet ↦ eqb (octet / 2 ^ (7 - index % 8) % 2) 1
+]
+
+-- ---- OBJECT IDENTIFIER
+
+-- Whether a run starts with an octet of zero bits, where a run starts here if `at_start`.
+abbrev pub has_padding : (at_start : Bool) → List ℕ → Bool
+has_padding _ [] = false
+has_padding at_start (octet ∷ rest) = at_start && eqb octet 128 || has_padding (ends_run octet) rest
+
+abbrev pub has_padded_run : List ℕ → Bool
+has_padded_run = has_padding true
+
+-- One subidentifier or more, each complete and in its shortest form (X.690, 8.19.2).
+abbrev pub is_identifier : List ℕ → Bool
+is_identifier contents = is_complete contents && not (has_padded_run contents)
+
+abbrev pub identifier_of : List ℕ → Result object_identifier-ObjectIdentifier error-DerErrorKind
+identifier_of contents =
+    cond (is_identifier contents) (Ok (record { bytes = record { now = contents } })) (Err InvalidObjectIdentifier)
+
+-- ---- Contents by their tag
+
+abbrev pub fault_of : {T : Type 0} → Result T error-DerErrorKind → Option error-DerErrorKind
+fault_of (Ok _) = none
+fault_of (Err kind) = some kind
+
+-- What DER refuses in the contents under this tag. It looks at no element inside them.
+abbrev pub contents_fault : tag-Tag → List ℕ → Option error-DerErrorKind
+contents_fault tag contents =
+    cond (is_same_tag tag boolean_tag) (fault_of (boolean_of contents))
+      (cond (is_same_tag tag integer_tag || is_same_tag tag enumerated_tag)
+        (cond (is_minimal contents) none (some InvalidInteger))
+        (cond (is_same_tag tag bit_string_tag) (fault_of (bit_string_of contents))
+          (cond (is_same_tag tag null_tag) (fault_of (null_of contents))
+            (cond (is_same_tag tag object_identifier_tag) (fault_of (identifier_of contents)) none))))

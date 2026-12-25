@@ -6,6 +6,10 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use crate::base128;
 use crate::error::{DerError, DerErrorKind};
 
+ghost { from Rattle.rattlebell__der.specs.Contents use has_padded_run };
+ghost { from Rattle.rattlebell__der.specs.Texts use octets_text };
+ghost { from Rattle.std.specs.Fmt use Shows, exactly };
+
 /// An OBJECT IDENTIFIER as its encoding, the contents of the element without tag and length,
 /// borrowed from the input.
 ///
@@ -19,62 +23,99 @@ use crate::error::{DerError, DerErrorKind};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObjectIdentifier<'a> {
     bytes: &'a [u8],
+    ghost valid: { specs.is_identifier bytes.now ≡ true },
 }
 
 impl<'a> ObjectIdentifier<'a> {
     /// The identifier whose encoding is `bytes`, without tag and length: `[0x88, 0x37, 0x03]` is
     /// `2.999.3`. Bytes that are no encoding are `DerErrorKind::InvalidObjectIdentifier` at offset 0.
-    pub fn from_bytes(bytes: &'a [u8]) -> Result<ObjectIdentifier<'a>, DerError> {
+    pub fn from_bytes(bytes: &'a [u8]) -> Result<ObjectIdentifier<'a>, DerError>
+        ensures {
+            result ≡ elim (specs.identifier_of bytes.now) [
+                | Ok identifier ↦ Ok identifier
+                | Err kind ↦ Err (record { kind = kind; offset = 0 })
+            ]
+        }
+    {
         ObjectIdentifier::from_contents(bytes).map_err(|kind| DerError { kind, offset: 0 })
     }
 
     /// The identifier of the contents of an element: one or more subidentifiers, each complete and in
     /// its shortest form (X.690, 8.19.2).
-    pub(crate) fn from_contents(contents: &'a [u8]) -> Result<ObjectIdentifier<'a>, DerErrorKind> {
-        let is_valid = base128::is_complete(contents) && !base128::runs(contents).any(base128::is_padded);
-        is_valid.then_some(ObjectIdentifier { bytes: contents }).ok_or(DerErrorKind::InvalidObjectIdentifier)
+    pub(crate) fn from_contents(contents: &'a [u8]) -> Result<ObjectIdentifier<'a>, DerErrorKind>
+        ensures { result ≡ specs.identifier_of contents.now }
+    {
+        if base128::is_complete(contents) && !has_padded_run(contents) {
+            Ok(ObjectIdentifier { bytes: contents })
+        } else {
+            Err(DerErrorKind::InvalidObjectIdentifier)
+        }
     }
 
     /// The encoding, without tag and length.
-    pub fn as_bytes(&self) -> &'a [u8] {
+    pub fn as_bytes(&self) -> &'a [u8]
+        ensures { result ≡ self.now.bytes }
+        ensures valid { specs.is_identifier result.now ≡ true }
+    {
         self.bytes
     }
 }
 
 impl fmt::Display for ObjectIdentifier<'_> {
+    ghost shows = { λ identifier. Some (exactly (specs.identifier_text identifier)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, run) in base128::runs(self.bytes).enumerate() {
-            let value = base128::value_of(run);
-            if index == 0 {
-                // The first subidentifier holds two arcs, 40 * first + second, and the first arc is
-                // at most 2 (8.19.4).
-                match value {
-                    Some(value) if value < 40 => write!(f, "0.{}", value)?,
-                    Some(value) if value < 80 => write!(f, "1.{}", value - 40)?,
-                    Some(value) => write!(f, "2.{}", value - 80)?,
-                    None => {
-                        write!(f, "2.")?;
-                        write_octets(f, run)?;
-                    }
-                }
-            } else {
-                write!(f, ".")?;
-                match value {
-                    Some(value) => write!(f, "{}", value)?,
-                    None => write_octets(f, run)?,
-                }
+        // The first subidentifier holds two arcs, 40 * first + second, and the first arc is at most 2
+        // (8.19.4).
+        let first = base128::first_run(self.bytes);
+        match base128::value_of(first) {
+            Some(value) => {
+                let arc = if value < 80 { value / 40 } else { 2 };
+                write!(f, "{}.{}", arc, value - 40 * arc)?;
             }
+            None => {
+                write!(f, "2.")?;
+                write_octets(f, first)?;
+            }
+        }
+        let mut rest = &self.bytes[first.len()..];
+        while !rest.is_empty() {
+            let run = base128::first_run(rest);
+            write!(f, ".")?;
+            match base128::value_of(run) {
+                Some(value) => write!(f, "{}", value)?,
+                None => write_octets(f, run)?,
+            }
+            rest = &rest[run.len()..];
         }
         Ok(())
     }
 }
 
+/// Whether a subidentifier in `contents` is not in its shortest form.
+fn has_padded_run(contents: &[u8]) -> bool
+    ensures { result ≡ has_padded_run contents.now }
+{
+    let mut rest = contents;
+    while !rest.is_empty() {
+        let run = base128::first_run(rest);
+        if base128::is_padded(run) {
+            return true;
+        }
+        rest = &rest[run.len()..];
+    }
+    false
+}
+
 /// Writes the octets of a subidentifier too large for a number, such as `[ffff7f]`, which takes one
 /// pass where decimal digits would take time quadratic in the length.
-fn write_octets(f: &mut fmt::Formatter<'_>, octets: &[u8]) -> fmt::Result {
+fn write_octets(f: &mut fmt::Formatter<'_>, octets: &[u8]) -> fmt::Result
+    ensures { Shows (exactly (octets_text octets.now)) f.old f.new result }
+{
     write!(f, "[")?;
     for &octet in octets {
-        write!(f, "{:02x}", octet)?;
+        // The library states what `{:x}` writes, but not what it writes under a width.
+        write!(f, "{:x}{:x}", octet / 16, octet % 16)?;
     }
     write!(f, "]")
 }

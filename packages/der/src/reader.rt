@@ -2,11 +2,21 @@
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
+use crate::base256;
 use crate::bit_string::BitString;
 use crate::error::{DerError, DerErrorKind};
 use crate::header::{parse_length, parse_tag};
 use crate::object_identifier::ObjectIdentifier;
 use crate::tag::Tag;
+
+ghost { from Rattle.rattlebell__der.specs.Contents use contents_fault, is_minimal };
+ghost {
+    from Rattle.rattlebell__der.specs.Elements use Fault, element_of, expected_of, header_size, unexpected
+};
+ghost {
+    from Rattle.rattlebell__der.specs.Reading use
+      Fits, ascending, at, conclude, is_next, next_tag, open_element, past, refuse
+};
 
 /// The bounds of a reader, which the caller sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -19,20 +29,26 @@ impl Limits {
     ///
     /// Each read that answers a `Reader` opens one level. With 0 none opens. An element that would open
     /// a deeper one is `DerErrorKind::TooDeep`.
-    pub fn with_max_depth(self, depth: usize) -> Limits {
+    pub fn with_max_depth(self, depth: usize) -> Limits
+        ensures { result ≡ record { max_depth = depth } }
+    {
         let mut limits = self;
         limits.max_depth = depth;
         limits
     }
 
     /// The most levels that may be open below the outermost reader.
-    pub fn max_depth(&self) -> usize {
+    pub fn max_depth(&self) -> usize
+        ensures { result ≡ self.now.max_depth }
+    {
         self.max_depth
     }
 }
 
 /// 32 levels, more than a certificate of RFC 5280 has.
 impl Default for Limits {
+    ghost is_default = { λ limits. limits ≡ record { max_depth = 32 } };
+
     fn default() -> Limits {
         Limits { max_depth: 32 }
     }
@@ -47,6 +63,16 @@ pub struct Element<'a> {
     pub contents: &'a [u8],
     /// The whole element with tag and length, such as the bytes a signature covers.
     pub encoding: &'a [u8],
+}
+
+impl Element<'_> {
+    /// The count of bytes the tag and the length take.
+    fn header_size(&self) -> usize
+        requires { length self.now.contents.now ≤ length self.now.encoding.now }
+        ensures { result ≡ header_size self.now }
+    {
+        self.encoding.len() - self.contents.len()
+    }
 }
 
 /// A position in the elements of a borrowed slice.
@@ -70,36 +96,48 @@ pub struct Reader<'a> {
     base: usize,
     /// How many levels a reader may still open below this one.
     levels_left: usize,
+    ghost within: { position ≤ length bytes.now },
+    ghost addressed: { base + length bytes.now < 2 ^ usize_bits },
 }
 
 impl<'a> Reader<'a> {
     /// A reader at the start of `bytes`, which counts as the outermost input.
-    pub fn new(bytes: &'a [u8], limits: Limits) -> Reader<'a> {
+    pub fn new(bytes: &'a [u8], limits: Limits) -> Reader<'a>
+        ensures { result ≡ specs.outermost bytes limits.max_depth }
+    {
         Reader { bytes, position: 0, base: 0, levels_left: limits.max_depth }
     }
 
     /// Whether no byte is left.
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool
+        ensures { (result ≡ true) ↔ (specs.left self.now ≡ []) }
+    {
         self.position == self.bytes.len()
     }
 
     /// Ends the reading: `Ok(())` when no byte is left, else `DerErrorKind::TrailingBytes`.
-    pub fn finish(self) -> Result<(), DerError> {
+    pub fn finish(self) -> Result<(), DerError>
+        ensures { result ≡ specs.finish self }
+    {
         if self.is_empty() {
             Ok(())
         } else {
-            Err(self.error_at(DerErrorKind::TrailingBytes, self.position))
+            Err(self.error_at(DerErrorKind::TrailingBytes, 0))
         }
     }
 
     /// The tag of the next element, or `Ok(None)` when the reader is empty. A malformed tag is an
     /// `Err`; the length and the contents are not looked at.
-    pub fn peek_tag(&self) -> Result<Option<Tag>, DerError> {
+    pub fn peek_tag(&self) -> Result<Option<Tag>, DerError>
+        ensures { result ≡ specs.peek_tag self.now }
+    {
         Ok(self.next_tag()?.map(|(tag, _)| tag))
     }
 
     /// The next element, whatever its tag is.
-    pub fn read_element(&mut self) -> Result<Element<'a>, DerError> {
+    pub fn read_element(&mut self) -> Result<Element<'a>, DerError>
+        ensures { (result, self.new) ≡ specs.read_element self.old }
+    {
         let element = self.next_element()?;
         match contents_fault(element.tag, element.contents) {
             Some(kind) => Err(self.contents_error(kind, &element)),
@@ -112,8 +150,10 @@ impl<'a> Reader<'a> {
 
     /// The next element when its tag is `tag`, or `Ok(None)` when it has another tag or the reader is
     /// empty. A malformed tag is an `Err`, and so is an element that has the tag and is malformed.
-    pub fn read_optional(&mut self, tag: Tag) -> Result<Option<Element<'a>>, DerError> {
-        if self.peek_tag()? == Some(tag) {
+    pub fn read_optional(&mut self, tag: Tag) -> Result<Option<Element<'a>>, DerError>
+        ensures { (result, self.new) ≡ specs.optional tag specs.read_element self.old }
+    {
+        if self.is_next(tag)? {
             Ok(Some(self.read_element()?))
         } else {
             Ok(None)
@@ -128,7 +168,9 @@ impl<'a> Reader<'a> {
     ///
     /// `read_constructed(Tag::SET)` opens a SET of fields with different types. DER orders them by their
     /// tags (X.690, 10.3), so read them field by field in that order.
-    pub fn read_constructed(&mut self, tag: Tag) -> Result<Reader<'a>, DerError> {
+    pub fn read_constructed(&mut self, tag: Tag) -> Result<Reader<'a>, DerError>
+        ensures { (result, self.new) ≡ specs.read_constructed tag self.old }
+    {
         let element = self.next_expected(tag)?;
         if !tag.is_constructed {
             return Err(self.unexpected_tag(tag, &element));
@@ -137,7 +179,9 @@ impl<'a> Reader<'a> {
     }
 
     /// A reader over the elements of a SEQUENCE or a SEQUENCE OF, one level deeper.
-    pub fn read_sequence(&mut self) -> Result<Reader<'a>, DerError> {
+    pub fn read_sequence(&mut self) -> Result<Reader<'a>, DerError>
+        ensures { (result, self.new) ≡ specs.read_constructed specs.sequence_tag self.old }
+    {
         self.read_constructed(Tag::SEQUENCE)
     }
 
@@ -148,7 +192,9 @@ impl<'a> Reader<'a> {
     /// that one with `read_constructed(Tag::SET)`.
     ///
     /// The check reads each element of the set once, without what is nested in it.
-    pub fn read_set(&mut self) -> Result<Reader<'a>, DerError> {
+    pub fn read_set(&mut self) -> Result<Reader<'a>, DerError>
+        ensures { (result, self.new) ≡ specs.read_set self.old }
+    {
         let mut after = *self;
         let elements = after.read_constructed(Tag::SET)?;
         elements.check_ascending()?;
@@ -161,7 +207,9 @@ impl<'a> Reader<'a> {
     /// An EXPLICIT field holds one element: read it and call `finish`, which refuses a second one. An
     /// IMPLICIT field of a constructed type holds the elements of that type. The order of an IMPLICIT
     /// SET OF is not checked.
-    pub fn read_context_constructed(&mut self, number: u32) -> Result<Reader<'a>, DerError> {
+    pub fn read_context_constructed(&mut self, number: u32) -> Result<Reader<'a>, DerError>
+        ensures { (result, self.new) ≡ specs.read_constructed (specs.context_tag true number) self.old }
+    {
         self.read_constructed(Tag::context_constructed(number))
     }
 
@@ -176,8 +224,34 @@ impl<'a> Reader<'a> {
         &mut self,
         number: u32,
         read: impl FnOnce(&mut Reader<'a>) -> Result<T, E>,
-    ) -> Result<Option<T>, E> {
-        if self.peek_tag()? != Some(Tag::context_constructed(number)) {
+    ) -> Result<Option<T>, E>
+        ensures refuses {
+            (error : types.error-DerError)
+              → (specs.optional_field number self.old).0 ≡ Err error
+              → (mapped : E) × E-From.from_gives error mapped × (result ≡ Err mapped) × (self.new ≡ self.old)
+        }
+        ensures finds_none {
+            (specs.optional_field number self.old).0 ≡ Ok None → (result ≡ Ok None) × (self.new ≡ self.old)
+        }
+        ensures reads {
+            (field : types.reader-Reader)
+              → (specs.optional_field number self.old).0 ≡ Ok (Some field)
+              → (field_left : types.reader-Reader)
+                × (answer : Result T E)
+                × impl-FnOnce-FnOnce.post read (record { old = field; new = field_left }) answer
+                × ((error : E) → answer ≡ Err error → (result ≡ Err error) × (self.new ≡ self.old))
+                × ((value : T) (error : types.error-DerError)
+                    → answer ≡ Ok value
+                    → specs.finish field_left ≡ Err error
+                    → (mapped : E) × E-From.from_gives error mapped × (result ≡ Err mapped)
+                      × (self.new ≡ self.old))
+                × ((value : T)
+                    → answer ≡ Ok value
+                    → specs.finish field_left ≡ Ok tt
+                    → (result ≡ Ok (Some value)) × (self.new ≡ (specs.optional_field number self.old).1))
+        }
+    {
+        if !self.is_next(Tag::context_constructed(number))? {
             return Ok(None);
         }
         let mut after = *self;
@@ -189,40 +263,54 @@ impl<'a> Reader<'a> {
     }
 
     /// The value of a BOOLEAN.
-    pub fn read_boolean(&mut self) -> Result<bool, DerError> {
+    pub fn read_boolean(&mut self) -> Result<bool, DerError>
+        ensures { (result, self.new) ≡ specs.read_value specs.boolean_tag specs.boolean_of self.old }
+    {
         self.read_value(Tag::BOOLEAN, boolean_value)
     }
 
     /// Reads a NULL.
-    pub fn read_null(&mut self) -> Result<(), DerError> {
+    pub fn read_null(&mut self) -> Result<(), DerError>
+        ensures { (result, self.new) ≡ specs.read_value specs.null_tag specs.null_of self.old }
+    {
         self.read_value(Tag::NULL, null_value)
     }
 
     /// The magnitude of an INTEGER that is not negative, most significant byte first, without the
     /// zero byte that only holds the sign. It is never empty: zero is one byte 0x00. A negative number
     /// is `DerErrorKind::NegativeInteger`.
-    pub fn read_unsigned_integer(&mut self) -> Result<&'a [u8], DerError> {
+    pub fn read_unsigned_integer(&mut self) -> Result<&'a [u8], DerError>
+        ensures { (result, self.new) ≡ specs.read_value specs.integer_tag specs.magnitude_of self.old }
+    {
         self.read_value(Tag::INTEGER, integer_magnitude)
     }
 
     /// The value of an INTEGER from 0 to `u64::MAX`. A negative number is
     /// `DerErrorKind::NegativeInteger` and a larger one `DerErrorKind::IntegerTooLarge`.
-    pub fn read_small_integer(&mut self) -> Result<u64, DerError> {
+    pub fn read_small_integer(&mut self) -> Result<u64, DerError>
+        ensures { (result, self.new) ≡ specs.read_value specs.integer_tag specs.small_integer_of self.old }
+    {
         self.read_value(Tag::INTEGER, small_integer_value)
     }
 
     /// The value of an OBJECT IDENTIFIER.
-    pub fn read_object_identifier(&mut self) -> Result<ObjectIdentifier<'a>, DerError> {
+    pub fn read_object_identifier(&mut self) -> Result<ObjectIdentifier<'a>, DerError>
+        ensures { (result, self.new) ≡ specs.read_value specs.object_identifier_tag specs.identifier_of self.old }
+    {
         self.read_value(Tag::OBJECT_IDENTIFIER, ObjectIdentifier::from_contents)
     }
 
     /// The value of a BIT STRING.
-    pub fn read_bit_string(&mut self) -> Result<BitString<'a>, DerError> {
+    pub fn read_bit_string(&mut self) -> Result<BitString<'a>, DerError>
+        ensures { (result, self.new) ≡ specs.read_value specs.bit_string_tag specs.bit_string_of self.old }
+    {
         self.read_value(Tag::BIT_STRING, BitString::from_contents)
     }
 
     /// The bytes of an OCTET STRING.
-    pub fn read_octet_string(&mut self) -> Result<&'a [u8], DerError> {
+    pub fn read_octet_string(&mut self) -> Result<&'a [u8], DerError>
+        ensures { (result, self.new) ≡ specs.read_value specs.octet_string_tag specs.octets_of self.old }
+    {
         self.read_value(Tag::OCTET_STRING, |contents| Ok(contents))
     }
 
@@ -230,7 +318,9 @@ impl<'a> Reader<'a> {
     /// certificate, one level deeper. Its errors count from the start of the outermost input.
     ///
     /// The contents are not checked until the caller reads them: read every element and call `finish`.
-    pub fn read_octet_string_as_reader(&mut self) -> Result<Reader<'a>, DerError> {
+    pub fn read_octet_string_as_reader(&mut self) -> Result<Reader<'a>, DerError>
+        ensures { (result, self.new) ≡ specs.read_nested specs.octet_string_tag self.old }
+    {
         let element = self.next_expected(Tag::OCTET_STRING)?;
         self.open(&element)
     }
@@ -241,7 +331,20 @@ impl<'a> Reader<'a> {
         &mut self,
         tag: Tag,
         value_of: impl Fn(&'a [u8]) -> Result<T, DerErrorKind>,
-    ) -> Result<T, DerError> {
+    ) -> Result<T, DerError>
+        ensures refuses {
+            (fault : Fault)
+              → expected_of tag (specs.left self.old) ≡ Err fault
+              → (result, self.new) ≡ refuse self.old fault
+        }
+        ensures concludes {
+            (element : types.reader-Element)
+              → expected_of tag (specs.left self.old) ≡ Ok element
+              → (value : Result T types.error-DerErrorKind)
+                × impl-Fn-Fn.post value_of element.contents value
+                × ((result, self.new) ≡ conclude self.old element value)
+        }
+    {
         let element = self.next_expected(tag)?;
         match value_of(element.contents) {
             Ok(value) => {
@@ -252,37 +355,52 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Whether the next element has the tag `tag`. A malformed tag is an `Err`.
+    fn is_next(&self, tag: Tag) -> Result<bool, DerError>
+        ensures { result ≡ is_next tag self.now }
+    {
+        Ok(self.next_tag()?.is_some_and(|(next, _)| next.is(tag)))
+    }
+
     /// `next_element`, or `DerErrorKind::UnexpectedTag` when its tag is not `tag`.
-    fn next_expected(&self, tag: Tag) -> Result<Element<'a>, DerError> {
+    fn next_expected(&self, tag: Tag) -> Result<Element<'a>, DerError>
+        ensures { result ≡ at self.now (expected_of tag (specs.left self.now)) }
+        ensures fits { (element : types.reader-Element) → result ≡ Ok element → Fits self.now element }
+    {
         let element = self.next_element()?;
-        if element.tag == tag { Ok(element) } else { Err(self.unexpected_tag(tag, &element)) }
+        if element.tag.is(tag) { Ok(element) } else { Err(self.unexpected_tag(tag, &element)) }
     }
 
     /// The tag at the position and the count of octets it takes, or `None` when the reader is empty.
-    fn next_tag(&self) -> Result<Option<(Tag, usize)>, DerError> {
+    fn next_tag(&self) -> Result<Option<(Tag, usize)>, DerError>
+        ensures { result ≡ next_tag self.now }
+    {
         if self.is_empty() {
             return Ok(None);
         }
         match parse_tag(&self.bytes[self.position..]) {
             Ok(parsed) => Ok(Some(parsed)),
-            Err(kind) => Err(self.error_at(kind, self.position)),
+            Err(kind) => Err(self.error_at(kind, 0)),
         }
     }
 
     /// The element at the position, without a move. Its contents are not judged.
-    fn next_element(&self) -> Result<Element<'a>, DerError> {
+    fn next_element(&self) -> Result<Element<'a>, DerError>
+        ensures { result ≡ at self.now (element_of (specs.left self.now)) }
+        ensures fits { (element : types.reader-Element) → result ≡ Ok element → Fits self.now element }
+    {
         let Some((tag, tag_size)) = self.next_tag()? else {
-            return Err(self.error_at(DerErrorKind::MissingElement, self.position));
+            return Err(self.error_at(DerErrorKind::MissingElement, 0));
         };
         let rest = &self.bytes[self.position..];
         let (length, length_size) = match parse_length(&rest[tag_size..]) {
             Ok(parsed) => parsed,
-            Err(DerErrorKind::Truncated) => return Err(self.error_at(DerErrorKind::Truncated, self.position)),
-            Err(kind) => return Err(self.error_at(kind, self.position + tag_size)),
+            Err(DerErrorKind::Truncated) => return Err(self.error_at(DerErrorKind::Truncated, 0)),
+            Err(kind) => return Err(self.error_at(kind, tag_size)),
         };
         let start = tag_size + length_size;
         if length > (rest.len() - start) as u64 {
-            return Err(self.error_at(DerErrorKind::Truncated, self.position));
+            return Err(self.error_at(DerErrorKind::Truncated, 0));
         }
         let end = start + length as usize;
         Ok(Element { tag, contents: &rest[start..end], encoding: &rest[..end] })
@@ -291,13 +409,15 @@ impl<'a> Reader<'a> {
     /// Checks that the encodings of the elements left ascend. X.690 compares two encodings as if the
     /// shorter one were padded with zero bytes. An element says its own length, so no encoding is the
     /// start of another, and the order of slices is the same.
-    fn check_ascending(mut self) -> Result<(), DerError> {
+    fn check_ascending(mut self) -> Result<(), DerError>
+        ensures { result ≡ ascending self }
+    {
         let mut previous: &[u8] = &[];
         while !self.is_empty() {
-            let start = self.position;
+            let before = self;
             let element = self.read_element()?;
-            if element.encoding < previous {
-                return Err(self.error_at(DerErrorKind::UnsortedSet, start));
+            if Ord::cmp(element.encoding, previous).is_lt() {
+                return Err(before.error_at(DerErrorKind::UnsortedSet, 0));
             }
             previous = element.encoding;
         }
@@ -306,14 +426,17 @@ impl<'a> Reader<'a> {
 
     /// A reader over the contents of `element`, the element at the position, one level deeper, and moves
     /// the position over it. `DerErrorKind::TooDeep` when no level is left.
-    fn open(&mut self, element: &Element<'a>) -> Result<Reader<'a>, DerError> {
+    fn open(&mut self, element: &Element<'a>) -> Result<Reader<'a>, DerError>
+        requires { Fits self.old element.now }
+        ensures { (result, self.new) ≡ open_element self.old element.now }
+    {
         if self.levels_left == 0 {
-            return Err(self.error_at(DerErrorKind::TooDeep, self.position));
+            return Err(self.error_at(DerErrorKind::TooDeep, 0));
         }
         let nested = Reader {
             bytes: element.contents,
             position: 0,
-            base: self.base + self.contents_position(element),
+            base: self.offset_at(element.header_size()),
             levels_left: self.levels_left - 1,
         };
         self.advance_past(element);
@@ -321,43 +444,59 @@ impl<'a> Reader<'a> {
     }
 
     /// Moves the position over `element`, the element at the position.
-    fn advance_past(&mut self, element: &Element<'a>) {
+    fn advance_past(&mut self, element: &Element<'a>)
+        requires { Fits self.old element.now }
+        ensures { self.new ≡ past self.old element.now }
+    {
         self.position += element.encoding.len();
     }
 
-    /// The index in `bytes` of the contents of `element`, the element at the position.
-    fn contents_position(&self, element: &Element<'a>) -> usize {
-        self.position + (element.encoding.len() - element.contents.len())
-    }
-
     /// An error at the contents of `element`, the element at the position.
-    fn contents_error(&self, kind: DerErrorKind, element: &Element<'a>) -> DerError {
-        self.error_at(kind, self.contents_position(element))
+    fn contents_error(&self, kind: DerErrorKind, element: &Element<'a>) -> DerError
+        requires { Fits self.now element.now }
+        ensures { result ≡ specs.error_of self.now (kind, header_size element.now) }
+    {
+        self.error_at(kind, element.header_size())
     }
 
     /// The error of a read that asks for the tag `expected` at `element`, the element at the position.
-    fn unexpected_tag(&self, expected: Tag, element: &Element<'a>) -> DerError {
-        self.error_at(DerErrorKind::UnexpectedTag { expected, found: element.tag }, self.position)
+    fn unexpected_tag(&self, expected: Tag, element: &Element<'a>) -> DerError
+        ensures { result ≡ specs.error_of self.now (unexpected expected element.now) }
+    {
+        self.error_at(DerErrorKind::UnexpectedTag { expected, found: element.tag }, 0)
     }
 
-    /// An error at the index `position` of `bytes`, counted from the start of the outermost input.
-    fn error_at(&self, kind: DerErrorKind, position: usize) -> DerError {
-        DerError { kind, offset: self.base + position }
+    /// An error at `index`, counted from the position.
+    fn error_at(&self, kind: DerErrorKind, index: usize) -> DerError
+        requires { index ≤ length (specs.left self.now) }
+        ensures { result ≡ specs.error_of self.now (kind, index) }
+    {
+        DerError { kind, offset: self.offset_at(index) }
+    }
+
+    /// The offset in the outermost input of `index`, counted from the position.
+    fn offset_at(&self, index: usize) -> usize
+        requires { index ≤ length (specs.left self.now) }
+        ensures { result ≡ specs.offset_at self.now index }
+    {
+        self.base + (self.position + index)
     }
 }
 
 /// What DER refuses in the contents of an element with the tag `tag`, for the universal types whose
 /// contents have rules of their own.
-fn contents_fault(tag: Tag, contents: &[u8]) -> Option<DerErrorKind> {
-    if tag == Tag::BOOLEAN {
+fn contents_fault(tag: Tag, contents: &[u8]) -> Option<DerErrorKind>
+    ensures { result ≡ contents_fault tag contents.now }
+{
+    if tag.is(Tag::BOOLEAN) {
         boolean_value(contents).err()
-    } else if tag == Tag::INTEGER || tag == Tag::ENUMERATED {
+    } else if tag.is(Tag::INTEGER) || tag.is(Tag::ENUMERATED) {
         minimal_integer(contents).err()
-    } else if tag == Tag::BIT_STRING {
+    } else if tag.is(Tag::BIT_STRING) {
         BitString::from_contents(contents).err()
-    } else if tag == Tag::NULL {
+    } else if tag.is(Tag::NULL) {
         null_value(contents).err()
-    } else if tag == Tag::OBJECT_IDENTIFIER {
+    } else if tag.is(Tag::OBJECT_IDENTIFIER) {
         ObjectIdentifier::from_contents(contents).err()
     } else {
         None
@@ -365,7 +504,9 @@ fn contents_fault(tag: Tag, contents: &[u8]) -> Option<DerErrorKind> {
 }
 
 /// The value of the contents of a BOOLEAN (X.690, 11.1).
-fn boolean_value(contents: &[u8]) -> Result<bool, DerErrorKind> {
+fn boolean_value(contents: &[u8]) -> Result<bool, DerErrorKind>
+    ensures { result ≡ specs.boolean_of contents.now }
+{
     match contents {
         [0x00] => Ok(false),
         [0xff] => Ok(true),
@@ -374,13 +515,19 @@ fn boolean_value(contents: &[u8]) -> Result<bool, DerErrorKind> {
 }
 
 /// The value of the contents of a NULL, which are empty.
-fn null_value(contents: &[u8]) -> Result<(), DerErrorKind> {
+fn null_value(contents: &[u8]) -> Result<(), DerErrorKind>
+    ensures { result ≡ specs.null_of contents.now }
+{
     contents.is_empty().then_some(()).ok_or(DerErrorKind::InvalidNull)
 }
 
 /// The contents of an INTEGER or an ENUMERATED, a two's complement number, once they are in their
 /// shortest form: not empty, and the first nine bits not all alike (X.690, 8.3.2).
-fn minimal_integer(contents: &[u8]) -> Result<&[u8], DerErrorKind> {
+fn minimal_integer(contents: &[u8]) -> Result<&[u8], DerErrorKind>
+    ensures {
+        result ≡ cond (is_minimal contents.now) (Ok contents) (Err types.InvalidInteger)
+    }
+{
     let is_minimal = match contents {
         [] => false,
         [0x00, second, ..] => second & 0x80 != 0,
@@ -391,7 +538,9 @@ fn minimal_integer(contents: &[u8]) -> Result<&[u8], DerErrorKind> {
 }
 
 /// The magnitude of the contents of an INTEGER that is not negative, without the byte of the sign.
-fn integer_magnitude(contents: &[u8]) -> Result<&[u8], DerErrorKind> {
+fn integer_magnitude(contents: &[u8]) -> Result<&[u8], DerErrorKind>
+    ensures { result ≡ specs.magnitude_of contents.now }
+{
     match minimal_integer(contents)? {
         [0x80..=0xff, ..] => Err(DerErrorKind::NegativeInteger),
         [0x00, magnitude @ ..] if !magnitude.is_empty() => Ok(magnitude),
@@ -400,14 +549,12 @@ fn integer_magnitude(contents: &[u8]) -> Result<&[u8], DerErrorKind> {
 }
 
 /// The value of the contents of an INTEGER from 0 to `u64::MAX`.
-fn small_integer_value(contents: &[u8]) -> Result<u64, DerErrorKind> {
+fn small_integer_value(contents: &[u8]) -> Result<u64, DerErrorKind>
+    ensures { result ≡ specs.small_integer_of contents.now }
+{
     let magnitude = integer_magnitude(contents)?;
     if magnitude.len() > 8 {
         return Err(DerErrorKind::IntegerTooLarge);
     }
-    let mut value: u64 = 0;
-    for &byte in magnitude {
-        value = value << 8 | byte as u64;
-    }
-    Ok(value)
+    Ok(base256::value_of(magnitude))
 }
