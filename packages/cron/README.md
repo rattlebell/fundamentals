@@ -5,7 +5,34 @@ Cron expressions and the runs they name in a time zone: five fields, six with th
 each clock change. The caller brings the clock and the zone and starts the job itself. Bad input is an `Err`, never a
 panic, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- `Schedule::parse` returns the one result that `specs/Expression.antt` gives a text: the values that each field names,
+  how the two days join, and whether the second, the minute, or the hour starts with `*`; or the first fault, with its
+  index where it lies in a field.
+- Every `Schedule` names values within the range of each field alone.
+- `next_after` returns the first run after `instant`, and `None` only where none lies less than 400 years later.
+  `previous_before` returns the last run before `instant`, and `None` only where none lies up to 400 years earlier. The
+  400 years count from the whole second of `instant`. Both read the one set of runs that `specs/Runs.antt` defines,
+  clock changes included.
+- `Display` of `ParseError`, `Field`, and `Fault` writes exactly its text for a plain `{}`, and fails only when its
+  writer does.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller, to import from
+`Rattle.rattlebell__cron.specs.Lemmas.Laws`:
+
+- `next_after` and `previous_before` have one right result for each input, and each run is a whole second.
+- No run lies between an instant and its next run, so from a run `previous_before` of `next_after` leads back to it.
+- A fixed schedule runs once for each local time, also for one that the clock shows twice.
+- Where `next_after` finds none, there is no later run at all, however far: for an `instant` from three days after the
+  last change that the file of the zone lists, in whose second no run lies.
+- Each shorthand reads as the five fields that it stands for.
+
+Not proven: that `specs/` says what the manual of Vixie cron asks, which a reader has to compare; the bounds on work and
+memory below; the text `Display` writes for a hole with options such as `{:>30}`; and the text `Debug` writes.
 
 ## Example
 
