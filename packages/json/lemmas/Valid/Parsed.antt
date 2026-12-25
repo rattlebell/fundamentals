@@ -1,0 +1,231 @@
+-- A parsed value is valid, and nests no deeper than the limit.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.core.specs.Text.Char use is_ascii_digit
+from Rattle.rattlebell__json.specs.Lemmas.Members use new_keeps_distinct
+from Rattle.rattlebell__json.specs.Lemmas.Valid use
+    array_is_valid, depth_from_members, depth_of_array, object_is_valid, with_last
+from Rattle.rattlebell__json.specs.Lemmas.Valid.Numbers use read_is_valid
+from Rattle.rattlebell__json.specs.Numerals use number
+from Rattle.rattlebell__json.specs.Reading use
+    Due, Open, Step, a_colon, a_key, a_value, after, first_item, first_key, goes, in_array, in_object, key, nested,
+    parse, run, start, step, stops, token, word, words
+from Rattle.rattlebell__json.specs.Tokens use Fault, characters, quote
+from Rattle.rattlebell__json.specs.Values use IsValid, Member, array_of, depth, holds_key, is_key, members, object_of
+from Rattle.rattlebell__json.types use
+    DuplicateKey, Number, String, make, number-Number, object-Object-pair-list-back, object-Object-pair-list-view-back,
+    value-Value
+from Rattle.std.specs.Collections.BTree use Each
+from Rattle.std.specs.Collections.Hashed use AreDistinct
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, subst, sym, ◌≡◌
+
+mod _ (max_depth : ℕ) where
+  -- ---- What holds between two bytes
+
+  -- Valid, and no deeper than the limit with `level` containers around it.
+  abbrev IsFine : (level : ℕ) → value-Value → Type 0
+  IsFine level value = IsValid value × depth value + level ≤ max_depth
+
+  abbrev AreFine : (level : ℕ) → List Member → Type 0
+  AreFine level its_members = AreDistinct is_key its_members × Each (λ member. IsFine level member.1) its_members
+
+  abbrev IsKept : (level : ℕ) → Open → Type 0
+  IsKept level (in_array items) = Each (IsFine level) items
+  IsKept level (in_object its_members name) = AreFine level its_members × (holds_key name its_members ≡ false)
+
+  abbrev AreKept : List Open → Type 0
+  AreKept [] = Unit {0}
+  AreKept (first ∷ outer) = (length (first ∷ outer) ≤ max_depth) × IsKept (length (first ∷ outer)) first × AreKept outer
+
+  abbrev IsReady : (level : ℕ) → Due → Type 0
+  IsReady _ a_value = Unit {0}
+  IsReady level first_item = suc level ≤ max_depth
+  IsReady level first_key = suc level ≤ max_depth
+  IsReady level (a_key its_members) = (suc level ≤ max_depth) × AreFine (suc level) its_members
+  IsReady level (a_colon its_members name) =
+      (suc level ≤ max_depth) × AreFine (suc level) its_members × (holds_key name its_members ≡ false)
+  IsReady level (after it) = IsFine level it
+
+  data Keeps : Step → Type 0 where
+    goes_on : {skip : ℕ} {next : Due} {around : List Open}
+        → IsReady (length around) next → AreKept around → Keeps (goes skip next around)
+    ends : {fault : Fault} → Keeps (stops fault)
+
+  -- ---- An array or an object that closes
+
+  fine_array : (level : ℕ) (items : List value-Value)
+      → suc level ≤ max_depth → Each (IsFine (suc level)) items → IsFine level (array_of items)
+  fine_array level items below fine =
+      (array_is_valid items (valid items fine),
+        grind only (depth_of_array (max_depth - suc level) items (shallow items fine), below))
+    where
+      valid : (items : List value-Value) → Each (IsFine (suc level)) items → Each IsValid items
+      valid [] _ = tt
+      valid (_ ∷ rest) (first, others) = (first.0, valid rest others)
+      shallow : (items : List value-Value) → Each (IsFine (suc level)) items
+          → Each (λ item. depth item ≤ max_depth - suc level) items
+      shallow [] _ = tt
+      shallow (_ ∷ rest) (first, others) = (omega only (first.1), shallow rest others)
+
+  fine_object : (level : ℕ) (its_members : List Member)
+      → suc level ≤ max_depth → AreFine (suc level) its_members → IsFine level (object_of its_members)
+  fine_object level its_members below (distinct, fine) =
+      let object = make (object-Object-pair-list-back its_members) in
+      let holds : its_members ≡ members object = sym (object-Object-pair-list-view-back its_members) in
+      let most = max_depth - suc level in
+      (object_is_valid object (subst (AreDistinct is_key) holds distinct)
+        (subst (Each λ member. IsValid member.1) holds (valid its_members fine)),
+        grind only (depth_from_members most object
+          (subst (Each λ member. depth member.1 ≤ most) holds (shallow its_members fine)), below))
+    where
+      valid : (its_members : List Member) → Each (λ member. IsFine (suc level) member.1) its_members
+          → Each (λ member. IsValid member.1) its_members
+      valid [] _ = tt
+      valid (_ ∷ rest) (first, others) = (first.0, valid rest others)
+      shallow : (its_members : List Member) → Each (λ member. IsFine (suc level) member.1) its_members
+          → Each (λ member. depth member.1 ≤ max_depth - suc level) its_members
+      shallow [] _ = tt
+      shallow (_ ∷ rest) (first, others) = (omega only (first.1), shallow rest others)
+
+  -- ---- One byte
+
+  scalar_fits : (around : List Open) → AreKept around → 0 + length around ≤ max_depth
+  scalar_fits [] _ = omega
+  scalar_fits (_ ∷ _) kept = omega only (kept.0)
+
+  by_cond : (test : Bool) {yes no : Step}
+      → (test ≡ true → Keeps yes) → (test ≡ false → Keeps no) → Keeps (cond test yes no)
+  by_cond true holds _ = holds refl
+  by_cond false _ fails = fails refl
+
+  mod _ (at byte : ℕ) (rest : List ℕ) where
+    word_keeps : (around : List Open) (left : List (List ℕ × value-Value))
+        → Each (λ pair. IsValid pair.1 × (depth pair.1 ≡ 0)) left → AreKept around
+        → Keeps (word max_depth at byte rest around left)
+    word_keeps _ [] _ _ = ends
+    word_keeps around ((_, _) ∷ others) (first, fine) kept =
+        by_cond _ (λ _. goes_on (first.0, omega only (first.1, scalar_fits around kept)) kept)
+          λ _. word_keeps around others fine kept
+
+    start_keeps : (around : List Open) → AreKept around → Keeps (start max_depth at byte rest around)
+    start_keeps around kept =
+        by_cond (eqb byte 91) (λ _. nested_keeps first_item λ below. below) λ _.
+          by_cond (eqb byte 123) (λ _. nested_keeps first_key λ below. below) λ _.
+            by_cond (eqb byte quote) (λ _. text_keeps (characters 0 (at + 1) [] rest)) λ _.
+              by_cond (eqb byte 45 || is_ascii_digit byte) (λ _. number_keeps (number at (byte ∷ rest)) refl)
+                λ _. word_keeps around words ((tt, refl), ((tt, refl), ((tt, refl), tt))) kept
+      where
+        nested_keeps : (first : Due) → (suc (length around) ≤ max_depth → IsReady (length around) first)
+            → Keeps (nested max_depth at byte rest around first)
+        nested_keeps _ ready =
+            by_cond (leb max_depth (length around)) (λ _. ends) λ below. goes_on (ready (grind only below)) kept
+        text_keeps : (read : Result (List ℕ × ℕ) Fault) → Keeps (elim read [
+            | Ok (text, end) ↦ goes (end - (at + 1)) (after (String text)) around
+            | Err fault ↦ stops fault
+          ])
+        text_keeps (Ok (_, _)) = goes_on (tt, scalar_fits around kept) kept
+        text_keeps (Err _) = ends
+        number_keeps : (read : Result (number-Number × ℕ) Fault) → number at (byte ∷ rest) ≡ read
+            → Keeps (elim read [
+              | Ok (it, end) ↦ goes (end - (at + 1)) (after (Number it)) around
+              | Err fault ↦ stops fault
+            ])
+        number_keeps (Ok (it, end)) is =
+            goes_on (read_is_valid at (byte ∷ rest) it end is, scalar_fits around kept) kept
+        number_keeps (Err _) _ = ends
+
+    key_keeps : (around : List Open) (its_members : List Member)
+        → suc (length around) ≤ max_depth → AreFine (suc (length around)) its_members → AreKept around
+        → Keeps (key max_depth at byte rest around its_members)
+    key_keeps around its_members below fine kept =
+        by_cond _ (λ _. name_keeps (characters 0 (at + 1) [] rest)) λ _. ends
+      where
+        name_keeps : (read : Result (List ℕ × ℕ) Fault) → Keeps (elim read [
+            | Ok (name, end) ↦
+                cond (holds_key name its_members) (stops (DuplicateKey, at))
+                  (goes (end - (at + 1)) (a_colon its_members name) around)
+            | Err fault ↦ stops fault
+          ])
+        name_keeps (Ok (_, _)) = by_cond _ (λ _. ends) λ is_new. goes_on (below, fine, is_new) kept
+        name_keeps (Err _) = ends
+
+    token_keeps : (due : Due) (around : List Open) → IsReady (length around) due → AreKept around
+        → Keeps (token max_depth at byte rest due around)
+    token_keeps a_value around _ kept = start_keeps around kept
+    token_keeps first_item around below kept =
+        by_cond _ (λ _. goes_on (fine_array (length around) [] below tt) kept)
+          λ _. start_keeps (in_array [] ∷ around) (below, tt, kept)
+    token_keeps first_key around below kept =
+        by_cond _ (λ _. goes_on (fine_object (length around) [] below (tt, tt)) kept)
+          λ _. key_keeps around [] below (tt, tt) kept
+    token_keeps (a_key its_members) around (below, fine) kept = key_keeps around its_members below fine kept
+    token_keeps (a_colon _ _) _ (below, fine, is_new) kept =
+        by_cond _ (λ _. goes_on tt (below, (fine, is_new), kept)) λ _. ends
+    token_keeps (after _) [] _ _ = ends
+    token_keeps (after it) (in_array items ∷ around) ready (below, fine, kept) =
+        let fine = with_last items it fine ready in
+        by_cond (eqb byte 44)
+          (λ _. goes_on {next = a_value} {around = in_array (items ++ [ it ]) ∷ around} tt (below, fine, kept))
+          λ _. by_cond (eqb byte 93)
+            (λ _. goes_on {next = after (array_of (items ++ [ it ]))} (fine_array (length around) _ below fine) kept)
+            λ _. ends
+    token_keeps (after it) (in_object its_members name ∷ around) ready (below, ((distinct, fine), is_new), kept) =
+        let now_members = its_members ++ [ (name, it) ] in
+        let fine : AreFine (suc (length around)) now_members =
+          (new_keeps_distinct name it its_members distinct is_new, with_last its_members (name, it) fine ready) in
+        by_cond (eqb byte 44) (λ _. goes_on {next = a_key now_members} (below, fine) kept)
+          λ _. by_cond (eqb byte 125)
+            (λ _. goes_on {next = after (object_of now_members)} (fine_object (length around) _ below fine) kept)
+            λ _. ends
+
+    step_keeps : (due : Due) (around : List Open) → IsReady (length around) due → AreKept around
+        → Keeps (step max_depth at byte rest due around)
+    step_keeps due around ready kept = by_cond _ (λ _. goes_on ready kept) λ _. token_keeps due around ready kept
+
+  -- ---- The whole text
+
+  run_is_fine : (skip at : ℕ) (due : Due) (around : List Open) (text : List ℕ) (value : value-Value)
+      → IsReady (length around) due → AreKept around → run max_depth skip at due around text ≡ Ok value
+      → IsFine 0 value
+  run_is_fine _ _ (after it) [] [] value ready _ is = subst (IsFine 0) (cc only is) ready
+  run_is_fine _ _ (after _) (_ ∷ _) [] _ _ _ is = absurd (grind only is)
+  run_is_fine _ _ a_value _ [] _ _ _ is = absurd (grind only is)
+  run_is_fine _ _ first_item _ [] _ _ _ is = absurd (grind only is)
+  run_is_fine _ _ first_key _ [] _ _ _ is = absurd (grind only is)
+  run_is_fine _ _ (a_key _) _ [] _ _ _ is = absurd (grind only is)
+  run_is_fine _ _ (a_colon _ _) _ [] _ _ _ is = absurd (grind only is)
+  run_is_fine (suc skip) at due around (_ ∷ rest) value ready kept is =
+      run_is_fine skip (at + 1) due around rest value ready kept is
+  run_is_fine zero at due around (byte ∷ rest) value ready kept is =
+      by_step (step max_depth at byte rest due around) refl (step_keeps at byte rest due around ready kept)
+        λ skip next now_around. run_is_fine skip (at + 1) next now_around rest value
+    where
+      by_step : (taken : Step) → step max_depth at byte rest due around ≡ taken → Keeps taken
+          → ((skip : ℕ) (next : Due) (now_around : List Open)
+              → IsReady (length now_around) next → AreKept now_around
+              → run max_depth skip (at + 1) next now_around rest ≡ Ok value → IsFine 0 value)
+          → IsFine 0 value
+      by_step (goes skip next now_around) e (goes_on ready kept) later =
+          later skip next now_around ready kept (grind only (is, e))
+      by_step (stops _) e _ _ = absurd (grind only (is, e))
+
+  mod _ (text : List ℕ) (value : value-Value) (reads : parse max_depth text ≡ Ok value) where
+    is_fine : IsFine 0 value
+    is_fine = by_answer (run max_depth 0 0 a_value [] text) refl
+      where
+        by_answer : (answer : Result value-Value Fault) → run max_depth 0 0 a_value [] text ≡ answer → IsFine 0 value
+        by_answer (Ok _) e = run_is_fine 0 0 a_value [] text value tt tt (grind only (reads, e))
+        by_answer (Err _) e = absurd (grind only (reads, e))
+
+    -- What `parse` returns is valid: each number has its one form, and no object holds a key twice.
+    pub parsed_is_valid : IsValid value
+    parsed_is_valid = is_fine.0
+
+    -- And it nests no deeper than the limit.
+    pub parsed_within_limit : depth value ≤ max_depth
+    parsed_within_limit = omega only (is_fine.1)
