@@ -68,7 +68,9 @@ pub enum ParseError {
 /// digits is cut to nanoseconds, not rounded. The offset `-00:00`, an unknown local offset, reads
 /// as UTC. The whole syntax is checked before the range of any field. The work is one pass over the
 /// text, with no allocation, so a hostile text costs no more than its length.
-pub fn parse_rfc3339(text: &str) -> Result<DateTime, ParseError> {
+pub fn parse_rfc3339(text: &str) -> Result<DateTime, ParseError>
+    ensures { specs.ReadsAs text.now result }
+{
     let mut cursor = Cursor { bytes: text.as_bytes(), index: 0 };
     let year = cursor.number(4)?;
     cursor.expect(b"-")?;
@@ -93,6 +95,10 @@ pub fn parse_rfc3339(text: &str) -> Result<DateTime, ParseError> {
         return Err(ParseError::UnexpectedByte { index: cursor.index, byte });
     }
 
+    prove! {
+        specs.local text.now
+          ≡ Ok (specs.date_time year month day hour minute second nanosecond, offset_seconds, offset_at)
+    };
     let local = DateTime::new(
         year as u16,
         month as u8,
@@ -108,7 +114,9 @@ pub fn parse_rfc3339(text: &str) -> Result<DateTime, ParseError> {
 }
 
 /// The error of a field the text holds, at the place where the field starts.
-fn field_error(error: FieldError) -> ParseError {
+fn field_error(error: FieldError) -> ParseError
+    ensures { result ≡ specs.field_error error }
+{
     let index = match error {
         FieldError::Year { .. } => YEAR_AT,
         FieldError::Month { .. } => MONTH_AT,
@@ -127,14 +135,21 @@ fn field_error(error: FieldError) -> ParseError {
 struct Cursor<'a> {
     bytes: &'a [u8],
     index: usize,
+    ghost within: { index ≤ length bytes.now },
 }
 
 impl<'a> Cursor<'a> {
-    fn peek(&self) -> Option<u8> {
+    fn peek(&self) -> Option<u8>
+        ensures { result ≡ specs.get_elem? self.now.bytes.now self.now.index }
+    {
         self.bytes.get(self.index).copied()
     }
 
-    fn next(&mut self) -> Result<u8, ParseError> {
+    fn next(&mut self) -> Result<u8, ParseError>
+        ensures { result ≡ specs.byte_at self.old.bytes.now self.old.index }
+        ensures same { self.new.bytes ≡ self.old.bytes }
+        ensures moves { specs.is_ok result ≡ true → self.new.index ≡ self.old.index + 1 }
+    {
         match self.peek() {
             Some(byte) => {
                 self.index += 1;
@@ -145,7 +160,11 @@ impl<'a> Cursor<'a> {
     }
 
     /// The next byte, which must be one of `accepted`.
-    fn expect(&mut self, accepted: &[u8]) -> Result<u8, ParseError> {
+    fn expect(&mut self, accepted: &[u8]) -> Result<u8, ParseError>
+        ensures { result ≡ specs.accept (specs.is_one_of accepted.now) self.old.bytes.now self.old.index }
+        ensures same { self.new.bytes ≡ self.old.bytes }
+        ensures moves { specs.is_ok result ≡ true → self.new.index ≡ self.old.index + 1 }
+    {
         let index = self.index;
         let byte = self.next()?;
         if accepted.iter().any(|&candidate| candidate == byte) {
@@ -155,7 +174,11 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn digit(&mut self) -> Result<u32, ParseError> {
+    fn digit(&mut self) -> Result<u32, ParseError>
+        ensures { result ≡ specs.digit_at self.old.bytes.now self.old.index }
+        ensures same { self.new.bytes ≡ self.old.bytes }
+        ensures moves { specs.is_ok result ≡ true → self.new.index ≡ self.old.index + 1 }
+    {
         let index = self.index;
         match self.next()? {
             byte @ b'0'..=b'9' => Ok((byte - b'0') as u32),
@@ -164,7 +187,13 @@ impl<'a> Cursor<'a> {
     }
 
     /// The value of exactly `width` decimal digits.
-    fn number(&mut self, width: usize) -> Result<u32, ParseError> {
+    fn number(&mut self, width: usize) -> Result<u32, ParseError>
+        requires { width ≤ 9 }
+        ensures { result ≡ specs.number width self.old.bytes.now self.old.index }
+        ensures range { (n : ℕ) → result ≡ Ok n → n < 10 ^ width }
+        ensures same { self.new.bytes ≡ self.old.bytes }
+        ensures moves { specs.is_ok result ≡ true → self.new.index ≡ self.old.index + width }
+    {
         let mut value = 0;
         for _ in 0..width {
             value = value * 10 + self.digit()?;
@@ -174,7 +203,15 @@ impl<'a> Cursor<'a> {
 
     /// The nanoseconds of the digits after the dot: one at least, the tenth and later ones cut. After
     /// the ninth digit `place` stays 0, so each later digit adds nothing.
-    fn fraction(&mut self) -> Result<u32, ParseError> {
+    fn fraction(&mut self) -> Result<u32, ParseError>
+        ensures { result ≡ specs.fraction_at self.old.bytes.now self.old.index }
+        ensures range { (n : ℕ) → result ≡ Ok n → n < 10 ^ 9 }
+        ensures same { self.new.bytes ≡ self.old.bytes }
+        ensures moves {
+            specs.is_ok result ≡ true
+              → self.new.index ≡ self.old.index + specs.digits_len (drop self.old.index self.old.bytes.now)
+        }
+    {
         let mut nanosecond = 0;
         let mut place = NANOSECONDS_PER_SECOND / 10;
         loop {
@@ -187,7 +224,15 @@ impl<'a> Cursor<'a> {
     }
 
     /// The seconds the local time is ahead of UTC: 0 for `Z`, else the offset `+hh:mm` or `-hh:mm`.
-    fn offset_seconds(&mut self) -> Result<i64, ParseError> {
+    fn offset_seconds(&mut self) -> Result<i64, ParseError>
+        ensures { result ≡ specs.offset_at self.old.bytes.now self.old.index }
+        ensures range { (n : ℤ) → result ≡ Ok n → pos 0 -ℤ pos 86400 <ℤ n × n <ℤ pos 86400 }
+        ensures same { self.new.bytes ≡ self.old.bytes }
+        ensures moves {
+            specs.is_ok result ≡ true
+              → self.new.index ≡ self.old.index + specs.offset_width self.old.bytes.now self.old.index
+        }
+    {
         let index = self.index;
         let sign = self.expect(b"Zz+-")?;
         if sign == b'Z' || sign == b'z' {
@@ -204,49 +249,81 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// A number in decimal digits, two at least.
+struct TwoDigits(u8);
+
+impl fmt::Display for TwoDigits {
+    ghost shows = { λ it. Some (specs.exactly (specs.two_digits it.field-0)) };
+
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.0 / 10, self.0 % 10)
+    }
+}
+
+/// The fraction of a second with its dot, without trailing zeros, and nothing for zero.
+struct Fraction {
+    nanosecond: u32,
+    ghost below_a_second: { nanosecond < 10 ^ 9 },
+}
+
+impl fmt::Display for Fraction {
+    ghost shows = { λ it. Some (specs.exactly (specs.fraction it.nanosecond)) };
+
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut rest = self.nanosecond;
+        if rest == 0 {
+            return Ok(());
+        }
+        write!(f, ".")?;
+        let mut place = NANOSECONDS_PER_SECOND / 10;
+        while rest != 0 {
+            write!(f, "{}", rest / place)?;
+            rest %= place;
+            place /= 10;
+        }
+        Ok(())
+    }
+}
+
 /// RFC 3339 text in UTC with `Z`, such as `2000-02-29T12:30:00.25Z`: the fraction only when it is
 /// not zero, and without trailing zeros.
 impl fmt::Display for DateTime {
+    ghost shows = { λ at. Some (specs.exactly (specs.written at)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-            self.year(),
-            self.month(),
-            self.day(),
-            self.hour(),
-            self.minute(),
-            self.second()
-        )?;
-        let mut rest = self.nanosecond();
-        if rest != 0 {
-            write!(f, ".")?;
-            let mut place = NANOSECONDS_PER_SECOND / 10;
-            while rest != 0 {
-                write!(f, "{}", rest / place)?;
-                rest %= place;
-                place /= 10;
-            }
-        }
-        write!(f, "Z")
+            "{}{}-{}-{}T{}:{}:{}{}Z",
+            TwoDigits((self.year() / 100) as u8),
+            TwoDigits((self.year() % 100) as u8),
+            TwoDigits(self.month()),
+            TwoDigits(self.day()),
+            TwoDigits(self.hour()),
+            TwoDigits(self.minute()),
+            TwoDigits(self.second()),
+            Fraction { nanosecond: self.nanosecond() }
+        )
     }
 }
 
 impl fmt::Display for ParseError {
+    ghost shows = { λ error. Some (specs.exactly (specs.parse_text error)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ParseError::UnexpectedEnd { length } => {
                 write!(f, "the text ends at byte {} before the date and time is complete", length)
             }
             ParseError::UnexpectedByte { index, byte } => {
-                write!(f, "byte 0x{:02x} at index {} does not fit RFC 3339", byte, index)
+                write!(f, "byte 0x{:x}{:x} at index {} does not fit RFC 3339", byte / 16, byte % 16, index)
             }
             ParseError::Field { index, error } => write!(f, "the field at index {}: {}", index, error),
             ParseError::LeapSecond { index } => {
                 write!(f, "the leap second at index {} has no Unix time", index)
             }
             ParseError::Offset { index, hours, minutes } => {
-                write!(f, "offset {:02}:{:02} at index {} is out of range", hours, minutes, index)
+                let (hours, minutes) = (TwoDigits(*hours), TwoDigits(*minutes));
+                write!(f, "offset {}:{} at index {} is out of range", hours, minutes, index)
             }
             ParseError::OutOfRange { index } => write!(
                 f,

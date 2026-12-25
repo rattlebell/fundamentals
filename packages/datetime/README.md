@@ -5,7 +5,35 @@ seconds since the Unix epoch, from a `SystemTime` the caller passes, and RFC 333
 days of that calendar in every year, as a count from and to year, month, and day. Bad input is an `Err`, never a panic,
 and no function reads a clock or does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- `days_from_civil` returns the days that the rules of the calendar count, or the error of the first field out of range.
+  `civil_from_days` returns the one date of its day.
+- `DateTime::new` returns exactly the fields it is given, or the error of the first one out of range. `from_unix` and
+  `from_system_time` return the one instant of their time, or the error that fits.
+- Every `DateTime` holds a date of the calendar and a time of the day, each field in its range. Each accessor returns
+  its field, and `unix_seconds`, `weekday`, and `day_of_year` what the calendar gives for them.
+- `parse_rfc3339` returns the one result that section 5.6 and the limits below give a text: its instant in UTC, or the
+  first fault with its index.
+- `Display` of `DateTime` and of each error writes exactly its text for a plain `{}`, and fails only when its writer
+  does.
+
+`lemmas/` holds what follows for the proofs of a caller, to import from `Rattle.rattlebell__datetime.specs.Lemmas`:
+
+- `Calendar`: a date and its day give each other back, and dates come in the order of their days.
+- `Instant`: the order of two instants is that of their seconds and then of their nanoseconds, and `from_unix` gives
+  back the instant that `unix_seconds` and `nanosecond` describe.
+- `Rfc3339`: the text `Display` writes reads as the same instant.
+
+A proof about the order calls `a.cmp(&b)` or `a.lt(&b)` with `Ord` and `PartialOrd` of `std::lang::rust::native`. The
+operators `<` and `<=` of a module in the Rust dialect go through a trait that states no law, so nothing is known of
+their answer there.
+
+Not proven: the text `Display` writes for a hole with options such as `{:>30}`, the text `Debug` writes, and that the
+memory suffices.
 
 ## Example
 

@@ -1,0 +1,174 @@
+-- RFC 3339 text, section 5.6: the text that is written for an instant, and what a text reads as.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.core.specs.Numbers.Decimal use digit, of_natural
+from Rattle.core.specs.Numbers.FloatText use digits_len
+from Rattle.core.specs.Text.Char use is_ascii_digit
+from Rattle.rattlebell__datetime.specs.Checks use checked
+from Rattle.rattlebell__datetime.specs.Instant use DateTime, IsFromUnix, date_time, field_checks, unix_seconds
+from Rattle.rattlebell__datetime.types use
+    datetime-RangeError as RangeError, field_error-FieldError as FieldError, rfc3339-ParseError as ParseError
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌
+from RattleLanguage.Options use any
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, length
+from std.Bool use Bool, cond, false, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- Writing
+
+-- At least two digits, with a zero in front of a single one.
+abbrev pub two_digits : ℕ → List ℕ
+two_digits n = of_natural (n / 10) ++ [ digit (n % 10) ]
+
+-- The `places` digits that stand for `rest`, up to the last that isn't zero.
+abbrev pub fraction_digits : (places rest : ℕ) → List ℕ
+fraction_digits zero _ = []
+fraction_digits (suc places) rest =
+    cond (eqb rest 0) [] (digit (rest / 10 ^ places) ∷ fraction_digits places (rest % 10 ^ places))
+
+abbrev pub fraction : (nanosecond : ℕ) → List ℕ
+fraction nanosecond = cond (eqb nanosecond 0) [] (bytes "." ++ fraction_digits 9 nanosecond)
+
+abbrev pub written : DateTime → List ℕ
+written at =
+    two_digits (at.year / 100) ++ two_digits (at.year % 100) ++ bytes "-" ++ two_digits at.month ++ bytes "-"
+      ++ two_digits at.day ++ bytes "T" ++ two_digits at.hour ++ bytes ":" ++ two_digits at.minute ++ bytes ":"
+      ++ two_digits at.second ++ fraction at.nanosecond ++ bytes "Z"
+
+-- ---- Reading, where an index counts the bytes before a place
+
+abbrev pub then : {A B : Type 0} → Result A ParseError → (A → Result B ParseError) → Result B ParseError
+then (Ok value) next = next value
+then (Err error) _ = Err error
+
+abbrev pub byte_at : (text : List ℕ) (index : ℕ) → Result ℕ ParseError
+byte_at text index =
+    elim (get_elem? text index) [ some byte ↦ Ok byte | none ↦ Err (ParseError.UnexpectedEnd (length text)) ]
+
+abbrev pub is_one_of : (accepted : List ℕ) (byte : ℕ) → Bool
+is_one_of accepted byte = any (λ it. eqb it byte) accepted
+
+abbrev pub accept : (is_accepted : ℕ → Bool) (text : List ℕ) (index : ℕ) → Result ℕ ParseError
+accept is_accepted text index =
+    then (byte_at text index) λ byte. cond (is_accepted byte) (Ok byte) (Err (ParseError.UnexpectedByte index byte))
+
+abbrev pub digit_at : (text : List ℕ) (index : ℕ) → Result ℕ ParseError
+digit_at text index = then (accept is_ascii_digit text index) λ byte. Ok (byte - digit 0)
+
+-- `width` digits, after some whose value is `earlier`.
+unfoldable pub number_after : (earlier width : ℕ) (text : List ℕ) (index : ℕ) → Result ℕ ParseError
+number_after earlier zero _ _ = Ok earlier
+number_after earlier (suc width) text index =
+    then (digit_at text index) λ value. number_after (earlier * 10 + value) width text (index + 1)
+
+abbrev pub number : (width : ℕ) (text : List ℕ) (index : ℕ) → Result ℕ ParseError
+number = number_after 0
+
+-- What the digits that a text starts with are worth, if the first is worth `place` and each later one a tenth of the
+-- one before, rounded down.
+unfoldable pub digits_worth : (place : ℕ) → List ℕ → ℕ
+digits_worth _ [] = 0
+digits_worth place (byte ∷ rest) =
+    cond (is_ascii_digit byte) ((byte - digit 0) * place + digits_worth (place / 10) rest) 0
+
+-- The nanoseconds of the digits from `index` on, one at least.
+abbrev pub fraction_at : (text : List ℕ) (index : ℕ) → Result ℕ ParseError
+fraction_at text index = then (digit_at text index) λ _. Ok (digits_worth (10 ^ 8) (drop index text))
+
+abbrev pub symbol : (accepted : String) (text : List ℕ) (index : ℕ) → Result ℕ ParseError
+symbol accepted = accept (is_one_of (bytes accepted))
+
+abbrev pub is_at : (accepted : String) (text : List ℕ) (index : ℕ) → Bool
+is_at accepted text index =
+    elim (get_elem? text index) [ some byte ↦ is_one_of (bytes accepted) byte | none ↦ false ]
+
+-- The seconds by which the local time is ahead of UTC.
+abbrev pub offset_at : (text : List ℕ) (index : ℕ) → Result ℤ ParseError
+offset_at text index =
+    then (symbol "Zz+-" text index) λ sign.
+    cond (is_one_of (bytes "Zz") sign) (Ok (pos 0)) (
+      then (number 2 text (index + 1)) λ hours.
+      then (symbol ":" text (index + 3)) λ _.
+      then (number 2 text (index + 4)) λ minutes.
+      let ahead = pos (hours * 3600 + minutes * 60) in
+      cond (leb hours 23 && leb minutes 59)
+        (Ok (cond (is_one_of (bytes "+") sign) ahead (pos 0 -ℤ ahead)))
+        (Err (ParseError.Offset index hours minutes)))
+
+abbrev pub offset_width : (text : List ℕ) (index : ℕ) → ℕ
+offset_width text index = cond (is_at "Zz" text index) 1 6
+
+-- The nanoseconds, and where the offset starts.
+abbrev pub optional_fraction : (text : List ℕ) (index : ℕ) → Result (ℕ × ℕ) ParseError
+optional_fraction text index =
+    cond (is_at "." text index)
+      (then (fraction_at text (index + 1)) λ nanosecond.
+        Ok (nanosecond, index + 1 + digits_len (drop (index + 1) text)))
+      (Ok (0, index))
+
+abbrev pub ends_at : (text : List ℕ) (index : ℕ) → Result (Unit {0}) ParseError
+ends_at text index =
+    elim (get_elem? text index) [ some byte ↦ Err (ParseError.UnexpectedByte index byte) | none ↦ Ok tt ]
+
+-- `YYYY-MM-DDThh:mm:ss`, an optional fraction, and an offset, with nothing after it: the fields that the text holds,
+-- the offset, and where that starts. No range is checked here.
+abbrev pub local : (text : List ℕ) → Result (DateTime × ℤ × ℕ) ParseError
+local text =
+    then (number 4 text 0) λ year.
+    then (symbol "-" text 4) λ _.
+    then (number 2 text 5) λ month.
+    then (symbol "-" text 7) λ _.
+    then (number 2 text 8) λ day.
+    then (symbol "Tt" text 10) λ _.
+    then (number 2 text 11) λ hour.
+    then (symbol ":" text 13) λ _.
+    then (number 2 text 14) λ minute.
+    then (symbol ":" text 16) λ _.
+    then (number 2 text 17) λ second.
+    then (optional_fraction text 19) λ (nanosecond, offset_index).
+    then (offset_at text offset_index) λ offset.
+    then (ends_at text (offset_index + offset_width text offset_index)) λ _.
+    Ok (date_time year month day hour minute second nanosecond, offset, offset_index)
+
+-- Where each field starts.
+abbrev pub field_index : FieldError → ℕ
+field_index (FieldError.Year _) = 0
+field_index (FieldError.Month _) = 5
+field_index (FieldError.Day _ _) = 8
+field_index (FieldError.Hour _) = 11
+field_index (FieldError.Minute _) = 14
+field_index (FieldError.Second _) = 17
+field_index (FieldError.Nanosecond _) = 19
+
+abbrev pub is_leap_second : FieldError → Bool
+is_leap_second (FieldError.Second second) = eqb second 60
+is_leap_second _ = false
+
+abbrev pub field_error : FieldError → ParseError
+field_error error =
+    let index = field_index error in
+    cond (is_leap_second error) (ParseError.LeapSecond index) (ParseError.Field index error)
+
+-- What the fields that a text holds make: the range of each comes first, and then that of the instant in UTC.
+abbrev pub IsInUtc : (at : DateTime) (offset : ℤ) (offset_index : ℕ) → Result DateTime ParseError → Type 0
+IsInUtc at offset offset_index result =
+    elim (checked (field_checks at) tt) [
+      Err error ↦ result ≡ Err (field_error error)
+    | Ok _ ↦
+        (made : Result DateTime RangeError)
+        × IsFromUnix (unix_seconds at -ℤ offset) at.nanosecond made
+        × (result ≡ elim made [ Ok in_utc ↦ Ok in_utc | Err _ ↦ Err (ParseError.OutOfRange offset_index) ]) ]
+
+-- What `parse_rfc3339` returns for a text. The whole syntax comes before any range. No other result fits, as
+-- `Lemmas.Rfc3339.reads_once` shows.
+abbrev pub ReadsAs : (text : List ℕ) → Result DateTime ParseError → Type 0
+ReadsAs text result =
+    elim (local text) [
+      Err error ↦ result ≡ Err error
+    | Ok (at, offset, offset_index) ↦ IsInUtc at offset offset_index result ]
