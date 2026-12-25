@@ -1,30 +1,22 @@
 -- What follows from the steps of a decoder.
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Text.Characters use utf8_of_ascii
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
 from Rattle.core.specs.Text.Utf8 use IsUtf8
 from Rattle.core.specs.Traits.Clone use AreClones, Relation
 from Rattle.rattlebell__redis.specs.Decoding use
-    Answer, AreUnfilled, Comes, Decoder, FitsIn, IsGoing, Move, Moves, Reads, ReadsAfter, Step, close, failed_decoder,
-    fails, frame_ended, full_taken, gives, goes, heard, holds, holds_error, innermost, is_line_break, is_push,
-    most_bytes, next_move, past, placed, put_into, read_bytes, read_content, read_element, read_header, settled, waits
+    Answer, AreUnfilled, Decoder, Move, Moves, Reads, ReadsAfter, Step, fails, full_taken, gives, goes, holds,
+    holds_error, innermost, next_move, placed, waits
 from Rattle.rattlebell__redis.specs.Lemmas.Errors use server_error_once
 from Rattle.rattlebell__redis.specs.Lemmas.Numbers use digits_are_all, signed_is_ascii
 from Rattle.rattlebell__redis.specs.Lemmas.Running use IsOnce, runs_once
-from Rattle.rattlebell__redis.specs.Running use Runs, goes_on
-from Rattle.rattlebell__redis.specs.Wire use
-    Element, Line, after_cr, aggregate, are_digits, broken, element_of, failure, invalid, line_of, longer, parts,
-    scalar, short, string, text_of_kind, too_long, type_of, whole, without_sign
-from Rattle.rattlebell__redis.types use
-    Gives, Holds, Opens, Waits, decode-Announced, decode-Frame, decode-Move, decode-Open, decode-Type,
-    error-ProtocolError, limits-Limits, reply-Reply
-from RattleGenerated.Prelude use Err, Ok, Result, ThisTarget
-from RattleLanguage.Options use all
-from native.Bool use eqb, leb, ltb
-from native.List use drop, get_elem?, length, lengths, set, take
-from std.Bool use true, ◌&&◌
+from Rattle.rattlebell__redis.specs.Wire use are_digits, without_sign
+from Rattle.rattlebell__redis.types use decode-Open, error-ProtocolError, reply-Reply
+from RattleGenerated.Prelude use ThisTarget
+from native.Bool use eqb
+from native.List use get_elem?, length, set, take
+from std.Bool use true
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -88,11 +80,17 @@ pub innermost_pushed : (around : List decode-Open) (last : decode-Open)
 innermost_pushed [] last = refl
 innermost_pushed (first ∷ around) last = grind only (innermost_pushed around last)
 
-pub unfilled_parts : (around : List decode-Open) (last : decode-Open)
-    → AreUnfilled (around ++ [ last ]) → AreUnfilled around × (length last.items < last.count)
-unfilled_parts [] last (unfilled, _) = (tt, unfilled)
-unfilled_parts (first ∷ around) last (unfilled, rest) =
-    let parts = unfilled_parts around last rest in ((unfilled, parts.0), parts.1)
+pub innermost_unfilled : (opens around : List decode-Open) (last : decode-Open)
+    → innermost opens ≡ some (around, last) → AreUnfilled opens
+    → AreUnfilled around × (length last.items < last.count)
+innermost_unfilled opens around last is unfilled =
+    parts around last (subst AreUnfilled (innermost_ends opens around last is) unfilled)
+  where
+    parts : (around : List decode-Open) (last : decode-Open)
+        → AreUnfilled (around ++ [ last ]) → AreUnfilled around × (length last.items < last.count)
+    parts [] last (unfilled, _) = (tt, unfilled)
+    parts (first ∷ around) last (unfilled, rest) =
+        let (others, inner) = parts around last rest in ((unfilled, others), inner)
 
 pub unfilled_whole : (around : List decode-Open) (last : decode-Open)
     → AreUnfilled around → length last.items < last.count → AreUnfilled (around ++ [ last ])
@@ -101,515 +99,31 @@ unfilled_whole (first ∷ around) last (unfilled, rest) is = (unfilled, unfilled
 
 -- Only the innermost may have all its elements.
 abbrev pub MayBeFull : List decode-Open → Type 0
-MayBeFull opens = elim (innermost opens) [
-  | some (around, last) ↦ AreUnfilled around × (length last.items ≤ last.count)
-  | none ↦ Unit {0}
-]
+MayBeFull opens =
+    (around : List decode-Open) (last : decode-Open) → innermost opens ≡ some (around, last)
+    → AreUnfilled around × (length last.items ≤ last.count)
 
 pub unfilled_may_be : (opens : List decode-Open) → AreUnfilled opens → MayBeFull opens
-unfilled_may_be opens unfilled = by_innermost opens
-    (λ is. rw is.0 tt)
-    (λ around last is.
-      let parts = unfilled_parts around last (subst AreUnfilled (innermost_ends opens around last is) unfilled) in
-      rw is (parts.0, grind only (parts.1)))
+unfilled_may_be opens unfilled around last is =
+    let (others, inner) = innermost_unfilled opens around last is unfilled in (others, grind only inner)
 
 pub pushed_may_be : (around : List decode-Open) (last : decode-Open)
     → AreUnfilled around → length last.items ≤ last.count → MayBeFull (around ++ [ last ])
-pushed_may_be around last unfilled fits = rw (innermost_pushed around last) (unfilled, fits)
-
-pub put_may_be : (reply : reply-Reply) (opens : List decode-Open)
-    → AreUnfilled opens → MayBeFull ((put_into reply opens).1)
-put_may_be reply opens unfilled = by_innermost opens
-    (λ is. rw is.0 (rw is.0 tt))
-    (λ around last is.
-      let parts = unfilled_parts around last (subst AreUnfilled (innermost_ends opens around last is) unfilled) in
-      rw is (pushed_may_be around _ parts.0 (grind (lengths, parts.1))))
+pushed_may_be around last unfilled fits around' last' is =
+    let same : (around, last) ≡ (around', last') = grind only (is, innermost_pushed around last) in
+    subst (λ (it : List decode-Open × decode-Open). AreUnfilled it.0 × (length it.1.items ≤ it.1.count)) same
+      (unfilled, fits)
 
 pub taken_unfilled : (opens : List decode-Open) → MayBeFull opens → AreUnfilled ((full_taken opens).1)
 taken_unfilled opens may_be = by_innermost opens
     (λ is. grind only (is.0, is.1))
     (λ around last is.
-      let (others, fits) : AreUnfilled around × (length last.items ≤ last.count) =
-        subst (λ it. elim it [
-          | some (around, last) ↦ AreUnfilled around × (length last.items ≤ last.count)
-          | none ↦ Unit {0}
-        ]) is may_be in
+      let (others, fits) = may_be around last is in
       by_bool (eqb (length last.items) last.count)
         (λ full. rw is (rw full others))
         (λ not_full. rw is (rw not_full
           (subst AreUnfilled (sym (innermost_ends opens around last is))
             (unfilled_whole around last others (grind only (fits, not_full)))))))
-
--- ---- What a move changes
-
-pub line_is : (room : ℕ) (text held rest : List ℕ) → line_of room text ≡ whole held rest → text ≡ held ++ 13 ∷ 10 ∷ rest
-line_is zero _ _ _ is = absurd (grind only is)
-line_is (suc _) [] _ _ is = absurd (grind only is)
-line_is (suc room) (first ∷ text) held rest is = by_bool (eqb first 13)
-    (λ cr. grind only (cr, cr_ends text held rest (grind only (is, cr))))
-    (λ no_cr. by_bool (eqb first 10)
-      (λ lf. absurd (grind only (is, no_cr, lf)))
-      (λ no_lf.
-        let (held', is', same) = held_after first (line_of room text) held rest (grind only (is, no_cr, no_lf)) in
-        grind only (same, line_is room text held' rest is')))
-  where
-    cr_ends : (text held rest : List ℕ) → after_cr text ≡ whole held rest → (held ≡ []) × (text ≡ 10 ∷ rest)
-    cr_ends [] _ _ is = absurd (grind only is)
-    cr_ends (byte ∷ text) held rest is = by_bool (eqb byte 10)
-        (λ lf. grind only (is, lf))
-        (λ no_lf. absurd (grind only (is, no_lf)))
-
-    held_after : (byte : ℕ) (it : Line) (held rest : List ℕ) → longer byte it ≡ whole held rest
-        → (held' : List ℕ) × (it ≡ whole held' rest) × (held ≡ byte ∷ held')
-    held_after byte (whole held' rest') held rest is = (held', grind only is, grind only is)
-    held_after byte (broken _) held rest is = absurd (grind only is)
-    held_after byte short held rest is = absurd (grind only is)
-    held_after byte too_long held rest is = absurd (grind only is)
-
-abbrev pub next_of : Move → Option Decoder
-next_of (goes next) = some next
-next_of (holds _ next) = some next
-next_of (holds_error _ next) = some next
-next_of (gives _ next) = some next
-next_of _ = none
-
--- What a move leaves as it is.
-abbrev pub kept : Decoder → limits-Limits × Option error-ProtocolError
-kept it = (it.limits, it.fault)
-
-abbrev pub with_items : (last : decode-Open) → List reply-Reply → decode-Open
-with_items last items = record last { items = last.items ++ items }
-
--- At most one aggregate more is open, and only within the limit.
-abbrev IsGrown : (most : ℕ) (before after : List decode-Open) → Type 0
-IsGrown most before after =
-    (after ≡ before)
-    ⊎ ((opened : decode-Open) × (after ≡ before ++ [ opened ]) × (opened.items ≡ []) × (length before < most))
-
-mod _ ⦃this_target : ThisTarget⦄ where
-  heard_next : (element : Element) (offset : ℕ) (it next : Decoder) → next_of (heard element offset it) ≡ some next
-      → (next.inbox ≡ it.inbox) × (kept next ≡ kept it) × IsGrown it.limits.max_depth it.«open» next.«open»
-  heard_next (scalar _) offset it next is = (grind only is, grind only is, inl (grind only is))
-  heard_next (failure _) offset it next is = (grind only is, grind only is, inl (grind only is))
-  heard_next (string kind size) offset it next is = by_bool (leb (read_bytes it + size + 2) (most_bytes it.limits))
-      (λ fits. (grind only (is, fits), grind only (is, fits), inl (grind only (is, fits))))
-      (λ long. absurd (grind only (is, long)))
-  heard_next (aggregate kind count) offset it next is =
-      by_bool (is_push kind && ltb 0 (length it.«open»)) (λ e. absurd (grind only (is, e))) (λ e.
-        by_bool (leb it.limits.max_depth (length it.«open»)) (λ deep. absurd (grind only (is, e, deep))) (λ room.
-          by_bool (ltb it.limits.max_elements (it.elements + parts kind count))
-            (λ many. absurd (grind only (is, e, room, many)))
-            (λ few. (grind only (is, e, room, few), grind only (is, e, room, few),
-              inr (record { kind = kind; count = parts kind count; items = []; offset = offset },
-                grind only (is, e, room, few), refl, grind only room)))))
-  heard_next (invalid _) offset it next is = absurd (grind only is)
-
-  -- It read bytes, and opened at most one aggregate.
-  abbrev HasRead : (before after : Decoder) → Type 0
-  HasRead before after =
-      (length after.inbox.text + 2 ≤ length before.inbox.text) × (kept after ≡ kept before)
-      × IsGrown before.limits.max_depth before.«open» after.«open»
-
-  has_read : (count : ℕ) (it mid next : Decoder)
-      → 2 ≤ count → count ≤ length it.inbox.text
-      → (mid.inbox.text ≡ drop count it.inbox.text) × (kept mid ≡ kept it) × (mid.«open» ≡ it.«open»)
-      → (next.inbox ≡ mid.inbox) × (kept next ≡ kept mid) × IsGrown mid.limits.max_depth mid.«open» next.«open»
-      → HasRead it next
-  has_read count it mid next some_bytes inside (text, limits, opens) (text', limits', grown) =
-      (grind (lengths, text, text', some_bytes, inside), limits' ∙ limits,
-        subst (λ (it : ℕ × List decode-Open). IsGrown it.0 it.1 next.«open»)
-          (λ i. ((limits i).0.max_depth, opens i)) grown)
-
-  header_next : (it next : Decoder) → next_of (read_header it) ≡ some next → HasRead it next
-  header_next it next is = with_text it.inbox.text refl
-    where
-      with_line : (type_byte : ℕ) (text : List ℕ) (type : decode-Type) (line : Line)
-          → it.inbox.text ≡ type_byte ∷ text → type_of type_byte ≡ some type
-          → line_of (it.limits.max_line_bytes + 1) text ≡ line → HasRead it next
-      with_line type_byte text type short e t l = absurd (grind only (is, e, t, l))
-      with_line type_byte text type too_long e t l = absurd (grind only (is, e, t, l))
-      with_line type_byte text type (broken _) e t l = absurd (grind only (is, e, t, l))
-      with_line type_byte text type (whole held rest) e t l =
-          by_bool (leb (read_bytes it + (length held + 3)) it.limits.max_frame_bytes)
-            (λ fits.
-              has_read (length held + 3) it (past (length held + 3) it) next (grind)
-                (grind (e, line_is _ text held rest l, lengths)) (refl, refl, refl)
-                (heard_next (element_of type held) it.inbox.offset (past (length held + 3) it) next
-                  (grind only (is, e, t, l, fits))))
-            (λ long. absurd (grind only (is, e, t, l, long)))
-
-      with_type : (type_byte : ℕ) (text : List ℕ) (type : Option decode-Type)
-          → it.inbox.text ≡ type_byte ∷ text → type_of type_byte ≡ type → HasRead it next
-      with_type type_byte text none e t = absurd (grind only (is, e, t))
-      with_type type_byte text (some type) e t = with_line type_byte text type _ e t refl
-
-      with_text : (text : List ℕ) → it.inbox.text ≡ text → HasRead it next
-      with_text [] e = absurd (grind only (is, e))
-      with_text (type_byte ∷ text) e = with_type type_byte text _ e refl
-
-  content_next : (announced : decode-Announced) (it next : Decoder)
-      → next_of (read_content announced it) ≡ some next → HasRead it next
-  content_next announced it next is =
-      let size = announced.length in
-      let mid : Decoder = record (past (size + 2) it) { announced = none } in
-      by_bool (ltb (length it.inbox.text) (size + 2)) (λ less. absurd (grind only (is, less))) (λ enough.
-        by_bool (is_line_break (take 2 (drop size it.inbox.text)))
-          (λ ends.
-            has_read (size + 2) it mid next (grind) (grind only enough) (refl, refl, refl)
-              (heard_next (text_of_kind announced.kind (take size it.inbox.text)) announced.offset mid next
-                (grind only (is, enough, ends))))
-          (λ no_end. absurd (grind only (is, enough, no_end))))
-
-  read_next : (it next : Decoder) → next_of (read_element it) ≡ some next → HasRead it next
-  read_next it next = by_announced it.announced refl
-    where
-      by_announced : (announced : Option decode-Announced) → it.announced ≡ announced
-          → next_of (read_element it) ≡ some next → HasRead it next
-      by_announced none e is = header_next it next (grind only (is, e))
-      by_announced (some announced) e is = content_next announced it next (grind only (is, e))
-
-  -- ---- From what a function answers to the step
-
-  taken_full : (opens around : List decode-Open) (full : decode-Open) → full_taken opens ≡ (some full, around)
-      → (innermost opens ≡ some (around, full)) × (length full.items ≡ full.count)
-  taken_full opens around full taken = by_innermost opens
-      (λ is. absurd (grind only (taken, is.0)))
-      (λ others last is. by_bool (eqb (length last.items) last.count)
-        (λ e. (grind only (taken, is, e), grind only (taken, is, e)))
-        (λ e. absurd (grind only (taken, is, e))))
-
-  none_taken : (it : Decoder) (left : List decode-Open) → full_taken it.«open» ≡ (none, left)
-      → (left ≡ it.«open») × (next_move it ≡ read_element it)
-  none_taken it left taken = by_innermost it.«open»
-      (λ is. (grind only (taken, is.0), grind only (is.0)))
-      (λ others last is. by_bool (eqb (length last.items) last.count)
-        (λ e. absurd (grind only (taken, is, e)))
-        (λ e. (grind only (taken, is, e), grind only (is, e))))
-
-  never_waits : (full : decode-Open) (it : Decoder) → close full it ≡ waits → ⊥
-  never_waits full it is = grind only is
-
-  came_from : (move : Move) (mid before after : Decoder) (result : Result decode-Move error-ProtocolError)
-      → (move ≡ waits → ⊥) → ((error : error-ProtocolError) → failed_decoder error mid ≡ failed_decoder error before)
-      → Comes move mid result after → Comes move before result after
-  came_from waits _ _ _ _ no_wait _ _ = absurd (no_wait refl)
-  came_from (fails _ _) _ _ _ _ _ same (is, left) = (is, left ∙ same _)
-  came_from (goes _) _ _ _ _ _ _ came = came
-  came_from (holds _ _) _ _ _ _ _ _ came = came
-  came_from (holds_error _ _) _ _ _ _ _ _ came = came
-  came_from (gives _ _) _ _ _ _ _ _ came = came
-
-  -- The two ways of a turn of `read_frame`, of which each makes the next move.
-  pub closes_on : (it after : Decoder) {around : List decode-Open} {taken : Option decode-Open} {full : decode-Open}
-      {result : Result decode-Move error-ProtocolError}
-      → (taken, around) ≡ full_taken it.«open» → taken ≡ some full
-      → let mid : Decoder = record it { «open» = around } in
-        Comes (close full mid) mid result after
-      → Comes (next_move it) it result after
-  closes_on it after {around = around} {full = full} {result = result} is_taken is_full came =
-      let mid : Decoder = record it { «open» = around } in
-      let (is, has_all) = taken_full it.«open» around full (grind only (is_taken, is_full)) in
-      let same : close full mid ≡ next_move it = grind only (is, has_all) in
-      subst (λ move. Comes move it result after) same
-        (came_from (close full mid) mid it after result (never_waits full mid) (λ _. refl) came)
-
-  pub reads_on : (it after : Decoder) {left : List decode-Open} {taken : Option decode-Open}
-      {result : Result decode-Move error-ProtocolError}
-      → (taken, left) ≡ full_taken it.«open» → taken ≡ none
-      → let mid : Decoder = record it { «open» = left } in
-        Comes (read_element mid) mid result after
-      → Comes (next_move it) it result after
-  reads_on it after {left = left} {result = result} is_taken is_none came =
-      let (same, move) = none_taken it left (grind only (is_taken, is_none)) in
-      rw move (subst (λ opens.
-          let mid : Decoder = record it { «open» = opens } in Comes (read_element mid) mid result after) same came)
-
-  pub came_as : (it after : Decoder) {after' : Decoder} {result result' : Result decode-Move error-ProtocolError}
-      → result ≡ result' → after' ≡ after
-      → Comes (next_move it) it result after → Comes (next_move it) it result' after'
-  came_as it after {result' = result'} same same' came =
-      subst (λ it'. Comes (next_move it) it result' it') (sym same')
-        (subst (λ result. Comes (next_move it) it result after) same came)
-
-  steps_on : (move : Move) (before after : Decoder) (came_to : decode-Move)
-      → Comes move before (Ok came_to) after → IsGoing came_to → Moves move before none (settled came_to after)
-  steps_on waits _ _ _ (is, _) going = absurd (grind (is, going))
-  steps_on (fails _ _) _ _ _ (is, _) _ = absurd (grind only is)
-  steps_on (goes _) _ _ _ (_, is, _, same) _ = (refl, grind (is, same))
-  steps_on (holds _ _) _ _ _ (is, _) going = absurd (grind (is, going))
-  steps_on (holds_error _ _) _ _ _ (_, _, is, _) going = absurd (grind (is, going))
-  steps_on (gives _ _) _ _ _ (is, _) going = absurd (grind (is, going))
-
-  steps_holding : (move : Move) (before after next : Decoder) (reply : reply-Reply) (answer : Option Answer)
-      → Comes move before (Ok (Holds reply)) after → (answer, next) ≡ placed reply after
-      → Moves move before answer next
-  steps_holding waits _ _ _ _ _ (is, _) _ = absurd (grind only is)
-  steps_holding (fails _ _) _ _ _ _ _ (is, _) _ = absurd (grind only is)
-  steps_holding (goes _) _ _ _ _ _ (_, is, going, _) _ = absurd (grind (is, going))
-  steps_holding (holds _ _) _ _ _ _ _ (is, same) put = grind only (is, same, put)
-  steps_holding (holds_error _ _) _ _ _ _ _ (error, decoded, is, same) put =
-      (error, decoded, grind only (is, same, put))
-  steps_holding (gives _ _) _ _ _ _ _ (is, _) _ = absurd (grind only is)
-
-  steps_giving : (move : Move) (before after : Decoder) (frame : decode-Frame)
-      → Comes move before (Ok (Gives frame)) after → Moves move before (some (Ok (some frame))) after
-  steps_giving waits _ _ _ (is, _) = absurd (grind only is)
-  steps_giving (fails _ _) _ _ _ (is, _) = absurd (grind only is)
-  steps_giving (goes _) _ _ _ (_, is, going, _) = absurd (grind (is, going))
-  steps_giving (holds _ _) _ _ _ (is, _) = absurd (grind only is)
-  steps_giving (holds_error _ _) _ _ _ (_, _, is, _) = absurd (grind only is)
-  steps_giving (gives _ _) _ _ _ (is, same) = (grind only is, same)
-
-  steps_waiting : (move : Move) (before after : Decoder)
-      → Comes move before (Ok Waits) after → Moves move before (some (Ok none)) after
-  steps_waiting waits _ _ (_, same) = (refl, same)
-  steps_waiting (fails _ _) _ _ (is, _) = absurd (grind only is)
-  steps_waiting (goes _) _ _ (_, is, going, _) = absurd (grind (is, going))
-  steps_waiting (holds _ _) _ _ (is, _) = absurd (grind only is)
-  steps_waiting (holds_error _ _) _ _ (_, _, is, _) = absurd (grind only is)
-  steps_waiting (gives _ _) _ _ (is, _) = absurd (grind only is)
-
-  steps_failing : (move : Move) (before after : Decoder) (error : error-ProtocolError)
-      → Comes move before (Err error) after → Moves move before (some (Err error)) (failed_decoder error after)
-  steps_failing waits _ _ _ (is, _) = absurd (grind only is)
-  steps_failing (fails _ _) _ _ _ (is, same) = (grind only is, grind only (is, same))
-  steps_failing (goes _) _ _ _ (_, is, _, _) = absurd (grind only is)
-  steps_failing (holds _ _) _ _ _ (is, _) = absurd (grind only is)
-  steps_failing (holds_error _ _) _ _ _ (_, _, is, _) = absurd (grind only is)
-  steps_failing (gives _ _) _ _ _ (is, _) = absurd (grind only is)
-
-  pub going_step : (it after : Decoder) (came_to : decode-Move)
-      → Comes (next_move it) it (Ok came_to) after → IsGoing came_to → Step it none (settled came_to after)
-  going_step it after came_to = steps_on (next_move it) it after came_to
-
-  pub holding_step : (it after next : Decoder) (reply : reply-Reply) (answer : Option Answer)
-      → Comes (next_move it) it (Ok (Holds reply)) after → (answer, next) ≡ placed reply after → Step it answer next
-  holding_step it after next reply answer = steps_holding (next_move it) it after next reply answer
-
-  pub giving_step : (it after : Decoder) (frame : decode-Frame)
-      → Comes (next_move it) it (Ok (Gives frame)) after → Step it (some (Ok (some frame))) after
-  giving_step it after frame = steps_giving (next_move it) it after frame
-
-  pub waiting_step : (it after : Decoder)
-      → Comes (next_move it) it (Ok Waits) after → Step it (some (Ok none)) after
-  waiting_step it after = steps_waiting (next_move it) it after
-
-  pub failing_step : (it after : Decoder) (error : error-ProtocolError)
-      → Comes (next_move it) it (Err error) after → Step it (some (Err error)) (failed_decoder error after)
-  failing_step it after error = steps_failing (next_move it) it after error
-
-  -- ---- What gets less
-
-  -- It read bytes, or closed an aggregate that had all its elements.
-  abbrev pub HasGone : (before after : Decoder) → Type 0
-  HasGone before after =
-      HasRead before after
-      ⊎ (after.inbox ≡ before.inbox) × (kept after ≡ kept before)
-        × (length after.«open» + 1 ≡ length before.«open») × (AreUnfilled before.«open» → ⊥)
-
-  close_next : (full : decode-Open) (it next : Decoder) → next_of (close full it) ≡ some next
-      → (next.inbox ≡ it.inbox) × (kept next ≡ kept it) × (next.«open» ≡ it.«open»)
-  close_next full it next is = (grind only is, grind only is, grind only is)
-
-  pub move_next : (it next : Decoder) → next_of (next_move it) ≡ some next → HasGone it next
-  move_next it next is = by_innermost it.«open»
-      (λ e. inl (read_next it next (grind only (is, e.0))))
-      (λ around last e. by_bool (eqb (length last.items) last.count)
-        (λ full.
-          let ends = innermost_ends it.«open» around last e in
-          let (inbox, limits, opens) =
-            close_next last (record it { «open» = around }) next (grind only (is, e, full)) in
-          inr (inbox, limits, grind (lengths, opens, ends),
-            λ unfilled. grind only ((unfilled_parts around last (subst AreUnfilled ends unfilled)).1, full)))
-        (λ not_full. inl (read_next it next (grind only (is, e, not_full)))))
-
-  comes_next : (move : Move) (before after : Decoder) (came_to : decode-Move)
-      → Comes move before (Ok came_to) after → (came_to ≡ Waits → ⊥) → next_of move ≡ some (settled came_to after)
-  comes_next waits _ _ _ (is, _) no_wait = absurd (no_wait (grind only is))
-  comes_next (fails _ _) _ _ _ (is, _) _ = absurd (grind only is)
-  comes_next (goes _) _ _ _ (_, is, _, same) _ = grind only (is, same)
-  comes_next (holds _ _) _ _ _ (is, same) _ = grind only (is, same)
-  comes_next (holds_error _ _) _ _ _ (_, _, is, same) _ = grind only (is, same)
-  comes_next (gives _ _) _ _ _ (is, same) _ = grind only (is, same)
-
-  has_gone : (it after : Decoder) (came_to : decode-Move)
-      → Comes (next_move it) it (Ok came_to) after → (came_to ≡ Waits → ⊥) → HasGone it (settled came_to after)
-  has_gone it after came_to came no_wait =
-      move_next it (settled came_to after) (comes_next (next_move it) it after came_to came no_wait)
-
-  settled_same : (came_to : decode-Move) (after : Decoder) → (settled came_to after).inbox ≡ after.inbox
-  settled_same came_to after = grind
-
-  abbrev pub measure : Decoder → ℕ
-  measure it = 2 * length it.inbox.text + length it.«open»
-
-  gone_is_less : (before after : Decoder) → HasGone before after → measure after < measure before
-  gone_is_less before after (inl (shorter, _, inl same)) = grind (shorter, same)
-  gone_is_less before after (inl (shorter, _, inr (_, more, _, _))) = grind (lengths, shorter, more)
-  gone_is_less before after (inr (same, _, fewer, _)) = grind (same, fewer)
-
-  -- ---- The loop of `read_frame`
-
-  -- What holds of a decoder that `read_frame` has brought from `start` to `it`, before the next turn. A frame ends only
-  -- once bytes of it are read, since no aggregate is full when the loop starts.
-  pub record TurnsFrom (start it : Decoder) : Type 0 where
-    pub runs : (answer : Answer) (after : Decoder) → Runs Step it answer after → Runs Step start answer after
-    pub is_counted : it.elements ≤ it.limits.max_elements
-    pub is_nested : length it.«open» ≤ it.limits.max_depth
-    pub may_be_full : MayBeFull it.«open»
-    pub is_awaited : FitsIn (most_bytes it.limits) it.announced
-    pub is_shorter : AreUnfilled it.«open» ⊎ (length it.inbox.text < length start.inbox.text)
-    pub is_part : length it.inbox.text ≤ length start.inbox.text
-
-  pub taken_keeps : {start it : Decoder} {taken : Option decode-Open} {left : List decode-Open}
-      → TurnsFrom start it → (taken, left) ≡ full_taken it.«open»
-      → (length left ≤ it.limits.max_depth) × AreUnfilled left
-  taken_keeps {it = it} {left = left} turns is_taken = (
-      by_innermost it.«open»
-        (λ is. grind only (is_taken, is.0, turns.is_nested))
-        (λ around last is. by_bool (eqb (length last.items) last.count)
-          (λ e.
-            grind (lengths, is_taken, is, e, turns.is_nested, innermost_ends it.«open» around last is))
-          (λ e. grind only (is_taken, is, e, turns.is_nested))),
-      subst AreUnfilled (sym (ap (λ it. it.1) is_taken)) (taken_unfilled it.«open» turns.may_be_full))
-
-  has_progressed : (start it next : Decoder) → TurnsFrom start it → HasGone it next
-      → length next.inbox.text < length start.inbox.text
-  has_progressed start it next turns (inl (shorter, _, _)) = grind only (shorter, turns.is_part)
-  has_progressed start it next turns (inr (same, _, _, full)) = elim turns.is_shorter [
-    | inl unfilled ↦ absurd (full unfilled)
-    | inr shorter ↦ grind only (same, shorter)
-  ]
-
-  still_nested : (it next : Decoder) → length it.«open» ≤ it.limits.max_depth → HasGone it next
-      → length next.«open» ≤ next.limits.max_depth
-  still_nested it next nested (inl (_, limits, inl same)) = grind only (nested, limits, same)
-  still_nested it next nested (inl (_, limits, inr (_, more, _, room))) = grind (lengths, limits, more, room)
-  still_nested it next nested (inr (_, limits, fewer, _)) = grind only (nested, limits, fewer)
-
-  -- A turn that answers nothing leaves a decoder for the next one, with less to do.
-  pub going_turns : (start it after : Decoder) (came_to : decode-Move)
-      → TurnsFrom start it → Comes (next_move it) it (Ok came_to) after → IsGoing came_to
-      → after.elements ≤ after.limits.max_elements → AreUnfilled after.«open»
-      → FitsIn (most_bytes after.limits) after.announced
-      → TurnsFrom start (settled came_to after) × (measure (settled came_to after) < measure it)
-  going_turns start it after came_to turns came going counted unfilled awaited =
-      let next = settled came_to after in
-      let gone = has_gone it after came_to came (λ is. subst IsGoing is going) in
-      let shorter = has_progressed start it next turns gone in
-      (record {
-          runs = λ answer last rest. turns.runs answer last (goes_on (going_step it after came_to came going) rest);
-          is_counted = same_counted came_to after counted;
-          is_nested = still_nested it next turns.is_nested gone;
-          may_be_full = settled_may_be came_to after going unfilled;
-          is_awaited = same_awaited came_to after awaited;
-          is_shorter = inr shorter;
-          is_part = grind only shorter;
-        }, gone_is_less it next gone)
-    where
-      same_counted : (came_to : decode-Move) (after : Decoder) → after.elements ≤ after.limits.max_elements
-          → (settled came_to after).elements ≤ (settled came_to after).limits.max_elements
-      same_counted came_to after counted = grind
-
-      same_awaited : (came_to : decode-Move) (after : Decoder) → FitsIn (most_bytes after.limits) after.announced
-          → FitsIn (most_bytes (settled came_to after).limits) (settled came_to after).announced
-      same_awaited came_to after awaited = grind
-
-      settled_may_be : (came_to : decode-Move) (after : Decoder) → IsGoing came_to → AreUnfilled after.«open»
-          → MayBeFull (settled came_to after).«open»
-      settled_may_be (Opens opened) after empty unfilled = pushed_may_be after.«open» opened unfilled (grind empty)
-      settled_may_be decode-Move.Goes after _ unfilled = unfilled_may_be after.«open» unfilled
-      settled_may_be Waits _ never _ = absurd never
-      settled_may_be (Holds _) _ never _ = absurd never
-      settled_may_be (Gives _) _ never _ = absurd never
-
-  pub holding_turns : (start it after : Decoder) (reply : reply-Reply) (opens : List decode-Open)
-      → TurnsFrom start it → Comes (next_move it) it (Ok (Holds reply)) after
-      → (none, opens) ≡ put_into reply after.«open»
-      → after.elements ≤ after.limits.max_elements → AreUnfilled after.«open»
-      → FitsIn (most_bytes after.limits) after.announced → length after.«open» ≤ after.limits.max_depth
-      → let next : Decoder = record after { «open» = opens } in TurnsFrom start next × (measure next < measure it)
-  holding_turns start it after reply opens turns came put counted unfilled awaited nested =
-      let next : Decoder = record after { «open» = opens } in
-      let gone = has_gone it after (Holds reply) came (λ is. grind only is) in
-      let shorter = has_progressed start it after turns gone in
-      let is_put : (none, next) ≡ placed reply after = still_open after reply opens put in
-      let sizes : length opens ≡ length after.«open» = put_length reply after.«open» opens put in
-      (record {
-          runs = λ answer last rest.
-            turns.runs answer last (goes_on (holding_step it after next reply none came is_put) rest);
-          is_counted = counted;
-          is_nested = grind only (nested, sizes);
-          may_be_full = subst MayBeFull (sym (ap (λ it. it.1) put)) (put_may_be reply after.«open» unfilled);
-          is_awaited = awaited;
-          is_shorter = inr shorter;
-          is_part = grind only shorter;
-        }, grind only (gone_is_less it after gone, sizes))
-    where
-      still_open : (after : Decoder) (reply : reply-Reply) (opens : List decode-Open)
-          → (none, opens) ≡ put_into reply after.«open»
-          → (none, record after { «open» = opens }) ≡ placed reply after
-      still_open after reply opens put = by_innermost after.«open»
-          (λ is. absurd (grind only (put, is.0)))
-          (λ around last is. grind only (put, is))
-
-      put_length : (reply : reply-Reply) (before opens : List decode-Open)
-          → (none, opens) ≡ put_into reply before → length opens ≡ length before
-      put_length reply before opens put = by_innermost before
-          (λ is. absurd (grind only (put, is.0)))
-          (λ around last is. grind (lengths, put, is, innermost_ends before around last is))
-
-  opens_empty : (move : Move) (before after : Decoder) (opened : decode-Open)
-      → Comes move before (Ok (Opens opened)) after → opened.items ≡ []
-  opens_empty waits _ _ _ (is, _) = absurd (grind only is)
-  opens_empty (fails _ _) _ _ _ (is, _) = absurd (grind only is)
-  opens_empty (goes _) _ _ opened (_, is, going, _) =
-      subst (λ it. elim it [ Ok came_to ↦ IsGoing came_to | Err _ ↦ ⊥ ]) (sym is) going
-  opens_empty (holds _ _) _ _ _ (is, _) = absurd (grind only is)
-  opens_empty (holds_error _ _) _ _ _ (_, _, is, _) = absurd (grind only is)
-  opens_empty (gives _ _) _ _ _ (is, _) = absurd (grind only is)
-
-  -- The three ways that a turn leads to the next one.
-  pub next_turn : {start it after : Decoder} {came_to : decode-Move} {opens : List decode-Open}
-      → TurnsFrom start it → Comes (next_move it) it (Ok came_to) after
-      → after.elements ≤ after.limits.max_elements → AreUnfilled after.«open»
-      → FitsIn (most_bytes after.limits) after.announced → length after.«open» ≤ after.limits.max_depth
-      → ((came_to ≡ decode-Move.Goes) × (opens ≡ after.«open»))
-        ⊎ (((opened : decode-Open) × (came_to ≡ Opens opened) × (opens ≡ after.«open» ++ [ opened ]))
-          ⊎ ((reply : reply-Reply) × (came_to ≡ Holds reply) × ((none, opens) ≡ put_into reply after.«open»)))
-      → let next : Decoder = record after { «open» = opens } in TurnsFrom start next × (measure next < measure it)
-  next_turn {start = start} {it = it} {after = after} turns came counted unfilled awaited nested (inl (is, same)) =
-      rw same (going_turns start it after decode-Move.Goes turns (came_as it after (ap Ok is) refl came) tt counted
-        unfilled awaited)
-  next_turn {start = start} {it = it} {after = after} turns came counted unfilled awaited nested
-      (inr (inl (opened, is, same))) =
-      let came_there : Comes (next_move it) it (Ok (Opens opened)) after = came_as it after (ap Ok is) refl came in
-      rw same (going_turns start it after (Opens opened) turns came_there
-        (opens_empty (next_move it) it after opened came_there) counted unfilled awaited)
-  next_turn {start = start} {it = it} {after = after} {opens = opens} turns came counted unfilled awaited nested
-      (inr (inr (reply, is, put))) =
-      holding_turns start it after reply opens turns (came_as it after (ap Ok is) refl came) put counted unfilled
-        awaited nested
-
-  -- A whole element where none is open ends the frame.
-  pub ended : (it after : Decoder) (reply given : reply-Reply) (opens : List decode-Open)
-      → (some given, opens) ≡ put_into reply after.«open»
-      → Comes (next_move it) it (Ok (Holds reply)) after
-      → let mid : Decoder = record after { «open» = opens } in
-        Step it (some (Ok (some (decode-Frame.Reply given)))) (frame_ended mid)
-  ended it after reply given opens put came =
-      holding_step it after _ reply _ came (by_innermost after.«open»
-        (λ is. grind only (put, is.0))
-        (λ around last is. absurd (grind only (put, is))))
-
-  pub frame_progresses : (start it after : Decoder) (came_to : decode-Move)
-      → TurnsFrom start it → Comes (next_move it) it (Ok came_to) after → (came_to ≡ Waits → ⊥)
-      → length after.inbox.text < length start.inbox.text
-  frame_progresses start it after came_to turns came no_wait =
-      grind only (settled_same came_to after,
-        has_progressed start it (settled came_to after) turns (has_gone it after came_to came no_wait))
-
--- ---- One answer
 
 moves_once : (move : Move) (before after other : Decoder) (one two : Option Answer)
     → Moves move before one after → Moves move before two other → (one ≡ two) × (after ≡ other)
