@@ -26,7 +26,7 @@ panic, and no function does IO.
 
 - `next_after` and `previous_before` have one right result for each input, and each run is a whole second.
 - No run lies between an instant and its next run, so from a run `previous_before` of `next_after` leads back to it.
-- A fixed schedule runs once for each local time, also for one that the clock shows twice.
+- A fixed schedule runs at most once for each local time, also for one that the clock shows twice.
 - Where `next_after` finds none, there is no later run at all, however far: for an `instant` from three days after the
   last change that the file of the zone lists, in whose second no run lies.
 - Each shorthand reads as the five fields that it stands for.
