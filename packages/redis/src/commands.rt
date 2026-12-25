@@ -64,7 +64,9 @@ pub enum Condition {
 }
 
 impl Condition {
-    pub(crate) fn add_to(self, command: Command) -> Command {
+    pub(crate) fn add_to(self, command: Command) -> Command
+        ensures { result ≡ command ++ [ specs.condition self ] }
+    {
         command.arg(match self {
             Condition::IfAbsent => b"NX",
             Condition::IfPresent => b"XX",
@@ -89,7 +91,9 @@ pub enum Expiry {
 
 impl Expiry {
     /// The option of `SET` and `GETEX`, and its number.
-    pub(crate) fn add_to(self, command: Command) -> Command {
+    pub(crate) fn add_to(self, command: Command) -> Command
+        ensures { result ≡ command ++ specs.expiry self }
+    {
         match self {
             Expiry::Seconds(value) => command.arg(b"EX").number(value),
             Expiry::Milliseconds(value) => command.arg(b"PX").number(value),
@@ -99,7 +103,9 @@ impl Expiry {
     }
 
     /// The command that gives `key` this expiry.
-    pub(crate) fn command(self, key: &[u8]) -> Command {
+    pub(crate) fn command(self, key: &[u8]) -> Command
+        ensures { result ≡ specs.expire_command self key.now }
+    {
         match self {
             Expiry::Seconds(value) => Command::new("EXPIRE").arg(key).number(value),
             Expiry::Milliseconds(value) => Command::new("PEXPIRE").arg(key).number(value),
@@ -123,20 +129,34 @@ pub enum Wait {
 impl Wait {
     /// The wait in seconds, as the blocking commands of lists and sorted sets take it. Whole seconds
     /// have no fraction, since a server before Redis 6 refuses one.
-    pub(crate) fn add_seconds_to(self, command: Command) -> Command {
+    pub(crate) fn add_seconds_to(self, command: Command) -> Command
+        ensures { result ≡ command ++ [ specs.wait_seconds self ] }
+    {
         let milliseconds = match self.milliseconds() {
             1 => 2,
             milliseconds => milliseconds,
         };
         let seconds = milliseconds / 1000;
-        match milliseconds % 1000 {
-            0 => command.number(seconds),
-            rest => command.arg(format!("{}.{:03}", seconds, rest).trim_end_matches('0').as_bytes()),
+        let rest = milliseconds % 1000;
+        if rest == 0 {
+            return command.number(seconds);
         }
+        // The digits of `rest`, with no 0 at the end.
+        let (tenths, hundredths, thousandths) = (rest / 100, rest / 10 % 10, rest % 10);
+        let text = if rest % 100 == 0 {
+            format!("{}.{}", seconds, tenths)
+        } else if thousandths == 0 {
+            format!("{}.{}{}", seconds, tenths, hundredths)
+        } else {
+            format!("{}.{}{}{}", seconds, tenths, hundredths, thousandths)
+        };
+        command.arg(text.as_bytes())
     }
 
     /// The wait in milliseconds, as `XREAD` takes it after `BLOCK`.
-    fn milliseconds(self) -> u64 {
+    fn milliseconds(self) -> u64
+        ensures { result ≡ specs.wait_milliseconds self }
+    {
         match self {
             Wait::Forever => 0,
             Wait::Milliseconds(milliseconds) => milliseconds.max(1),
@@ -145,7 +165,9 @@ impl Wait {
 }
 
 /// `command` with the two parts of each of `pairs` as its next arguments.
-fn add_pairs(mut command: Command, pairs: &[(&[u8], &[u8])]) -> Command {
+fn add_pairs(mut command: Command, pairs: &[(&[u8], &[u8])]) -> Command
+    ensures { result ≡ command ++ specs.pair_parts pairs.now }
+{
     for (first, second) in pairs {
         command = command.arg(first).arg(second);
     }
@@ -153,20 +175,30 @@ fn add_pairs(mut command: Command, pairs: &[(&[u8], &[u8])]) -> Command {
 }
 
 /// The items of an array of exactly `N`, or the `ReplyError` that names `expected`.
-fn read_parts<const N: usize>(reply: Reply, expected: &'static str) -> Result<[Reply; N], ReplyError> {
+fn read_parts<const N: usize>(reply: Reply, expected: &'static str) -> Result<[Reply; N], ReplyError>
+    ensures { result ≡ specs.parts_in N expected.now reply }
+{
     match reply {
         Reply::Array(items) => items.try_into().map_err(|_| ReplyError::Unexpected { expected }),
         reply => Err(reply.unexpected(expected)),
     }
 }
 
-/// Two strings that belong together, such as a field and its value.
-fn read_string_pair((first, second): (Reply, Reply)) -> Result<(Vec<u8>, Vec<u8>), ReplyError> {
-    Ok((first.into_bytes()?, second.into_bytes()?))
+/// The pairs of a reply whose two parts are strings, such as fields with their values.
+fn read_string_pairs(reply: Reply) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ReplyError>
+    ensures { result ≡ specs.fields_in reply }
+{
+    let mut pairs = Vec::new();
+    for (first, second) in reply.into_pairs()? {
+        pairs.push((first.into_bytes()?, second.into_bytes()?));
+    }
+    Ok(pairs)
 }
 
 /// A number that is never negative, from an integer or from a string of digits.
-fn read_unsigned(reply: Reply) -> Result<u64, ReplyError> {
+fn read_unsigned(reply: Reply) -> Result<u64, ReplyError>
+    ensures { result ≡ specs.unsigned_in reply }
+{
     let number = match &reply {
         Reply::Integer(value) => u64::try_from(*value).ok(),
         reply => reply.as_bytes().and_then(parse_unsigned),
