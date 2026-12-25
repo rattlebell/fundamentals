@@ -5,19 +5,29 @@ one encoding DER allows for each value and refuses every other form of BER. It b
 allocates nothing, recurses nowhere, and says what is wrong and at which byte. No input aborts, and
 no function does IO.
 
-Its functions are total: `bell check` proves that none panics and that each ends, so a `#[total]`
-caller can call them. It also proves what each public function answers: the value or the error with
-its offset, the position a read moves to, and the text of each `Display`, all as the definitions in
-`specs/` say. From these definitions the lemmas in `lemmas/` prove that
+## What is proven
 
-- an element and what is left after it make up the input,
-- every slice handed out lies in the outermost input, and every offset is an index of it or its end,
-- the octets of an element are the one encoding DER has for its tag and contents, and this encoding is
-  read back as that element whatever follows it,
-- the order `read_set` checks is the order of X.690, 11.6.
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`, the
+rules of X.690 written as definitions:
 
-Not proven, only read in the code: that no function allocates, and that the rules in `specs/` for the
-contents of each type are those of X.690.
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- Every read answers exactly the value or the error its definition gives, with the offset of the error,
+  and moves to exactly the position the definition gives. On an error the position stays.
+- `Display` of the errors, of `Tag`, and of `ObjectIdentifier` writes exactly the text of its definition
+  for a plain `{}`, and fails only when its writer does.
+
+`lemmas/` proves what a caller relies on, from the same definitions, for the proofs of other packages:
+
+- An element and what is left after it make up the bytes that were left before it (`Parts`).
+- Every slice handed out lies in the outermost input, and every offset is an index of that input or its
+  end (`Stretches`).
+- The bytes of an element are the one encoding DER has for its tag and contents (`Unique`), and that
+  encoding is read back as the element, whatever follows it (`Written`).
+- The order `read_set` checks is the order of X.690, 11.6 (`Order`).
+
+Not proven: that the definitions say what X.690 says, which a reader has to compare; that no function
+allocates; the text `Display` writes for a hole with options such as `{:>60}`; and the text `Debug`
+writes.
 
 ## Example
 
