@@ -18,6 +18,9 @@ brings the text of each template and sends the page.
   `{}`. Of a name it quotes, the contract leaves open which characters past ASCII are escaped.
 - `==` holds exactly for the same value, equal values hash alike, and a clone is the same value. Two sets of templates
   are compared by their names, texts, and limits alone, and hashed by them.
+- `parse` and `parse_with` answer exactly what `specs/Sets.antt` says: each text read by the grammar of
+  `specs/Tokens.antt`, `specs/Expressions.antt`, and `specs/Grammar.antt`, the templates checked against each other, or
+  the first fault with its position. `Templates::get` answers the template of a name, or `None`.
 - The scanner, which follows the HTML, and the writer do exactly what `specs/Scanning.antt` and `specs/Writing.antt`
   say: which place a value stands in, which places are refused, and what is written for a value at its place.
 
@@ -26,6 +29,8 @@ brings the text of each template and sends the page.
 
 - After an `insert` or a `with`, `get` finds the new value under its name and what it found before under every other.
 - A collected record holds what its pairs leave, set one after the other, so of a repeated name the last value stays.
+- A set that was parsed holds its texts as they were given. Each is found by its name, and no other name finds one.
+  Nothing in it is nested deeper than `max_depth`. A `ParseError` stands in one of the templates that were given.
 - The text of a value that is no `Html` holds no `<`, `>`, `"`, or `'` once it is escaped for HTML, and the JSON of a
   value holds no `<`, `>`, or `&`.
 - A value that is a whole URL has one of the four schemes or none, or it leads nowhere. After the start of a URL it is
@@ -43,11 +48,11 @@ change with those:
   after a carriage return is read as one with it, and an `Html` that ends in an open character reference changes how the
   text after it is read.
 
-Not proven: what `parse`, `Templates::get`, and `render` answer, so also that they hand every text and value to the
-scanner and the writer, which is tested; that `specs/Markup.antt`, `specs/References.antt`, and `specs/Schemes.antt` say
-what the standards say, and that `url_names` in `specs/Scanning.antt` lists the attributes that hold a URL, both of
-which a reader has to compare; the text of `Debug`; any text for a hole with options such as `{:>60}`; and that the
-memory and the stack suffice.
+Not proven: what `render` answers, so also that it hands every text and value to the writer, which is tested; that the
+grammar in `specs/` says what "The language" and "Places" say below, that `specs/Markup.antt`, `specs/References.antt`,
+and `specs/Schemes.antt` say what the standards say, and that `url_names` in `specs/Scanning.antt` lists the attributes
+that hold a URL, all of which a reader has to compare; the text of `Debug`; any text for a hole with options such as
+`{:>60}`; and that the memory and the stack suffice.
 
 ## Example
 

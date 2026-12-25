@@ -1,0 +1,687 @@
+-- The grammar of the tags of a template, and where each value and each piece stands in its HTML. Only the contracts of
+-- private functions write the words of this.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.core.specs.Text.Str use between
+from Rattle.core.specs.Traits.Cmp use Ordering, text_cmp, text_eq
+from Rattle.rattlebell__json.specs.Reading use is_space
+from Rattle.rattlebell__template.specs.Cursor use quote
+from Rattle.rattlebell__template.specs.Expressions use Expression, bytes_behind, read_expression
+from Rattle.rattlebell__template.specs.Loops use Turn, again, ended, repeated
+from Rattle.rattlebell__template.specs.Results use Gives, and_then, on_ok
+from Rattle.rattlebell__template.specs.Scanning use
+    hole_place, is_same, markup_discrete, markup_join, markup_place, new_markup
+from Rattle.rattlebell__template.specs.Scanning use read_text as read_static_text
+from Rattle.rattlebell__template.specs.Tokens use
+    Reading, Source, end_fault, expected_at, fault_at, follows, opened, past_space, read_chunk, read_name, read_symbol,
+    read_text, read_word, source_of, take_symbol, take_word
+from Rattle.rattlebell__template.specs.Trees use Content, Extension, Fills, Node, Parsed, fill_of
+from Rattle.rattlebell__template.specs.Values use Datum
+from Rattle.rattlebell__template.types use
+    BranchesDiffer, ContentOutsideBlock, DepthLimit, DuplicateArgument, DuplicateBlock, DuplicateFill, Elements, Fill,
+    MisplacedPiece, TemplateName, Token, UnclosedTag, UnexpectedTag, UnfinishedMarkup, UnknownTag, UnknownTemplate,
+    UnsafePlace, cursor-Chunk, error-ParseError, limits-Limits, markup-Markup, markup-place-TextPlace, nesting-Nesting,
+    parse-Pair, parse-Parser, parse-Tag, parse-TagName, tree-Branch, tree-Branch-list-back, tree-Branch::make,
+    tree-Call::make, tree-Content, tree-Fill, tree-Fill::make, tree-Fills-pair-list-back, tree-Fills-pair-list-view,
+    tree-Fills::make, tree-Hole, tree-Hole::make, tree-Loop::make, tree-Node-list-back, tree-Node::make, tree-NodeKind,
+    tree-TemplateIndex
+from Rattle.std.specs.Collections.BTree use altered, has, lookup
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.List use drop, get_elem?, length
+from package.text.TextBytes use bytes
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.HLevel use Discrete
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- The names of the tags
+
+abbrev pub pairs : List (List ℕ × parse-Pair)
+pairs = [
+  (bytes "if", parse-Pair.If), (bytes "for", parse-Pair.For), (bytes "block", parse-Pair.Block),
+  (bytes "slot", parse-Pair.Slot), (bytes "fill", parse-Pair.Fill), (bytes "component", parse-Pair.Component)
+]
+
+abbrev pub singles : List (List ℕ × parse-TagName)
+singles = [
+  (bytes "elif", parse-TagName.Elif), (bytes "else", parse-TagName.Else), (bytes "include", parse-TagName.Include),
+  (bytes "extends", parse-TagName.Extends)
+]
+
+abbrev pub named_in : {A : Type 0} → List (List ℕ × A) → (word : List ℕ) → Option A
+named_in [] _ = none
+named_in (first ∷ rest) word = cond (text_eq word first.0) (some first.1) (named_in rest word)
+
+pub pair_discrete : Discrete parse-Pair
+pair_discrete = hlevel (ℕ_discrete)
+
+abbrev pub is_pair : (one other : parse-Pair) → Bool
+is_pair = is_same pair_discrete
+
+-- An `endelif` names no tag, since `elif` is no pair.
+abbrev pub tag_name_of : (word : List ℕ) → Option parse-TagName
+tag_name_of word = elim (named_in singles word) [
+      some single ↦ some single
+    | none ↦ cond (starts_with eqb word (bytes "end"))
+        (elim (named_in pairs (drop 3 word)) [ some pair ↦ some (parse-TagName.End pair) | none ↦ none ])
+        (elim (named_in pairs word) [ some pair ↦ some (parse-TagName.Open pair) | none ↦ none ])
+    ]
+
+abbrev pub ends : (opening ending : parse-TagName) → Bool
+ends (parse-TagName.Open one) (parse-TagName.End other) = is_pair one other
+ends _ _ = false
+
+abbrev pub is_fill : parse-TagName → Bool
+is_fill (parse-TagName.Open parse-Pair.Fill) = true
+is_fill _ = false
+
+abbrev pub is_elif : parse-TagName → Bool
+is_elif parse-TagName.Elif = true
+is_elif _ = false
+
+abbrev pub is_else : parse-TagName → Bool
+is_else parse-TagName.Else = true
+is_else _ = false
+
+abbrev pub is_extends : parse-TagName → Bool
+is_extends parse-TagName.Extends = true
+is_extends _ = false
+
+-- ---- What is read, and how far
+
+-- The text that is read, and the templates its tags can name.
+pub record Setup : Type 0 where
+  pub source : Source
+  pub templates : List (List ℕ × tree-TemplateIndex)
+
+abbrev pub Names : Type 0
+Names = List (RefValue (List ℕ) × Unit {0})
+
+-- How far a parse is: the offset in the text, the HTML up to there, and the names of the blocks so far.
+pub record State : Type 0 where
+  pub position : ℕ
+  pub markup : markup-Markup
+  pub blocks : Names
+
+abbrev pub Parsing : Type 0 → Type 0
+Parsing A = Result (A × State) error-ParseError
+
+-- The nodes that are read, and how far.
+abbrev pub Body : Type 0
+Body = List Node × State
+
+abbrev pub setup_of : parse-Parser → Setup
+setup_of parser = record { source = source_of parser.cursor; templates = parser.templates.now }
+
+abbrev pub state_of : parse-Parser → State
+state_of parser = record { position = parser.cursor.position; markup = parser.markup; blocks = parser.blocks }
+
+-- What reads nodes behind those that are read, up to a tag that is none, which it answers, or to the end of the text.
+abbrev pub Nodes : Type 0
+Nodes = Body → Result (Option parse-Tag × Body) error-ParseError
+
+-- What one level of the nesting reads.
+pub record Level : Type 0 where
+  pub nesting : nesting-Nesting
+  pub nodes : Nodes
+  pub fill : parse-Tag → State → Parsing (tree-Fill Datum)
+
+-- The level inside of what opens at this offset.
+abbrev pub Inside : Type 0
+Inside = (opens : ℕ) → Result Level error-ParseError
+
+-- The branches of an `if`, and the HTML at the end of each.
+abbrev pub Branches : Type 0
+Branches = List (tree-Branch Datum) × List markup-Markup
+
+abbrev pub Arguments : Type 0
+Arguments = List (List ℕ × Expression)
+
+-- The fills of a component, and what stands beside them.
+abbrev pub Pieces : Type 0
+Pieces = Fills × List Node
+
+abbrev pub Kind : Type 0
+Kind = Option (tree-NodeKind Datum)
+
+abbrev pub NodeTurn : Type 0
+NodeTurn = Turn Body (Result (Option parse-Tag × Body) error-ParseError)
+
+-- What a parser reads: the answer that is due from where it stands, and the state it leaves.
+abbrev pub Parses : {A : Type 0} → (due : Setup → State → Parsing A) (old new : parse-Parser)
+    → Result A error-ParseError → Type 0
+Parses due old new = Gives (due (setup_of old) (state_of old)) (state_of new)
+
+abbrev pub moved : (at : ℕ) → State → State
+moved at state = record { position = at; markup = state.markup; blocks = state.blocks }
+
+abbrev pub in_markup : markup-Markup → State → State
+in_markup markup state = record { position = state.position; markup = markup; blocks = state.blocks }
+
+abbrev pub name_cmp : (one other : RefValue (List ℕ)) → Ordering
+name_cmp one other = text_cmp one.now other.now
+
+abbrev pub has_name : (name : List ℕ) → Names → Bool
+has_name name = has (name_cmp (record { now = name }))
+
+abbrev pub with_name : (name : List ℕ) → Names → Names
+with_name name = altered (name_cmp (record { now = name })) (some (record { now = name }, tt)) (some tt)
+
+abbrev pub is_same_markup : (one other : markup-Markup) → Bool
+is_same_markup = is_same markup_discrete
+
+-- Whether the text holds nothing but whitespace, and the index of the first byte that is none.
+abbrev pub first_visible : (text : List ℕ) → Option ℕ
+first_visible [] = none
+first_visible (byte ∷ rest) =
+    cond (is_space byte) (elim (first_visible rest) [ none ↦ none | some index ↦ some (index + 1) ]) (some 0)
+
+abbrev pub is_blank_node : (text : List ℕ) → Node → Bool
+is_blank_node text (tree-Node::make offset (tree-NodeKind.Static end _)) =
+    elim (first_visible (between text offset end)) [ none ↦ true | some _ ↦ false ]
+is_blank_node _ _ = false
+
+abbrev pub is_blank : (text : List ℕ) → List Node → Bool
+is_blank _ [] = true
+is_blank text (node ∷ rest) = is_blank_node text node && is_blank text rest
+
+abbrev pub with_fill : (name : List ℕ) → tree-Fill Datum → Fills → Fills
+with_fill name fill (tree-Fills::make entries places) =
+    let all = tree-Fills-pair-list-view Datum entries in
+    tree-Fills::make (tree-Fills-pair-list-back Datum (all ++ [ (name, fill) ]))
+      (altered (text_cmp name) (some (name, length all)) (some (length all)) places)
+
+abbrev pub offset_of : tree-Fill Datum → ℕ
+offset_of (tree-Fill::make offset _) = offset
+
+abbrev pub no_fills : Fills
+no_fills = tree-Fills::make (tree-Fills-pair-list-back Datum []) []
+
+abbrev pub default_slot : List ℕ
+default_slot = bytes "default"
+
+mod _ (setup : Setup) where
+  abbrev pub at_cursor : {A : Type 0} → (Source → ℕ → Reading A) → State → Parsing A
+  at_cursor read state = on_ok (λ it. (it.0, moved it.1 state)) (read setup.source state.position)
+
+  -- ---- Tags
+
+  abbrev pub unexpected : parse-Tag → error-ParseError
+  unexpected tag = fault_at setup.source (UnexpectedTag tag.word.now) tag.offset
+
+  abbrev pub misplaced : parse-Tag → error-ParseError
+  misplaced tag = fault_at setup.source (MisplacedPiece tag.word.now) tag.offset
+
+  abbrev pub duplicate_fill : (name : List ℕ) (offset : ℕ) → error-ParseError
+  duplicate_fill name offset = fault_at setup.source (DuplicateFill name) offset
+
+  -- The tag that opens at `offset`, up to its name.
+  abbrev pub read_tag : (offset : ℕ) → State → Parsing parse-Tag
+  read_tag offset state =
+      and_then (at_cursor read_word state) λ word.
+      elim (tag_name_of word.0) [
+          none ↦ Err (fault_at setup.source (UnknownTag word.0) offset)
+        | some name ↦ Ok (record { offset = offset; name = name; word = record { now = word.0 } }, word.1)
+        ]
+
+  abbrev pub read_tag_end : State → Parsing (Unit {0})
+  read_tag_end = at_cursor (λ source. read_symbol source (bytes "%}"))
+
+  -- The rest of `tag`, which has to close `opening`.
+  abbrev pub read_end : (opening tag : parse-Tag) → State → Parsing (Unit {0})
+  read_end opening tag state = cond (ends opening.name tag.name) (read_tag_end state) (Err (unexpected tag))
+
+  abbrev pub read_template_name : State → Parsing (ℕ × tree-TemplateIndex)
+  read_template_name state =
+      let offset = past_space setup.source state.position in
+      elim (get_elem? setup.source.text offset) [
+          none ↦ Err (expected_at setup.source TemplateName offset)
+        | some byte ↦ cond (eqb byte quote)
+            (and_then (at_cursor read_text (moved offset state)) λ name.
+              elim (lookup (text_cmp name.0) setup.templates) [
+                  none ↦ Err (fault_at setup.source (UnknownTemplate name.0) offset)
+                | some index ↦ Ok ((offset, index), name.1)
+                ])
+            (Err (expected_at setup.source TemplateName offset))
+        ]
+
+  -- No other block of the template may have the name.
+  abbrev pub read_block_name : parse-Tag → State → Parsing (List ℕ)
+  read_block_name tag state =
+      and_then (at_cursor read_name state) λ name.
+      cond (has_name name.0 name.1.blocks) (Err (fault_at setup.source (DuplicateBlock name.0) tag.offset))
+        (Ok (name.0, record {
+          position = name.1.position; markup = name.1.markup; blocks = with_name name.0 name.1.blocks
+        }))
+
+  abbrev pub read_condition : nesting-Nesting → State → Parsing Expression
+  read_condition nesting state =
+      and_then (at_cursor (λ source. read_expression source nesting.left) state) λ condition.
+      and_then (read_tag_end condition.1) λ ended.
+      Ok (condition.0, ended.1)
+
+  -- ---- The nodes that hold no other
+
+  abbrev pub read_static : (start : ℕ) → State → Parsing (tree-NodeKind Datum)
+  read_static start state =
+      elim (read_static_text state.markup (between setup.source.text start state.position)) [
+          Ok (traits, markup) ↦ Ok (tree-NodeKind.Static state.position traits, in_markup markup state)
+        | Err (index, kind) ↦ Err (fault_at setup.source kind (start + index))
+        ]
+
+  abbrev pub read_value : nesting-Nesting → (offset : ℕ) → State → Parsing (tree-NodeKind Datum)
+  read_value nesting offset state =
+      elim (markup_place state.markup) [
+          Err place ↦ Err (fault_at setup.source (UnsafePlace place) offset)
+        | Ok (place, markup) ↦
+            and_then (at_cursor (λ source. read_expression source nesting.left) (in_markup markup state)) λ value.
+            and_then (at_cursor (λ source. read_symbol source (bytes "}}")) value.1) λ ended.
+            Ok (tree-NodeKind.Value value.0 place, ended.1)
+        ]
+
+  -- What the block or the slot `tag` can hold where it stands.
+  abbrev pub place_of_hole : markup-Markup → parse-Tag → Result markup-place-TextPlace error-ParseError
+  place_of_hole markup tag = elim (hole_place markup) [ none ↦ Err (misplaced tag) | some place ↦ Ok place ]
+
+  -- Whether `tag`, which brings the markup of another template, stands where markup can.
+  abbrev pub between_elements : markup-Markup → parse-Tag → Result (Unit {0}) error-ParseError
+  between_elements markup tag = elim (hole_place markup) [
+        none ↦ Err (misplaced tag)
+      | some place ↦ elim place [ Elements ↦ Ok tt | _ ↦ Err (misplaced tag) ]
+      ]
+
+  abbrev pub read_include : parse-Tag → State → Parsing (tree-NodeKind Datum)
+  read_include tag state =
+      and_then (between_elements state.markup tag) λ _.
+      and_then (read_template_name state) λ template.
+      and_then (read_tag_end template.1) λ ended.
+      Ok (tree-NodeKind.Include template.0.1, ended.1)
+
+  -- The name of a slot, which may go without one.
+  abbrev pub read_slot_name : State → Parsing (List ℕ)
+  read_slot_name state =
+      let at = past_space setup.source state.position in
+      cond (follows setup.source (bytes "%}") at) (Ok (default_slot, moved at state))
+        (at_cursor read_name (moved at state))
+
+  -- ---- The nodes that hold others
+
+  -- Content of the tag at `opens` up to the next tag that is no node, and that tag.
+  abbrev pub read_branch : Nodes → (opens : ℕ) → State → Parsing (List Node × parse-Tag)
+  read_branch nodes opens state =
+      and_then (nodes ([], state)) λ read.
+      elim read.0 [
+          none ↦ Err (fault_at setup.source UnclosedTag opens)
+        | some tag ↦ Ok ((read.1.0, tag), read.1.1)
+        ]
+
+  -- The content after an `else` that `next` may be, from the HTML at `start`, and the tag that ends it.
+  abbrev pub read_else : Nodes → (opens : ℕ) (next : parse-Tag) (start : markup-Markup) → State
+      → Parsing (List Node × parse-Tag)
+  read_else nodes opens next start state =
+      cond (is_else next.name)
+        (and_then (read_tag_end (in_markup start state)) λ began. read_branch nodes opens began.1)
+        (Ok (([], next), in_markup start state))
+
+  -- A condition and the content behind it.
+  abbrev pub read_conditional : Level → (opens : ℕ) (start : markup-Markup) → State
+      → Parsing (tree-Branch Datum × parse-Tag)
+  read_conditional level opens start state =
+      and_then (read_condition level.nesting state) λ condition.
+      and_then (read_branch level.nodes opens (in_markup start condition.1)) λ content.
+      Ok ((tree-Branch::make condition.0 (tree-Node-list-back Datum content.0.0), content.0.1), content.1)
+
+  abbrev pub branch_turn : Level → (opens : ℕ) (start : markup-Markup) → Branches × State
+      → Turn (Branches × State) (Parsing (Branches × parse-Tag))
+  branch_turn level opens start (read, state) = elim (read_conditional level opens start state) [
+        Err fault ↦ ended (Err fault)
+      | Ok ((branch, next), after) ↦
+          let all : Branches = (read.0 ++ [ branch ], read.1 ++ [ after.markup ]) in
+          cond (is_elif next.name) (again (all, after)) (ended (Ok ((all, next), after)))
+      ]
+
+  abbrev pub read_branches : Level → (opens : ℕ) (start : markup-Markup) → Branches × State
+      → Parsing (Branches × parse-Tag)
+  read_branches level opens start =
+      repeated (λ it. bytes_behind setup.source it.1.position) (Err (end_fault setup.source))
+        (branch_turn level opens start)
+
+  -- The one HTML that all of these leave.
+  abbrev pub all_joined : markup-Markup → List markup-Markup → Option markup-Markup
+  all_joined markup [] = some markup
+  all_joined markup (first ∷ rest) = elim (markup_join markup first) [ none ↦ none | some it ↦ all_joined it rest ]
+
+  -- The rest of an `if`, once its branches are read, and once each is read.
+  abbrev pub if_joined : List (tree-Branch Datum) → (otherwise : List Node × parse-Tag) → Option markup-Markup → State
+      → Parsing (tree-NodeKind Datum)
+  if_joined _ otherwise none _ = Err (fault_at setup.source BranchesDiffer otherwise.1.offset)
+  if_joined branches otherwise (some markup) state =
+      Ok (tree-NodeKind.If (tree-Branch-list-back Datum branches) (tree-Node-list-back Datum otherwise.0),
+        in_markup markup state)
+
+  abbrev pub if_behind : Level → parse-Tag → (start : markup-Markup) → Parsing (Branches × parse-Tag)
+      → Parsing (tree-NodeKind Datum)
+  if_behind level tag start branches =
+      and_then branches λ read.
+      and_then (read_else level.nodes tag.offset read.0.1 start read.1) λ otherwise.
+      and_then (read_end tag otherwise.0.1 otherwise.1) λ ended.
+      if_joined read.0.0.0 otherwise.0 (all_joined ended.1.markup read.0.0.1) ended.1
+
+  abbrev pub read_if : Inside → parse-Tag → State → Parsing (tree-NodeKind Datum)
+  read_if inside tag state =
+      and_then (inside tag.offset) λ level.
+      if_behind level tag state.markup (read_branches level tag.offset state.markup (([], []), state))
+
+  -- The names that a loop brings: the one of the key, if it asks for it, and the one of the item.
+  abbrev pub read_loop_names : State → Parsing (Option (List ℕ) × List ℕ)
+  read_loop_names state =
+      and_then (at_cursor read_name state) λ first.
+      let (has_two, next) = take_symbol setup.source (bytes ",") first.1.position in
+      cond has_two
+        (and_then (at_cursor read_name (moved next first.1)) λ second. Ok ((some first.0, second.0), second.1))
+        (Ok ((none, first.0), moved next first.1))
+
+  -- The rest of a loop behind its names, once it is known whether an `in` follows them, and where that ends.
+  abbrev pub for_behind : Level → parse-Tag → (names : (Option (List ℕ) × List ℕ) × State) (word : Bool × ℕ)
+      → Parsing (tree-NodeKind Datum)
+  for_behind _ _ _ (false, next) = Err (expected_at setup.source (Token (record { now = bytes "in" })) next)
+  for_behind level tag names (true, next) =
+      and_then (read_condition level.nesting (moved next names.1)) λ list.
+      let start = list.1.markup in
+      and_then (read_branch level.nodes tag.offset list.1) λ body.
+      and_then (read_else level.nodes tag.offset body.0.1 start body.1) λ otherwise.
+      and_then (read_end tag otherwise.0.1 otherwise.1) λ ended.
+      cond (is_same_markup body.1.markup start && is_same_markup ended.1.markup start)
+        (Ok (tree-NodeKind.For (tree-Loop::make names.0.0 names.0.1 list.0 (tree-Node-list-back Datum body.0.0)
+          (tree-Node-list-back Datum otherwise.0.0)), ended.1))
+        (Err (fault_at setup.source BranchesDiffer otherwise.0.1.offset))
+
+  abbrev pub read_for : Inside → parse-Tag → State → Parsing (tree-NodeKind Datum)
+  read_for inside tag state =
+      and_then (inside tag.offset) λ level.
+      and_then (read_loop_names state) λ names.
+      for_behind level tag names (take_word setup.source (bytes "in") names.1.position)
+
+  -- The content of `tag`, which has to end where it starts in the HTML, and the tag that closes it.
+  abbrev pub read_piece_content : Inside → parse-Tag → State → Parsing (List Node)
+  read_piece_content inside tag state =
+      and_then (inside tag.offset) λ level.
+      and_then (read_tag_end state) λ began.
+      and_then (read_branch level.nodes tag.offset began.1) λ content.
+      and_then (read_end tag content.0.1 content.1) λ ended.
+      cond (is_same_markup ended.1.markup began.1.markup) (Ok (content.0.0, ended.1))
+        (Err (fault_at setup.source UnfinishedMarkup content.0.1.offset))
+
+  abbrev pub read_hole : Inside → parse-Tag → (name : List ℕ) (place : markup-place-TextPlace) → State
+      → Parsing (tree-Hole Datum)
+  read_hole inside tag name place state =
+      and_then (read_piece_content inside tag state) λ fallback.
+      Ok (tree-Hole::make name place (tree-Node-list-back Datum fallback.0), fallback.1)
+
+  abbrev pub read_block : Inside → parse-Tag → State → Parsing (tree-NodeKind Datum)
+  read_block inside tag state =
+      and_then (place_of_hole state.markup tag) λ place.
+      and_then (read_block_name tag state) λ name.
+      and_then (read_hole inside tag name.0 place name.1) λ hole.
+      Ok (tree-NodeKind.Block hole.0, hole.1)
+
+  abbrev pub read_slot : Inside → parse-Tag → State → Parsing (tree-NodeKind Datum)
+  read_slot inside tag state =
+      and_then (place_of_hole state.markup tag) λ place.
+      and_then (read_slot_name state) λ name.
+      and_then (read_hole inside tag name.0 place name.1) λ hole.
+      Ok (tree-NodeKind.Slot hole.0, hole.1)
+
+  -- Content for a hole that stands elsewhere, read as standing between elements.
+  abbrev pub read_fill : Inside → parse-Tag → State → Parsing (tree-Fill Datum)
+  read_fill inside tag state =
+      and_then (read_piece_content inside tag (in_markup new_markup state)) λ content.
+      Ok (tree-Fill::make tag.offset (tree-Node-list-back Datum content.0), in_markup state.markup content.1)
+
+  -- ---- A component
+
+  -- The value of the argument `name`, and whether a comma goes on behind it.
+  abbrev pub read_argument_value : nesting-Nesting → (name : List ℕ) → State
+      → Parsing ((List ℕ × Expression) × Bool)
+  read_argument_value nesting name state =
+      and_then (at_cursor (λ source. read_symbol source (bytes "=")) state) λ equals.
+      and_then (at_cursor (λ source. read_expression source nesting.left) equals.1) λ value.
+      let (goes_on, next) = take_symbol setup.source (bytes ",") value.1.position in
+      Ok (((name, value.0), goes_on), moved next value.1)
+
+  -- One argument more, whose name none of `names` may be.
+  abbrev pub read_argument : nesting-Nesting → Names → State → Parsing ((List ℕ × Expression) × Bool)
+  read_argument nesting names state =
+      and_then (at_cursor read_name state) λ name.
+      cond (has_name name.0 names) (Err (fault_at setup.source (DuplicateArgument name.0) state.position))
+        (read_argument_value nesting name.0 name.1)
+
+  abbrev pub argument_turn : nesting-Nesting → (Names × Arguments) × State
+      → Turn ((Names × Arguments) × State) (Parsing Arguments)
+  argument_turn nesting (read, state) =
+      let here = moved (past_space setup.source state.position) state in
+      cond (follows setup.source (bytes "%}") here.position) (ended (Ok (read.1, here))) (
+      elim (read_argument nesting read.0 here) [
+          Err fault ↦ ended (Err fault)
+        | Ok ((argument, goes_on), after) ↦
+            let all = read.1 ++ [ argument ] in
+            cond goes_on (again ((with_name argument.0 read.0, all), after)) (ended (Ok (all, after)))
+        ])
+
+  abbrev pub more_arguments : nesting-Nesting → (Names × Arguments) × State → Parsing Arguments
+  more_arguments nesting =
+      repeated (λ it. bytes_behind setup.source it.1.position) (Err (end_fault setup.source)) (argument_turn nesting)
+
+  -- `name=value` pairs with commas between them, also after the last, and the end of the tag.
+  abbrev pub all_arguments : nesting-Nesting → State → Parsing Arguments
+  all_arguments nesting state =
+      and_then (more_arguments nesting (([], []), state)) λ all.
+      and_then (read_tag_end all.1) λ ended.
+      Ok (all.0, ended.1)
+
+  -- Shut, as each of these is that a proof meets as a whole, so that it does not look into it.
+  unfoldable pub read_arguments : nesting-Nesting → State → Parsing Arguments
+  read_arguments = all_arguments
+
+  -- One fill more, which `inner` opens.
+  abbrev pub read_named_fill : Level → (inner : parse-Tag) → Fills → State → Parsing Fills
+  read_named_fill level inner fills state =
+      and_then (at_cursor read_name state) λ name.
+      elim (fill_of name.0 fills) [
+          some _ ↦ Err (duplicate_fill name.0 inner.offset)
+        | none ↦ and_then (level.fill inner name.1) λ fill. Ok (with_fill name.0 fill.0 fills, fill.1)
+        ]
+
+  abbrev pub piece_turn : Level → (opens : ℕ) → Pieces × State → Turn (Pieces × State) (Parsing (Pieces × parse-Tag))
+  piece_turn level opens (read, state) = elim (level.nodes (read.1, state)) [
+        Err fault ↦ ended (Err fault)
+      | Ok (found, (beside, next)) ↦ elim found [
+            none ↦ ended (Err (fault_at setup.source UnclosedTag opens))
+          | some inner ↦ cond (is_fill inner.name)
+              (elim (read_named_fill level inner read.0 next) [
+                  Err fault ↦ ended (Err fault)
+                | Ok (fills, after) ↦ again ((fills, beside), after)
+                ])
+              (ended (Ok (((read.0, beside), inner), next)))
+          ]
+      ]
+
+  abbrev pub more_pieces : Level → (opens : ℕ) → Pieces × State → Parsing (Pieces × parse-Tag)
+  more_pieces level opens =
+      repeated (λ it. bytes_behind setup.source it.1.position) (Err (end_fault setup.source)) (piece_turn level opens)
+
+  -- The fills with what stands beside them as the one of the default slot.
+  abbrev pub with_beside : (opens : ℕ) → Pieces → Result Fills error-ParseError
+  with_beside opens (fills, beside) =
+      cond (is_blank setup.source.text beside) (Ok fills) (
+      elim (fill_of default_slot fills) [
+          some fill ↦ Err (duplicate_fill default_slot (offset_of fill))
+        | none ↦ Ok (with_fill default_slot (tree-Fill::make opens (tree-Node-list-back Datum beside)) fills)
+        ])
+
+  abbrev pub component_content : Level → parse-Tag → State → Parsing Fills
+  component_content level tag state =
+      and_then (more_pieces level tag.offset ((no_fills, []), state)) λ read.
+      and_then (read_end tag read.0.1 read.1) λ ended.
+      cond (is_same_markup ended.1.markup new_markup)
+        (and_then (with_beside tag.offset read.0.0) λ fills. Ok (fills, ended.1))
+        (Err (fault_at setup.source UnfinishedMarkup read.0.1.offset))
+
+  unfoldable pub read_component_content : Level → parse-Tag → State → Parsing Fills
+  read_component_content = component_content
+
+  abbrev pub read_component : Inside → parse-Tag → State → Parsing (tree-NodeKind Datum)
+  read_component inside tag state =
+      and_then (between_elements state.markup tag) λ _.
+      and_then (inside tag.offset) λ level.
+      and_then (read_template_name state) λ template.
+      and_then (read_arguments level.nesting template.1) λ arguments.
+      and_then (read_component_content level tag arguments.1) λ fills.
+      Ok (tree-NodeKind.Component (tree-Call::make template.0.1 arguments.0 fills.0), fills.1)
+
+  -- ---- The nodes of a level
+
+  abbrev pub is_node : Parsing (tree-NodeKind Datum) → Parsing Kind
+  is_node = on_ok λ it. (some it.0, it.1)
+
+  -- The node that `tag` opens, if it is one.
+  abbrev pub kind_by_name : Inside → parse-Tag → State → Parsing Kind
+  kind_by_name inside tag state = elim tag.name [
+        parse-TagName.Open pair ↦ elim pair [
+            parse-Pair.If ↦ is_node (read_if inside tag state)
+          | parse-Pair.For ↦ is_node (read_for inside tag state)
+          | parse-Pair.Block ↦ is_node (read_block inside tag state)
+          | parse-Pair.Slot ↦ is_node (read_slot inside tag state)
+          | parse-Pair.Component ↦ is_node (read_component inside tag state)
+          | _ ↦ Ok (none, state)
+          ]
+      | parse-TagName.Include ↦ is_node (read_include tag state)
+      | _ ↦ Ok (none, state)
+      ]
+
+  unfoldable pub read_kind : Inside → parse-Tag → State → Parsing Kind
+  read_kind = kind_by_name
+
+  abbrev pub added : List Node → (offset : ℕ) → Parsing (tree-NodeKind Datum) → NodeTurn
+  added body offset (Ok (kind, next)) = again (body ++ [ tree-Node::make offset kind ], next)
+  added _ _ (Err fault) = ended (Err fault)
+
+  abbrev pub added_or_ended : List Node → parse-Tag → Parsing Kind → NodeTurn
+  added_or_ended body tag (Ok (some kind, next)) = again (body ++ [ tree-Node::make tag.offset kind ], next)
+  added_or_ended body tag (Ok (none, next)) = ended (Ok (some tag, (body, next)))
+  added_or_ended _ _ (Err fault) = ended (Err fault)
+
+  abbrev pub tag_node : Inside → List Node → Parsing parse-Tag → NodeTurn
+  tag_node _ _ (Err fault) = ended (Err fault)
+  tag_node inside body (Ok (tag, next)) = added_or_ended body tag (read_kind inside tag next)
+
+  abbrev pub chunk_node : nesting-Nesting → Inside → List Node → Parsing (ℕ × cursor-Chunk) → NodeTurn
+  chunk_node _ _ _ (Err fault) = ended (Err fault)
+  chunk_node _ _ body (Ok ((_, cursor-Chunk.End), next)) = ended (Ok (none, (body, next)))
+  chunk_node _ _ body (Ok ((offset, cursor-Chunk.Static), next)) = added body offset (read_static offset next)
+  chunk_node nesting _ body (Ok ((offset, cursor-Chunk.Value), next)) =
+      added body offset (read_value nesting offset next)
+  chunk_node _ inside body (Ok ((offset, cursor-Chunk.Tag), next)) = tag_node inside body (read_tag offset next)
+
+  abbrev pub node_turn : nesting-Nesting → Inside → Body → NodeTurn
+  node_turn nesting inside (body, state) = chunk_node nesting inside body (at_cursor read_chunk state)
+
+  abbrev pub read_nodes : nesting-Nesting → Inside → Nodes
+  read_nodes nesting inside =
+      repeated (λ it. bytes_behind setup.source it.1.position) (Err (end_fault setup.source)) (node_turn nesting inside)
+
+  abbrev pub level_with : nesting-Nesting → Inside → Level
+  level_with nesting inside = record { nesting = nesting; nodes = read_nodes nesting inside; fill = read_fill inside }
+
+  -- The recursion is over how much more may open.
+  unfoldable pub level : (left : ℕ) → Level
+  level zero = level_with (record { left = zero }) (λ opens. Err (fault_at setup.source DepthLimit opens))
+  level (suc left) = level_with (record { left = suc left }) (λ _. Ok (level left))
+
+  abbrev pub inside_of : nesting-Nesting → Inside
+  inside_of nesting opens = on_ok (λ inner. level inner.left) (opened setup.source nesting opens)
+
+  -- ---- A template
+
+  -- What a tag of a template with a layout adds to its fills: a block alone can stand there.
+  abbrev pub read_layout_block : Inside → parse-Tag → Fills → State → Parsing Fills
+  read_layout_block inside tag fills state = elim tag.name [
+        parse-TagName.Open pair ↦ elim pair [
+            parse-Pair.Block ↦
+              and_then (read_block_name tag state) λ name.
+              and_then (read_fill inside tag name.1) λ fill.
+              Ok (with_fill name.0 fill.0 fills, fill.1)
+          | Fill ↦ Err (unexpected tag)
+          | _ ↦ Err (fault_at setup.source ContentOutsideBlock tag.offset)
+          ]
+      | parse-TagName.Include ↦ Err (fault_at setup.source ContentOutsideBlock tag.offset)
+      | parse-TagName.Extends ↦ Err (fault_at setup.source ContentOutsideBlock tag.offset)
+      | _ ↦ Err (unexpected tag)
+      ]
+
+  -- Static text can stand there too, if nothing of it is visible.
+  abbrev pub blank_or_fault : (offset : ℕ) → Fills × State → Option ℕ → Turn (Fills × State) (Parsing Fills)
+  blank_or_fault _ read none = again read
+  blank_or_fault offset _ (some index) = ended (Err (fault_at setup.source ContentOutsideBlock (offset + index)))
+
+  abbrev pub block_or_fault : Parsing Fills → Turn (Fills × State) (Parsing Fills)
+  block_or_fault (Err fault) = ended (Err fault)
+  block_or_fault (Ok read) = again read
+
+  abbrev pub chunk_block : Inside → Fills → Parsing (ℕ × cursor-Chunk) → Turn (Fills × State) (Parsing Fills)
+  chunk_block _ _ (Err fault) = ended (Err fault)
+  chunk_block _ fills (Ok ((_, cursor-Chunk.End), next)) = ended (Ok (fills, next))
+  chunk_block _ fills (Ok ((offset, cursor-Chunk.Static), next)) =
+      blank_or_fault offset (fills, next) (first_visible (between setup.source.text offset next.position))
+  chunk_block _ _ (Ok ((offset, cursor-Chunk.Value), _)) =
+      ended (Err (fault_at setup.source ContentOutsideBlock offset))
+  chunk_block inside fills (Ok ((offset, cursor-Chunk.Tag), next)) =
+      block_or_fault (and_then (read_tag offset next) λ tag. read_layout_block inside tag.0 fills tag.1)
+
+  abbrev pub layout_turn : Inside → Fills × State → Turn (Fills × State) (Parsing Fills)
+  layout_turn inside (fills, state) = chunk_block inside fills (at_cursor read_chunk state)
+
+  abbrev pub more_blocks : Inside → Fills × State → Parsing Fills
+  more_blocks inside =
+      repeated (λ it. bytes_behind setup.source it.1.position) (Err (end_fault setup.source)) (layout_turn inside)
+
+  abbrev pub extension_behind : (layout : ℕ × tree-TemplateIndex) → Parsing Fills → Parsing Extension
+  extension_behind layout = on_ok λ fills. (record { layout = layout.1; offset = layout.0; fills = fills.0 }, fills.1)
+
+  -- The rest of a template with a layout, from the name in its `extends`.
+  abbrev pub read_extension : Inside → State → Parsing Extension
+  read_extension inside state =
+      and_then (read_template_name state) λ layout.
+      and_then (read_tag_end layout.1) λ ended.
+      extension_behind layout.0 (more_blocks inside (no_fills, ended.1))
+
+  abbrev pub read_content : nesting-Nesting → State → Parsing Content
+  read_content nesting state =
+      and_then ((level nesting.left).nodes ([], state)) λ read.
+      elim read.0 [
+          none ↦ cond (is_same_markup read.1.1.markup new_markup) (Ok (tree-Content.Page read.1.0, read.1.1))
+            (Err (fault_at setup.source UnfinishedMarkup read.1.1.position))
+        | some tag ↦ cond (is_extends tag.name && is_blank setup.source.text read.1.0)
+            (on_ok (λ it. (tree-Content.Extension it.0, it.1)) (read_extension (inside_of nesting) read.1.1))
+            (Err (unexpected tag))
+        ]
+
+-- What a parser reads behind the nodes in `old_body`.
+abbrev pub ReadsNodes : (nesting : nesting-Nesting) (old_body new_body : List Node) (old new : parse-Parser)
+    → Result (Option parse-Tag) error-ParseError
+    → Type 0
+ReadsNodes nesting old_body new_body old new =
+    Gives {A = Option parse-Tag} {State = Body} ((level (setup_of old) nesting.left).nodes (old_body, state_of old))
+      (new_body, state_of new)
+
+-- The template of this name and text, in a set whose templates have these indexes.
+abbrev pub read_template : (name text : List ℕ) (templates : List (List ℕ × tree-TemplateIndex))
+    (limits : limits-Limits) → Result Parsed error-ParseError
+read_template name text templates limits =
+    on_ok (λ it. record { name = name; text = text; content = it.0 })
+      (read_content (record { source = record { template = name; text = text }; templates = templates })
+        (record { left = limits.max_depth }) (record { position = 0; markup = new_markup; blocks = [] }))

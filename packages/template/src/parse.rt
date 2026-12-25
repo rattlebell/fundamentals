@@ -2,7 +2,7 @@
 
 //! The grammar of the tags of one text, and the place of each value and each piece in its HTML.
 
-use std::lang::rust::native::{BTreeMap, BTreeSet, PartialEq};
+use std::lang::rust::native::{BTreeMap, BTreeSet, Eq, PartialEq};
 
 use crate::cursor::{is_whitespace, Chunk, Cursor};
 use crate::error::{Expected, ParseError, ParseErrorKind};
@@ -26,6 +26,7 @@ pub fn parse_template(
 ) -> Result<Parsed, ParseError>
     requires { specs.LeadsInto (length templates.now) templates.now }
     ensures { specs.OnOk (specs.Fits (length templates.now)) result }
+    ensures gives { result ≡ specs.read_template name.now text.now templates.now limits }
 {
     let cursor = Cursor::new(name, text);
     let mut parser = Parser { cursor, markup: Markup::new(), templates, blocks: BTreeSet::new() };
@@ -42,7 +43,7 @@ struct Tag<'a> {
     word: &'a str,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 enum TagName {
     Open(Pair),
     End(Pair),
@@ -53,7 +54,7 @@ enum TagName {
 }
 
 /// The tags with content, each closed by the tag of its own word behind `end`, such as `endif` for `if`.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Pair {
     If,
     For,
@@ -78,12 +79,13 @@ impl<'a> Parser<'a> {
     fn read_content(&mut self, nesting: Nesting) -> Result<Content, ParseError>
         ensures { specs.ParsesOn self.old self.new }
         ensures fits { specs.OnOk (specs.FitsContent (specs.setting_of self.old)) result }
+        ensures gives { specs.Parses (λ setup. specs.read_content setup nesting) self.old self.new result }
     {
         let mut body = Vec::new();
         match self.read_nodes(&mut body, nesting)? {
-            None if self.markup == Markup::new() => Ok(Content::Page(body)),
+            None if self.markup.eq(&Markup::new()) => Ok(Content::Page(body)),
             None => Err(self.cursor.fault(ParseErrorKind::UnfinishedMarkup, self.cursor.position())),
-            Some(tag) if tag.name == TagName::Extends && self.is_blank(&body) => {
+            Some(tag) if matches!(tag.name, TagName::Extends) && self.is_blank(&body) => {
                 Ok(Content::Extension(self.read_extension(nesting)?))
             }
             Some(tag) => Err(self.unexpected(tag)),
@@ -94,6 +96,9 @@ impl<'a> Parser<'a> {
     fn read_extension(&mut self, nesting: Nesting) -> Result<Extension, ParseError>
         ensures { specs.ParsesOn self.old self.new }
         ensures fits { specs.OnOk (specs.FitsExtension (specs.setting_of self.old)) result }
+        ensures gives {
+            specs.Parses (λ setup. specs.read_extension setup (specs.inside_of setup nesting)) self.old self.new result
+        }
     {
         let (offset, layout) = self.read_template_name()?;
         self.read_tag_end()?;
@@ -138,6 +143,7 @@ impl<'a> Parser<'a> {
         ensures { specs.ParsesOn self.old self.new }
         ensures fits { specs.FitNodes (specs.setting_of self.old) body.new }
         ensures moves { specs.OnOk (specs.EndsPast self.old self.new) result }
+        ensures gives { specs.ReadsNodes nesting body.old body.new self.old self.new result }
     {
         loop {
             let (offset, chunk) = self.cursor.read_chunk()?;
@@ -147,18 +153,9 @@ impl<'a> Parser<'a> {
                 Chunk::Value => self.read_value(offset, nesting)?,
                 Chunk::Tag => {
                     let tag = self.read_tag(offset)?;
-                    match tag.name {
-                        TagName::Open(Pair::If) => self.read_if(tag, nesting)?,
-                        TagName::Open(Pair::For) => self.read_for(tag, nesting)?,
-                        TagName::Open(Pair::Block) => self.read_block(tag, nesting)?,
-                        TagName::Open(Pair::Slot) => self.read_slot(tag, nesting)?,
-                        TagName::Open(Pair::Component) => self.read_component(tag, nesting)?,
-                        TagName::Include => self.read_include(tag)?,
-                        TagName::Open(Pair::Fill)
-                        | TagName::End(_)
-                        | TagName::Elif
-                        | TagName::Else
-                        | TagName::Extends => return Ok(Some(tag)),
+                    match self.read_kind(tag, nesting)? {
+                        Some(kind) => kind,
+                        None => return Ok(Some(tag)),
                     }
                 }
             };
@@ -166,11 +163,36 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Reads the rest of the node that `tag` opens, or answers `None` for a tag that is no node.
+    fn read_kind(&mut self, tag: Tag<'a>, nesting: Nesting) -> Result<Option<NodeKind>, ParseError>
+        ensures { specs.ParsesOn self.old self.new }
+        ensures fits {
+            specs.OnOk (specs.OnSome (specs.FitsKind (specs.setting_of self.old) tag.offset)) result
+        }
+        ensures gives {
+            specs.Parses (λ setup. specs.read_kind setup (specs.inside_of setup nesting) tag) self.old self.new result
+        }
+    {
+        let kind = match tag.name {
+            TagName::Open(Pair::If) => self.read_if(tag, nesting)?,
+            TagName::Open(Pair::For) => self.read_for(tag, nesting)?,
+            TagName::Open(Pair::Block) => self.read_block(tag, nesting)?,
+            TagName::Open(Pair::Slot) => self.read_slot(tag, nesting)?,
+            TagName::Open(Pair::Component) => self.read_component(tag, nesting)?,
+            TagName::Include => self.read_include(tag)?,
+            TagName::Open(Pair::Fill) | TagName::End(_) | TagName::Elif | TagName::Else | TagName::Extends => {
+                return Ok(None);
+            }
+        };
+        Ok(Some(kind))
+    }
+
     /// Takes the static text from `start` to the cursor as a node.
     fn read_static(&mut self, start: usize) -> Result<NodeKind, ParseError>
         requires { start ≤ self.old.cursor.position × specs.IsBoundary self.old.cursor.text.now start }
         ensures { specs.ParsesOn self.old self.new }
         ensures fits { specs.OnOk (specs.FitsKind (specs.setting_of self.old) start) result }
+        ensures gives { specs.Parses (λ setup. specs.read_static setup start) self.old self.new result }
     {
         match self.markup.read(self.cursor.text_since(start)) {
             Ok(traits) => Ok(NodeKind::Static { end: self.cursor.position(), traits }),
@@ -181,6 +203,7 @@ impl<'a> Parser<'a> {
     fn read_value(&mut self, offset: usize, nesting: Nesting) -> Result<NodeKind, ParseError>
         ensures { specs.ParsesOn self.old self.new }
         ensures fits { specs.OnOk (specs.FitsKind (specs.setting_of self.old) offset) result }
+        ensures gives { specs.Parses (λ setup. specs.read_value setup nesting offset) self.old self.new result }
     {
         let place = match self.markup.take_value() {
             Ok(place) => place,
@@ -194,6 +217,9 @@ impl<'a> Parser<'a> {
     fn read_if(&mut self, tag: Tag<'a>, nesting: Nesting) -> Result<NodeKind, ParseError>
         ensures { specs.ParsesOn self.old self.new }
         ensures fits { specs.OnOk (specs.FitsKind (specs.setting_of self.old) tag.offset) result }
+        ensures gives {
+            specs.Parses (λ setup. specs.read_if setup (specs.inside_of setup nesting) tag) self.old self.new result
+        }
     {
         let nesting = self.cursor.open(nesting, tag.offset)?;
         let start = self.markup.clone();
@@ -205,7 +231,7 @@ impl<'a> Parser<'a> {
             let (body, next) = self.read_branch(tag, nesting)?;
             ends.push(self.markup.clone());
             branches.push(Branch { condition, body });
-            if next.name != TagName::Elif {
+            if !matches!(next.name, TagName::Elif) {
                 break next;
             }
         };
@@ -223,6 +249,7 @@ impl<'a> Parser<'a> {
     /// Reads the expression after `if`, `elif`, and the `in` of a loop, and the end of the tag.
     fn read_condition(&mut self, nesting: Nesting) -> Result<Expression, ParseError>
         ensures { specs.ParsesOn self.old self.new }
+        ensures gives { specs.Parses (λ setup. specs.read_condition setup nesting) self.old self.new result }
     {
         let condition = read_expression(&mut self.cursor, nesting)?;
         self.read_tag_end()?;
@@ -232,6 +259,9 @@ impl<'a> Parser<'a> {
     fn read_for(&mut self, tag: Tag<'a>, nesting: Nesting) -> Result<NodeKind, ParseError>
         ensures { specs.ParsesOn self.old self.new }
         ensures fits { specs.OnOk (specs.FitsKind (specs.setting_of self.old) tag.offset) result }
+        ensures gives {
+            specs.Parses (λ setup. specs.read_for setup (specs.inside_of setup nesting) tag) self.old self.new result
+        }
     {
         let nesting = self.cursor.open(nesting, tag.offset)?;
         let mut key = None;
@@ -247,10 +277,10 @@ impl<'a> Parser<'a> {
 
         let start = self.markup.clone();
         let (body, next) = self.read_branch(tag, nesting)?;
-        let is_steady = self.markup == start;
+        let is_steady = self.markup.eq(&start);
         let (otherwise, end) = self.read_else(tag, next, start.clone(), nesting)?;
         self.read_end(tag, end)?;
-        if !is_steady || self.markup != start {
+        if !is_steady || !self.markup.eq(&start) {
             return Err(self.cursor.fault(ParseErrorKind::BranchesDiffer, end.offset));
         }
         Ok(NodeKind::For(Loop { key, item, list, body, otherwise }))
@@ -267,9 +297,14 @@ impl<'a> Parser<'a> {
     ) -> Result<(Vec<Node>, Tag<'a>), ParseError>
         ensures { specs.ParsesOn self.old self.new }
         ensures fits { specs.OnOk (λ it. specs.FitNodes (specs.setting_of self.old) it.0) result }
+        ensures gives {
+            specs.Parses
+                (λ setup. specs.read_else setup (specs.level setup nesting.left).nodes opening.offset next start)
+                self.old self.new result
+        }
     {
         self.markup = start;
-        if next.name != TagName::Else {
+        if !matches!(next.name, TagName::Else) {
             return Ok((Vec::new(), next));
         }
         self.read_tag_end()?;
@@ -281,6 +316,10 @@ impl<'a> Parser<'a> {
         ensures { specs.ParsesOn self.old self.new }
         ensures fits { specs.OnOk (λ it. specs.FitNodes (specs.setting_of self.old) it.0) result }
         ensures moves { specs.is_ok result ≡ true → self.old.cursor.position < self.new.cursor.position }
+        ensures gives {
+            specs.Parses (λ setup. specs.read_branch setup (specs.level setup nesting.left).nodes opening.offset)
+                self.old self.new result
+        }
     {
         let mut body = Vec::new();
         match self.read_nodes(&mut body, nesting)? {
@@ -292,9 +331,10 @@ impl<'a> Parser<'a> {
     /// Reads the rest of `tag`, which has to close `opening`.
     fn read_end(&mut self, opening: Tag<'a>, tag: Tag<'a>) -> Result<(), ParseError>
         ensures { specs.ParsesOn self.old self.new }
+        ensures gives { specs.Parses (λ setup. specs.read_end setup opening tag) self.old self.new result }
     {
         match (opening.name, tag.name) {
-            (TagName::Open(opened), TagName::End(ended)) if opened == ended => self.read_tag_end(),
+            (TagName::Open(opened), TagName::End(ended)) if opened.eq(&ended) => self.read_tag_end(),
             _ => Err(self.unexpected(tag)),
         }
     }
@@ -302,6 +342,9 @@ impl<'a> Parser<'a> {
     fn read_block(&mut self, tag: Tag<'a>, nesting: Nesting) -> Result<NodeKind, ParseError>
         ensures { specs.ParsesOn self.old self.new }
         ensures fits { specs.OnOk (specs.FitsKind (specs.setting_of self.old) tag.offset) result }
+        ensures gives {
+            specs.Parses (λ setup. specs.read_block setup (specs.inside_of setup nesting) tag) self.old self.new result
+        }
     {
         let place = self.hole_place(tag)?;
         let name = self.read_block_name(tag)?;
@@ -311,6 +354,9 @@ impl<'a> Parser<'a> {
     fn read_slot(&mut self, tag: Tag<'a>, nesting: Nesting) -> Result<NodeKind, ParseError>
         ensures { specs.ParsesOn self.old self.new }
         ensures fits { specs.OnOk (specs.FitsKind (specs.setting_of self.old) tag.offset) result }
+        ensures gives {
+            specs.Parses (λ setup. specs.read_slot setup (specs.inside_of setup nesting) tag) self.old self.new result
+        }
     {
         let place = self.hole_place(tag)?;
         let name = if self.cursor.is_at("%}") { DEFAULT_SLOT } else { self.cursor.read_name()? };
@@ -320,6 +366,10 @@ impl<'a> Parser<'a> {
     fn read_hole(&mut self, tag: Tag<'a>, name: &str, place: TextPlace, nesting: Nesting) -> Result<Hole, ParseError>
         ensures { specs.ParsesOn self.old self.new }
         ensures fits { specs.OnOk (specs.FitsHole (specs.setting_of self.old)) result }
+        ensures gives {
+            specs.Parses (λ setup. specs.read_hole setup (specs.inside_of setup nesting) tag name.now place)
+                self.old self.new result
+        }
     {
         let fallback = self.read_piece_content(tag, nesting)?;
         Ok(Hole { name: String::from(name), place, fallback })
@@ -328,6 +378,7 @@ impl<'a> Parser<'a> {
     fn read_include(&mut self, tag: Tag<'a>) -> Result<NodeKind, ParseError>
         ensures { specs.ParsesOn self.old self.new }
         ensures fits { specs.OnOk (specs.FitsKind (specs.setting_of self.old) tag.offset) result }
+        ensures gives { specs.Parses (λ setup. specs.read_include setup tag) self.old self.new result }
     {
         self.check_between_elements(tag)?;
         let (_, template) = self.read_template_name()?;
@@ -338,6 +389,10 @@ impl<'a> Parser<'a> {
     fn read_component(&mut self, tag: Tag<'a>, nesting: Nesting) -> Result<NodeKind, ParseError>
         ensures { specs.ParsesOn self.old self.new }
         ensures fits { specs.OnOk (specs.FitsKind (specs.setting_of self.old) tag.offset) result }
+        ensures gives {
+            specs.Parses (λ setup. specs.read_component setup (specs.inside_of setup nesting) tag)
+                self.old self.new result
+        }
     {
         self.check_between_elements(tag)?;
         let nesting = self.cursor.open(nesting, tag.offset)?;
@@ -348,7 +403,9 @@ impl<'a> Parser<'a> {
     }
 
     /// What the block or the slot `tag` can hold where it stands.
-    fn hole_place(&self, tag: Tag<'a>) -> Result<TextPlace, ParseError> {
+    fn hole_place(&self, tag: Tag<'a>) -> Result<TextPlace, ParseError>
+        ensures { result ≡ specs.place_of_hole (specs.setup_of self.now) self.now.markup tag }
+    {
         match self.markup.text_place() {
             Some(place) => Ok(place),
             None => Err(self.misplaced(tag)),
@@ -356,7 +413,9 @@ impl<'a> Parser<'a> {
     }
 
     /// Checks that `tag`, which brings the markup of another template, stands where markup can.
-    fn check_between_elements(&self, tag: Tag<'a>) -> Result<(), ParseError> {
+    fn check_between_elements(&self, tag: Tag<'a>) -> Result<(), ParseError>
+        ensures { result ≡ specs.between_elements (specs.setup_of self.now) self.now.markup tag }
+    {
         match self.markup.text_place() {
             Some(TextPlace::Elements) => Ok(()),
             Some(TextPlace::Plain) | None => Err(self.misplaced(tag)),
@@ -368,6 +427,9 @@ impl<'a> Parser<'a> {
     fn read_fill(&mut self, tag: Tag<'a>, nesting: Nesting) -> Result<Fill, ParseError>
         ensures { specs.ParsesOn self.old self.new }
         ensures fits { specs.OnOk (specs.FitsFill (specs.setting_of self.old)) result }
+        ensures gives {
+            specs.Parses (λ setup. specs.read_fill setup (specs.inside_of setup nesting) tag) self.old self.new result
+        }
     {
         let around = self.markup.clone();
         self.markup = Markup::new();
@@ -381,13 +443,17 @@ impl<'a> Parser<'a> {
     fn read_piece_content(&mut self, tag: Tag<'a>, nesting: Nesting) -> Result<Vec<Node>, ParseError>
         ensures { specs.ParsesOn self.old self.new }
         ensures fits { specs.OnOk (specs.FitNodes (specs.setting_of self.old)) result }
+        ensures gives {
+            specs.Parses (λ setup. specs.read_piece_content setup (specs.inside_of setup nesting) tag)
+                self.old self.new result
+        }
     {
         let nesting = self.cursor.open(nesting, tag.offset)?;
         self.read_tag_end()?;
         let start = self.markup.clone();
         let (body, end) = self.read_branch(tag, nesting)?;
         self.read_end(tag, end)?;
-        if self.markup != start {
+        if !self.markup.eq(&start) {
             return Err(self.cursor.fault(ParseErrorKind::UnfinishedMarkup, end.offset));
         }
         Ok(body)
@@ -396,6 +462,7 @@ impl<'a> Parser<'a> {
     /// Reads `name=value` pairs with commas between them, also after the last, and the end of the tag.
     fn read_arguments(&mut self, nesting: Nesting) -> Result<Vec<(String, Expression)>, ParseError>
         ensures { specs.ParsesOn self.old self.new }
+        ensures gives { specs.Parses (λ setup. specs.read_arguments setup nesting) self.old self.new result }
     {
         let mut names = BTreeSet::new();
         let mut arguments = Vec::new();
@@ -420,13 +487,17 @@ impl<'a> Parser<'a> {
     fn read_component_content(&mut self, tag: Tag<'a>, nesting: Nesting) -> Result<Fills, ParseError>
         ensures { specs.ParsesOn self.old self.new }
         ensures fits { specs.OnOk (specs.FitFills (specs.setting_of self.old)) result }
+        ensures gives {
+            specs.Parses (λ setup. specs.read_component_content setup (specs.level setup nesting.left) tag)
+                self.old self.new result
+        }
     {
         let mut fills = Fills::new();
         let mut beside = Vec::new();
         let end = loop {
             match self.read_nodes(&mut beside, nesting)? {
                 None => return Err(self.cursor.fault(ParseErrorKind::UnclosedTag, tag.offset)),
-                Some(inner) if inner.name == TagName::Open(Pair::Fill) => {
+                Some(inner) if matches!(inner.name, TagName::Open(Pair::Fill)) => {
                     let name = self.cursor.read_name()?;
                     if fills.get(name).is_some() {
                         return Err(self.duplicate_fill(name, inner.offset));
@@ -438,7 +509,7 @@ impl<'a> Parser<'a> {
             }
         };
         self.read_end(tag, end)?;
-        if self.markup != Markup::new() {
+        if !self.markup.eq(&Markup::new()) {
             return Err(self.cursor.fault(ParseErrorKind::UnfinishedMarkup, end.offset));
         }
         if !self.is_blank(&beside) {
@@ -450,13 +521,18 @@ impl<'a> Parser<'a> {
         Ok(fills)
     }
 
-    fn duplicate_fill(&self, name: &str, offset: usize) -> ParseError {
+    fn duplicate_fill(&self, name: &str, offset: usize) -> ParseError
+        ensures { result ≡ specs.duplicate_fill (specs.setup_of self.now) name.now offset }
+    {
         self.cursor.fault(ParseErrorKind::DuplicateFill { name: String::from(name) }, offset)
     }
 
     /// Reads the name of the block `tag`, which no other block of the template may have.
     fn read_block_name(&mut self, tag: Tag<'a>) -> Result<&'a str, ParseError>
         ensures { specs.ParsesOn self.old self.new }
+        ensures gives {
+            specs.Parses (λ setup. specs.read_block_name setup tag) self.old self.new (specs.on_ok specs.text_at result)
+        }
     {
         let name = self.cursor.read_name()?;
         if !self.blocks.insert(name) {
@@ -469,6 +545,7 @@ impl<'a> Parser<'a> {
     fn read_template_name(&mut self) -> Result<(usize, TemplateIndex), ParseError>
         ensures { specs.ParsesOn self.old self.new }
         ensures leads { specs.OnOk (λ it. it.1.position < length self.old.templates.now) result }
+        ensures gives { specs.Parses specs.read_template_name self.old self.new result }
     {
         self.cursor.skip_whitespace();
         let offset = self.cursor.position();
@@ -486,6 +563,7 @@ impl<'a> Parser<'a> {
     fn read_tag(&mut self, offset: usize) -> Result<Tag<'a>, ParseError>
         ensures { specs.ParsesOn self.old self.new }
         ensures keeps { specs.OnOk (λ it. it.offset ≡ offset) result }
+        ensures gives { specs.Parses (λ setup. specs.read_tag setup offset) self.old self.new result }
     {
         let word = self.cursor.read_word()?;
         match TagName::of(word) {
@@ -496,21 +574,27 @@ impl<'a> Parser<'a> {
 
     fn read_tag_end(&mut self) -> Result<(), ParseError>
         ensures { specs.ParsesOn self.old self.new }
+        ensures gives { specs.Parses specs.read_tag_end self.old self.new result }
     {
         self.cursor.read_symbol("%}")
     }
 
-    fn unexpected(&self, tag: Tag<'a>) -> ParseError {
+    fn unexpected(&self, tag: Tag<'a>) -> ParseError
+        ensures { result ≡ specs.unexpected (specs.setup_of self.now) tag }
+    {
         self.cursor.fault(ParseErrorKind::UnexpectedTag { name: String::from(tag.word) }, tag.offset)
     }
 
-    fn misplaced(&self, tag: Tag<'a>) -> ParseError {
+    fn misplaced(&self, tag: Tag<'a>) -> ParseError
+        ensures { result ≡ specs.misplaced (specs.setup_of self.now) tag }
+    {
         self.cursor.fault(ParseErrorKind::MisplacedPiece { name: String::from(tag.word) }, tag.offset)
     }
 
     /// Whether `body` holds nothing but whitespace; a comment leaves no node.
     fn is_blank(&self, body: &[Node]) -> bool
         requires { specs.FitNodes (specs.setting_of self.now) body.now }
+        ensures { result ≡ specs.is_blank self.now.cursor.text.now body.now }
     {
         for node in body {
             match node.kind {
@@ -526,21 +610,35 @@ impl<'a> Parser<'a> {
 /// The index of the first byte of `text` that is no whitespace.
 fn first_visible(text: &str) -> Option<usize>
     ensures { specs.OnSome (λ index. index < length text.now) result }
+    ensures gives { result ≡ specs.first_visible text.now }
 {
-    text.bytes().position(|byte| !is_whitespace(byte))
+    for (index, byte) in text.bytes().enumerate() {
+        if !is_whitespace(byte) {
+            return Some(index);
+        }
+    }
+    None
 }
 
 impl TagName {
     /// The tag that `word` names, if it names one: `endelif` names none, since `elif` is no pair.
-    fn of(word: &str) -> Option<TagName> {
+    fn of(word: &str) -> Option<TagName>
+        ensures { result ≡ specs.tag_name_of word.now }
+    {
         match word {
             "elif" => Some(TagName::Elif),
             "else" => Some(TagName::Else),
             "include" => Some(TagName::Include),
             "extends" => Some(TagName::Extends),
             _ => match word.strip_prefix("end") {
-                Some(opening) => Pair::of(opening).map(TagName::End),
-                None => Pair::of(word).map(TagName::Open),
+                Some(opening) => match Pair::of(opening) {
+                    Some(pair) => Some(TagName::End(pair)),
+                    None => None,
+                },
+                None => match Pair::of(word) {
+                    Some(pair) => Some(TagName::Open(pair)),
+                    None => None,
+                },
             },
         }
     }
@@ -548,7 +646,9 @@ impl TagName {
 
 impl Pair {
     /// The pair that `word` opens, if it opens one.
-    fn of(word: &str) -> Option<Pair> {
+    fn of(word: &str) -> Option<Pair>
+        ensures { result ≡ specs.named_in specs.pairs word.now }
+    {
         match word {
             "if" => Some(Pair::If),
             "for" => Some(Pair::For),

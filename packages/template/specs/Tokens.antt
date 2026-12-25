@@ -1,0 +1,247 @@
+-- The words, the symbols, the literals, and the chunks of a template. Each is read from an offset of the text, and a
+-- reading answers what it read with the offset behind it, or the one fault. Only the contracts of private functions
+-- write the words of this.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.core.specs.Text.Char use is_ascii_alphabetic, is_ascii_digit
+from Rattle.core.specs.Text.Str use between
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Traits.Iterator.Drained use while_passing
+from Rattle.rattlebell__json.specs.Reading use is_space
+from Rattle.rattlebell__json.specs.Reading use parse as json_parse
+from Rattle.rattlebell__json.types use Number, String, error-ParseError as JsonFault, number-Number, value-Value
+from Rattle.rattlebell__template.specs.Cursor use quote
+from Rattle.rattlebell__template.specs.Faults use position
+from Rattle.rattlebell__template.specs.Limits use deeper
+from Rattle.rattlebell__template.specs.Results use Gives, and_then
+from Rattle.rattlebell__template.types use
+    DepthLimit, Expected, InvalidLiteral, Name, Token, UnexpectedEnd, cursor-Chunk, cursor-Cursor, error-Expected,
+    error-ParseError, error-ParseErrorKind, nesting-Nesting
+from Rattle.rattlebell__url.specs.Chars use is_one_of
+from Rattle.std.specs.Collections.BTree use is_some
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, ltb
+from native.List use drop, length
+from package.text.TextBytes use bytes
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Bytes
+
+abbrev pub backslash : ℕ
+backslash = 0x5c
+
+abbrev pub open_brace : ℕ
+open_brace = 0x7b
+
+abbrev pub close_brace : ℕ
+close_brace = 0x7d
+
+abbrev pub percent : ℕ
+percent = 0x25
+
+abbrev pub hash : ℕ
+hash = 0x23
+
+abbrev pub starts_word : (byte : ℕ) → Bool
+starts_word byte = eqb byte 0x5f || is_ascii_alphabetic byte
+
+abbrev pub continues_word : (byte : ℕ) → Bool
+continues_word byte = starts_word byte || is_ascii_digit byte
+
+-- A byte that a number of JSON can hold.
+abbrev pub is_in_number : (byte : ℕ) → Bool
+is_in_number byte = is_ascii_digit byte || is_one_of [ 0x2b, 0x2d, 0x2e, 0x65, 0x45 ] byte
+
+-- ---- What a text starts with
+
+-- The word at the start of a text, empty where none starts.
+abbrev pub first_word : List ℕ → List ℕ
+first_word [] = []
+first_word (first ∷ rest) = cond (starts_word first) (first ∷ while_passing continues_word rest) []
+
+-- What of the word stands from here on, at its start or further in.
+abbrev pub word_on : (is_first : Bool) → List ℕ → List ℕ
+word_on true text = first_word text
+word_on false text = while_passing continues_word text
+
+-- The words with a meaning of their own in an expression or a loop, so nothing can be named by them.
+abbrev pub reserved_words : List (List ℕ)
+reserved_words =
+    [ bytes "true", bytes "false", bytes "null", bytes "and", bytes "or", bytes "not", bytes "in" ]
+
+abbrev pub is_one_word_of : List (List ℕ) → (word : List ℕ) → Bool
+is_one_word_of [] _ = false
+is_one_word_of (first ∷ rest) word = text_eq word first || is_one_word_of rest word
+
+-- The byte after a `{` where the two open a value, a tag, or a comment.
+abbrev pub opening : List ℕ → Option ℕ
+opening [] = none
+opening (_ ∷ []) = none
+opening (first ∷ second ∷ _) =
+    cond (eqb first open_brace && is_one_of [ open_brace, percent, hash ] second) (some second) none
+
+-- How many bytes stand before the next opening, or before the end.
+abbrev pub static_length : List ℕ → ℕ
+static_length [] = 0
+static_length (first ∷ rest) = cond (is_some (opening (first ∷ rest))) 0 (suc (static_length rest))
+
+-- The offset behind the closing quote of a text, from the offset `at` in it on. A backslash takes the byte after it.
+abbrev mutual
+  pub quoted_end : (at : ℕ) → List ℕ → Option ℕ
+  quoted_end _ [] = none
+  quoted_end at (first ∷ rest) =
+      cond (eqb first quote) (some (at + 1)) (cond (eqb first backslash) (escaped_end (at + 1) rest)
+        (quoted_end (at + 1) rest))
+
+  pub escaped_end : (at : ℕ) → List ℕ → Option ℕ
+  escaped_end _ [] = none
+  escaped_end at (_ ∷ rest) = quoted_end (at + 1) rest
+
+-- ---- Readings
+
+-- A text and the name of its template.
+pub record Source : Type 0 where
+  pub template : List ℕ
+  pub text : List ℕ
+
+abbrev pub Reading : Type 0 → Type 0
+Reading A = Result (A × ℕ) error-ParseError
+
+mod _ (source : Source) where
+  abbrev pub fault_at : error-ParseErrorKind → (offset : ℕ) → error-ParseError
+  fault_at kind offset = record { position = position source.template source.text offset; kind = kind }
+
+  abbrev pub from : (at : ℕ) → List ℕ
+  from at = drop at source.text
+
+  abbrev pub end_fault : error-ParseError
+  end_fault = fault_at UnexpectedEnd (length source.text)
+
+  -- The fault where something is due that isn't there.
+  abbrev pub expected_at : error-Expected → (at : ℕ) → error-ParseError
+  expected_at expected at = cond (ltb at (length source.text)) (fault_at (Expected expected) at) end_fault
+
+  abbrev pub past_space : (at : ℕ) → ℕ
+  past_space at = at + length (while_passing is_space (from at))
+
+  abbrev pub follows : (symbol : List ℕ) (at : ℕ) → Bool
+  follows symbol at = starts_with eqb (from at) symbol
+
+  -- Whether this follows after whitespace, and the offset behind the whitespace, and behind it if it follows.
+  abbrev pub take_symbol : (symbol : List ℕ) (at : ℕ) → Bool × ℕ
+  take_symbol symbol at =
+      let start = past_space at in
+      cond (follows symbol start) (true, start + length symbol) (false, start)
+
+  abbrev pub word_at : (at : ℕ) → List ℕ
+  word_at at = first_word (from at)
+
+  abbrev pub take_word : (word : List ℕ) (at : ℕ) → Bool × ℕ
+  take_word word at =
+      let start = past_space at in
+      cond (text_eq (word_at start) word) (true, start + length word) (false, start)
+
+  abbrev pub read_symbol : (symbol : List ℕ) (at : ℕ) → Reading (Unit {0})
+  read_symbol symbol at =
+      let (took, next) = take_symbol symbol at in
+      cond took (Ok (tt, next)) (Err (expected_at (Token (record { now = symbol })) next))
+
+  -- Reads a word, also one that is no name.
+  abbrev pub read_word : (at : ℕ) → Reading (List ℕ)
+  read_word at =
+      let start = past_space at in
+      let word = word_at start in
+      cond (eqb (length word) 0) (Err (expected_at Name start)) (Ok (word, start + length word))
+
+  -- The name that follows after whitespace, and the offset behind what was read.
+  abbrev pub take_name : (at : ℕ) → Option (List ℕ) × ℕ
+  take_name at =
+      let start = past_space at in
+      let word = word_at start in
+      cond (eqb (length word) 0 || is_one_word_of reserved_words word) (none, start) (some word, start + length word)
+
+  abbrev pub name_or_fault : Option (List ℕ) × ℕ → Reading (List ℕ)
+  name_or_fault (some name, next) = Ok (name, next)
+  name_or_fault (none, next) = Err (expected_at Name next)
+
+  abbrev pub read_name : (at : ℕ) → Reading (List ℕ)
+  read_name at = name_or_fault (take_name at)
+
+  -- ---- Literals, by the grammar of JSON
+
+  -- Where the text ends whose opening quote stands at `at`.
+  abbrev pub quoted_end_at : (at : ℕ) → Reading (Unit {0})
+  quoted_end_at at = elim (quoted_end (at + 1) (from (at + 1))) [ none ↦ Err end_fault | some end ↦ Ok (tt, end) ]
+
+  abbrev pub text_of_json : (at end : ℕ) → Result value-Value JsonFault → Reading (List ℕ)
+  text_of_json _ end (Ok (String text)) = Ok (text, end)
+  text_of_json at _ _ = Err (fault_at InvalidLiteral at)
+
+  abbrev pub number_of_json : (at end : ℕ) → Result value-Value JsonFault → Reading number-Number
+  number_of_json _ end (Ok (Number number)) = Ok (number, end)
+  number_of_json at _ _ = Err (fault_at InvalidLiteral at)
+
+  -- A text whose opening quote stands at `at`.
+  abbrev pub read_text : (at : ℕ) → Reading (List ℕ)
+  read_text at = and_then (quoted_end_at at) (λ it.
+      text_of_json at it.1 (json_parse 128 (between source.text at it.1)))
+
+  abbrev pub number_end : (at : ℕ) → ℕ
+  number_end at = at + length (while_passing is_in_number (from at))
+
+  abbrev pub read_number : (at : ℕ) → Reading number-Number
+  read_number at = number_of_json at (number_end at) (json_parse 128 (between source.text at (number_end at)))
+
+  -- ---- Chunks
+
+  -- The next chunk and its offset, from the bytes that stand from `at` on. A comment is no chunk, and an opening is
+  -- a chunk of its own.
+  abbrev mutual
+    pub chunk_from : (at : ℕ) → List ℕ → Reading (ℕ × cursor-Chunk)
+    chunk_from at [] = Ok ((at, cursor-Chunk.End), at)
+    chunk_from at (first ∷ []) = Ok ((at, cursor-Chunk.Static), at + 1)
+    chunk_from at (first ∷ second ∷ rest) =
+        cond (is_some (opening (first ∷ second ∷ rest)))
+          (cond (eqb second open_brace) (Ok ((at, cursor-Chunk.Value), at + 2)) (
+          cond (eqb second percent) (Ok ((at, cursor-Chunk.Tag), at + 2)) (
+          chunk_past_comment (at + 2) rest)))
+          (Ok ((at, cursor-Chunk.Static), at + 1 + static_length (second ∷ rest)))
+
+    -- From inside a comment, which ends at the first `#}`.
+    pub chunk_past_comment : (at : ℕ) → List ℕ → Reading (ℕ × cursor-Chunk)
+    chunk_past_comment _ [] = Err end_fault
+    chunk_past_comment _ (_ ∷ []) = Err end_fault
+    chunk_past_comment at (first ∷ second ∷ rest) =
+        cond (eqb first hash && eqb second close_brace) (chunk_from (at + 2) rest)
+          (chunk_past_comment (at + 1) (second ∷ rest))
+
+  abbrev pub read_chunk : (at : ℕ) → Reading (ℕ × cursor-Chunk)
+  read_chunk at = chunk_from at (from at)
+
+  -- What is read behind the comment whose `{#` stands at `at`.
+  abbrev pub past_comment : (at : ℕ) → Reading (ℕ × cursor-Chunk)
+  past_comment at = chunk_past_comment (at + 2) (from (at + 2))
+
+  -- What is read from `at` on if nothing failed before.
+  abbrev pub chunk_after : (at : ℕ) → Result (Unit {0}) error-ParseError → Reading (ℕ × cursor-Chunk)
+  chunk_after at (Ok _) = read_chunk at
+  chunk_after _ (Err fault) = Err fault
+
+  -- The nesting inside of what opens at `at`.
+  abbrev pub opened : nesting-Nesting → (at : ℕ) → Result nesting-Nesting error-ParseError
+  opened nesting at = elim (deeper nesting) [ none ↦ Err (fault_at DepthLimit at) | some inside ↦ Ok inside ]
+
+abbrev pub source_of : cursor-Cursor → Source
+source_of cursor = record { template = cursor.template.now; text = cursor.text.now }
+
+-- What a cursor reads: the answer that is due from where it stands, and the offset it leaves it at.
+abbrev pub Reads : {A : Type 0} → (due : Source → ℕ → Reading A) (old new : cursor-Cursor) → Result A error-ParseError
+    → Type 0
+Reads due old new = Gives (due (source_of old) old.position) new.position
+
+abbrev pub text_at : RefValue (List ℕ) → List ℕ
+text_at it = it.now

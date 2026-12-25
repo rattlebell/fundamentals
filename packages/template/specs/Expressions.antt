@@ -1,0 +1,228 @@
+-- The grammar of an expression. From loose to tight: `or`, `and`, `not`, one comparison, `??`, and the fields and
+-- indexes of a value. Only the contracts of private functions write the words of this.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.core.specs.Text.Char use is_ascii_digit
+from Rattle.rattlebell__template.specs.Cursor use quote
+from Rattle.rattlebell__template.specs.Loops use Turn, again, ended, repeated
+from Rattle.rattlebell__template.specs.Results use and_then, on_ok
+from Rattle.rattlebell__template.specs.Tokens use
+    Reading, Source, end_fault, expected_at, fault_at, follows, opened, past_space, read_number, read_symbol,
+    read_text, read_word, take_name, take_symbol, take_word
+from Rattle.rattlebell__template.specs.Values use Datum, boolean, null, number, text
+from Rattle.rattlebell__template.types use
+    And, DepthLimit, Equal, Expression as AnExpression, Fallback, Greater, GreaterOrEqual, Less, LessOrEqual, NotEqual,
+    Or, nesting-Nesting, tree-Comparison, tree-Expression, tree-Expression-list, tree-Expression-list-back,
+    tree-Expression::make, tree-ExpressionKind, tree-Operator, tree-Step, tree-Step-list-back, tree-Step::make,
+    tree-StepKind
+from RattleGenerated.Prelude use Err, Ok
+from native.Bool use eqb
+from native.List use get_elem?, length
+from package.text.TextBytes use bytes
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub Expression : Type 0
+Expression = tree-Expression Datum
+
+abbrev pub Step : Type 0
+Step = tree-Step Datum
+
+-- The operators of a comparison. The first that follows counts, so one that starts with another stands before it.
+abbrev pub comparisons : List (List ℕ × tree-Comparison)
+comparisons = [
+  (bytes "==", Equal), (bytes "!=", NotEqual), (bytes "<=", LessOrEqual), (bytes ">=", GreaterOrEqual),
+  (bytes "<", Less), (bytes ">", Greater)
+]
+
+abbrev pub starts_number : (byte : ℕ) → Bool
+starts_number byte = is_ascii_digit byte || eqb byte 0x2d
+
+mod _ (source : Source) where
+  abbrev pub bytes_behind : (at : ℕ) → ℕ
+  bytes_behind at = length source.text - at
+
+  -- What reads the expression at `at` inside of something that opens at `opens`.
+  abbrev pub Inside : Type 0
+  Inside = (opens at : ℕ) → Reading Expression
+
+  -- ---- A chain of operands
+
+  abbrev pub take_operator : tree-Operator → (at : ℕ) → Bool × ℕ
+  take_operator Or = take_word source (bytes "or")
+  take_operator And = take_word source (bytes "and")
+  take_operator Fallback = take_symbol source (bytes "??")
+
+  mod _ (operator : tree-Operator) (link : (at : ℕ) → Reading Expression) where
+    -- One operand more, if the operator follows.
+    abbrev pub operand_turn : List Expression × ℕ → Turn (List Expression × ℕ) (Reading (List Expression))
+    operand_turn (operands, at) =
+        let (took, next) = take_operator operator at in
+        cond took
+          (elim (link next) [
+              Ok (operand, end) ↦ again (operands ++ [ operand ], end)
+            | Err fault ↦ ended (Err fault)
+            ])
+          (ended (Ok (operands, next)))
+
+    abbrev pub more_operands : List Expression × ℕ → Reading (List Expression)
+    more_operands = repeated (λ it. bytes_behind it.1) (Err (end_fault source)) operand_turn
+
+    abbrev pub chained : (offset : ℕ) → Reading (List Expression) → Reading Expression
+    chained offset = on_ok λ all.
+        let operands : tree-Expression-list Datum = tree-Expression-list-back Datum all.0 in
+        (tree-Expression::make offset (tree-ExpressionKind.Chain operator operands), all.1)
+
+    -- Operands with the operator between them. One alone is answered as it is.
+    abbrev pub read_chain : (at : ℕ) → Reading Expression
+    read_chain at =
+        let offset = past_space source at in
+        and_then (link offset) λ first.
+        let (took, next) = take_operator operator first.1 in
+        cond took
+          (and_then (link next) λ second.
+            chained offset (more_operands ([ first.0, second.0 ], second.1)))
+          (Ok (first.0, next))
+
+  -- ---- A value and what is looked up from it
+
+  mod _ (inside : Inside) where
+    abbrev pub read_constant : (at : ℕ) → Reading Datum
+    read_constant at =
+        let (is_true, past_true) = take_word source (bytes "true") at in
+        cond is_true (Ok (boolean true, past_true)) (
+        let (is_false, past_false) = take_word source (bytes "false") past_true in
+        cond is_false (Ok (boolean false, past_false)) (
+        let (is_null, past_null) = take_word source (bytes "null") past_false in
+        cond is_null (Ok (null, past_null)) (Err (expected_at source AnExpression past_null))))
+
+    abbrev pub read_word_kind : (at : ℕ) → Reading (tree-ExpressionKind Datum)
+    read_word_kind at =
+        let (found, next) = take_name source at in
+        elim found [
+            some name ↦ Ok (tree-ExpressionKind.Name name, next)
+          | none ↦ on_ok (λ it. (tree-ExpressionKind.Literal it.0, it.1)) (read_constant next)
+          ]
+
+    -- A literal or a name.
+    abbrev pub read_kind : (at : ℕ) → Reading (tree-ExpressionKind Datum)
+    read_kind at = elim (get_elem? source.text at) [
+          none ↦ read_word_kind at
+        | some byte ↦
+            cond (eqb byte quote)
+              (on_ok (λ it. (tree-ExpressionKind.Literal (text it.0), it.1)) (read_text source at)) (
+            cond (starts_number byte)
+              (on_ok (λ it. (tree-ExpressionKind.Literal (number it.0), it.1)) (read_number source at))
+              (read_word_kind at))
+        ]
+
+    -- A literal, a name, or an expression in parentheses.
+    abbrev pub read_operand : (at : ℕ) → Reading Expression
+    read_operand at =
+        let offset = past_space source at in
+        let (opens, next) = take_symbol source (bytes "(") offset in
+        cond opens
+          (and_then (inside offset next) λ inner.
+            and_then (read_symbol source (bytes ")") inner.1) λ close.
+            Ok (inner.0, close.1))
+          (on_ok (λ it. (tree-Expression::make offset it.0, it.1)) (read_kind next))
+
+    -- The next field or index, if one follows.
+    abbrev pub read_step : (at : ℕ) → Reading (Option Step)
+    read_step at =
+        let offset = past_space source at in
+        let (is_field, past_point) = take_symbol source (bytes ".") offset in
+        cond is_field
+          (and_then (read_word source past_point) λ name.
+            Ok (some (tree-Step::make offset (tree-StepKind.Field name.0)), name.1)) (
+        let (is_index, past_bracket) = take_symbol source (bytes "[") past_point in
+        cond is_index
+          (and_then (inside offset past_bracket) λ index.
+            and_then (read_symbol source (bytes "]") index.1) λ close.
+            Ok (some (tree-Step::make offset (tree-StepKind.Index index.0)), close.1))
+          (Ok (none, past_bracket)))
+
+    abbrev pub step_turn : List Step × ℕ → Turn (List Step × ℕ) (Reading (List Step))
+    step_turn (steps, at) = elim (read_step at) [
+          Ok (some step, next) ↦ again (steps ++ [ step ], next)
+        | Ok (none, next) ↦ ended (Ok (steps, next))
+        | Err fault ↦ ended (Err fault)
+        ]
+
+    abbrev pub more_steps : List Step × ℕ → Reading (List Step)
+    more_steps = repeated (λ it. bytes_behind it.1) (Err (end_fault source)) step_turn
+
+    -- A value with no step is answered as it is.
+    abbrev pub path_of : (offset : ℕ) (start : Expression) → List Step → Expression
+    path_of _ start [] = start
+    path_of offset start (step ∷ steps) =
+        tree-Expression::make offset (tree-ExpressionKind.Path start (tree-Step-list-back Datum (step ∷ steps)))
+
+    abbrev pub path_from : (offset : ℕ) (start : Expression) → Reading (List Step) → Reading Expression
+    path_from offset start = on_ok λ steps. (path_of offset start steps.0, steps.1)
+
+    abbrev pub read_path : (at : ℕ) → Reading Expression
+    read_path at =
+        let offset = past_space source at in
+        and_then (read_operand offset) λ start.
+        path_from offset start.0 (more_steps ([], start.1))
+
+    -- ---- A comparison and a negation
+
+    -- The first of `all` that follows, and the offset behind it.
+    abbrev pub take_comparison : (all : List (List ℕ × tree-Comparison)) (at : ℕ) → Option (tree-Comparison × ℕ)
+    take_comparison [] _ = none
+    take_comparison (first ∷ rest) at =
+        cond (follows source first.0 at) (some (first.1, at + length first.0)) (take_comparison rest at)
+
+    -- What stands before the offset is compared, if an operator was found there.
+    abbrev pub compared : (left : Expression) (offset : ℕ) → Option (tree-Comparison × ℕ) → Reading Expression
+    compared left offset none = Ok (left, offset)
+    compared left offset (some (comparison, next)) =
+        and_then (read_chain Fallback read_path next) λ right.
+        Ok (tree-Expression::make offset (tree-ExpressionKind.Compare left comparison right.0), right.1)
+
+    abbrev pub read_comparison : (at : ℕ) → Reading Expression
+    read_comparison at =
+        and_then (read_chain Fallback read_path at) λ left.
+        let offset = past_space source left.1 in
+        compared left.0 offset (take_comparison comparisons offset)
+
+    -- `negated` reads what stands behind a `not` that opens at an offset.
+    abbrev pub read_not : (negated : Inside) (at : ℕ) → Reading Expression
+    read_not negated at =
+        let offset = past_space source at in
+        let (is_not, next) = take_word source (bytes "not") offset in
+        cond is_not
+          (and_then (negated offset next) λ operand.
+            Ok (tree-Expression::make offset (tree-ExpressionKind.Not operand.0), operand.1))
+          (read_comparison next)
+
+  -- ---- An expression
+
+  abbrev pub any_of : (negation : (at : ℕ) → Reading Expression) (at : ℕ) → Reading Expression
+  any_of negation = read_chain Or (read_chain And negation)
+
+  -- The recursion is over how much more may open.
+  abbrev pub refused : Inside
+  refused opens at = Err (fault_at source DepthLimit opens)
+
+  unfoldable pub negation : (left : ℕ) (at : ℕ) → Reading Expression
+  negation zero = read_not refused refused
+  negation (suc left) = read_not (λ _. any_of (negation left)) (λ _. negation left)
+
+  abbrev pub read_expression : (left : ℕ) (at : ℕ) → Reading Expression
+  read_expression left = any_of (negation left)
+
+  abbrev pub inside_expression : nesting-Nesting → Inside
+  inside_expression nesting opens at = and_then (opened source nesting opens) λ inner. read_expression inner.left at
+
+  abbrev pub inside_negation : nesting-Nesting → Inside
+  inside_negation nesting opens at = and_then (opened source nesting opens) λ inner. negation inner.left at
+
+  -- An operand of a chain of this operator.
+  abbrev pub read_link : tree-Operator → nesting-Nesting → (at : ℕ) → Reading Expression
+  read_link Or nesting = read_chain And (negation nesting.left)
+  read_link And nesting = negation nesting.left
+  read_link Fallback nesting = read_path (inside_expression nesting)
