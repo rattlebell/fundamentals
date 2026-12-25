@@ -26,15 +26,22 @@ an `Err`, never a panic, and no function does IO.
 `lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
 `Rattle.rattlebell__redis.specs.Lemmas.Laws`:
 
-- The contracts of `next_frame` and of `ServerError` state a relation, and it leaves one result: for each state of a
-  `Decoder` there is one answer and one state after it, and for each text of an error one `ServerError`.
+- A frame of RESP2 or RESP3 that is written within the limits is read as itself, and exactly its bytes are taken. The
+  bytes a decoder took for a frame spell that frame, within the limits on its size, its elements, and its depth.
+- Where the bytes of a stream are cut changes no frame, no fault, and no state of the decoder.
+- The bytes of a command are read as the array of its parts, within the limits, and no other command starts with them,
+  whatever follows. So no argument ends early or starts another command.
+- Requests are answered in the order they were sent, where no script waits for its reply. No byte of a request goes to
+  the output before the handshake is answered. An error is answered again to every later call.
+- The contracts of `next_frame`, of `next_event`, and of `ServerError` state a relation, and it leaves one result: for
+  each state of a `Decoder` or a `Connection` there is one answer and one state after it, and for each text of an error
+  one `ServerError`.
 - `==` of two replies says that they are one value.
 - `StreamId::parse` gives back the id that its `Display` wrote.
 
-Not proven: that the specs say what the specification of RESP and the servers say, which a reader has to compare; that
-the relation in the contract of `next_event` leaves one result; the text `Display` writes for a hole with options such
-as `{:>60}`; the text `Debug` writes; and that the memory and the stack suffice. The `Debug` of `Reply`, `Frame`,
-`Event`, `Execution`, and `Decoder` is partial.
+Not proven: that the specs say what the specification of RESP and the servers say, which a reader has to compare; the
+text `Display` writes for a hole with options such as `{:>60}`; the text `Debug` writes; and that the memory and the
+stack suffice. The `Debug` of `Reply`, `Frame`, `Event`, `Execution`, and `Decoder` is partial.
 
 ## What the caller brings
 
