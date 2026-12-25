@@ -26,6 +26,11 @@ pub struct Modulus<M, const N: usize> {
     /// R^2 modulo m: the product with it brings a number into Montgomery form.
     r_squared: [u64; N],
     marker: PhantomData<M>,
+    ghost is_odd: { specs.value modulus % 2 ≡ 1 },
+    ghost is_large: { 3 ≤ specs.value modulus },
+    ghost is_inverse: { (specs.value modulus * negative_inverse + 1) % 2 ^ 64 ≡ 0 },
+    ghost is_one: { specs.value one ≡ specs.limb_weight N % specs.value modulus },
+    ghost is_r_squared: { specs.value r_squared ≡ specs.limb_weight N * specs.limb_weight N % specs.value modulus },
 }
 
 /// Why bytes are no `Modulus`.
@@ -46,7 +51,15 @@ pub struct NotReduced;
 impl<M, const N: usize> Modulus<M, N> {
     /// The modulus whose big-endian bytes are `bytes`, with any count of leading zeros. The modulus is
     /// public: the time depends on its length in bits.
-    pub fn from_be_bytes(bytes: &[u8]) -> Result<Modulus<M, N>, ModulusError> {
+    pub fn from_be_bytes(bytes: &[u8]) -> Result<Modulus<M, N>, ModulusError>
+        ensures {
+            let n = specs.of_big_endian bytes.now in
+            elim result [
+              | Ok modulus ↦ (specs.refusal N n ≡ None) × (specs.modulus_value modulus ≡ n)
+              | Err error ↦ specs.refusal N n ≡ Some error
+            ]
+        }
+    {
         let modulus: [u64; N] = limbs::from_be_bytes(bytes).ok_or(ModulusError::TooLarge)?;
         let bit_length = bit_length(&modulus);
         if bit_length < 2 {
@@ -72,19 +85,31 @@ impl<M, const N: usize> Modulus<M, N> {
     }
 
     /// The residue 0.
-    pub fn zero(&self) -> Residue<M, N> {
+    pub fn zero(&self) -> Residue<M, N>
+        ensures { specs.IsResidueOf self.now 0 result }
+    {
         Residue::from_montgomery_form([0; N])
     }
 
     /// The residue 1.
-    pub fn one(&self) -> Residue<M, N> {
+    pub fn one(&self) -> Residue<M, N>
+        ensures { specs.IsResidueOf self.now 1 result }
+    {
         Residue::from_montgomery_form(self.one)
     }
 
     /// The residue whose big-endian bytes are `bytes`, with any count of leading zeros, or
     /// `NotReduced` for a number that is not below the modulus. Apart from that answer, the steps
     /// depend on the length of `bytes` alone.
-    pub fn residue(&self, bytes: &[u8]) -> Result<Residue<M, N>, NotReduced> {
+    pub fn residue(&self, bytes: &[u8]) -> Result<Residue<M, N>, NotReduced>
+        ensures {
+            let n = specs.of_big_endian bytes.now in
+            elim result [
+              | Ok residue ↦ (n < specs.modulus_value self.now) × specs.IsResidueOf self.now n residue
+              | Err _ ↦ specs.modulus_value self.now ≤ n
+            ]
+        }
+    {
         let number = limbs::from_be_bytes(bytes).ok_or(NotReduced)?;
         let (_, borrow) = limbs::subtract(&number, &self.modulus);
         if !borrow {
@@ -95,7 +120,9 @@ impl<M, const N: usize> Modulus<M, N> {
 
     /// The number whose big-endian bytes are `bytes`, of any length, modulo the modulus; the empty one
     /// is 0. The steps depend on the length of `bytes` alone.
-    pub fn reduce(&self, bytes: &[u8]) -> Residue<M, N> {
+    pub fn reduce(&self, bytes: &[u8]) -> Residue<M, N>
+        ensures { specs.IsResidueOf self.now (specs.of_big_endian bytes.now) result }
+    {
         // The Montgomery form of the number read so far is that number times R, so the next chunk is
         // added to it as it stands, and one product with R^2 makes the Montgomery form of the two.
         let mut sum = self.zero();
@@ -107,37 +134,71 @@ impl<M, const N: usize> Modulus<M, N> {
     }
 
     /// The big-endian bytes of `residue`, eight per limb, so `8 * N` of them with leading zeros.
-    pub fn to_be_bytes(&self, residue: &Residue<M, N>) -> Vec<u8> {
+    pub fn to_be_bytes(&self, residue: &Residue<M, N>) -> Vec<u8>
+        ensures { result ≡ specs.big_endian (8 * N) (specs.number self.now residue.now) }
+    {
         let mut one = [0; N];
         one[0] = 1;
         limbs::to_be_bytes(&montgomery::multiply(&self.modulus, self.negative_inverse, &residue.limbs, &one))
     }
 
     /// `left + right`.
-    pub fn add(&self, left: &Residue<M, N>, right: &Residue<M, N>) -> Residue<M, N> {
+    pub fn add(&self, left: &Residue<M, N>, right: &Residue<M, N>) -> Residue<M, N>
+        ensures {
+            specs.IsReduced self.now left.now
+            → specs.IsReduced self.now right.now
+            → specs.IsResidueOf self.now (specs.number self.now left.now + specs.number self.now right.now) result
+        }
+    {
         Residue::from_montgomery_form(montgomery::add(&self.modulus, &left.limbs, &right.limbs))
     }
 
     /// `left - right`.
-    pub fn subtract(&self, left: &Residue<M, N>, right: &Residue<M, N>) -> Residue<M, N> {
+    pub fn subtract(&self, left: &Residue<M, N>, right: &Residue<M, N>) -> Residue<M, N>
+        ensures {
+            specs.IsReduced self.now left.now
+            → specs.IsReduced self.now right.now
+            → specs.IsResidueOf self.now
+                (specs.number self.now left.now + specs.modulus_value self.now - specs.number self.now right.now)
+                result
+        }
+    {
         Residue::from_montgomery_form(montgomery::subtract(&self.modulus, &left.limbs, &right.limbs))
     }
 
     /// `left * right`.
-    pub fn multiply(&self, left: &Residue<M, N>, right: &Residue<M, N>) -> Residue<M, N> {
+    pub fn multiply(&self, left: &Residue<M, N>, right: &Residue<M, N>) -> Residue<M, N>
+        ensures {
+            specs.IsReduced self.now left.now
+            → specs.IsReduced self.now right.now
+            → specs.IsResidueOf self.now (specs.number self.now left.now * specs.number self.now right.now) result
+        }
+    {
         let product = montgomery::multiply(&self.modulus, self.negative_inverse, &left.limbs, &right.limbs);
         Residue::from_montgomery_form(product)
     }
 
     /// `residue * residue`.
-    pub fn square(&self, residue: &Residue<M, N>) -> Residue<M, N> {
+    pub fn square(&self, residue: &Residue<M, N>) -> Residue<M, N>
+        ensures {
+            specs.IsReduced self.now residue.now
+            → specs.IsResidueOf self.now (specs.number self.now residue.now ^ 2) result
+        }
+    {
         self.multiply(residue, residue)
     }
 
     /// `base` to the power of the number whose big-endian bytes are `exponent`, of any length; the
     /// empty one is 0. The exponent has to be public, since the steps depend on it; `base` may be a
     /// secret.
-    pub fn power(&self, base: &Residue<M, N>, exponent: &[u8]) -> Residue<M, N> {
+    pub fn power(&self, base: &Residue<M, N>, exponent: &[u8]) -> Residue<M, N>
+        ensures {
+            specs.IsReduced self.now base.now
+            → specs.IsResidueOf self.now
+                (specs.number self.now base.now ^ specs.of_big_endian exponent.now)
+                result
+        }
+    {
         let power = montgomery::power(&self.modulus, self.negative_inverse, &self.one, &base.limbs, exponent);
         Residue::from_montgomery_form(power)
     }
@@ -145,7 +206,14 @@ impl<M, const N: usize> Modulus<M, N> {
     /// The inverse of `residue` where the modulus is a prime p, which the caller has to know: its power
     /// by p - 2, so 0 gives 0. `residue` may be a secret. Another modulus gives that power too, which is
     /// no inverse.
-    pub fn inverse_modulo_prime(&self, residue: &Residue<M, N>) -> Residue<M, N> {
+    pub fn inverse_modulo_prime(&self, residue: &Residue<M, N>) -> Residue<M, N>
+        ensures {
+            specs.IsReduced self.now residue.now
+            → specs.IsResidueOf self.now
+                (specs.number self.now residue.now ^ (specs.modulus_value self.now - 2))
+                result
+        }
+    {
         let mut two = [0; N];
         two[0] = 2;
         let (exponent, _) = limbs::subtract(&self.modulus, &two);
@@ -153,13 +221,17 @@ impl<M, const N: usize> Modulus<M, N> {
     }
 
     /// The residue of `number`, which may be any number of `N` limbs.
-    fn residue_of(&self, number: &[u64; N]) -> Residue<M, N> {
+    fn residue_of(&self, number: &[u64; N]) -> Residue<M, N>
+        ensures { specs.IsResidueOf self.now (specs.value number.now) result }
+    {
         let product = montgomery::multiply(&self.modulus, self.negative_inverse, number, &self.r_squared);
         Residue::from_montgomery_form(product)
     }
 }
 
 impl<M, const N: usize> Clone for Modulus<M, N> {
+    ghost is_clone = { λ original clone. clone ≡ original };
+
     fn clone(&self) -> Modulus<M, N> {
         *self
     }
@@ -169,7 +241,11 @@ impl<M, const N: usize> Copy for Modulus<M, N> {}
 
 /// How many bits `number` has without its leading zeros. A count of bits is a `u128`, which holds it for
 /// every `N`.
-fn bit_length<const N: usize>(number: &[u64; N]) -> u128 {
+fn bit_length<const N: usize>(number: &[u64; N]) -> u128
+    ensures {
+        (specs.value number.now < 2 ^ result) × (0 < result → 2 ^ (result - 1) ≤ specs.value number.now)
+    }
+{
     match number.iter().rposition(|&limb| limb != 0) {
         Some(top) => 64 * top as u128 + 64 - number[top].leading_zeros() as u128,
         None => 0,

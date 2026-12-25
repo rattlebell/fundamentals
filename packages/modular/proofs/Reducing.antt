@@ -1,0 +1,140 @@
+-- The loop of `reduce`. The chunks count from the end of the bytes, so only the first one read may be
+-- short. Each later one fills all limbs, and what it moves the number read so far by is the factor R of the
+-- Montgomery form.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Sequences.Slice.Chunks use first_end
+from Rattle.rattlebell__modular.specs use IsResidueOf, Modulus, limb_weight, modulus_value, of_big_endian, value
+from Rattle.rattlebell__modular.specs.Lemmas.Bytes use AreBytes, bytes-fit, in_bits, of_big_endian-append
+from Rattle.rattlebell__modular.specs.Lemmas.Remainders use doubled_again, same_plus
+from Rattle.rattlebell__modular.specs.Lemmas.Values use weight_in_bits
+from Rattle.rattlebell__modular.types use residue-Residue
+from native.List use drop, length, length-append, length-drop, length-take_of_le, take, take-append-drop
+from native.Nat use
+    add-mul-mod_self_left, div-add-mod, mod-eq_of_lt, mod-lt, mod-mul-mod, mul-mod_right, pow-le-pow_right,
+    zero-mul
+from std.List use List, [], append_assoc, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Where a chunk ends
+
+mod _ (len size : ℕ) (some_bytes : 0 < len) (positive : 0 < size) where
+  -- The bytes after the first chunk are whole chunks.
+  whole : len ≡ first_end len size + size * ((len - 1) / size)
+  whole = omega only (div-add-mod (len - 1) size, some_bytes)
+
+  chunk_fits : first_end len size ≤ size
+  chunk_fits = omega only (mod-lt (len - 1) positive, some_bytes)
+
+  chunk_inside : first_end len size ≤ len
+  chunk_inside = omega only whole
+
+  whole_after : (len - first_end len size) % size ≡ 0
+  whole_after =
+      ap (λ it. it % size) {y = size * ((len - 1) / size)} (omega only whole) ∙ mul-mod_right size ((len - 1) / size)
+
+  whole_chunk : len % size ≡ 0 → first_end len size ≡ size
+  whole_chunk is =
+      let end : ℕ = first_end len size in
+      let same : end % size ≡ 0 =
+        sym (add-mul-mod_self_left end size ((len - 1) / size)) ∙ ap (λ it. it % size) (sym whole) ∙ is in
+      let not_empty : 0 < end = omega only (mod-lt (len - 1) positive, some_bytes) in
+      grind only (same, chunk_fits, not_empty, mod-eq_of_lt {n = end} {m = size})
+
+-- ---- The loop
+
+-- The bytes before `rest` are read into `sum`, and `rest` is whole chunks once the first one is read.
+abbrev pub IsReducing :
+    {M R : Type 0} (modulus : Modulus M) (bytes : List ℕ) (size : ℕ) (rest : List ℕ) (sum : residue-Residue R)
+    → Type 0
+IsReducing modulus bytes size rest sum =
+    (done : List ℕ)
+    × (bytes ≡ done ++ rest)
+    × ((done ≡ []) ⊎ (length rest % size ≡ 0))
+    × IsResidueOf modulus (of_big_endian done) sum
+
+mod _ (count size : ℕ) (rest : List ℕ)
+    (positive : 0 < size)
+    (fits : size ≤ 8 * count)
+    (some_bytes : 0 < length rest) where
+  abbrev chunk : List ℕ
+  chunk = take (first_end (length rest) size) rest
+
+  abbrev after : List ℕ
+  after = drop (first_end (length rest) size) rest
+
+  weight_in_bytes : limb_weight count ≡ 256 ^ (8 * count)
+  weight_in_bytes =
+      weight_in_bits count ∙ ap (λ it. 2 ^ it) {y = 8 * (8 * count)} (omega only) ∙ sym (in_bits (8 * count))
+
+  chunk_size : length chunk ≡ first_end (length rest) size
+  chunk_size = length-take_of_le _ rest (chunk_inside (length rest) size some_bytes positive)
+
+  -- A chunk always fits the limbs, so reading it never fails.
+  pub chunk_below : AreBytes chunk → of_big_endian chunk < limb_weight count
+  chunk_below small =
+      let short : length chunk ≤ 8 * count =
+        omega only (chunk_size, chunk_fits (length rest) size some_bytes positive, fits) in
+      let most : 256 ^ length chunk ≤ 256 ^ (8 * count) = pow-le-pow_right (omega only) short in
+      rw weight_in_bytes (omega only (bytes-fit chunk small, most))
+
+  -- A chunk can only be capped below the limbs where it takes all bytes at once.
+  mod _ {M R : Type 0} (modulus : Modulus M) (bytes : List ℕ) (sum : residue-Residue R)
+      (odd : modulus_value modulus % 2 ≡ 1)
+      (sum_size : length sum.limbs ≡ count)
+      (full_or_all : (size ≡ 8 * count) ⊎ (length bytes < size))
+      (so_far : IsReducing modulus bytes size rest sum) where
+    done : List ℕ
+    done = so_far.0
+
+    moved : of_big_endian done * limb_weight count ≡ of_big_endian done * 256 ^ length chunk
+    unfolding done
+    moved = elim so_far.2 [
+      | inl nothing ↦
+        let zero : of_big_endian done ≡ 0 = ap of_big_endian nothing in
+        rw zero (zero-mul (limb_weight count) ∙ sym (zero-mul (256 ^ length chunk)))
+      | inr wholes ↦
+        let full : length chunk ≡ size =
+          chunk_size ∙ whole_chunk (length rest) size some_bytes positive wholes in
+        let not_all : size ≤ length bytes =
+          omega only (full, chunk_size, chunk_inside (length rest) size some_bytes positive,
+            ap length so_far.1, length-append done rest) in
+        let limbs : length chunk ≡ 8 * count = elim full_or_all [
+          | inl is ↦ full ∙ is
+          | inr all ↦ absurd (omega only (all, not_all))
+        ] in
+        rw (weight_in_bytes, limbs) refl
+    ]
+
+    -- `sum` holds the Montgomery form of the number read so far.
+    formed : value sum.limbs % modulus_value modulus ≡ of_big_endian done * limb_weight count % modulus_value modulus
+    unfolding done
+    formed =
+        let m = modulus_value modulus in
+        let bits = 64 * length sum.limbs in
+        sym (doubled_again m odd bits (value sum.limbs))
+        ∙ ap (λ it. it * 2 ^ bits % m) so_far.3.1
+        ∙ mod-mul-mod (of_big_endian done) (2 ^ bits) m
+        ∙ ap (λ it. of_big_endian done * it % m)
+            (sym (weight_in_bits (length sum.limbs)) ∙ ap limb_weight sum_size)
+
+    pub reduces_on : (next : residue-Residue R) (number added : ℕ)
+        → number ≡ of_big_endian chunk
+        → added % modulus_value modulus ≡ (value sum.limbs + number) % modulus_value modulus
+        → IsResidueOf modulus added next
+        → IsReducing modulus bytes size after next
+    unfolding done
+    reduces_on next number added is same (small, next_is) =
+        let m = modulus_value modulus in
+        let read = of_big_endian done in
+        (done ++ chunk,
+          so_far.1 ∙ ap (λ it. done ++ it) (sym (take-append-drop (first_end (length rest) size) rest))
+            ∙ sym (append_assoc done chunk after),
+          inr (ap (λ it. it % size) (length-drop _ rest) ∙ whole_after (length rest) size some_bytes positive),
+          (small,
+            next_is
+              ∙ same
+              ∙ same_plus m (value sum.limbs) (read * limb_weight count) number formed
+              ∙ ap (λ it. it % m)
+                  ((λ i. moved i + is i) ∙ sym (of_big_endian-append done chunk))))

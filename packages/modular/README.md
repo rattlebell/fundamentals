@@ -4,7 +4,20 @@ Arithmetic modulo an odd number of a fixed count of 64-bit limbs, in Montgomery 
 curve or for RSA. A residue may hold a secret, since its sum, difference, and product have no branch
 and no index that depends on it. No input aborts, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+Its functions are total: `bell check` proves that none panics and that each ends, so a `#[total]` caller
+can call them. It proves their results too:
+
+- `from_be_bytes` takes exactly the odd numbers of at least 3 that fit, and names the first reason
+  that holds against any other.
+- Each operation on reduced residues gives the reduced residue of what it gives on integers, and
+  `to_be_bytes` writes the number of a residue, so a number that went in comes back as it was.
+- `inverse_modulo_prime` gives the power by the modulus less 2, and `lemmas/Primes.antt` proves that it is
+  the inverse where the modulus is a prime.
+- `is_equal`, `swap_if`, and `Clone` do what they say for every residue.
+- `sum_of_multiples` adds up each term as often as its number says, by calls of `add` alone. What the
+  sum is worth follows from what the caller proves of `add`; `lemmas/Sums.antt` holds that step.
+
+No contract covers the texts of the two errors.
 
 ## Example
 
