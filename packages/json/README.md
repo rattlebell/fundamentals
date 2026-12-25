@@ -4,7 +4,30 @@ JSON text to values and back: RFC 8259. `parse` takes exactly the grammar of the
 line, and column of the first fault; the writers give compact or indented text that parses back to the same value. Bad
 input is an `Err`, never a panic, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- `parse` and `parse_with` return exactly what `specs/Reading.antt` computes for the text and the limit: the value, or
+  the first fault with its kind, offset, line, and column. That spec is the grammar as a machine over the bytes.
+- `to_string` and `to_pretty_string` return exactly the text of `specs/Writing.antt`. `Display` of `Number`,
+  `ErrorKind`, and `ParseError`, and `Debug` of `Number`, write exactly their text for a plain hole such as `{}`.
+- Each accessor of `Value`, `Number`, and `Object` returns exactly the part it names, `Object::iter` gives every member
+  in order, and `insert` sets the one member and answers the value that its key had.
+- `==` holds exactly for the same value, equal values hash alike, and a clone is the same value.
+
+`lemmas/` holds what follows for the proofs of a caller. Import a module from `Rattle.rattlebell__json.specs.Lemmas`:
+
+- `RoundTrip`: compact and indented text of a valid value parses back to that value, if the limit allows its depth.
+- `Valid`: a parsed value is valid and nests no deeper than the limit, and so is a value that `from`, `from_f64`, and
+  `insert` build. A valid value holds numbers within their form, and no object in it repeats a key.
+- `Faults`: the offset of an error lies inside the text or at its end, and its line counts the line feeds before it.
+- `Kinds`: which text gives which kind of error, and where.
+- `Members`: what a lookup finds after an `insert`.
+
+Not proven: the text that `Debug` writes for a `Value` or an `Object`, any text for a hole with options such as
+`{:>60}`, and that the memory and the stack suffice.
 
 ## Example
 
@@ -63,11 +86,12 @@ assert_eq!(
 
 ## Lawful traits
 
-`Value`, `Number`, and `Object` derive the lawful `Eq` and `Hash`, and no `Ord`: an order of float bits is no order of
-numbers, so the package leaves it out by choice; the compiler does not refuse it. `Number` holds a float by its bits, so
-its equality is that of the bits: two numbers are equal when they have the same form and the same value, so `1` and
-`1.0` differ, and so do `0.0` and `-0.0`. Two objects are equal when they hold the same members in the same order.
-`ParseError`, `ErrorKind`, and `Limits` derive the lawful `Eq`, `Ord`, and `Hash`.
+`Value`, `Number`, and `Object` have the lawful `Eq` and `Hash`, and no `Ord`: an order of float bits is no order of
+numbers, so the package leaves it out by choice; the compiler does not refuse it. `Number` derives the two; `Value` and
+`Object` hold each other, for which the compiler proves no derived law, so the package writes theirs and proves it.
+`Number` holds a float by its bits, so its equality is that of the bits: two numbers are equal when they have the same
+form and the same value, so `1` and `1.0` differ, and so do `0.0` and `-0.0`. Two objects are equal when they hold the
+same members in the same order. `ParseError`, `ErrorKind`, and `Limits` derive the lawful `Eq`, `Ord`, and `Hash`.
 
 ## License
 
