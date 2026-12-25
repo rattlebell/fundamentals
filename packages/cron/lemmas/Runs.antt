@@ -1,1 +1,120 @@
--- How the runs of a schedule lie to one another.
+-- How the runs of a schedule lie to one another, and to the readings that name them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌<◌, ◌^◌
+from Rattle.rattlebell__cron.specs.Calendar use Schedule
+from Rattle.rattlebell__cron.specs.Lemmas.Cycle use earlier, run_before, second_before
+from Rattle.rattlebell__cron.specs.Runs use IsNextRun, IsPreviousRun, IsRun, IsRunMetFirst, Reaches
+from Rattle.rattlebell__cron.types use values-Direction as Direction
+from Rattle.rattlebell__datetime.specs.Instant use DateTime, IsInstant, unix_seconds
+from Rattle.rattlebell__timezone.specs.Lemmas.Moment use one_moment
+from Rattle.rattlebell__timezone.specs.Lemmas.Order use antisymmetric, compare, not_both
+from Rattle.rattlebell__timezone.specs.Reading use first_moment, moment, seconds_long
+from Rattle.rattlebell__timezone.specs.Rule use seconds_per_cycle
+from Rattle.rattlebell__timezone.specs.TimeZone use IsZone, Zone
+from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from RattleIntegers.Proofs.Integer use integers
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+-- ---- One run is met first
+
+one_met_first : (schedule : Schedule) (zone : Zone) (direction : Direction) (Lies : DateTime → Type 0)
+    (one other : Option DateTime) → IsRunMetFirst schedule zone direction Lies one
+    → IsRunMetFirst schedule zone direction Lies other → one ≡ other
+one_met_first _ _ _ _ none none _ _ = refl
+one_met_first _ _ _ _ none (some it) never (passes, _) = absurd (never it passes)
+one_met_first _ _ _ _ (some it) none (passes, _) never = absurd (never it passes)
+one_met_first _ _ Direction.Forward _ (some a) (some b) (passes, first) (passes', first') =
+    ap (λ it. some it) (one_moment a b passes.0.0 passes'.0.0
+      (antisymmetric (moment a) (moment b) (first b passes') (first' a passes)))
+one_met_first _ _ Direction.Backward _ (some a) (some b) (passes, first) (passes', first') =
+    ap (λ it. some it) (one_moment a b passes.0.0 passes'.0.0
+      (antisymmetric (moment a) (moment b) (first' a passes) (first b passes')))
+
+pub one_next_run : (schedule : Schedule) (zone : Zone) (instant : DateTime) (one other : Option DateTime)
+    → IsNextRun schedule zone instant one → IsNextRun schedule zone instant other → one ≡ other
+one_next_run schedule zone _ = one_met_first schedule zone Direction.Forward _
+
+pub one_previous_run : (schedule : Schedule) (zone : Zone) (instant : DateTime) (one other : Option DateTime)
+    → IsPreviousRun schedule zone instant one → IsPreviousRun schedule zone instant other → one ≡ other
+one_previous_run schedule zone _ = one_met_first schedule zone Direction.Backward _
+
+-- ---- Runs side by side
+
+-- A clock reaches a reading once, also where it shows it twice, so a schedule with no `*` in its time runs once for it.
+pub reaches_once : (zone : Zone) (a b reading : ℤ) → first_moment ≤ℤ a → first_moment ≤ℤ b
+    → Reaches zone a reading → Reaches zone b reading → a ≡ b
+reaches_once zone a b reading a_within b_within at_a at_b =
+    antisymmetric a b (not_later b a b_within at_b at_a) (not_later a b a_within at_a at_b) where
+  not_later : (a b : ℤ) → first_moment ≤ℤ a → Reaches zone a reading → Reaches zone b reading → b ≤ℤ a
+  not_later a b within ((shown, shows, up, _), _) (_, each) = elim (compare a b) [
+      | inl less ↦ absurd (not_both shown reading (each a shown within less shows) up)
+      | inr holds ↦ holds ]
+
+second_order : (a b : ℤ) (n m : ℕ) → m < 10 ^ 9 → seconds_long a +ℤ pos n <ℤ seconds_long b +ℤ pos m → a ≤ℤ b
+second_order a b n m small less = grind only (integers, small, less)
+
+-- No run lies between an instant and its next run.
+pub none_between : (schedule : Schedule) (zone : Zone) (instant next it : DateTime)
+    → IsNextRun schedule zone instant (some next) → IsRun schedule zone it → moment it <ℤ moment next
+    → moment it ≤ℤ moment instant
+none_between schedule zone instant next it ((next_runs, (_, within)), first) runs before =
+    elim (compare (moment instant) (moment it)) [
+    | inr holds ↦ holds
+    | inl after ↦
+        let up =
+          second_order (unix_seconds it) (unix_seconds next) it.nanosecond next.nanosecond next_runs.0.5 before in
+        absurd (not_both (moment it) (moment next) before
+          (first it (runs, (after, grind only (integers, up, within))))) ]
+
+-- So the run before the next run of a run is that run again.
+pub next_then_previous : (schedule : Schedule) (zone : Zone) (instant next : DateTime) → IsRun schedule zone instant
+    → IsNextRun schedule zone instant (some next) → IsPreviousRun schedule zone next (some instant)
+next_then_previous schedule zone instant next runs is =
+    ((runs, (is.0.1.0, grind only (integers, is.0.1.1))),
+      λ it (it_runs, (before, _)). none_between schedule zone instant next it is it_runs before)
+
+-- ---- No run at all
+
+-- Three days after the last change that the zone lists, the runs of 400 years come back, so where no next run is found
+-- none lies later at all. The stretch in which that is looked for goes from the second of `instant`, which it leaves
+-- out, to the one 400 years later.
+pub none_ever : (schedule : Schedule) (zone : Zone) (instant : DateTime) → IsZone zone → IsInstant instant
+    → unix_seconds zone.rule_from +ℤ pos (3 * 86400) ≤ℤ unix_seconds instant
+    → ((it : DateTime) → IsRun schedule zone it → unix_seconds it ≢ unix_seconds instant)
+    → IsNextRun schedule zone instant none → (at : DateTime) → IsRun schedule zone at → moment at ≤ℤ moment instant
+none_ever schedule zone instant is_zone instant_is settled not_there never at runs =
+    elim (compare (moment instant) (moment at)) [
+    | inr holds ↦ holds
+    | inl after ↦ absurd (search (suc at.year) at omega runs after) ] where
+  settled_before : (from instant at : ℤ) (n m : ℕ) → n ≡ 0 → from +ℤ pos (3 * 86400) ≤ℤ instant
+      → instant +ℤ seconds_per_cycle ≤ℤ at
+      → seconds_long from +ℤ pos n +ℤ seconds_long (pos (3 * 86400))
+        ≤ℤ seconds_long at +ℤ pos m -ℤ seconds_long seconds_per_cycle
+  settled_before from instant at n m whole settled beyond = grind only (integers, whole, settled, beyond)
+
+  moved : (instant at before : ℤ) → at ≡ before +ℤ seconds_per_cycle → instant +ℤ seconds_per_cycle ≤ℤ at
+      → instant ≤ℤ before
+  moved instant at before is beyond = grind only (integers, is, beyond)
+
+  in_order : (a b : ℤ) (n m : ℕ) → n < 10 ^ 9 → a <ℤ b → seconds_long a +ℤ pos n <ℤ seconds_long b +ℤ pos m
+  in_order a b n m small less = grind only (integers, small, less)
+
+  -- A later run comes back 400 years earlier, again and again, until it lies in the stretch.
+  search : (fuel : ℕ) (at : DateTime) → at.year < fuel → IsRun schedule zone at → moment instant <ℤ moment at → ⊥
+  search zero _ less _ _ = absurd (omega only less)
+  search (suc fuel) at less runs after =
+      let second = unix_seconds instant in
+      elim (compare (unix_seconds at) (second +ℤ seconds_per_cycle)) [
+      | inl within ↦ never at (runs, (after, within))
+      | inr beyond ↦
+          let (late, runs_before) = run_before zone is_zone schedule at
+            (settled_before (unix_seconds zone.rule_from) second (unix_seconds at) zone.rule_from.nanosecond
+              at.nanosecond is_zone.rule_on_second settled beyond) runs in
+          let before = unix_seconds (earlier at) in
+          let up = moved second (unix_seconds at) before (second_before at late) beyond in
+          elim (compare second before) [
+          | inl later ↦ search fuel (earlier at) (omega only (late, less)) runs_before
+              (in_order second before instant.nanosecond at.nanosecond instant_is.5 later)
+          | inr back ↦ not_there (earlier at) runs_before (antisymmetric before second back up) ] ]
