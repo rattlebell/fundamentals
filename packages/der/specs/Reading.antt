@@ -60,6 +60,10 @@ refuse reader fault = (Err (error_of reader fault), reader)
 abbrev pub outermost : (bytes : RefValue (List ℕ)) (max_depth : ℕ) → reader-Reader
 outermost bytes max_depth = record { bytes = bytes; position = 0; base = 0; levels_left = max_depth }
 
+-- The levels below the outermost reader that `Limits::default` allows.
+abbrev pub default_depth : ℕ
+default_depth = 32
+
 abbrev pub finish : reader-Reader → Result (Unit {0}) error-DerError
 finish reader = elim (left reader) [
   | [] ↦ Ok tt
@@ -95,37 +99,47 @@ abbrev pub present : {T : Type 0} → Read T → Read (Option T)
 present (Err error, after) = (Err error, after)
 present (Ok value, after) = (Ok (some value), after)
 
+-- The answer of the read if its element is here, and nothing if not.
+abbrev pub if_here : {T : Type 0} → reader-Reader → Read T → Result Bool error-DerError → Read (Option T)
+if_here reader _ (Err error) = (Err error, reader)
+if_here reader _ (Ok false) = (Ok none, reader)
+if_here _ answer (Ok true) = present answer
+
 -- What the read answers if the next element has the tag, and nothing if there is none that has.
 abbrev pub optional : {T : Type 0} → tag-Tag → (reader-Reader → Read T) → reader-Reader → Read (Option T)
-optional tag read reader = elim (is_next tag reader) [
-  | Err error ↦ (Err error, reader)
-  | Ok is_here ↦ cond is_here (present (read reader)) (Ok none, reader)
-]
+optional tag read reader = if_here reader (read reader) (is_next tag reader)
 
 -- ---- Elements
 
-abbrev pub read_element : reader-Reader → Read reader-Element
-read_element reader = elim (element_of (left reader)) [
-  | Err fault ↦ refuse reader fault
-  | Ok element ↦ elim (contents_fault element.tag element.contents.now) [
-    | some kind ↦ refuse reader (kind, header_size element)
-    | none ↦ (Ok element, past reader element)
-  ]
-]
-
--- ---- Values
+-- What is read from the next element, unless a fault stands in its place.
+abbrev pub on_element : {T : Type 0}
+    → reader-Reader
+    → (reader-Element → Read T)
+    → Result reader-Element Fault
+    → Read T
+on_element reader _ (Err fault) = refuse reader fault
+on_element _ next (Ok element) = next element
 
 -- The end of a read whose element says this.
 abbrev pub conclude : {T : Type 0} → reader-Reader → reader-Element → Result T error-DerErrorKind → Read T
 conclude reader element (Ok value) = (Ok value, past reader element)
 conclude reader element (Err kind) = refuse reader (kind, header_size element)
 
+abbrev pub unless_fault : reader-Element → Option error-DerErrorKind → Result reader-Element error-DerErrorKind
+unless_fault element none = Ok element
+unless_fault _ (some kind) = Err kind
+
+abbrev pub read_element : reader-Reader → Read reader-Element
+read_element reader =
+    on_element reader
+      (λ element. conclude reader element (unless_fault element (contents_fault element.tag element.contents.now)))
+      (element_of (left reader))
+
 -- The value of the next element, where only this tag will do.
 abbrev pub read_value : {T : Type 0} → tag-Tag → (List ℕ → Result T error-DerErrorKind) → reader-Reader → Read T
-read_value tag value_of reader = elim (expected_of tag (left reader)) [
-  | Err fault ↦ refuse reader fault
-  | Ok element ↦ conclude reader element (value_of element.contents.now)
-]
+read_value tag value_of reader =
+    on_element reader (λ element. conclude reader element (value_of element.contents.now))
+      (expected_of tag (left reader))
 
 -- ---- Nested readers
 
@@ -136,18 +150,14 @@ open_element reader element =
 
 -- A reader of the contents of the next element, where only this tag will do.
 abbrev pub read_nested : tag-Tag → reader-Reader → Read reader-Reader
-read_nested tag reader = elim (expected_of tag (left reader)) [
-  | Err fault ↦ refuse reader fault
-  | Ok element ↦ open_element reader element
-]
+read_nested tag reader = on_element reader (open_element reader) (expected_of tag (left reader))
 
 -- The same for a tag that has to be constructed.
 abbrev pub read_constructed : tag-Tag → reader-Reader → Read reader-Reader
-read_constructed tag reader = elim (expected_of tag (left reader)) [
-  | Err fault ↦ refuse reader fault
-  | Ok element ↦
-      cond tag.is_constructed (open_element reader element) (refuse reader (unexpected tag element))
-]
+read_constructed tag reader =
+    on_element reader
+      (λ element. cond tag.is_constructed (open_element reader element) (refuse reader (unexpected tag element)))
+      (expected_of tag (left reader))
 
 -- A reader of the contents of the field `[number]`, if that is the next element.
 abbrev pub optional_field : (number : ℕ) → reader-Reader → Read (Option reader-Reader)
@@ -155,19 +165,27 @@ optional_field number = optional (context_tag true number) (read_constructed (co
 
 -- ---- The order of a SET OF (X.690, 11.6)
 
+-- One step of the check, from the octets that are left and the element read from them. `behind` judges what follows
+-- the element.
+abbrev pub ascending_step : (previous : List ℕ)
+    → reader-Reader
+    → (behind : reader-Element → Result (Unit {0}) error-DerError)
+    → List ℕ
+    → Result reader-Element error-DerError
+    → Result (Unit {0}) error-DerError
+ascending_step _ _ _ [] _ = Ok tt
+ascending_step _ _ _ (_ ∷ _) (Err error) = Err error
+ascending_step previous reader behind (_ ∷ _) (Ok element) =
+    cond (is_lt (some (text_cmp element.encoding.now previous)))
+      (Err (error_of reader (UnsortedSet, 0)))
+      (behind element)
+
 -- Whether each element is well formed and none comes before the previous one, for as many elements as `most`.
 abbrev pub ascending_from : (most : ℕ) (previous : List ℕ) → reader-Reader → Result (Unit {0}) error-DerError
 ascending_from zero _ _ = Ok tt
-ascending_from (suc most) previous reader = elim (left reader) [
-  | [] ↦ Ok tt
-  | _ ∷ _ ↦ elim (read_element reader).0 [
-    | Err error ↦ Err error
-    | Ok element ↦
-        cond (is_lt (some (text_cmp element.encoding.now previous)))
-          (Err (error_of reader (UnsortedSet, 0)))
-          (ascending_from most element.encoding.now (past reader element))
-  ]
-]
+ascending_from (suc most) previous reader =
+    ascending_step previous reader (λ element. ascending_from most element.encoding.now (past reader element))
+      (left reader) (read_element reader).0
 
 -- No element is empty, so there are at most as many elements as octets.
 abbrev pub ascending_behind : (previous : List ℕ) → reader-Reader → Result (Unit {0}) error-DerError
@@ -177,12 +195,17 @@ ascending_behind previous reader = ascending_from (length (left reader)) previou
 abbrev pub ascending : reader-Reader → Result (Unit {0}) error-DerError
 ascending = ascending_behind []
 
+-- The answer, unless the check of its elements gives an error.
+abbrev pub if_checked : (before : reader-Reader)
+    → Read reader-Reader
+    → Result (Unit {0}) error-DerError
+    → Read reader-Reader
+if_checked before _ (Err error) = (Err error, before)
+if_checked _ answer (Ok _) = answer
+
 abbrev pub if_ascending : (before : reader-Reader) → Read reader-Reader → Read reader-Reader
 if_ascending _ (Err error, after) = (Err error, after)
-if_ascending before (Ok elements, after) = elim (ascending elements) [
-  | Err error ↦ (Err error, before)
-  | Ok _ ↦ (Ok elements, after)
-]
+if_ascending before (Ok elements, after) = if_checked before (Ok elements, after) (ascending elements)
 
 abbrev pub read_set : reader-Reader → Read reader-Reader
 read_set reader = if_ascending reader (read_constructed set_tag reader)
@@ -200,7 +223,7 @@ and_then (Ok value) next = next value
 abbrev pub integer_pair_of :
     RefValue (List ℕ) → Result (RefValue (List ℕ) × RefValue (List ℕ)) error-DerError
 integer_pair_of bytes =
-    let (sequence, input) = read_constructed sequence_tag (outermost bytes 32) in
+    let (sequence, input) = read_constructed sequence_tag (outermost bytes default_depth) in
     and_then sequence λ numbers. and_then (finish input) λ _.
     let (first, behind_first) = read_magnitude numbers in
     and_then first λ first_number.
