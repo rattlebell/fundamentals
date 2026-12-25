@@ -2,9 +2,16 @@
 
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialOrd};
+use std::marker::Model;
+
+ghost { from Rattle.core.specs.Traits.Clone use Equal, always };
+ghost { from RattleIntegers.Integer use negsuc };
+ghost { from std.Bool use true };
+ghost { from std.List use reverse };
 
 use crate::bytes::{push_nullable_bytes, Reader};
 use crate::data_type::{DataType, Format};
+use crate::date::cut;
 use crate::decode_error::DecodeErrorKind;
 use crate::scalar::{read_integer_text, read_utf8};
 use crate::value::Value;
@@ -20,11 +27,82 @@ const DEFAULT_LOWER_BOUND: i32 = 1;
 ///
 /// Its elements stand in the order of the server: the last dimension runs first, so the rows of a matrix
 /// follow each other. An array without an element has no dimension.
-#[derive(Debug, Clone, PartialEq)]
 pub struct Array {
     element_type: DataType,
     dimensions: Vec<Dimension>,
     elements: Vec<Value>,
+    ghost is_whole: { specs.IsArray element_type dimensions elements },
+}
+
+/// A clause sees the elements as values that are no array, so its words need not end by a depth.
+impl Model for Array {
+    ghost Value = { specs.ArrayValue };
+    ghost Array = {
+        λ element_type dimensions elements.
+          record { element_type = element_type; dimensions = dimensions; elements = specs.scalars_of elements }
+    };
+    ghost any = { record { element_type = record { oid = 0 }; dimensions = []; elements = [] } };
+}
+
+/// An element of an array, which is no array itself, so its `Debug` ends for every one there is.
+struct Element<'a> {
+    value: &'a Value,
+    ghost is_scalar: { specs.is_scalar value.now ≡ true },
+}
+
+impl fmt::Debug for Element<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.value, f)
+    }
+}
+
+/// Shows what a derived `Debug` shows.
+impl fmt::Debug for Array {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut elements = Vec::with_capacity(self.elements.len());
+        let mut index = 0;
+        while index < self.elements.len() {
+            elements.push(Element { value: &self.elements[index] });
+            index += 1;
+        }
+        f.debug_struct("Array")
+            .field("element_type", &self.element_type)
+            .field("dimensions", &self.dimensions)
+            .field("elements", &elements)
+            .finish()
+    }
+}
+
+impl Clone for Array {
+    ghost is_clone = { Equal };
+    ghost exact = { always };
+
+    fn clone(&self) -> Array {
+        Array {
+            element_type: self.element_type,
+            dimensions: self.dimensions.clone(),
+            elements: self.elements.clone(),
+        }
+    }
+}
+
+impl PartialEq for Array {
+    fn eq(&self, other: &Array) -> bool {
+        if self.element_type != other.element_type
+            || self.dimensions != other.dimensions
+            || self.elements.len() != other.elements.len()
+        {
+            return false;
+        }
+        let mut index = 0;
+        while index < self.elements.len() {
+            if self.elements[index] != other.elements[index] {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
 }
 
 /// One dimension of an array.
@@ -51,6 +129,8 @@ pub enum ArrayError {
 }
 
 impl fmt::Display for ArrayError {
+    ghost shows = { λ error. Some (specs.exactly (specs.shown_array_error error)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ArrayError::ElementType(data_type) => {
@@ -65,10 +145,11 @@ impl fmt::Display for ArrayError {
 
 impl Array {
     /// The array of one dimension that holds `elements`, the first at the index 1.
-    pub fn new(element_type: DataType, elements: Vec<Value>) -> Result<Array, ArrayError> {
+    pub fn new(element_type: DataType, elements: Vec<Value>) -> Result<Array, ArrayError>
+        ensures { result ≡ specs.new_row element_type elements }
+    {
         let length = i32::try_from(elements.len()).map_err(|_| ArrayError::Shape)?;
-        let dimension = Dimension { length, lower_bound: DEFAULT_LOWER_BOUND };
-        Array::with_dimensions(element_type, vec![dimension], elements)
+        Array::with_dimensions(element_type, vec![Dimension::from_one(length)], elements)
     }
 
     /// The array of `dimensions` that holds `elements`, the last dimension running first.
@@ -76,19 +157,20 @@ impl Array {
         element_type: DataType,
         dimensions: Vec<Dimension>,
         elements: Vec<Value>,
-    ) -> Result<Array, ArrayError> {
+    ) -> Result<Array, ArrayError>
+        ensures { result ≡ specs.new_array element_type dimensions elements }
+    {
         if element_type.array().is_none() {
             return Err(ArrayError::ElementType(element_type));
         }
         if dimensions.len() > MAX_DIMENSIONS {
             return Err(ArrayError::TooManyDimensions);
         }
-        if count_elements(&dimensions) != Some(elements.len()) {
+        if !matches!(count_elements(&dimensions), Some(count) if count == elements.len() as u64) {
             return Err(ArrayError::Shape);
         }
         let held = element_type.read_as();
-        let is_foreign = |element: &Value| !matches!(element, Value::Null) && element.data_type() != held;
-        if let Some(index) = elements.iter().position(is_foreign) {
+        if let Some(index) = elements.iter().position(|element| is_foreign(held, element)) {
             return Err(ArrayError::Element(index));
         }
         let dimensions = if elements.is_empty() { Vec::new() } else { dimensions };
@@ -96,58 +178,56 @@ impl Array {
     }
 
     /// The type of the elements.
-    pub fn element_type(&self) -> DataType {
+    pub fn element_type(&self) -> DataType
+        ensures { result ≡ self.now.element_type }
+    {
         self.element_type
     }
 
     /// The dimensions, the outermost first; none for an array without an element.
-    pub fn dimensions(&self) -> &[Dimension] {
+    pub fn dimensions(&self) -> &[Dimension]
+        ensures { result.now ≡ self.now.dimensions }
+    {
         &self.dimensions
     }
 
     /// The elements, the last dimension running first.
-    pub fn elements(&self) -> &[Value] {
+    pub fn elements(&self) -> &[Value]
+        ensures { result.now ≡ specs.values_of self.now.elements }
+    {
         &self.elements
     }
 
     /// The elements, taken out of the array.
-    pub fn into_elements(self) -> Vec<Value> {
+    pub fn into_elements(self) -> Vec<Value>
+        ensures { result ≡ specs.values_of self.elements }
+    {
         self.elements
     }
 
-    pub(crate) fn from_binary(element_type: DataType, bytes: &[u8]) -> Result<Array, DecodeErrorKind> {
+    pub(crate) fn from_binary(element_type: DataType, bytes: &[u8]) -> Result<Array, DecodeErrorKind>
+        ensures { result ≡ specs.array_of_binary element_type bytes.now }
+    {
         let malformed = DecodeErrorKind::Malformed;
         let mut reader = Reader::new(bytes);
-        let count = reader.i32().and_then(|count| usize::try_from(count).ok()).ok_or(malformed)?;
-        let has_null = reader.i32().ok_or(malformed)?;
-        let oid = reader.u32().ok_or(malformed)?;
-        if count > MAX_DIMENSIONS || !matches!(has_null, 0 | 1) || oid != element_type.oid() {
+        let dimensions = read_header(&mut reader, element_type).ok_or(malformed)?;
+        // What the server claims is held against what is there before the first element is read.
+        let count = count_elements(&dimensions).ok_or(malformed)?;
+        if count > (reader.remaining() / MIN_ELEMENT_LENGTH) as u64 {
             return Err(malformed);
         }
-        let mut dimensions = Vec::new();
-        for _ in 0..count {
-            let length = reader.i32().ok_or(malformed)?;
-            let lower_bound = reader.i32().ok_or(malformed)?;
-            dimensions.push(Dimension { length, lower_bound });
-        }
-        // What the server claims is held against what is there before the first element is read.
-        let count = count_elements(&dimensions)
-            .filter(|&count| count <= reader.remaining() / MIN_ELEMENT_LENGTH)
-            .ok_or(malformed)?;
-        let mut elements = Vec::new();
-        for _ in 0..count {
-            let bytes = reader.nullable_bytes().ok_or(malformed)?;
-            elements.push(Value::read_scalar(element_type, Format::Binary, bytes)?);
-        }
+        let elements = read_elements(&mut reader, element_type, count)?;
         reader.finish().ok_or(malformed)?;
         Array::with_dimensions(element_type, dimensions, elements).map_err(|_| malformed)
     }
 
-    pub(crate) fn to_binary(&self) -> Vec<u8> {
+    pub(crate) fn to_binary(&self) -> Vec<u8>
+        ensures { result ≡ specs.array_binary self.now }
+    {
         let has_null = self.elements.iter().any(|element| matches!(element, Value::Null));
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(self.dimensions.len() as i32).to_be_bytes());
-        bytes.extend_from_slice(&(has_null as i32).to_be_bytes());
+        bytes.extend_from_slice(&(self.dimensions.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&(has_null as u32).to_be_bytes());
         bytes.extend_from_slice(&self.element_type.oid().to_be_bytes());
         for dimension in &self.dimensions {
             bytes.extend_from_slice(&dimension.length.to_be_bytes());
@@ -160,77 +240,153 @@ impl Array {
     }
 
     /// Reads the text form of the server, such as `{1,NULL,3}`, `{{"a b"},{c}}`, or `[0:1]={7,8}`.
-    pub(crate) fn from_text(element_type: DataType, bytes: &[u8]) -> Result<Array, DecodeErrorKind> {
+    pub(crate) fn from_text(element_type: DataType, bytes: &[u8]) -> Result<Array, DecodeErrorKind>
+        ensures { result ≡ specs.array_of_text element_type bytes.now }
+    {
         let malformed = DecodeErrorKind::Malformed;
         let (bounds, items) = split_bounds(read_utf8(bytes)?).ok_or(malformed)?;
         let (lengths, elements) = read_items(element_type, items.as_bytes())?;
         let dimensions = match bounds {
-            None => {
-                let dimension = |length| Dimension { length, lower_bound: DEFAULT_LOWER_BOUND };
-                lengths.into_iter().map(dimension).collect()
-            }
-            Some(bounds) => {
-                if !bounds.iter().map(|dimension| dimension.length).eq(lengths) {
-                    return Err(malformed);
-                }
-                bounds
-            }
+            None => lengths.into_iter().map(Dimension::from_one).collect(),
+            Some(bounds) if has_lengths(&bounds, &lengths) => bounds,
+            Some(_) => return Err(malformed),
         };
         Array::with_dimensions(element_type, dimensions, elements).map_err(|_| malformed)
     }
 
-    pub(crate) fn to_text(&self) -> String {
+    pub(crate) fn to_text(&self) -> String
+        ensures { result ≡ specs.array_text self.now }
+    {
         if self.elements.is_empty() {
             return "{}".to_string();
         }
         let mut text = String::new();
         if self.dimensions.iter().any(|dimension| dimension.lower_bound != DEFAULT_LOWER_BOUND) {
-            for Dimension { length, lower_bound } in &self.dimensions {
-                // The sum of both is checked, so the last index fits.
-                text.push_str(&format!("[{}:{}]", lower_bound, lower_bound + (length - 1)));
+            for dimension in &self.dimensions {
+                push_bound(&mut text, dimension);
             }
             text.push('=');
         }
-        // How many elements one array of each dimension holds, the outermost first.
-        let mut sizes = Vec::new();
-        let mut size = self.elements.len();
-        for dimension in &self.dimensions {
-            sizes.push(size);
-            size /= dimension.length as usize;
-        }
-        for (index, element) in self.elements.iter().enumerate() {
-            if index > 0 {
-                text.push(',');
-            }
-            for _ in sizes.iter().filter(|&&size| index % size == 0) {
-                text.push('{');
-            }
-            push_element(&mut text, element);
-            for _ in sizes.iter().filter(|&&size| (index + 1) % size == 0) {
-                text.push('}');
-            }
-        }
+        push_items(&mut text, &self.dimensions, &self.elements);
         text
     }
 }
 
+impl Dimension {
+    /// A dimension of `length`, the first at the index 1.
+    fn from_one(length: i32) -> Dimension
+        ensures { result ≡ specs.from_one length }
+    {
+        Dimension { length, lower_bound: DEFAULT_LOWER_BOUND }
+    }
+}
+
+/// Whether `element` is neither NULL nor of the type `held`.
+fn is_foreign(held: DataType, element: &Value) -> bool
+    ensures { result ≡ specs.is_foreign held element.now }
+{
+    !matches!(element, Value::Null) && element.data_type().oid() != held.oid()
+}
+
 /// How many elements an array of `dimensions` has, or `None` if a length is below 0, an index is beyond
-/// an `i32`, or the count is beyond a `usize`.
-fn count_elements(dimensions: &[Dimension]) -> Option<usize> {
+/// an `i32`, or the count is beyond a `u64`.
+fn count_elements(dimensions: &[Dimension]) -> Option<u64>
+    ensures { result ≡ specs.count_elements dimensions.now }
+{
     if dimensions.is_empty() {
         return Some(0);
     }
-    let mut count: usize = 1;
+    let mut count: u64 = 1;
     for dimension in dimensions {
         dimension.lower_bound.checked_add(dimension.length)?;
-        count = count.checked_mul(usize::try_from(dimension.length).ok()?)?;
+        count = count.checked_mul(u64::try_from(dimension.length).ok()?)?;
     }
     Some(count)
 }
 
+/// The dimensions of the binary form, if what stands before them is right for an array of `element_type`.
+fn read_header(reader: &mut Reader<'_>, element_type: DataType) -> Option<Vec<Dimension>>
+    ensures { specs.Reads (specs.read_header element_type reader.old) result reader.new }
+{
+    let count = reader.i32()?;
+    let has_null = reader.i32()?;
+    let oid = reader.u32()?;
+    if count < 0 || count > MAX_DIMENSIONS as i32 || !matches!(has_null, 0 | 1) || oid != element_type.oid() {
+        return None;
+    }
+    read_dimensions(reader, count as u32)
+}
+
+fn read_dimensions(reader: &mut Reader<'_>, count: u32) -> Option<Vec<Dimension>>
+    ensures { specs.Reads (specs.read_dimensions count reader.old) result reader.new }
+{
+    let mut dimensions = Vec::new();
+    for _ in 0..count {
+        let length = reader.i32()?;
+        let lower_bound = reader.i32()?;
+        dimensions.push(Dimension { length, lower_bound });
+    }
+    Some(dimensions)
+}
+
+fn read_elements(
+    reader: &mut Reader<'_>,
+    element_type: DataType,
+    count: u64,
+) -> Result<Vec<Value>, DecodeErrorKind>
+    ensures {
+        elim (specs.read_elements element_type count reader.old) [
+          | Ok it ↦ (result ≡ Ok it.0) × (reader.new ≡ it.1)
+          | Err error ↦ result ≡ Err error ]
+    }
+{
+    let mut elements = Vec::new();
+    for _ in 0..count {
+        let bytes = reader.nullable_bytes().ok_or(DecodeErrorKind::Malformed)?;
+        elements.push(Value::read_scalar(element_type, Format::Binary, bytes)?);
+    }
+    Ok(elements)
+}
+
+/// Writes the first and the last index of a dimension, as `[2:3]`.
+fn push_bound(text: &mut String, dimension: &Dimension)
+    requires { specs.is_dimension dimension.now ≡ true }
+    requires has_one { pos 1 ≤ℤ dimension.now.length }
+    ensures { text.new ≡ text.old ++ specs.bound_text dimension.now }
+{
+    // The sum of both is checked, so the last index fits.
+    let last = dimension.lower_bound + (dimension.length - 1);
+    text.push_str(&format!("[{}:{}]", dimension.lower_bound, last));
+}
+
+/// Writes the elements of an array of `dimensions`, each array of one in braces.
+fn push_items(text: &mut String, dimensions: &[Dimension], elements: &[Value])
+    requires { specs.HasShape dimensions.now elements.now }
+    ensures { text.new ≡ text.old ++ specs.nested (specs.lengths_of dimensions.now) (specs.scalars_of elements.now) }
+{
+    let Some((dimension, inner)) = dimensions.split_first() else {
+        push_element(text, &elements[0]);
+        return;
+    };
+    let size = elements.len() / dimension.length as usize;
+    text.push('{');
+    let mut rest = elements;
+    while rest.len() > size {
+        let (part, behind) = rest.split_at(size);
+        push_items(text, inner, part);
+        text.push(',');
+        rest = behind;
+    }
+    push_items(text, inner, rest);
+    text.push('}');
+}
+
 /// Writes an element of the text form. Each but NULL stands in quotes, so that none of its characters is
 /// read as one of the array.
-fn push_element(text: &mut String, element: &Value) {
+fn push_element(text: &mut String, element: &Value)
+    requires { specs.is_scalar element.now ≡ true }
+    ensures { text.new ≡ text.old ++ specs.element_text (specs.scalar_of element.now) }
+{
     let Some(element) = element.to_text() else {
         text.push_str("NULL");
         return;
@@ -246,95 +402,179 @@ fn push_element(text: &mut String, element: &Value) {
 }
 
 /// The dimensions that stand before the elements as `[2:3][1:4]=`, if any do, and the elements.
-fn split_bounds(text: &str) -> Option<(Option<Vec<Dimension>>, &str)> {
-    if !text.starts_with('[') {
+fn split_bounds(text: &str) -> Option<(Option<Vec<Dimension>>, &str)>
+    ensures { specs.lent_behind result ≡ specs.split_bounds text.now }
+{
+    if !matches!(text.as_bytes(), [b'[', ..]) {
         return Some((None, text));
     }
-    let (bounds, items) = text.split_once('=')?;
+    let (bounds, items) = cut(text, '=')?;
+    Some((Some(read_bounds(bounds)?), items))
+}
+
+fn read_bounds(text: &str) -> Option<Vec<Dimension>>
+    ensures { result ≡ specs.bounds_in (specs.pieces 93 text.now) }
+{
     let mut dimensions = Vec::new();
-    for bound in bounds.strip_prefix('[')?.strip_suffix(']')?.split("][") {
-        let (lower, upper) = bound.split_once(':')?;
-        let lower_bound: i32 = read_integer_text(lower.as_bytes()).ok()?;
-        let upper_bound: i32 = read_integer_text(upper.as_bytes()).ok()?;
-        let length = upper_bound.checked_sub(lower_bound)?.checked_add(1)?;
-        dimensions.push(Dimension { length, lower_bound });
+    let mut rest = text;
+    while let Some((bound, behind)) = cut(rest, ']') {
+        dimensions.push(read_bound(bound)?);
+        rest = behind;
     }
-    Some((Some(dimensions), items))
+    if rest.is_empty() { Some(dimensions) } else { None }
+}
+
+/// Reads `[2:3` as the first and the last index of a dimension.
+fn read_bound(text: &str) -> Option<Dimension>
+    ensures { result ≡ specs.bound_in text.now }
+{
+    let (lower, upper) = cut(text.strip_prefix('[')?, ':')?;
+    let lower_bound = read_index(lower)?;
+    let length = read_index(upper)?.checked_sub(lower_bound)?.checked_add(1)?;
+    Some(Dimension { length, lower_bound })
+}
+
+fn read_index(text: &str) -> Option<i32>
+    ensures { result ≡ specs.index_in text.now }
+{
+    read_integer_text(text.as_bytes()).ok()
+}
+
+fn has_lengths(dimensions: &[Dimension], lengths: &[i32]) -> bool
+    ensures { result ≡ specs.has_lengths dimensions.now lengths.now }
+{
+    dimensions.len() == lengths.len()
+        && dimensions.iter().zip(lengths).all(|(dimension, length)| dimension.length == *length)
+}
+
+/// An open array of the text form: how many items it has so far, and the length that the first closed one
+/// of its dimension settled.
+#[derive(Clone, Copy)]
+struct Level {
+    count: i32,
+    length: Option<i32>,
 }
 
 /// Reads the braces and the elements of the text form into the length of each dimension and the elements
 /// in their order. The count of the braces in front is the count of the dimensions, so the read holds a
-/// count for each and does not recurse.
-fn read_items(element_type: DataType, text: &[u8]) -> Result<(Vec<i32>, Vec<Value>), DecodeErrorKind> {
+/// level for each and does not recurse.
+fn read_items(element_type: DataType, text: &[u8]) -> Result<(Vec<i32>, Vec<Value>), DecodeErrorKind>
+    ensures { result ≡ specs.read_items element_type text.now }
+{
     let malformed = DecodeErrorKind::Malformed;
-    if text == b"{}" {
+    if matches!(text, b"{}") {
         return Ok((Vec::new(), Vec::new()));
     }
-    let depth = text.iter().take(MAX_DIMENSIONS + 1).take_while(|&&byte| byte == b'{').count();
+    let depth = count_braces(text);
     if depth == 0 || depth > MAX_DIMENSIONS {
         return Err(malformed);
     }
-    // The items of the open array of each dimension, and the length its first closed one settled.
-    let mut counts: Vec<i32> = vec![0; depth];
-    let mut lengths: Vec<Option<i32>> = vec![None; depth];
+    // The lengths of the closed dimensions, the outermost last, and the open arrays, the innermost last.
+    let mut closed: Vec<Option<i32>> = vec![None; depth];
+    let mut open: Vec<Level> = Vec::new();
     let mut elements = Vec::new();
-    let mut open = 0;
     let mut rest = text;
     loop {
         // An item is due: the arrays down to the last dimension open, and an element follows.
-        while open < depth {
-            rest = rest.strip_prefix(b"{").ok_or(malformed)?;
-            counts[open] = 0;
-            open += 1;
+        while let Some(length) = closed.pop() {
+            rest = match rest {
+                [b'{', rest @ ..] => rest,
+                _ => return Err(malformed),
+            };
+            open.push(Level { count: 0, length });
         }
-        let (element, after) = read_element(element_type, rest)?;
+        let (element, behind) = read_element(element_type, rest)?;
         elements.push(element);
-        counts[depth - 1] = counts[depth - 1].checked_add(1).ok_or(malformed)?;
-        rest = after;
+        rest = behind;
         // Behind it, arrays close until a comma asks for the next item.
-        while let Some(after) = rest.strip_prefix(b"}") {
-            rest = after;
-            open -= 1;
-            if *lengths[open].get_or_insert(counts[open]) != counts[open] {
-                return Err(malformed);
-            }
-            if open == 0 {
+        loop {
+            let Some(Level { count, length }) = open.pop() else {
                 if !rest.is_empty() {
                     return Err(malformed);
                 }
-                return Ok((lengths.into_iter().flatten().collect(), elements));
+                return Ok((take_lengths(closed), elements));
+            };
+            let count = count.checked_add(1).ok_or(malformed)?;
+            match rest {
+                [b'}', behind @ ..] => {
+                    if matches!(length, Some(length) if length != count) {
+                        return Err(malformed);
+                    }
+                    closed.push(Some(count));
+                    rest = behind;
+                }
+                [b',', behind @ ..] => {
+                    open.push(Level { count, length });
+                    rest = behind;
+                    break;
+                }
+                _ => return Err(malformed),
             }
-            counts[open - 1] = counts[open - 1].checked_add(1).ok_or(malformed)?;
         }
-        rest = rest.strip_prefix(b",").ok_or(malformed)?;
     }
 }
 
-/// The element at the start of `text`, and what follows it.
-fn read_element(element_type: DataType, text: &[u8]) -> Result<(Value, &[u8]), DecodeErrorKind> {
-    let malformed = DecodeErrorKind::Malformed;
-    let Some(quoted) = text.strip_prefix(b"\"") else {
-        let end = text.iter().position(|byte| matches!(byte, b',' | b'}')).ok_or(malformed)?;
-        let (element, rest) = text.split_at(end);
-        // The server writes each of these only within quotes.
-        if element.is_empty() || element.iter().any(|byte| matches!(byte, b'{' | b'"' | b'\\')) {
-            return Err(malformed);
+fn count_braces(text: &[u8]) -> usize
+    ensures { result ≡ specs.braces text.now }
+{
+    text.iter().take_while(|&&byte| byte == b'{').count()
+}
+
+/// The lengths of the closed dimensions, whose outermost stands last.
+fn take_lengths(mut closed: Vec<Option<i32>>) -> Vec<i32>
+    ensures { result ≡ specs.settled (reverse closed) }
+{
+    let mut lengths = Vec::new();
+    while let Some(length) = closed.pop() {
+        if let Some(length) = length {
+            lengths.push(length);
         }
-        let bytes = if element == b"NULL" { None } else { Some(element) };
-        return Ok((Value::read_scalar(element_type, Format::Text, bytes)?, rest));
-    };
+    }
+    lengths
+}
+
+/// The element at the start of `text`, and what follows it.
+fn read_element(element_type: DataType, text: &[u8]) -> Result<(Value, &[u8]), DecodeErrorKind>
+    ensures { specs.with_lent result ≡ specs.element_in element_type text.now }
+{
+    let malformed = DecodeErrorKind::Malformed;
+    if let [b'"', text @ ..] = text {
+        let (element, rest) = read_quoted(text).ok_or(malformed)?;
+        return Ok((Value::read_scalar(element_type, Format::Text, Some(&element))?, rest));
+    }
+    let (element, rest) = read_plain(text).ok_or(malformed)?;
+    // The server writes the text `NULL` only within quotes.
+    let bytes = if matches!(element, b"NULL") { None } else { Some(element) };
+    Ok((Value::read_scalar(element_type, Format::Text, bytes)?, rest))
+}
+
+/// The bytes before the quote that ends an element, without the backslashes, and what follows it.
+fn read_quoted(text: &[u8]) -> Option<(Vec<u8>, &[u8])>
+    ensures { specs.lent_behind result ≡ specs.quoted text.now }
+{
     let mut element = Vec::new();
-    let mut rest = quoted;
+    let mut rest = text;
     loop {
         rest = match rest {
-            [b'"', rest @ ..] => {
-                return Ok((Value::read_scalar(element_type, Format::Text, Some(&element))?, rest));
-            }
+            [b'"', rest @ ..] => return Some((element, rest)),
             [b'\\', byte, rest @ ..] | [byte, rest @ ..] => {
                 element.push(*byte);
                 rest
             }
-            [] => return Err(malformed),
+            [] => return None,
         };
     }
+}
+
+/// The bytes before the comma or the brace that ends an element, and the rest from there.
+fn read_plain(text: &[u8]) -> Option<(&[u8], &[u8])>
+    ensures { specs.lent_pair result ≡ specs.plain text.now }
+{
+    let end = text.iter().position(|byte| matches!(byte, b',' | b'}'))?;
+    let (element, rest) = text.split_at(end);
+    // The server writes each of these only within quotes.
+    if element.is_empty() || element.iter().any(|byte| matches!(byte, b'{' | b'"' | b'\\')) {
+        return None;
+    }
+    Some((element, rest))
 }
