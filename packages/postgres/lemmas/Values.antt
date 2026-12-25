@@ -1,0 +1,678 @@
+-- What the proofs of this package know of the values and of the arrays of them.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌/◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Lemmas.Text.Utf8 use encode_ascii
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Lemmas.Traits.Listing use CountsWhile, place_from
+from Rattle.core.specs.Text.Utf8 use encode
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__datetime.specs.Checks use checked
+from Rattle.rattlebell__postgres.specs.Bytes use Read, Reads, read_into, read_nullable, read_signed
+from Rattle.rattlebell__postgres.specs.Lemmas.Bytes use goes_on
+from Rattle.rattlebell__postgres.specs.Lemmas.Decimals use all_dropped
+from Rattle.rattlebell__postgres.specs.Lemmas.Texts use Starts
+from Rattle.rattlebell__postgres.specs.Scalars use utf8
+from Rattle.rattlebell__postgres.specs.Texts use and_then, cut_at, ok_or, pieces, with_first
+from Rattle.rattlebell__postgres.specs.Types use array_of, element_of, read_as
+from Rattle.rattlebell__postgres.specs.Values use
+    ArrayValue, HasShape, IsArray, ItemsRead, Level, Value, all_open, array_of_text, array_read, behind_item, bound_in,
+    bounds_in, braces, count_elements, count_from, dimensions_by, element_in, escaped, fits, from_one, has_count,
+    has_lengths, is_dimension, is_empty, is_foreign, is_null, is_scalar, item_in, items_from, items_in, lengths_of,
+    needs_quotes, nested, new_array, plain, quoted, read_dimensions, read_elements, read_items, read_scalar, scalar_of,
+    scalar_text, scalars_of, separated, split_bounds, type_or_none, until_end, value_of, value_text, values_of,
+    with_element, with_item, written
+from Rattle.rattlebell__postgres.types use
+    Binary, Text, array-ArrayError, array-Dimension, array-Level, data_type-DataType, decode_error-DecodeErrorKind,
+    value-Value
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, magnitude, pos, ℤ, ◌+ℤ◌
+from RattleLanguage.Options use all, any, is_some, pair_up, ◌>>=◌
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, length, length-drop, length-take, map-drop, map-take, replicate, take
+from native.Nat use div-eq_of_eq-mul_right, mul-pos, mul_comm, suc-mul, zero-mul
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], append_assoc, map, map-append, reverse, reverse-append, ◌++◌, ◌∷◌
+from std.Logic use inl, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- A scalar and its value
+
+scalar_back : (it : Value) → is_scalar it ≡ true → value_of (scalar_of it) ≡ it
+scalar_back (value-Value.Array _) never = grind only never
+scalar_back value-Value.Null _ = refl
+scalar_back _ _ = refl
+
+pub scalars_back : (list : List Value) → all is_scalar list ≡ true → values_of (scalars_of list) ≡ list
+scalars_back [] _ = refl
+scalars_back (first ∷ rest) each = grind only (scalar_back first, scalars_back rest, each)
+
+pub is_scalar_at : (list : List Value) (index : ℕ) (it : Value)
+    → all is_scalar list ≡ true → get_elem? list index ≡ some it → is_scalar it ≡ true
+is_scalar_at [] _ _ = grind
+is_scalar_at (first ∷ rest) zero it = grind
+is_scalar_at (first ∷ rest) (suc index) it = grind (is_scalar_at rest index it)
+
+-- ---- What the constructor of an array takes
+
+-- The type of an element is never that of an array, nor none.
+held_is_no_array : (it : data_type-DataType) → is_some (array_of it) ≡ true
+    → (element_of (read_as it) ≡ none) × ((read_as it).oid ≢ 0)
+held_is_no_array it has = grind only has
+
+array_is_no_element : (it : data_type-DataType)
+    → (is_some (element_of (type_or_none (array_of it))) ≡ true) ⊎ ((type_or_none (array_of it)).oid ≡ 0)
+array_is_no_element it = grind only
+
+array_is_foreign : (held : data_type-DataType) (list : List Value) (index : ℕ)
+    → element_of held ≡ none → held.oid ≢ 0 → place_from index list (is_foreign held) ≡ none
+    → all is_scalar list ≡ true
+array_is_foreign _ [] _ _ _ _ = refl
+array_is_foreign held (value-Value.Array it ∷ rest) index plain named passed =
+    absurd (grind only (array_is_no_element it.element_type, plain, named, passed))
+array_is_foreign held (first ∷ rest) index plain named passed =
+    grind only (array_is_foreign held rest (index + 1) plain named, passed)
+
+-- The first dimension of a count that is not 0 has an item.
+counted_items : (count : ℕ) (dimensions : List array-Dimension) (total : ℕ)
+    → count_from count dimensions ≡ some total
+    → (total ≡ count * items_in (lengths_of dimensions)) × (all is_dimension dimensions ≡ true)
+counted_items count [] total is = grind only is
+counted_items count (first ∷ rest) total is =
+    grind (counted_items (count * magnitude first.length) rest total, is)
+
+-- What the checks of the constructor leave.
+abbrev pub Checked : data_type-DataType → List array-Dimension → List Value → Type 0
+Checked element_type dimensions elements =
+    (is_some (array_of element_type) ≡ true) × (length dimensions ≤ 6)
+    × (count_elements dimensions ≡ some (length elements))
+    × (place_from 0 elements (is_foreign (read_as element_type)) ≡ none)
+
+pub is_checked : (element_type : data_type-DataType) (dimensions : List array-Dimension) (elements : List Value)
+    (it : ArrayValue)
+    → new_array element_type dimensions elements ≡ Ok it
+    → Checked element_type dimensions elements
+is_checked element_type dimensions elements it is =
+    parts (is_some (array_of element_type)) (count_elements dimensions)
+      (place_from 0 elements (is_foreign (read_as element_type))) is
+  where
+    parts : (has_array : Bool) (count : Option ℕ) (foreign : Option ℕ)
+        → and_then (checked [
+              (has_array, array-ArrayError.ElementType element_type),
+              (leb (length dimensions) 6, array-ArrayError.TooManyDimensions),
+              (has_count count (length elements), array-ArrayError.Shape)
+            ] tt) (λ _.
+            and_then (elim foreign [ none ↦ Ok tt | some index ↦ Err (array-ArrayError.Element index) ]) λ _.
+            Ok (record {
+              element_type = element_type;
+              dimensions = cond (is_empty elements) [] dimensions;
+              elements = scalars_of elements }))
+          ≡ Ok it
+        → (has_array ≡ true) × (length dimensions ≤ 6) × (count ≡ some (length elements)) × (foreign ≡ none)
+    parts has_array count foreign is = grind only is
+
+pub whole_scalars : (element_type : data_type-DataType) (dimensions : List array-Dimension) (elements : List Value)
+    → IsArray element_type dimensions elements → all is_scalar elements ≡ true
+whole_scalars element_type dimensions elements whole =
+    let (has_array, _, _, none_foreign) = is_checked element_type dimensions elements _ whole in
+    let (plain, named) = held_is_no_array element_type has_array in
+    array_is_foreign (read_as element_type) elements 0 plain named none_foreign
+
+-- What the constructor builds, it gives back as it is.
+pub built_whole : (element_type : data_type-DataType) (dimensions : List array-Dimension) (elements : List Value)
+    → Checked element_type dimensions elements
+    → IsArray element_type (cond (is_empty elements) [] dimensions) elements
+built_whole element_type dimensions [] (has_array, _, _, none_foreign) = grind only (has_array, none_foreign)
+built_whole element_type dimensions (first ∷ rest) (has_array, few, counted, none_foreign) =
+    grind only (has_array, few, counted, none_foreign)
+
+pub empty_by_length : {A : Type 0} (list : List A) → is_empty list ≡ eqb (length list) 0
+empty_by_length [] = refl
+empty_by_length (_ ∷ rest) = grind
+
+pub array_built : (element_type : data_type-DataType) (dimensions : List array-Dimension) (elements : List Value)
+    → Checked element_type dimensions elements
+    → new_array element_type dimensions elements
+      ≡ Ok (record {
+          element_type = element_type;
+          dimensions = cond (is_empty elements) [] dimensions;
+          elements = scalars_of elements })
+array_built element_type dimensions elements (has_array, few, counted, none_foreign) =
+    grind only (has_array, few, counted, none_foreign)
+
+-- ---- The binary form
+
+-- What a loop has read, before what is left.
+abbrev pub dimensions_from : (read : List array-Dimension) (count : ℕ) → List ℕ → Read (List array-Dimension)
+dimensions_from read count text = read_into (read_dimensions count text) λ others. read ++ others
+
+abbrev pub elements_from : data_type-DataType → (read : List Value) (count : ℕ) → List ℕ
+    → Result (List Value × List ℕ) decode_error-DecodeErrorKind
+elements_from element_type read count text =
+    and_then (read_elements element_type count text) λ (others, rest). Ok (read ++ others, rest)
+
+abbrev pub is_null_value : Value → Bool
+is_null_value value-Value.Null = true
+is_null_value _ = false
+
+pub any_null : (list : List Value) → all is_scalar list ≡ true → any is_null_value list ≡ any is_null (scalars_of list)
+any_null [] _ = refl
+any_null (value-Value.Null ∷ _) _ = refl
+any_null (value-Value.Array _ ∷ _) never = grind only never
+any_null (first ∷ rest) each = grind only (any_null rest, each)
+
+pub next_dimension : (read : List array-Dimension) (left : ℕ) (text middle rest : List ℕ) (length lower_bound : ℤ)
+    → Reads (read_signed 4 32 text) (some length) middle
+    → Reads (read_signed 4 32 middle) (some lower_bound) rest
+    → dimensions_from read (suc left) text
+      ≡ dimensions_from (read ++ [ record { length = length; lower_bound = lower_bound } ]) left rest
+next_dimension read left text middle rest length lower_bound first second =
+    ap (λ it. read_into it λ others. read ++ others)
+      (goes_on (read_signed 4 32 text) length middle _ first
+        ∙ goes_on (read_signed 4 32 middle) lower_bound rest _ second)
+    ∙ joined (read_dimensions left rest)
+  where
+    joined : (others : Read (List array-Dimension))
+        → read_into (read_into others λ it. record { length = length; lower_bound = lower_bound } ∷ it)
+            (λ it. read ++ it)
+          ≡ read_into others λ it. (read ++ [ record { length = length; lower_bound = lower_bound } ]) ++ it
+    joined none = refl
+    joined (some (others, left)) = ap (λ it. some (it, left)) (sym (append_assoc read _ others))
+
+-- An element that is read, and one that is not.
+pub next_element : (element_type : data_type-DataType) (read : List Value) (left : ℕ) (text rest : List ℕ)
+    (bytes : Option (List ℕ))
+    → Reads (read_nullable text) (some bytes) rest
+    → elements_from element_type read (suc left) text
+      ≡ and_then (read_scalar element_type Binary bytes) λ it. elements_from element_type (read ++ [ it ]) left rest
+next_element element_type read left text rest bytes reads =
+    from (read_nullable text) reads (read_scalar element_type Binary bytes) refl
+      (read_elements element_type left rest) refl
+  where
+    from : (found : Read (Option (List ℕ))) → Reads found (some bytes) rest
+        → (first : Result Value decode_error-DecodeErrorKind) → read_scalar element_type Binary bytes ≡ first
+        → (others : Result (List Value × List ℕ) decode_error-DecodeErrorKind)
+        → read_elements element_type left rest ≡ others
+        → and_then
+            (and_then (ok_or decode_error-DecodeErrorKind.Malformed found) λ (bytes, rest).
+              and_then (read_scalar element_type Binary bytes) λ it.
+              with_element it (read_elements element_type left rest))
+            (λ (others, rest). Ok (read ++ others, rest))
+          ≡ and_then (read_scalar element_type Binary bytes) λ it. elements_from element_type (read ++ [ it ]) left rest
+    from found reads first first_is others others_is = grind only (reads, first_is, others_is, append_assoc)
+
+-- ---- The text form
+
+pub element_found : (element_type : data_type-DataType) (text : List ℕ) (item : Option (List ℕ)) (rest : List ℕ)
+    → item_in text ≡ some (item, rest)
+    → element_in element_type text ≡ and_then (read_scalar element_type Text item) λ it. Ok (it, rest)
+element_found element_type text item rest is =
+    ap (λ found. and_then (ok_or decode_error-DecodeErrorKind.Malformed found) λ (item, rest).
+      and_then (read_scalar element_type Text item) λ it. Ok (it, rest)) is
+
+pub counts_braces : CountsWhile (λ it. eqb it 123) braces
+counts_braces = (refl, λ _ _. grind)
+
+abbrev pub is_end : (byte : ℕ) → Bool
+is_end byte = eqb byte 44 || eqb byte 125
+
+-- The end of an unquoted item, by its place.
+pub end_by_place : (index : ℕ) (text : List ℕ)
+    → elim (place_from index text is_end) [
+        none ↦ until_end text ≡ none
+      | some at ↦ (index ≤ at) × (until_end text ≡ some (take (at - index) text, drop (at - index) text)) ]
+end_by_place index [] = refl
+end_by_place index (byte ∷ rest) = by_bool (is_end byte)
+    (λ ends. grind only ends)
+    (λ goes_on. behind (place_from (index + 1) rest is_end) refl (end_by_place (index + 1) rest) goes_on)
+  where
+    Ends : (index : ℕ) → List ℕ → Option ℕ → Type 0
+    Ends _ text none = until_end text ≡ none
+    Ends index text (some at) =
+        (index ≤ at) × (until_end text ≡ some (take (at - index) text, drop (at - index) text))
+
+    behind : (found : Option ℕ) → place_from (index + 1) rest is_end ≡ found → Ends (index + 1) rest found
+        → is_end byte ≡ false → Ends index (byte ∷ rest) (place_from index (byte ∷ rest) is_end)
+    behind none is ends other =
+        subst (Ends index (byte ∷ rest)) {x = none} (grind only (is, other)) (grind only (ends, other))
+    behind (some at) is (low, ends) other =
+        let one : at - index ≡ suc (at - (index + 1)) = omega only low in
+        subst (Ends index (byte ∷ rest)) {x = some at} (grind only (is, other))
+          (omega only low, grind only (ends, other, one))
+
+pub no_bound : (text : List ℕ) → Starts 91 text none → bound_in text ≡ none
+no_bound [] _ = refl
+no_bound (first ∷ rest) never = by_bool (eqb first 91)
+    (λ is.
+      let same : first ≡ 91 = grind only is in
+      absurd (never 91 rest
+        (inl omega, ap (λ it. it ∷ rest) same ∙ sym (ap (λ it. it ++ rest) (encode_ascii omega))) refl))
+    (λ is_not. grind only is_not)
+
+-- What a loop has read of an element in quotes, before what is left.
+abbrev pub quoted_behind : (read : List ℕ) → Option (List ℕ × List ℕ) → Option (List ℕ × List ℕ)
+quoted_behind _ none = none
+quoted_behind read (some (item, rest)) = some (read ++ item, rest)
+
+pub quoted_step : (read : List ℕ) (byte : ℕ) (found : Option (List ℕ × List ℕ))
+    → quoted_behind read (with_first byte found) ≡ quoted_behind (read ++ [ byte ]) found
+quoted_step read byte none = refl
+quoted_step read byte (some (item, rest)) = ap (λ it. some (it, rest)) (sym (append_assoc read [ byte ] item))
+
+pub quoted_whole : (found : Option (List ℕ × List ℕ)) → quoted_behind [] found ≡ found
+quoted_whole none = refl
+quoted_whole (some _) = refl
+
+-- The bounds a loop has read, before those in what is left.
+abbrev pub bounds_behind : (read : List array-Dimension) → Option (List array-Dimension) → Option (List array-Dimension)
+bounds_behind _ none = none
+bounds_behind read (some others) = some (read ++ others)
+
+pub bounds_whole : (found : Option (List array-Dimension)) → bounds_behind [] found ≡ found
+bounds_whole none = refl
+bounds_whole (some _) = refl
+
+-- The parts of a text by its first cut.
+pub pieces_cut : (separator : ℕ) (text : List ℕ)
+    → pieces separator text
+      ≡ elim (cut_at separator text) [ none ↦ [ text ] | some (before, after) ↦ before ∷ pieces separator after ]
+pieces_cut separator [] = refl
+pieces_cut separator (first ∷ rest) = by_bool (eqb first separator)
+    (λ is. grind only is)
+    (λ is_not. behind (cut_at separator rest) refl (pieces_cut separator rest) is_not)
+  where
+    behind : (found : Option (List ℕ × List ℕ)) → cut_at separator rest ≡ found
+        → pieces separator rest
+          ≡ elim found [ none ↦ [ rest ] | some (before, after) ↦ before ∷ pieces separator after ]
+        → eqb first separator ≡ false
+        → pieces separator (first ∷ rest)
+          ≡ elim (cut_at separator (first ∷ rest)) [
+              none ↦ [ first ∷ rest ]
+            | some (before, after) ↦ before ∷ pieces separator after ]
+    behind none is same other = grind only (is, same, other)
+    behind (some _) is same other = grind only (is, same, other)
+
+pub some_piece : (separator : ℕ) (text : List ℕ)
+    → (first : List ℕ) × (others : List (List ℕ)) × (pieces separator text ≡ first ∷ others)
+some_piece separator text = from (cut_at separator text) (pieces_cut separator text)
+  where
+    from : (found : Option (List ℕ × List ℕ))
+        → pieces separator text
+          ≡ elim found [ none ↦ [ text ] | some (before, after) ↦ before ∷ pieces separator after ]
+        → (first : List ℕ) × (others : List (List ℕ)) × (pieces separator text ≡ first ∷ others)
+    from none is = (text, [], is)
+    from (some (before, after)) is = (before, pieces separator after, is)
+
+-- One more bound of a text, once its first part is cut off.
+pub next_bound : (read : List array-Dimension) (text before after : List ℕ)
+    → cut_at 93 text ≡ some (before, after)
+    → bounds_behind read (bounds_in (pieces 93 text))
+      ≡ (bound_in before >>= λ it. bounds_behind (read ++ [ it ]) (bounds_in (pieces 93 after)))
+next_bound read text before after is =
+    let (first, others, same) = some_piece 93 after in
+    let parts : pieces 93 text ≡ before ∷ first ∷ others = grind only (pieces_cut 93 text, is, same) in
+    ap (λ parts. bounds_behind read (bounds_in parts)) parts
+    ∙ from (bound_in before) (bounds_in (first ∷ others))
+    ∙ ap (λ parts. bound_in before >>= λ it. bounds_behind (read ++ [ it ]) (bounds_in parts)) (sym same)
+  where
+    from : (bound : Option array-Dimension) (others : Option (List array-Dimension))
+        → bounds_behind read (bound >>= λ it. others >>= λ rest. some (it ∷ rest))
+          ≡ (bound >>= λ it. bounds_behind (read ++ [ it ]) others)
+    from none _ = refl
+    from (some it) none = refl
+    from (some it) (some rest) = ap some (sym (append_assoc read [ it ] rest))
+
+pub shorter_cut : (separator : ℕ) (text before after : List ℕ)
+    → cut_at separator text ≡ some (before, after) → length after < length text
+shorter_cut separator [] before after is = absurd (grind only is)
+shorter_cut separator (first ∷ rest) before after is =
+    from (cut_at separator rest) refl (λ inner. shorter_cut separator rest inner after)
+  where
+    from : (found : Option (List ℕ × List ℕ)) → cut_at separator rest ≡ found
+        → ((inner : List ℕ) → cut_at separator rest ≡ some (inner, after) → length after < length rest)
+        → length after < suc (length rest)
+    from none cuts _ = grind only (is, cuts)
+    from (some (inner, behind)) cuts shorter = by_bool (eqb first separator)
+        (λ same. grind only (is, same))
+        (λ other.
+          let same : behind ≡ after = grind only (is, cuts, other) in
+          let less = shorter inner (cuts ∙ ap (λ it. some (inner, it)) same) in
+          omega only less)
+
+pub last_closed : {A : Type 0} (list rest : List A) (last : A) → get_elem? list (length list - 1) ≡ some last
+    → rest ≡ take (length list - 1) list → list ≡ rest ++ [ last ]
+last_closed [] _ _ is _ = absurd (grind only is)
+last_closed (first ∷ []) rest last is taken = grind only (is, taken)
+last_closed (first ∷ next ∷ others) rest last is taken =
+    grind only (last_closed (next ∷ others) (take (length (next ∷ others) - 1) (next ∷ others)) last
+      (grind only is) refl, taken)
+
+-- What a loop has popped of the closed dimensions, the outermost last.
+pub popped : {A : Type 0} (list rest : List A) (last : A) → get_elem? list (length list - 1) ≡ some last
+    → rest ≡ take (length list - 1) list → reverse list ≡ last ∷ reverse rest
+popped list rest last is taken = ap reverse (last_closed list rest last is taken) ∙ reverse-append rest [ last ]
+
+-- The lengths side by side.
+abbrev pub pairs : List array-Dimension → List ℤ → List (array-Dimension × ℤ)
+pairs = pair_up λ dimension length. (dimension, length)
+
+abbrev pub is_length : array-Dimension × ℤ → Bool
+is_length (dimension, length) = eqb_ℤ dimension.length length
+
+pub same_lengths : (dimensions : List array-Dimension) (lengths : List ℤ) → length dimensions ≡ length lengths
+    → all is_length (pairs dimensions lengths) ≡ has_lengths dimensions lengths
+same_lengths [] [] _ = refl
+same_lengths [] (_ ∷ _) same = absurd (grind only same)
+same_lengths (_ ∷ _) [] same = absurd (grind only same)
+same_lengths (_ ∷ dimensions) (_ ∷ lengths) same = grind only (same_lengths dimensions lengths, same)
+
+pub other_count : (dimensions : List array-Dimension) (lengths : List ℤ) → length dimensions ≢ length lengths
+    → has_lengths dimensions lengths ≡ false
+other_count [] [] other = absurd (other refl)
+other_count [] (_ ∷ _) _ = refl
+other_count (_ ∷ _) [] _ = refl
+other_count (_ ∷ dimensions) (_ ∷ lengths) other = grind only (other_count dimensions lengths, other)
+
+-- ---- The text of an array
+
+-- An array that has an element has a length of 1 at least in each dimension.
+no_empty : (dimensions : List array-Dimension) → 1 ≤ items_in (lengths_of dimensions)
+    → all is_dimension dimensions ≡ true
+    → all (λ it. leb_ℤ (pos 1) it.length) dimensions ≡ true
+no_empty [] _ _ = refl
+no_empty (first ∷ rest) some_item each =
+    let items = items_in (lengths_of rest) in
+    let some_one : 1 ≤ magnitude first.length = by_nat (magnitude first.length)
+      (λ is. absurd (omega only (some_item, ap (λ it. it * items) is))) (λ less is. omega only is) in
+    let some_other : 1 ≤ items = by_nat items
+      (λ is. absurd (omega only (some_item,
+        ap (λ it. magnitude first.length * it) is ∙ mul_comm (magnitude first.length) 0)))
+      (λ less is. omega only is) in
+    grind (no_empty rest some_other, each, some_one)
+  where
+    by_nat : {A : Type 0} (n : ℕ) → (n ≡ 0 → A) → ((less : ℕ) → n ≡ suc less → A) → A
+    by_nat zero none_there _ = none_there refl
+    by_nat (suc less) _ one = one less refl
+
+pub shape_of : (element_type : data_type-DataType) (dimensions : List array-Dimension) (elements : List Value)
+    → IsArray element_type dimensions elements → 1 ≤ length elements
+    → HasShape dimensions elements × (all is_dimension dimensions ≡ true)
+shape_of element_type dimensions elements whole some_element =
+    let (_, _, counted, _) = is_checked element_type dimensions elements _ whole in
+    let from_one : count_from 1 dimensions ≡ some (length elements) = grind only (counted, some_element) in
+    let (total, each) = counted_items 1 dimensions (length elements) from_one in
+    ((omega only total, no_empty dimensions (omega only (total, some_element)) each,
+        whole_scalars element_type dimensions elements whole),
+      each)
+
+pub escaped_character : (character : ℕ) (rest : List ℕ)
+    → escaped (encode character ++ rest)
+      ≡ cond (eqb character 34 || eqb character 92) (92 ∷ encode character) (encode character) ++ escaped rest
+escaped_character character rest = grind
+
+some_items : (dimensions : List array-Dimension) → all (λ it. leb_ℤ (pos 1) it.length) dimensions ≡ true
+    → 1 ≤ items_in (lengths_of dimensions)
+some_items [] _ = omega
+some_items (first ∷ rest) each =
+    mul-pos {m = magnitude first.length} (grind only each) (some_items rest (grind only each))
+
+-- The arrays that a loop still writes, each of `size` elements.
+abbrev pub PartsLeft : (lengths : List ℕ) (size : ℕ) → (rest : List Value) → (written whole : List ℕ) → Type 0
+PartsLeft lengths size rest written whole =
+    (1 ≤ size) × (size ≡ items_in lengths) × (all is_scalar rest ≡ true)
+    × (count : ℕ) × (length rest ≡ suc count * size)
+    × (written ++ separated (nested lengths) size (suc count) (scalars_of rest) ≡ whole)
+
+pub next_part : (lengths : List ℕ) (size : ℕ) (rest : List Value) (written whole : List ℕ)
+    → PartsLeft lengths size rest written whole → size < length rest
+    → PartsLeft lengths size (drop size rest)
+        ((written ++ nested lengths (scalars_of (take size rest))) ++ [ 44 ]) whole
+next_part lengths size rest written whole (some_item, size_is, each, zero, long, _) more =
+    absurd (omega only (long, more, suc-mul 0 size, zero-mul size))
+next_part lengths size rest written whole (some_item, size_is, each, suc count, long, same) more =
+    (some_item, size_is, all_dropped is_scalar size rest each, count,
+      omega only (length-drop size rest, long, suc-mul (suc count) size),
+      grind only (append_assoc, map-take scalar_of size rest, map-drop scalar_of size rest) ∙ same)
+
+pub part_length : (lengths : List ℕ) (size : ℕ) (rest : List Value) (written whole : List ℕ)
+    → PartsLeft lengths size rest written whole → length (take size rest) ≡ items_in lengths
+part_length lengths size rest written whole (_, size_is, _, count, long, _) =
+    omega only (length-take size rest, size_is, long, suc-mul count size)
+
+-- The parts of an array of this shape, before the first is written.
+pub first_part : (dimension : array-Dimension) (inner : List array-Dimension) (elements : List Value) (written : List ℕ)
+    → HasShape (dimension ∷ inner) elements
+    → PartsLeft (lengths_of inner) (length elements / magnitude dimension.length) elements written
+        (written ++ separated (nested (lengths_of inner)) (items_in (lengths_of inner)) (magnitude dimension.length)
+          (scalars_of elements))
+first_part dimension inner elements written (long, some_each, each) = from (magnitude dimension.length) refl
+  where
+    from : (parts : ℕ) → magnitude dimension.length ≡ parts
+        → PartsLeft (lengths_of inner) (length elements / magnitude dimension.length) elements written
+            (written ++ separated (nested (lengths_of inner)) (items_in (lengths_of inner)) (magnitude dimension.length)
+              (scalars_of elements))
+    from zero is = absurd (grind only (some_each, is))
+    from (suc count) is =
+        let whole : length elements ≡ suc count * items_in (lengths_of inner) =
+          long ∙ ap (λ it. it * items_in (lengths_of inner)) is in
+        let size_is : length elements / magnitude dimension.length ≡ items_in (lengths_of inner) =
+          ap (λ it. length elements / it) is ∙ div-eq_of_eq-mul_right (omega only) whole in
+        let some_item = some_items inner (grind only some_each) in
+        (omega only (some_item, size_is), size_is, each, count,
+          whole ∙ ap (λ it. suc count * it) (sym size_is),
+          ap (λ it. written ++ separated (nested (lengths_of inner)) it (suc count) (scalars_of elements)) size_is
+            ∙ ap (λ it. written ++ separated (nested (lengths_of inner)) (items_in (lengths_of inner)) it
+                (scalars_of elements)) (sym is))
+
+pub text_of_scalar : (it : Value) → is_scalar it ≡ true → value_text it ≡ scalar_text (scalar_of it)
+text_of_scalar (value-Value.Array _) never = absurd (grind only never)
+text_of_scalar _ _ = refl
+
+-- ---- The text of an array, read
+
+pub parts_read : (element_type : data_type-DataType) (text items : List ℕ) (bounds : Option (List array-Dimension))
+    (lengths : List ℤ) (elements : List Value) (dimensions : List array-Dimension) (bytes : List ℕ)
+    → utf8 bytes ≡ Ok text
+    → split_bounds text ≡ some (bounds, items)
+    → read_items element_type items ≡ Ok (lengths, elements)
+    → dimensions_by bounds lengths ≡ some dimensions
+    → array_of_text element_type bytes ≡ array_read element_type dimensions elements
+parts_read element_type text items bounds lengths elements dimensions bytes is_text splits reads fits =
+    grind only (is_text, splits, reads, fits)
+
+quoted_shorter : (text item rest : List ℕ) → quoted text ≡ some (item, rest) → length rest ≤ length text
+quoted_shorter [] item rest is = absurd (grind only is)
+quoted_shorter (byte ∷ []) item rest is = grind only is
+quoted_shorter (byte ∷ next ∷ others) item rest is =
+    from (quoted others) (quoted (next ∷ others)) refl refl (λ inner. quoted_shorter others inner rest)
+      (λ inner. quoted_shorter (next ∷ others) inner rest)
+  where
+    from : (one other : Option (List ℕ × List ℕ)) → quoted others ≡ one → quoted (next ∷ others) ≡ other
+        → ((inner : List ℕ) → quoted others ≡ some (inner, rest) → length rest ≤ length others)
+        → ((inner : List ℕ) → quoted (next ∷ others) ≡ some (inner, rest) → length rest ≤ suc (length others))
+        → length rest ≤ suc (suc (length others))
+    from one other one_is other_is shorter_one shorter_other = by_bool (eqb byte 34)
+        (λ ends. grind only (is, ends))
+        (λ goes_on. by_bool (eqb byte 92)
+          (λ escapes. of_one one one_is (grind only (is, goes_on, escapes)))
+          (λ plain. of_other other other_is (grind only (is, goes_on, plain))))
+      where
+        of_one : (one : Option (List ℕ × List ℕ)) → quoted others ≡ one
+            → with_first next (quoted others) ≡ some (item, rest)
+            → length rest ≤ suc (suc (length others))
+        of_one none one_is whole = absurd (grind only (one_is, whole))
+        of_one (some (inner, _)) one_is whole =
+            omega only (shorter_one inner (grind only (one_is, whole)))
+
+        of_other : (other : Option (List ℕ × List ℕ)) → quoted (next ∷ others) ≡ other
+            → with_first byte (quoted (next ∷ others)) ≡ some (item, rest)
+            → length rest ≤ suc (suc (length others))
+        of_other none other_is whole = absurd (grind only (other_is, whole))
+        of_other (some (inner, _)) other_is whole =
+            omega only (shorter_other inner (grind only (other_is, whole)))
+
+end_shorter : (text item rest : List ℕ) → until_end text ≡ some (item, rest) → length rest ≤ length text
+end_shorter text item rest is = from (place_from 0 text is_end) (end_by_place 0 text)
+  where
+    from : (found : Option ℕ)
+        → elim found [
+            none ↦ until_end text ≡ none
+          | some at ↦ (0 ≤ at) × (until_end text ≡ some (take (at - 0) text, drop (at - 0) text)) ]
+        → length rest ≤ length text
+    from none never = absurd (grind only (is, never))
+    from (some at) (_, ends) =
+        let same : rest ≡ drop (at - 0) text = grind only (is, ends) in
+        omega only (ap length same, length-drop (at - 0) text)
+
+left_over : (behind rest : List ℕ) (element : Value) (read : Result Value decode_error-DecodeErrorKind)
+    → and_then {B = Value × List ℕ} read (λ it. Ok (it, behind)) ≡ Ok (element, rest) → behind ≡ rest
+left_over _ _ _ (Ok _) same = grind only same
+left_over _ _ _ (Err _) never = absurd (grind only never)
+
+pub element_shorter : (element_type : data_type-DataType) (text rest : List ℕ) (element : Value)
+    → element_in element_type text ≡ Ok (element, rest) → length rest ≤ length text
+element_shorter element_type [] rest element is = absurd (grind only is)
+element_shorter element_type (first ∷ text) rest element is = by_bool (eqb first 34)
+    (λ quote. in_quotes (quoted text) refl quote)
+    (λ no_quote. in_plain (until_end (first ∷ text)) refl no_quote)
+  where
+    in_quotes : (found : Option (List ℕ × List ℕ)) → quoted text ≡ found → eqb first 34 ≡ true
+        → length rest ≤ suc (length text)
+    in_quotes none found quote = absurd (grind only (is, found, quote))
+    in_quotes (some (item, behind)) found quote =
+        let read = read_scalar element_type Text (some item) in
+        let same : behind ≡ rest = left_over behind rest element read (grind only (is, found, quote)) in
+        omega only (quoted_shorter text item behind found, ap length same)
+
+    in_plain : (found : Option (List ℕ × List ℕ)) → until_end (first ∷ text) ≡ found → eqb first 34 ≡ false
+        → length rest ≤ suc (length text)
+    in_plain none found no_quote = absurd (grind only (is, found, no_quote))
+    in_plain (some (item, behind)) found no_quote = by_bool (is_empty item || any needs_quotes item)
+        (λ refused. absurd (grind only (is, found, no_quote, refused)))
+        (λ taken.
+          let read = read_scalar element_type Text (cond (text_eq item (bytes "NULL")) none (some item)) in
+          let same : behind ≡ rest = left_over behind rest element read (grind only (is, found, no_quote, taken)) in
+          omega only (end_shorter (first ∷ text) item behind found, ap length same))
+
+-- ---- The steps of the reader of items. Its stacks hold the closed dimensions outermost last, and the open arrays
+-- innermost last.
+
+abbrev pub level_of : array-Level → Level
+level_of it = (it.count, it.length)
+
+abbrev pub levels : List array-Level → List Level
+levels opened = reverse (map level_of opened)
+
+levels_pushed : (opened : List array-Level) (last : array-Level)
+    → levels (opened ++ [ last ]) ≡ level_of last ∷ levels opened
+levels_pushed opened last =
+    ap reverse (map-append level_of opened [ last ]) ∙ reverse-append (map level_of opened) [ level_of last ]
+
+abbrev pub items_behind : (read : List Value) → ItemsRead → ItemsRead
+items_behind _ (Err error) = Err error
+items_behind read (Ok (lengths, others)) = Ok (lengths, read ++ others)
+
+items_pushed : (read : List Value) (element : Value) (others : ItemsRead)
+    → items_behind read (with_item element others) ≡ items_behind (read ++ [ element ]) others
+items_pushed read element (Err _) = refl
+items_pushed read element (Ok (lengths, others)) =
+    ap (λ it. Ok (lengths, it)) (sym (append_assoc read [ element ] others))
+
+mod _ (element_type : data_type-DataType) (read : List Value) (whole : ItemsRead) where
+  -- What an item that is due at `rest` leads to.
+  abbrev pub ItemDue : (closed : List (Option ℤ)) → (opened : List array-Level) → (rest : List ℕ) → Type 0
+  ItemDue closed opened rest =
+      (steps : ℕ) × (length rest < steps)
+      × (items_behind read (items_from element_type steps (reverse closed) (levels opened) rest) ≡ whole)
+
+  -- What follows an item that ends at `rest`.
+  abbrev pub ItemRead : (closed : List (Option ℤ)) → (opened : List array-Level) → (rest : List ℕ) → Type 0
+  ItemRead closed opened rest =
+      (steps : ℕ) × (length rest ≤ steps)
+      × (items_behind read (behind_item (items_from element_type steps) (reverse closed) (levels opened) rest) ≡ whole)
+
+  pub array_opens : (closed : List (Option ℤ)) (length : Option ℤ) (opened : List array-Level) (text : List ℕ)
+      → ItemDue (closed ++ [ length ]) opened (123 ∷ text)
+      → ItemDue closed (opened ++ [ record { count = pos 0; length = length } ]) text
+  array_opens closed length opened text (zero, more, _) = absurd (omega only more)
+  array_opens closed length opened text (suc steps, more, same) =
+      (steps, omega only more,
+        grind only (reverse-append closed [ length ],
+          levels_pushed opened (record { count = pos 0; length = length })) ∙ same)
+
+  pub no_array : (closed : List (Option ℤ)) (length : Option ℤ) (opened : List array-Level) (text : List ℕ)
+      → get_elem? text 0 ≢ some 123
+      → ItemDue (closed ++ [ length ]) opened text → whole ≡ Err decode_error-DecodeErrorKind.Malformed
+  no_array closed length opened text _ (zero, more, _) = absurd (omega only more)
+  no_array closed length opened [] _ (suc steps, _, same) = sym same ∙ grind only (reverse-append closed [ length ])
+  no_array closed length opened (_ ∷ _) no_brace (suc steps, _, same) =
+      sym same ∙ grind only (reverse-append closed [ length ], no_brace)
+
+  mod _ (closed : List (Option ℤ)) (opened : List array-Level) (last : array-Level) where
+    pub too_many : (text : List ℕ) → ltb_ℤ last.count (pos (2 ^ 31 - 1)) ≡ false
+        → ItemRead closed (opened ++ [ last ]) text → whole ≡ Err decode_error-DecodeErrorKind.Malformed
+    too_many [] _ (_, _, same) = sym same ∙ grind only (levels_pushed opened last)
+    too_many (_ ∷ _) most (_, _, same) = sym same ∙ grind only (levels_pushed opened last, most)
+
+    pub array_closes : (text : List ℕ) → ltb_ℤ last.count (pos (2 ^ 31 - 1)) ≡ true
+        → fits (last.count +ℤ pos 1) last.length ≡ true
+        → ItemRead closed (opened ++ [ last ]) (125 ∷ text)
+        → ItemRead (closed ++ [ some (last.count +ℤ pos 1) ]) opened text
+    array_closes text few same_length (steps, more, same) =
+        (steps, omega only more,
+          grind only (levels_pushed opened last, reverse-append closed [ some (last.count +ℤ pos 1) ], few, same_length)
+            ∙ same)
+
+    pub other_length : (text : List ℕ) → fits (last.count +ℤ pos 1) last.length ≡ false
+        → ItemRead closed (opened ++ [ last ]) (125 ∷ text) → whole ≡ Err decode_error-DecodeErrorKind.Malformed
+    other_length text other (_, _, same) = sym same ∙ grind only (levels_pushed opened last, other)
+
+    pub item_follows : (text : List ℕ) → ltb_ℤ last.count (pos (2 ^ 31 - 1)) ≡ true
+        → ItemRead closed (opened ++ [ last ]) (44 ∷ text)
+        → ItemDue closed (opened ++ [ record { count = last.count +ℤ pos 1; length = last.length } ]) text
+    item_follows text few (steps, more, same) =
+        (steps, omega only more,
+          grind only (levels_pushed opened last,
+            levels_pushed opened (record { count = last.count +ℤ pos 1; length = last.length }), few) ∙ same)
+
+    pub no_end : (text : List ℕ) → get_elem? text 0 ≢ some 125 → get_elem? text 0 ≢ some 44
+        → ItemRead closed (opened ++ [ last ]) text → whole ≡ Err decode_error-DecodeErrorKind.Malformed
+    no_end [] _ _ (_, _, same) = sym same ∙ grind only (levels_pushed opened last)
+    no_end (_ ∷ _) no_brace no_comma (_, _, same) =
+        sym same ∙ grind only (levels_pushed opened last, no_brace, no_comma)
+
+pub element_read : (element_type : data_type-DataType) (read : List Value) (whole : ItemsRead)
+    (opened : List array-Level) (text rest : List ℕ) (element : Value)
+    → element_in element_type text ≡ Ok (element, rest)
+    → ItemDue element_type read whole [] opened text
+    → ItemRead element_type (read ++ [ element ]) whole [] opened rest
+element_read element_type read whole opened text rest element is (zero, more, _) = absurd (omega only more)
+element_read element_type read whole opened text rest element is (suc steps, more, same) =
+    (steps, omega only (more, element_shorter element_type text rest element is),
+      sym (items_pushed read element _) ∙ grind only is ∙ same)
+
+one_deeper : (depth : ℕ) → all_open depth ++ [ none ] ≡ none ∷ all_open depth
+one_deeper zero = refl
+one_deeper (suc depth) = ap (none ∷◌) (one_deeper depth)
+
+nothing_closed : (depth : ℕ) → reverse (replicate depth none) ≡ all_open depth
+unfolding replicate
+nothing_closed zero = refl
+nothing_closed (suc depth) =
+    reverse-append [ none ] (replicate depth none) ∙ ap (λ it. it ++ [ none ]) (nothing_closed depth) ∙ one_deeper depth
+
+-- The read begins with every dimension closed, and none of a length.
+pub items_due : (element_type : data_type-DataType) (text : List ℕ)
+    → text_eq text (bytes "{}") ≡ false → 1 ≤ braces text → braces text ≤ 6
+    → ItemDue element_type [] (read_items element_type text) (replicate (braces text) none) [] text
+items_due element_type text not_empty some_brace few =
+    (suc (length text), omega, begins _ ∙ grind only (not_empty, some_brace, few, nothing_closed (braces text)))
+  where
+    begins : (read : ItemsRead) → items_behind [] read ≡ read
+    begins (Ok _) = refl
+    begins (Err _) = refl
+
+pub other_text : (one other : List ℕ) → one ≢ other → text_eq one other ≡ false
+other_text one other differ =
+    by_bool (text_eq one other) (λ is. absurd (differ ((text_eq-eq one other).0 is))) (λ is. is)
