@@ -5,7 +5,7 @@ from Rattle.core.specs.Numbers.FloatText use begins
 from Rattle.rattlebell__mysql.specs.Exchanging use command_code, ends_command, exchange_step, new_exchange
 from Rattle.rattlebell__mysql.specs.Lists use is_empty, same_bytes
 from Rattle.rattlebell__mysql.specs.Login use awaits_tls, login_over_tls, login_step, new_login, unexpected
-from Rattle.rattlebell__mysql.specs.Packets use Stream, fresh_stream, next_payload, received, written
+from Rattle.rattlebell__mysql.specs.Packets use Payload, Stream, fresh_stream, next_payload, received, written
 from Rattle.rattlebell__mysql.specs.Replies use closed_by, error_header
 from Rattle.rattlebell__mysql.specs.Running use until_answer
 from Rattle.rattlebell__mysql.specs.Values use parameter_bytes
@@ -91,27 +91,32 @@ follow_login (Accepted greeting transaction) it = (
     record it { nonce = greeting.nonce; transaction = transaction; phase = Idle }
   )
 
--- What a payload comes to for whatever waits for one.
-abbrev pub take_payload : (payload : List ℕ) → Connection
-    → Result (Option event-Event × Connection) error-ConnectionError
-take_payload payload it = elim it.phase [
-  | LoggingIn login ↦ elim (login_step payload login) [
-      | Ok (step, after) ↦ Ok (follow_login step (record it { phase = LoggingIn after }))
-      | Err error ↦ Err error
-    ]
-  | Idle ↦ cond (begins error_header payload) (Err (closed_by payload)) (Err unexpected)
-  | Exchanging exchange ↦ elim (exchange_step payload exchange) [
-      | Err error ↦ Err (error-ConnectionError.Protocol error)
-      | Ok (step, after) ↦ elim step [
-          | none ↦ Ok (none, record it { phase = Exchanging after })
-          | some step ↦ Ok (some step.event, record it {
-              phase = cond (ends_command step.event) Idle (Exchanging after);
-              transaction = elim step.transaction [ | some transaction ↦ transaction | none ↦ it.transaction ];
-            })
+abbrev pub EventAnswer : Type 0
+EventAnswer = Result (Option event-Event) error-ConnectionError
+
+-- What a payload comes to for whatever waits for one, and the connection behind it, which an error has ended.
+abbrev pub take_payload : (payload : List ℕ) → Connection → EventAnswer × Connection
+take_payload payload it =
+    let ends_with : error-ConnectionError → EventAnswer × Connection = λ error. (Err error, failed error it) in
+    elim it.phase [
+      | LoggingIn login ↦ elim (login_step payload login) [
+          | Ok (step, after) ↦
+              let (event, after) = follow_login step (record it { phase = LoggingIn after }) in (Ok event, after)
+          | Err error ↦ ends_with error
         ]
+      | Idle ↦ ends_with (cond (begins error_header payload) (closed_by payload) unexpected)
+      | Exchanging exchange ↦ elim (exchange_step payload exchange) [
+          | Err error ↦ ends_with (error-ConnectionError.Protocol error)
+          | Ok (step, after) ↦ elim step [
+              | none ↦ (Ok none, record it { phase = Exchanging after })
+              | some step ↦ (Ok (some step.event), record it {
+                  phase = cond (ends_command step.event) Idle (Exchanging after);
+                  transaction = elim step.transaction [ | some transaction ↦ transaction | none ↦ it.transaction ];
+                })
+            ]
+        ]
+      | connection-Phase.Failed error ↦ ends_with error
     ]
-  | connection-Phase.Failed error ↦ Err error
-]
 
 -- While idle no number is due, so none is out of order.
 abbrev pub fault_of_stream : Connection → error-ConnectionError → error-ConnectionError
@@ -119,26 +124,31 @@ fault_of_stream it (error-ConnectionError.Protocol (OutOfOrder expected received
     cond (is_idle it) unexpected (error-ConnectionError.Protocol (OutOfOrder expected received))
 fault_of_stream _ error = error
 
-abbrev pub EventAnswer : Type 0
-EventAnswer = Result (Option event-Event) error-ConnectionError
+-- The next payload of the stream, if it has arrived whole.
+abbrev pub take_next : Connection → Payload × Connection
+take_next it =
+    let (read, packets) = next_payload it.packets in
+    (elim read [ | Ok payload ↦ Ok payload | Err error ↦ Err (fault_of_stream it error) ], record it { packets = packets })
 
--- The next payload and what it comes to, or `none` where the server says more before that is an event.
+-- Where a payload is no event, the server says more.
+abbrev pub if_event : EventAnswer → Option EventAnswer
+if_event (Ok none) = none
+if_event (Ok (some event)) = some (Ok (some event))
+if_event (Err error) = some (Err error)
+
 abbrev pub connection_step : Connection → Option EventAnswer × Connection
 connection_step it =
-    let ends_with : error-ConnectionError → Option EventAnswer × Connection =
-      λ error. (some (Err error), failed error it) in
     cond (waits_for_tls it)
-      (elim (check_nothing_before_tls it) [ | Ok _ ↦ (some (Ok none), it) | Err error ↦ ends_with error ])
-      (let (read, packets) = next_payload it.packets in
+      (elim (check_nothing_before_tls it) [
+        | Ok _ ↦ (some (Ok none), it)
+        | Err error ↦ (some (Err error), failed error it)
+      ])
+      (let (read, behind) = take_next it in
         elim read [
-          | Err error ↦ ends_with (fault_of_stream it error)
+          | Err error ↦ (some (Err error), failed error it)
           | Ok payload ↦ elim payload [
-              | none ↦ (some (Ok none), record it { packets = packets })
-              | some payload ↦ elim (take_payload payload (record it { packets = packets })) [
-                  | Err error ↦ ends_with error
-                  | Ok (event, after) ↦
-                      (elim event [ | some event ↦ some (Ok (some event)) | none ↦ none ], after)
-                ]
+              | none ↦ (some (Ok none), behind)
+              | some payload ↦ let (answer, after) = take_payload payload behind in (if_event answer, after)
             ]
         ])
 
@@ -155,8 +165,8 @@ next_event it = elim (check_open it) [ | Ok _ ↦ read_event it | Err error ↦ 
 abbrev pub Sent : Type 0
 Sent = Result (Unit {0}) error-SendError × Connection
 
-abbrev pub go_on_over_tls : Connection → Sent
-go_on_over_tls it = elim it.phase [
+abbrev pub tls_established : Connection → Sent
+tls_established it = elim it.phase [
   | LoggingIn login ↦ let (packet, after) = login_over_tls login in elim packet [
       | none ↦ (Err TlsNotRequested, it)
       | some packet ↦ elim (check_nothing_before_tls it) [

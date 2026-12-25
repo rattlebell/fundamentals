@@ -28,7 +28,9 @@ pub enum Command {
 
 impl Command {
     /// The first byte of the command.
-    pub fn code(self) -> u8 {
+    pub fn code(self) -> u8
+        ensures { result ≡ specs.command_code self }
+    {
         match self {
             Command::Query => 0x03,
             Command::Prepare => 0x16,
@@ -45,6 +47,7 @@ pub struct Exchange {
     /// What the definitions of the columns of one result may take together.
     max_packet_bytes: usize,
     state: State,
+    ghost is_limited: { specs.is_within max_packet_bytes state },
 }
 
 /// What is due next. An ERR may come in the place of each.
@@ -79,7 +82,9 @@ pub struct Step {
 
 impl Exchange {
     /// The exchange of a `command` that was just sent on the connection of `nonce`.
-    pub fn new(command: Command, nonce: [u8; NONCE_BYTES], limits: Limits) -> Exchange {
+    pub fn new(command: Command, nonce: [u8; NONCE_BYTES], limits: Limits) -> Exchange
+        ensures { result ≡ specs.new_exchange command nonce limits }
+    {
         let state = match command {
             Command::Query => State::Result { protocol: Protocol::Text },
             Command::Execute => State::Result { protocol: Protocol::Binary },
@@ -91,10 +96,12 @@ impl Exchange {
 
     /// Takes the next payload of the server, and answers `None` where the server says more by itself
     /// before it comes to an event.
-    pub fn take(&mut self, payload: &[u8]) -> Result<Option<Step>, ProtocolError> {
+    pub fn take(&mut self, payload: &[u8]) -> Result<Option<Step>, ProtocolError>
+        ensures { specs.outcome result self.new ≡ specs.exchange_step payload.now self.old }
+    {
         let header = payload.first().copied();
         // Neither a definition nor a row of either protocol starts with this byte.
-        if header == Some(ERROR_HEADER) {
+        if matches!(header, Some(ERROR_HEADER)) {
             let event = Event::Failed(read_error(payload)?);
             return Ok(Some(Step { event, transaction: Some(TransactionState::Unknown) }));
         }
@@ -110,10 +117,11 @@ impl Exchange {
                 Ok(None)
             }
             State::Columns { protocol, left, columns, bytes } => {
-                *bytes = bytes.saturating_add(HEADER_BYTES).saturating_add(payload.len());
-                if *bytes > self.max_packet_bytes {
+                let packet_bytes = HEADER_BYTES + payload.len();
+                if packet_bytes > self.max_packet_bytes - *bytes {
                     return Err(ProtocolError::PacketTooLarge { limit: self.max_packet_bytes });
                 }
+                *bytes += packet_bytes;
                 columns.push(Column::parse(payload)?);
                 if *left > 1 {
                     *left -= 1;
@@ -125,7 +133,7 @@ impl Exchange {
             }
             State::Rows { protocol, columns } => {
                 // In a longer payload the byte starts the length of a value of 16 MiB or more.
-                if header == Some(ROWS_END_HEADER) && payload.len() < FULL_PART_BYTES {
+                if matches!(header, Some(ROWS_END_HEADER)) && payload.len() < FULL_PART_BYTES {
                     self.state = State::Result { protocol: *protocol };
                     return complete(payload);
                 }
@@ -135,8 +143,8 @@ impl Exchange {
                 };
                 Ok(Some(without_transaction(Event::Row(row))))
             }
-            State::Pong if header == Some(OK_HEADER) => complete(payload),
-            State::Preparation if header == Some(OK_HEADER) => {
+            State::Pong if matches!(header, Some(OK_HEADER)) => complete(payload),
+            State::Preparation if matches!(header, Some(OK_HEADER)) => {
                 let (statement, left) = read_preparation(payload, self.nonce)?;
                 if left == 0 {
                     return Ok(Some(without_transaction(Event::Prepared(statement))));
@@ -157,18 +165,24 @@ impl Exchange {
 }
 
 /// The step of a packet that tells nothing of the transaction.
-fn without_transaction(event: Event) -> Step {
+fn without_transaction(event: Event) -> Step
+    ensures { result ≡ specs.only_event event }
+{
     Step { event, transaction: None }
 }
 
 /// The end of a result, by an OK whose header the caller checked.
-fn complete(payload: &[u8]) -> Result<Option<Step>, ProtocolError> {
+fn complete(payload: &[u8]) -> Result<Option<Step>, ProtocolError>
+    ensures { result ≡ specs.complete payload.now }
+{
     let (completion, transaction) = read_ok(payload)?;
     Ok(Some(Step { event: Event::Completed(completion), transaction: Some(transaction) }))
 }
 
 /// Reads how many columns a result has, which is never 0.
-fn read_column_count(payload: &[u8]) -> Result<u64, ProtocolError> {
+fn read_column_count(payload: &[u8]) -> Result<u64, ProtocolError>
+    ensures { result ≡ specs.read_column_count payload.now }
+{
     let mut reader = Reader::new(payload, "column count");
     let count = reader.length_encoded_integer()?;
     reader.finish()?;
@@ -179,7 +193,9 @@ fn read_column_count(payload: &[u8]) -> Result<u64, ProtocolError> {
 }
 
 /// Reads the statement prepared on the connection of `nonce`, and how many definitions follow.
-fn read_preparation(payload: &[u8], nonce: [u8; NONCE_BYTES]) -> Result<(Statement, u32), ProtocolError> {
+fn read_preparation(payload: &[u8], nonce: [u8; NONCE_BYTES]) -> Result<(Statement, u32), ProtocolError>
+    ensures { result ≡ specs.read_preparation payload.now nonce }
+{
     let mut reader = Reader::new(payload, "answer to a prepare");
     reader.u8()?;
     let id = reader.u32()?;
