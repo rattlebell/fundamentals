@@ -1,0 +1,320 @@
+-- The steps of the search for the nearest reading: what the date or the month that it has reached says about the
+-- readings that are still to come.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.rattlebell__cron.specs.Calendar use
+    Calendar, Fits, HasTime, IsCalendar, IsDayIn, IsNearestReading, IsNearestTime, IsWithinBounds, matches, second_at
+from Rattle.rattlebell__cron.specs.Lemmas.Calendar use
+    date_of, date_order, date_place, later_date, later_time, month_of, month_order, month_place, same_date, same_day,
+    same_time, short_month, time_of, time_order
+from Rattle.rattlebell__cron.specs.Values use Along, Has, IsBeside, IsFirstValue, IsNextValue
+from Rattle.rattlebell__cron.types use values-Direction as Direction
+from Rattle.rattlebell__datetime.specs.Instant use DateTime, IsInstant, date_time
+from Rattle.rattlebell__timezone.specs.Lemmas.Order use compare, le_lt_trans, le_trans, lt_le
+from Rattle.rattlebell__timezone.specs.Reading use moment
+from RattleIntegers.Integer use pos, ◌<ℤ◌, ◌≤ℤ◌
+from RattleIntegers.Proofs.Integer use integers
+from native.Bool use eqb, ltb
+from std.Bool use Bool, true
+from std.Logic use inl, inr, ◌⊎◌, ◌↔◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+abbrev pub From : Direction → (one other : ℕ) → Type 0
+From = Along (λ a b. a ≤ b)
+
+abbrev pub Beyond : Direction → (one other : ℕ) → Type 0
+Beyond = Along (λ a b. a < b)
+
+-- The contracts order the times by their seconds of the day.
+pub at_seconds : (direction : Direction) (one other : ℕ × ℕ × ℕ)
+    → Along (λ a b. second_at a ≤ second_at b) direction one other → From direction (second_at one) (second_at other)
+at_seconds Direction.Forward _ _ le = le
+at_seconds Direction.Backward _ _ le = le
+
+-- In one month, a day beyond is a date beyond.
+pub beyond_day : (direction : Direction) (year month day next : ℕ) → Beyond direction day next
+    → Beyond direction (date_place year month day) (date_place year month next)
+beyond_day Direction.Forward _ _ _ _ after = omega only after
+beyond_day Direction.Backward _ _ _ _ after = omega only after
+
+strictly : (direction : Direction) (one other : ℕ) → From direction one other → (one ≡ other → ⊥)
+    → Beyond direction one other
+strictly Direction.Forward one other from differ = grind only (from, differ)
+strictly Direction.Backward one other from differ = grind only (from, differ)
+
+-- Of two readings on whole seconds, the date decides which comes first, and on one date the time.
+whole_order : (one other : DateTime) → IsInstant one → IsInstant other → one.nanosecond ≡ 0 → other.nanosecond ≡ 0
+    → date_of one ≤ date_of other → (date_of one ≡ date_of other → time_of one ≤ time_of other)
+    → moment one ≤ℤ moment other
+whole_order one other is is' whole whole' date time =
+    elim (compare (pos (date_of one)) (pos (date_of other))) [
+      inl before ↦ lt_le (moment one) (moment other) (later_date one other is is' (omega only before))
+    | inr after ↦
+        let same : date_of one ≡ date_of other = omega only (after, date) in
+        grind only (integers, same_day one other is is' same, time same, whole, whole') ]
+
+-- The bound of a stretch from `low` to `high` at which a search starts.
+abbrev pub start_of : (low high : DateTime) → Direction → DateTime
+start_of low _ Direction.Forward = low
+start_of _ high Direction.Backward = high
+
+-- Whether the whole second of that bound may lie in the stretch.
+abbrev pub is_start_included : (low high : DateTime) → Direction → Bool
+is_start_included low _ Direction.Forward = eqb low.nanosecond 0
+is_start_included _ high Direction.Backward = ltb 0 high.nanosecond
+
+mod _ (calendar : Calendar) (low high : DateTime) where
+
+  -- ---- The readings among which the search looks
+
+  -- All of them lie at a place, or beyond it, in the direction of the search.
+  abbrev pub AllFrom : Direction → (place_of : DateTime → ℕ) (place : ℕ) → Type 0
+  AllFrom direction place_of place = (it : DateTime) → Fits calendar low high it → From direction place (place_of it)
+
+  abbrev pub AllBeyond : Direction → (place_of : DateTime → ℕ) (place : ℕ) → Type 0
+  AllBeyond direction place_of place =
+      (it : DateTime) → Fits calendar low high it → Beyond direction place (place_of it)
+
+  fits_date : (it : DateTime) → Fits calendar low high it → IsDayIn calendar it.year it.month it.day
+  fits_date it (is, named, _, _) = ((is.0, is.1, omega, omega, omega, omega), grind only named)
+
+  fits_month : (it : DateTime) → Fits calendar low high it → Has calendar.months it.month
+  fits_month it (_, named, _, _) = grind only named
+
+  pub fits_time : (it : DateTime) → Fits calendar low high it
+      → HasTime calendar (it.hour, it.minute, it.second) × (it.nanosecond ≡ 0)
+  fits_time it (_, named, _, _) = (grind only named, grind only named)
+
+  before_high : (it : DateTime) → Fits calendar low high it → moment it ≤ℤ moment high
+  before_high it (_, _, _, before) = lt_le (moment it) (moment high) before
+
+  -- ---- The end of the search
+
+  -- The bound of the stretch on the side from which the search comes.
+  abbrev pub IsPastStart : Direction → DateTime → Type 0
+  IsPastStart Direction.Forward at = moment low ≤ℤ moment at
+  IsPastStart Direction.Backward at = moment at <ℤ moment high
+
+  -- A date and a time that come no later than each reading that fits are the nearest one, if they lie in the stretch.
+  pub ends : (direction : Direction) (date time : ℕ × ℕ × ℕ) → IsDayIn calendar date.0 date.1 date.2
+      → HasTime calendar time → time.0 ≤ 23 × time.1 ≤ 59 × time.2 ≤ 59
+      → IsPastStart direction (date_time date.0 date.1 date.2 time.0 time.1 time.2 0)
+      → AllFrom direction date_of (date_place date.0 date.1 date.2)
+      → ((it : DateTime) → Fits calendar low high it → date_place date.0 date.1 date.2 ≡ date_of it
+          → From direction (second_at time) (time_of it))
+      → (result : Option DateTime) → IsWithinBounds low high date time result
+      → IsNearestReading calendar low high direction result
+  ends direction date time day has_time in_day = by_direction direction where
+    at : DateTime
+    at = date_time date.0 date.1 date.2 time.0 time.1 time.2 0
+    is : IsInstant at
+    is = (day.0.0, day.0.1, in_day.0, in_day.1, in_day.2, omega)
+    named : matches calendar at ≡ true
+    named = grind only (day.1, has_time)
+    by_direction : (direction : Direction) → IsPastStart direction at → AllFrom direction date_of (date_of at)
+        → ((it : DateTime) → Fits calendar low high it → date_of at ≡ date_of it
+          → From direction (time_of at) (time_of it))
+        → (result : Option DateTime) → IsWithinBounds low high date time result
+        → IsNearestReading calendar low high direction result
+    by_direction Direction.Forward past from_date from_time = by_result where
+      first : (it : DateTime) → Fits calendar low high it → moment at ≤ℤ moment it
+      first it fits = whole_order at it is fits.0 refl (fits_time it fits).1 (from_date it fits) (from_time it fits)
+      by_result : (result : Option DateTime) → IsWithinBounds low high date time result
+          → IsNearestReading calendar low high Direction.Forward result
+      by_result (some it) ((_, _, before), same) =
+          subst (λ it. IsNearestReading calendar low high Direction.Forward (some it)) (sym same)
+            ((is, named, past, before), first)
+      by_result none outside = λ it fits.
+          outside (is, past, le_lt_trans (moment at) (moment it) (moment high) (first it fits) fits.3)
+    by_direction Direction.Backward past from_date from_time = by_result where
+      first : (it : DateTime) → Fits calendar low high it → moment it ≤ℤ moment at
+      first it fits =
+          whole_order it at fits.0 is (fits_time it fits).1 refl (from_date it fits)
+            λ same. from_time it fits (sym same)
+      by_result : (result : Option DateTime) → IsWithinBounds low high date time result
+          → IsNearestReading calendar low high Direction.Backward result
+      by_result (some it) ((_, after, _), same) =
+          subst (λ it. IsNearestReading calendar low high Direction.Backward (some it)) (sym same)
+            ((is, named, after, past), first)
+      by_result none outside = λ it fits.
+          outside (is, le_trans (moment low) (moment it) (moment at) fits.2 (first it fits), past)
+
+  -- ---- The date of the start
+
+  mod _ (is_low : IsInstant low) (is_high : IsInstant high) where
+
+    from_start : (direction : Direction) → AllFrom direction date_of (date_of (start_of low high direction))
+    from_start Direction.Forward it fits = date_order low it is_low fits.0 fits.2
+    from_start Direction.Backward it fits = date_order it high fits.0 is_high (before_high it fits)
+
+    -- On the date of the start, a time that fits comes after that of the start or is that one, where it is included.
+    abbrev IsComing : Direction → (time : ℕ × ℕ × ℕ) → Type 0
+    IsComing direction time =
+        Beyond direction (time_of (start_of low high direction)) (second_at time)
+          ⊎ ((is_start_included low high direction ≡ true)
+            × (second_at time ≡ time_of (start_of low high direction)))
+
+    coming : (direction : Direction) (it : DateTime) → Fits calendar low high it
+        → date_of (start_of low high direction) ≡ date_of it → IsComing direction (it.hour, it.minute, it.second)
+    coming Direction.Forward it fits same =
+        grind only (fits_time it fits, time_order low it is_low fits.0 same fits.2,
+          same_time low it is_low fits.0 same, fits.2)
+    coming Direction.Backward it fits same =
+        grind only (integers, fits_time it fits, time_order it high fits.0 is_high (sym same) (before_high it fits),
+          same_day it high fits.0 is_high (sym same), fits.3)
+
+    past_start : (direction : Direction) (time : ℕ × ℕ × ℕ)
+        → let start = start_of low high direction in
+          let at = date_time start.year start.month start.day time.0 time.1 time.2 0 in
+          IsInstant at → IsComing direction time → IsPastStart direction at
+    past_start Direction.Forward time is (inl before) = lt_le (moment low) _ (later_time low _ is_low is refl before)
+    past_start Direction.Forward time is (inr (included, same)) = grind only (integers, included, same)
+    past_start Direction.Backward time is (inl before) = later_time _ high is is_high refl before
+    past_start Direction.Backward time is (inr (included, same)) = grind only (integers, included, same)
+
+    pub on_start : (direction : Direction)
+        → let start = start_of low high direction in
+          IsDayIn calendar start.year start.month start.day → (time : ℕ × ℕ × ℕ)
+        → time.0 ≤ 23 × time.1 ≤ 59 × time.2 ≤ 59
+        → IsNearestTime calendar start (is_start_included low high direction) direction (some time)
+        → (result : Option DateTime) → IsWithinBounds low high (start.year, start.month, start.day) time result
+        → IsNearestReading calendar low high direction result
+    on_start direction day time in_day ((has_time, come), first) =
+        let start = start_of low high direction in
+        ends direction (start.year, start.month, start.day) time day has_time in_day
+          (past_start direction time (day.0.0, day.0.1, in_day.0, in_day.1, in_day.2, omega) come)
+          (from_start direction)
+          λ it fits same. at_seconds direction time (it.hour, it.minute, it.second)
+            (first (it.hour, it.minute, it.second) ((fits_time it fits).0, coming direction it fits same))
+
+    -- Where the date of the start has no time left, or does not fit itself, all lie beyond it.
+    pub beyond_start : (direction : Direction)
+        → let start = start_of low high direction in
+          IsInstant start
+        → (IsDayIn calendar start.year start.month start.day
+          → IsNearestTime calendar start (is_start_included low high direction) direction none)
+        → AllBeyond direction date_of (date_of start)
+    beyond_start direction is left it fits =
+        strictly direction (date_of start) (date_of it) (from_start direction it fits) λ same.
+          let (year, month, day) = same_date it start fits.0 is (sym same) in
+          left (rw (sym year, sym month, sym day) (fits_date it fits))
+            (it.hour, it.minute, it.second) ((fits_time it fits).0, coming direction it fits same)
+      where
+        start : DateTime
+        start = start_of low high direction
+
+    -- A reading on a date beyond that of the start lies past the start.
+    pub past_start_date : (direction : Direction) (at : DateTime) → IsInstant at
+        → Beyond direction (date_of (start_of low high direction)) (date_of at) → IsPastStart direction at
+    past_start_date Direction.Forward at is after = lt_le (moment low) (moment at) (later_date low at is_low is after)
+    past_start_date Direction.Backward at is before = later_date at high is is_high before
+
+    -- A month beyond one of the stretch has all its dates beyond the start.
+    pub past_start_month : (direction : Direction) (year month year' month' day : ℕ) → day ≤ 31
+        → month_of low ≤ month_place year month → month_place year month ≤ month_of high
+        → Beyond direction (month_place year month) (month_place year' month')
+        → Beyond direction (date_of (start_of low high direction)) (date_place year' month' day)
+    past_start_month Direction.Forward _ _ _ _ _ _ from_low _ after =
+        omega only (after, from_low, is_low.1, short_month (pos low.year) low.month)
+    past_start_month Direction.Backward _ _ _ _ _ short _ to_high before = omega only (before, to_high, short)
+
+    pub start_month : (direction : Direction) → moment low ≤ℤ moment high
+        → month_of low ≤ month_of (start_of low high direction) × month_of (start_of low high direction) ≤ month_of high
+    start_month Direction.Forward le = (omega, month_order low high is_low is_high le)
+    start_month Direction.Backward le = (month_order low high is_low is_high le, omega)
+
+    -- Past the last month of the stretch, nothing fits.
+    pub past_end : (direction : Direction) (place place' : ℕ) → month_of low ≤ place → place ≤ month_of high
+        → Beyond direction place place' → AllFrom direction month_of place'
+        → (place' < month_of low) ⊎ (month_of high < place') → (it : DateTime) → ¬ Fits calendar low high it
+    past_end Direction.Forward place place' from_low _ after from outside it fits =
+        omega only (after, from it fits, outside, from_low, month_order it high fits.0 is_high (before_high it fits))
+    past_end Direction.Backward place place' _ to_high before from outside it fits =
+        omega only (before, from it fits, outside, to_high, month_order low it is_low fits.0 fits.2)
+
+  -- ---- The days of a month
+
+  -- What the first of the days that are left in a month says, and what there being none says.
+  abbrev pub Reaches : Direction → (year month : ℕ) → Option ℕ → Type 0
+  Reaches direction year month (some day) =
+      IsDayIn calendar year month day × AllFrom direction date_of (date_place year month day)
+  Reaches direction year month none = AllBeyond direction month_of (month_place year month)
+
+  mod _ (year month : ℕ) (in_year : 1 ≤ month × month ≤ 12) (days : ℕ)
+      (holds : (day : ℕ) → Has days day ↔ IsDayIn calendar year month day) where
+
+    -- A reading of the month has its day among the days.
+    here : (it : DateTime) → Fits calendar low high it → month_of it ≡ month_place year month → Has days it.day
+    here it fits same = (holds it.day).1 (rw (sym same_year, sym same_month) (fits_date it fits)) where
+      same_year : it.year ≡ year
+      same_year = omega only (same, in_year, fits.0.1)
+      same_month : it.month ≡ month
+      same_month = omega only (same, in_year, fits.0.1)
+
+    -- The first of all days of the month that the search enters.
+    pub first_day : (direction : Direction) → AllFrom direction month_of (month_place year month)
+        → (first : Option ℕ) → IsFirstValue days direction first → Reaches direction year month first
+    first_day Direction.Forward from (some day) (has, first) =
+        let is = (holds day).0 has in
+        (is, λ it fits. grind only (here it fits, from it fits, first it.day, is.0.1, fits.0.1,
+          short_month (pos year) month, short_month (pos it.year) it.month))
+    first_day Direction.Backward from (some day) (has, first) =
+        let is = (holds day).0 has in
+        (is, λ it fits. grind only (here it fits, from it fits, first it.day, is.0.1, fits.0.1,
+          short_month (pos year) month, short_month (pos it.year) it.month))
+    first_day direction from none empty = λ it fits.
+        strictly direction (month_place year month) (month_of it) (from it fits)
+          λ same. empty it.day (here it fits (sym same))
+
+    -- The first of the days past the start, in the month of the start.
+    pub next_day : (direction : Direction) (day : ℕ) → day ≤ 31
+        → AllBeyond direction date_of (date_place year month day)
+        → (next : Option ℕ) → IsNextValue days day direction next → Reaches direction year month next
+    next_day Direction.Forward day short beyond (some next) ((has, after), first) =
+        let is = (holds next).0 has in
+        (is, λ it fits. grind only (here it fits, after, beyond it fits, first it.day, short, is.0.1, fits.0.1,
+          short_month (pos year) month, short_month (pos it.year) it.month))
+    next_day Direction.Backward day short beyond (some next) ((has, after), first) =
+        let is = (holds next).0 has in
+        (is, λ it fits. grind only (here it fits, after, beyond it fits, first it.day, short, is.0.1, fits.0.1,
+          short_month (pos year) month, short_month (pos it.year) it.month))
+    next_day Direction.Forward day short beyond none empty = λ it fits.
+        grind only (beyond it fits, empty it.day, here it fits, short, fits.0.1, short_month (pos it.year) it.month)
+    next_day Direction.Backward day short beyond none empty = λ it fits.
+        grind only (beyond it fits, empty it.day, here it fits, short, fits.0.1, short_month (pos it.year) it.month)
+
+  -- ---- One step from month to month
+
+  -- From one month the search goes on to the next one of the year that the calendar names, or else to the first one of
+  -- the next year.
+  abbrev pub IsStep : Direction → (year month year' month' : ℕ) → Type 0
+  IsStep direction year month year' month' =
+      (IsNextValue calendar.months month direction (some month') × (year' ≡ year))
+        ⊎ (IsNextValue calendar.months month direction none × IsBeside direction year (some year')
+          × IsFirstValue calendar.months direction (some month'))
+
+  -- That month lies beyond, and all that fits lies in it or beyond it.
+  pub entered : IsCalendar calendar → (direction : Direction) (year month : ℕ) → 1 ≤ month × month ≤ 12
+      → AllBeyond direction month_of (month_place year month) → (year' month' : ℕ)
+      → IsStep direction year month year' month'
+      → (1 ≤ month' × month' ≤ 12) × Beyond direction (month_place year month) (month_place year' month')
+        × AllFrom direction month_of (month_place year' month')
+  entered bounds Direction.Forward year month in_year beyond year' month' (inl (((has, after), first), same)) =
+      let in_year' = bounds.months month' has in
+      (in_year', omega only (after, same), λ it fits.
+        grind only (beyond it fits, first it.month, fits_month it fits, same, in_year, in_year', fits.0.1))
+  entered bounds Direction.Backward year month in_year beyond year' month' (inl (((has, after), first), same)) =
+      let in_year' = bounds.months month' has in
+      (in_year', omega only (after, same), λ it fits.
+        grind only (beyond it fits, first it.month, fits_month it fits, same, in_year, in_year', fits.0.1))
+  entered bounds Direction.Forward year month in_year beyond year' month' (inr (left, beside, (has, first))) =
+      let in_year' = bounds.months month' has in
+      (in_year', omega only (beside, in_year, in_year'), λ it fits.
+        grind only (beyond it fits, left it.month, beside, first it.month, fits_month it fits, in_year, in_year',
+          fits.0.1))
+  entered bounds Direction.Backward year month in_year beyond year' month' (inr (left, beside, (has, first))) =
+      let in_year' = bounds.months month' has in
+      (in_year', omega only (beside, in_year, in_year'), λ it fits.
+        grind only (beyond it fits, left it.month, beside, first it.month, fits_month it fits, in_year, in_year',
+          fits.0.1))
