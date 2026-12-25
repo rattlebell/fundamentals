@@ -1,1 +1,209 @@
 -- Where the fault of a parse is.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.core.specs.Numbers.FloatText use digits_len
+from Rattle.rattlebell__json.specs.Faults use column_after, fault_in, line_after
+from Rattle.rattlebell__json.specs.Numerals use
+    Part, exponent, fraction, integer_len, literal_len, number, sign, some_digits, then_part, whole
+from Rattle.rattlebell__json.specs.Reading use
+    Due, Open, a_colon, a_key, a_value, after, first_item, first_key, in_array, in_object, key, parse, run, start,
+    stops, token
+from Rattle.rattlebell__json.specs.Tokens use Fault, characters, code_unit, escape, low_half, unicode
+from Rattle.rattlebell__json.specs.Values use Member
+from Rattle.rattlebell__json.types use UnexpectedEnd, error-ErrorKind, error-ParseError, value-Value
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb
+from native.List use drop, length, length-drop, take
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Path use refl, subst, ◌≡◌
+
+-- The fault of a text that ends at offset `end`: it lies inside, and at the end if the text ended too early.
+abbrev LiesIn : (end : ℕ) → Fault → Type 0
+LiesIn end (kind, offset) = (offset ≤ end) × (kind ≡ UnexpectedEnd → offset ≡ end)
+
+-- ---- Numbers
+
+abbrev Fits : (size : ℕ) → Part → Type 0
+Fits size (Ok len) = len ≤ size
+Fits size (Err before) = before ≤ size
+
+then_fits : (size : ℕ) (part : Part) (next : ℕ → Part)
+    → Fits size part → ((len : ℕ) → part ≡ Ok len → Fits (size - len) (next len)) → Fits size (then_part part next)
+then_fits _ (Err _) _ fits _ = fits
+then_fits size (Ok len) next fits more = joined (next len) refl (more len refl)
+  where
+    joined : (part : Part) → next len ≡ part → Fits (size - len) part → Fits size (then_part (Ok len) next)
+    joined (Ok _) e its = grind only (e, its, fits)
+    joined (Err _) e its = grind only (e, its, fits)
+
+-- A text begins with no more digits than it has bytes.
+pub digits_fit : (text : List ℕ) → digits_len text ≤ length text
+digits_fit [] = grind only
+digits_fit (_ ∷ rest) = grind only (digits_fit rest)
+
+some_digits_fit : (before size : ℕ) (text : List ℕ)
+    → before + length text ≤ size → Fits size (some_digits before text)
+some_digits_fit before size text fits = grind only (fits, digits_fit text)
+
+whole_fits : (text : List ℕ) → Fits (length text) (whole text)
+whole_fits [] = grind only
+whole_fits (first ∷ rest) = grind only (digits_fit (first ∷ rest))
+
+fraction_fits : (text : List ℕ) → Fits (length text) (fraction text)
+fraction_fits [] = grind only
+fraction_fits (_ ∷ rest) = grind only (digits_fit rest)
+
+exponent_fits : (text : List ℕ) → Fits (length text) (exponent text)
+exponent_fits [] = grind only
+exponent_fits [ _ ] = grind only
+exponent_fits (_ ∷ mark ∷ rest) = grind only (digits_fit rest, digits_fit (mark ∷ rest))
+
+literal_fits : (text : List ℕ) → Fits (length text) (literal_len text)
+literal_fits text =
+    then_fits size (then_part (integer_len text) _) _
+      (then_fits size (integer_len text) _
+        (then_fits size (Ok (sign text)) _ (signed text) λ len _. in_rest len (whole_fits (drop len text)))
+        λ len _. in_rest len (fraction_fits (drop len text)))
+      λ len _. in_rest len (exponent_fits (drop len text))
+  where
+    size : ℕ
+    size = length text
+    signed : (text : List ℕ) → sign text ≤ length text
+    signed [] = grind only
+    signed (_ ∷ _) = grind only
+    in_rest : (len : ℕ) {part : Part} → Fits (length (drop len text)) part → Fits (size - len) part
+    in_rest len {part} fits = subst (λ it. Fits it part) (length-drop len text) fits
+
+-- ---- Strings
+
+units_read : (count earlier : ℕ) (digits : List ℕ) (unit : ℕ)
+    → code_unit count earlier digits ≡ Ok unit → count ≤ length digits
+units_read zero _ _ _ _ = grind only
+units_read (suc _) _ [] _ e = absurd (grind only e)
+units_read (suc count) earlier (digit ∷ rest) unit e = grind only (e, units_read count _ rest unit)
+
+low_half_lies : (at high : ℕ) (text : List ℕ) (kind : error-ErrorKind) (offset : ℕ)
+    → low_half at high text ≡ Err (kind, offset) → LiesIn (at + 6 + length text) (kind, offset)
+low_half_lies _ _ [] _ _ e = grind only e
+low_half_lies _ _ [ _ ] _ _ e = grind only e
+low_half_lies _ _ (_ ∷ _ ∷ _) _ _ e = grind only e
+
+unicode_lies : (at : ℕ) (digits : List ℕ) (kind : error-ErrorKind) (offset : ℕ)
+    → unicode at digits ≡ Err (kind, offset) → LiesIn (at + 2 + length digits) (kind, offset)
+unicode_lies at digits kind offset e =
+    grind only (e, units_read 4 0 digits, λ (unit : ℕ). low_half_lies at unit (drop 4 digits) kind offset,
+      length-drop 4 digits)
+
+escape_lies : (at : ℕ) (text : List ℕ) (kind : error-ErrorKind) (offset : ℕ)
+    → escape at text ≡ Err (kind, offset) → LiesIn (at + 1 + length text) (kind, offset)
+escape_lies _ [] _ _ e = grind only e
+escape_lies at (_ ∷ rest) kind offset e = grind only (e, unicode_lies at rest kind offset)
+
+characters_lie : (skip at : ℕ) (earlier text : List ℕ) (kind : error-ErrorKind) (offset : ℕ)
+    → characters skip at earlier text ≡ Err (kind, offset) → LiesIn (at + length text) (kind, offset)
+characters_lie _ _ _ [] _ _ e = grind only e
+characters_lie (suc skip) at earlier (_ ∷ rest) kind offset e =
+    grind only (characters_lie skip (at + 1) earlier rest kind offset e)
+characters_lie zero at earlier (byte ∷ rest) kind offset e =
+    grind only (e, escape_lies at rest kind offset,
+      λ (skip : ℕ) (earlier : List ℕ). characters_lie skip (at + 1) earlier rest kind offset)
+
+-- ---- The whole text
+
+number_lies : (at : ℕ) (text : List ℕ) (kind : error-ErrorKind) (offset : ℕ)
+    → number at text ≡ Err (kind, offset) → LiesIn (at + length text) (kind, offset)
+number_lies at text kind offset e = by_len (literal_len text) refl (literal_fits text)
+  where
+    by_len : (part : Part) → literal_len text ≡ part → Fits (length text) part
+        → LiesIn (at + length text) (kind, offset)
+    by_len (Err _) is fits = grind only (e, is, fits)
+    by_len (Ok _) is _ = grind only (e, is)
+
+mod _ (max_depth at byte : ℕ) (rest : List ℕ) (kind : error-ErrorKind) (offset : ℕ) where
+  start_lies : (around : List Open) → start max_depth at byte rest around ≡ stops (kind, offset)
+      → LiesIn (at + 1 + length rest) (kind, offset)
+  start_lies _ e =
+      grind only (e, characters_lie 0 (at + 1) [] rest kind offset, number_lies at (byte ∷ rest) kind offset)
+
+  key_lies : (around : List Open) (its_members : List Member)
+      → key max_depth at byte rest around its_members ≡ stops (kind, offset)
+      → LiesIn (at + 1 + length rest) (kind, offset)
+  key_lies _ _ e = grind only (e, characters_lie 0 (at + 1) [] rest kind offset)
+
+  token_lies : (due : Due) (around : List Open) → token max_depth at byte rest due around ≡ stops (kind, offset)
+      → LiesIn (at + 1 + length rest) (kind, offset)
+  token_lies a_value around e = start_lies around e
+  token_lies first_item around e = grind only (e, start_lies (in_array [] ∷ around))
+  token_lies first_key around e = grind only (e, key_lies around [])
+  token_lies (a_key its_members) around e = key_lies around its_members e
+  token_lies (a_colon _ _) _ e = grind only e
+  token_lies (after _) [] e = grind only e
+  token_lies (after _) (in_array _ ∷ _) e = grind only e
+  token_lies (after _) (in_object _ _ ∷ _) e = grind only e
+
+run_lies : (max_depth skip at : ℕ) (due : Due) (around : List Open) (text : List ℕ)
+    (kind : error-ErrorKind) (offset : ℕ)
+    → run max_depth skip at due around text ≡ Err (kind, offset) → LiesIn (at + length text) (kind, offset)
+run_lies _ _ _ (after _) [] [] _ _ e = absurd (grind only e)
+run_lies _ _ _ _ _ [] _ _ e = grind only e
+run_lies max_depth (suc skip) at due around (_ ∷ rest) kind offset e =
+    grind only (run_lies max_depth skip (at + 1) due around rest kind offset e)
+run_lies max_depth zero at due around (byte ∷ rest) kind offset e =
+    grind only (e, token_lies max_depth at byte rest kind offset due around,
+      λ (skip : ℕ) (next : Due) (now_around : List Open).
+        run_lies max_depth skip (at + 1) next now_around rest kind offset)
+
+-- What is skipped changes nothing but the offset.
+pub skipped : (max_depth skip at : ℕ) (due : Due) (around : List Open) (text : List ℕ) → skip ≤ length text
+    → run max_depth skip at due around text ≡ run max_depth 0 (at + skip) due around (drop skip text)
+skipped _ zero _ _ _ _ _ = grind only
+skipped _ (suc _) _ _ _ [] fits = absurd (omega only fits)
+skipped max_depth (suc skip) at due around (_ ∷ rest) fits =
+    grind only (skipped max_depth skip (at + 1) due around rest (omega only fits))
+
+-- How many line feeds a text has.
+abbrev pub line_feeds : List ℕ → ℕ
+line_feeds [] = 0
+line_feeds (byte ∷ rest) = cond (eqb byte 10) (suc (line_feeds rest)) (line_feeds rest)
+
+line_counts : (line : ℕ) (text : List ℕ) → line_after line text ≡ line + line_feeds text
+line_counts _ [] = grind only
+line_counts line (byte ∷ rest) = grind only (line_counts line rest, line_counts (line + 1) rest)
+
+column_starts : (column : ℕ) (text : List ℕ) → 1 ≤ column → 1 ≤ column_after column text
+column_starts _ [] starts = starts
+column_starts column (_ ∷ rest) starts =
+    grind only (starts, column_starts 1 rest, column_starts column rest, column_starts (column + 1) rest)
+
+mod _ (max_depth : ℕ) (text : List ℕ) (error : error-ParseError) (fails : parse max_depth text ≡ Err error) where
+  placed : (kind : error-ErrorKind) × (offset : ℕ)
+      × (run max_depth 0 0 a_value [] text ≡ Err (kind, offset)) × (error ≡ fault_in text (kind, offset))
+  placed = by_answer (run max_depth 0 0 a_value [] text) refl
+    where
+      by_answer : (answer : Result value-Value Fault) → run max_depth 0 0 a_value [] text ≡ answer
+          → (kind : error-ErrorKind) × (offset : ℕ)
+            × (run max_depth 0 0 a_value [] text ≡ Err (kind, offset)) × (error ≡ fault_in text (kind, offset))
+      by_answer (Ok _) is = absurd (grind only (fails, is))
+      by_answer (Err (kind, offset)) is = (kind, offset, is, grind only (fails, is))
+
+  lies : LiesIn (length text) (error.kind, error.offset)
+  lies =
+      let (kind, offset, e, is) = placed in
+      grind only (run_lies max_depth 0 0 a_value [] text kind offset e, is)
+
+  -- A fault lies inside the text or at its end.
+  pub offset_in_text : error.offset ≤ length text
+  offset_in_text = lies.0
+
+  -- What ends too early has its fault at the end.
+  pub early_end_is_at_end : error.kind ≡ UnexpectedEnd → error.offset ≡ length text
+  early_end_is_at_end = lies.1
+
+  -- The line is one more than the line feeds before the fault.
+  pub line_of_error : error.line ≡ 1 + line_feeds (take error.offset text)
+  line_of_error = let (_, offset, _, is) = placed in grind only (is, line_counts 1 (take offset text))
+
+  -- Columns count from one.
+  pub column_from_one : 1 ≤ error.column
+  column_from_one = let (_, offset, _, is) = placed in grind only (is, column_starts 1 (take offset text))
