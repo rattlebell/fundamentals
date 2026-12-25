@@ -1,1 +1,195 @@
--- That what an exchange answers stays within its limits.
+-- That no received byte is lost, and that what an exchange answers stays within its limits.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.rattlebell__http_client.specs.Exchange use Answers, Exchange, Outcome, new_exchange, next_event, received
+from Rattle.rattlebell__http_client.specs.Lemmas.Cutting use
+    Uses, asks, ends, error_stays, failed_answers, idle, receives, told
+from Rattle.rattlebell__http_client.specs.Lemmas.Turns use
+    AnswerFits, FieldsFit, OutcomeKeeps, given, interims, next_keeps
+from Rattle.rattlebell__http_client.types use
+    Failed, Interim, error-ResponseError, exchange-Event, exchange-Sending, framing-Asked, headers-Headers,
+    limits-Limits
+from RattleGenerated.Prelude use Err, Ok, ⊤
+from native.List use length, lengths
+from std.Bool use Bool
+from std.List use List, Sublistᴰ, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What events hold in all
+
+-- The bytes of the body.
+abbrev pub data_of : List exchange-Event → List ℕ
+data_of [] = []
+data_of (event ∷ rest) = given (some event) ++ data_of rest
+
+abbrev pub interims_of : List exchange-Event → ℕ
+interims_of [] = 0
+interims_of (event ∷ rest) = interims (some event) + interims_of rest
+
+-- No response among them has more than `most` fields.
+abbrev pub AllFit : (most : ℕ) → List exchange-Event → Type 0
+AllFit most [] = ⊤
+AllFit most (event ∷ rest) = AnswerFits most (some event) × AllFit most rest
+
+told_data : (event : Option exchange-Event) (events : List exchange-Event)
+    → data_of (told (Ok event) ++ events) ≡ given event ++ data_of events
+told_data none events = refl
+told_data (some (Interim _)) events = refl
+told_data (some (exchange-Event.Response _)) events = refl
+told_data (some (exchange-Event.End _)) events = refl
+told_data (some (exchange-Event.Body content)) events = by_content content
+  where
+  by_content : (content : List ℕ)
+      → data_of (told (Ok (some (exchange-Event.Body content))) ++ events) ≡ content ++ data_of events
+  by_content [] = refl
+  by_content (x ∷ content) = ap (λ rest. x ∷ rest) (by_content content)
+
+told_interims : (event : Option exchange-Event) (events : List exchange-Event)
+    → interims_of (told (Ok event) ++ events) ≡ interims event + interims_of events
+told_interims none events = omega
+told_interims (some (Interim _)) events = refl
+told_interims (some (exchange-Event.Response _)) events = refl
+told_interims (some (exchange-Event.End _)) events = omega
+told_interims (some (exchange-Event.Body content)) events = by_content content
+  where
+  by_content : (content : List ℕ)
+      → interims_of (told (Ok (some (exchange-Event.Body content))) ++ events) ≡ 0 + interims_of events
+  by_content [] = omega
+  by_content (x ∷ content) = omega only (by_content content)
+
+told_fit : (most : ℕ) (event : Option exchange-Event) (events : List exchange-Event)
+    → AnswerFits most event → AllFit most events → AllFit most (told (Ok event) ++ events)
+told_fit most none events _ rest = rest
+told_fit most (some (Interim _)) events fits rest = (fits, rest)
+told_fit most (some (exchange-Event.Response _)) events fits rest = (fits, rest)
+told_fit most (some (exchange-Event.End _)) events _ rest = rest
+told_fit most (some (exchange-Event.Body content)) events _ rest = by_content content
+  where
+  by_content : (content : List ℕ) → AllFit most (told (Ok (some (exchange-Event.Body content))) ++ events)
+  by_content [] = rest
+  by_content (x ∷ content) = (tt, by_content content)
+
+-- ---- No byte is lost
+
+passed_by : (framing : List ℕ) {given gone : List ℕ} → Sublistᴰ given gone → Sublistᴰ given (framing ++ gone)
+passed_by [] rest = rest
+passed_by (x ∷ framing) rest = Sublistᴰ.cons (passed_by framing rest)
+
+passed_on : (content : List ℕ) {given gone : List ℕ} → Sublistᴰ given gone
+    → Sublistᴰ (content ++ given) (content ++ gone)
+passed_on [] rest = rest
+passed_on (x ∷ content) rest = Sublistᴰ.cons-cons refl (passed_on content rest)
+
+-- The bytes received are those gone and those not read yet, in order, and the ones gone hold those that the events
+-- gave, in their order. After an error no call answers a byte any more.
+pub no_byte_lost : {it last : Exchange} {content : List ℕ} {closes : Bool} {events : List exchange-Event}
+    → Uses it last content closes events
+    → ((error : error-ResponseError) → last.reading ≡ Failed error → ⊥)
+    → (gone : List ℕ) × (it.inbox.text ++ content ≡ gone ++ last.inbox.text) × Sublistᴰ (data_of events) gone
+no_byte_lost {it = it} idle _ = ([], append-nil it.inbox.text, Sublistᴰ.slnil)
+no_byte_lost {it = it} {last = last} (receives {content = content} part is uses) well =
+    let (gone, all, order) = no_byte_lost uses well in
+    (gone, sym (append_assoc it.inbox.text part content) ∙ ap (λ text. text ++ content) (sym (text_is part) ∙ ap text_of
+      (sym is)) ∙ all, order)
+  where
+  text_of : Exchange → List ℕ
+  text_of it = it.inbox.text
+
+  text_is : (part : List ℕ) → text_of (received it part) ≡ it.inbox.text ++ part
+  text_is [] = sym (append-nil it.inbox.text)
+  text_is (x ∷ part) = refl
+no_byte_lost {it = it} (ends is uses) well =
+    let (gone, all, order) = no_byte_lost uses well in
+    (gone, ap (λ (it : Exchange). it.inbox.text ++ []) (sym is) ∙ all, order)
+no_byte_lost {it = it} {last = last} {content = content} (asks {next = next} {events = events} answer says uses) well =
+    by_outcome (next_event it) says (next_keeps it) (no_byte_lost uses well)
+  where
+  by_outcome : (reached : Outcome) → Answers reached it answer next → OutcomeKeeps it reached
+      → (gone : List ℕ) × (next.inbox.text ++ content ≡ gone ++ last.inbox.text) × Sublistᴰ (data_of events) gone
+      → (gone : List ℕ) × (it.inbox.text ++ content ≡ gone ++ last.inbox.text)
+        × Sublistᴰ (data_of (told answer ++ events)) gone
+  by_outcome (Err error) says _ _ = absurd (well error (error_stays error uses says.1).1)
+  by_outcome (Ok (event, after)) says (keeps, _) (gone, all, order) =
+      let left : it.inbox.text ≡ keeps.framing ++ (given event ++ next.inbox.text) =
+        keeps.same_bytes ∙ ap (λ (now : Exchange). keeps.framing ++ (given event ++ now.inbox.text)) (sym says.1) in
+      let whole : it.inbox.text ++ content ≡ (keeps.framing ++ (given event ++ gone)) ++ last.inbox.text =
+        ap (λ text. text ++ content) left
+          ∙ append_assoc keeps.framing (given event ++ next.inbox.text) content
+          ∙ ap (λ rest. keeps.framing ++ rest) (append_assoc (given event) next.inbox.text content
+            ∙ ap (λ rest. given event ++ rest) all ∙ sym (append_assoc (given event) gone last.inbox.text))
+          ∙ sym (append_assoc keeps.framing (given event ++ gone) last.inbox.text) in
+      let same : given event ++ data_of events ≡ data_of (told answer ++ events) =
+        sym (told_data event events) ∙ ap (λ answer. data_of (told answer ++ events)) (sym says.0) in
+      (keeps.framing ++ (given event ++ gone), whole,
+        subst (λ bytes. Sublistᴰ bytes (keeps.framing ++ (given event ++ gone))) same
+          (passed_by keeps.framing (passed_on (given event) order)))
+
+-- ---- The limits
+
+-- What events hold, and the trailers behind them, from an exchange that may still give so much.
+abbrev Within : (most interims_left body_left : ℕ) (last : Exchange) → List exchange-Event → Type 0
+Within most interims_left body_left last events =
+    (length (data_of events) ≤ body_left) × (interims_of events ≤ interims_left) × AllFit most events
+      × ((trailers : headers-Headers) (next : Exchange)
+        → next_event last ≡ Ok (some (exchange-Event.End trailers), next) → length trailers.fields ≤ most)
+
+all_within : {it last : Exchange} {content : List ℕ} {closes : Bool} {events : List exchange-Event}
+    (most : ℕ)
+    → Uses it last content closes events → it.limits.max_fields ≡ most → FieldsFit most it.reading
+    → Within most it.interim_responses_left it.body_bytes_left last events
+all_within {it = it} most idle same few = (omega, omega, tt, λ trailers next is.
+    let (keeps, _) = subst (OutcomeKeeps it) is (next_keeps it) in
+    let fits = keeps.few_fields (subst (λ most. FieldsFit most it.reading) (sym same) few) in
+    subst (λ most. length trailers.fields ≤ most) same fits.1)
+all_within {it = it} {last = last} {events = events} most (receives {next = next} part is uses) same few =
+    subst (λ (now : Exchange). Within most now.interim_responses_left now.body_bytes_left last events) is
+      (all_within most uses (ap (λ (now : Exchange). now.limits.max_fields) is ∙ same)
+        (subst (λ (now : Exchange). FieldsFit most now.reading) (sym is) few))
+all_within {it = it} {last = last} {events = events} most (ends {next = next} is uses) same few =
+    subst (λ (now : Exchange). Within most now.interim_responses_left now.body_bytes_left last events) is
+      (all_within most uses (ap (λ (now : Exchange). now.limits.max_fields) is ∙ same)
+        (subst (λ (now : Exchange). FieldsFit most now.reading) (sym is) few))
+all_within {it = it} {last = last} most (asks {next = next} {events = events} answer says uses) same few =
+    by_outcome (next_event it) says (next_keeps it) (all_within most uses)
+  where
+  by_outcome : (reached : Outcome) → Answers reached it answer next → OutcomeKeeps it reached
+      → (next.limits.max_fields ≡ most → FieldsFit most next.reading
+        → Within most next.interim_responses_left next.body_bytes_left last events)
+      → Within most it.interim_responses_left it.body_bytes_left last (told answer ++ events)
+  by_outcome (Err error) says _ _ =
+      let (none_later, failed) = error_stays error uses says.1 in
+      let nothing : told answer ++ events ≡ [] = λ i. told (says.0 i) ++ none_later i in
+      subst (Within most it.interim_responses_left it.body_bytes_left last) (sym nothing)
+        (omega, omega, tt, λ trailers next is. absurd (grind only (is, failed_answers last error failed)))
+  by_outcome (Ok (event, after)) says (keeps, _) later =
+      let fits = keeps.few_fields (subst (λ most. FieldsFit most it.reading) (sym same) few) in
+      let few_after : FieldsFit most next.reading =
+        subst (λ (now : Exchange). FieldsFit most now.reading) (sym says.1)
+          (subst (λ most. FieldsFit most after.reading) same fits.0) in
+      let same_after : next.limits.max_fields ≡ most =
+        ap (λ (now : Exchange). now.limits.max_fields) says.1
+          ∙ ap (λ (limits : limits-Limits). limits.max_fields) keeps.same_limits ∙ same in
+      let (data_fits, interims_few, all, trailers) = later same_after few_after in
+      let data_left : after.body_bytes_left ≡ next.body_bytes_left =
+        ap (λ (now : Exchange). now.body_bytes_left) (sym says.1) in
+      let interims_left : after.interim_responses_left ≡ next.interim_responses_left =
+        ap (λ (now : Exchange). now.interim_responses_left) (sym says.1) in
+      let size : length (data_of (told (Ok event) ++ events)) ≡ length (given event) + length (data_of events) =
+        ap length (told_data event events) ∙ omega lengths in
+      subst (λ answer. Within most it.interim_responses_left it.body_bytes_left last (told answer ++ events))
+        (sym says.0)
+        (omega only (size, data_fits, data_left, keeps.given_counted),
+          omega only (told_interims event events, interims_few, interims_left, keeps.interims_counted),
+          told_fit most event events (subst (λ most. AnswerFits most event) same fits.1) all, trailers)
+
+-- All that an exchange answers from its start on, whatever a server sends: at most as many bytes of a body, interim
+-- responses, and fields in each response and in the trailers as its limits say.
+pub stays_within : (asked : framing-Asked) (sending : exchange-Sending) (limits : limits-Limits)
+    {last : Exchange} {content : List ℕ} {closes : Bool} {events : List exchange-Event}
+    → Uses (new_exchange asked sending limits) last content closes events
+    → (length (data_of events) ≤ limits.max_body_bytes) × (interims_of events ≤ limits.max_interim_responses)
+      × AllFit limits.max_fields events
+      × ((trailers : headers-Headers) (next : Exchange)
+        → next_event last ≡ Ok (some (exchange-Event.End trailers), next) → length trailers.fields ≤ limits.max_fields)
+stays_within asked sending limits uses = all_within limits.max_fields uses refl omega
