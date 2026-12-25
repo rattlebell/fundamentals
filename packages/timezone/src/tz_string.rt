@@ -10,6 +10,8 @@ use crate::local_type::{is_designation_byte, Designation, LocalTimeType, UtcOffs
 use crate::rule::{Rule, YearlyDate, YearlyRule, YearlyTime};
 use crate::zone::TimeZone;
 
+ghost { from RattleIntegers.Integer use magnitude };
+
 /// The most hours of an offset, by POSIX.
 const MAX_OFFSET_HOURS: u32 = 24;
 
@@ -55,13 +57,18 @@ impl TimeZone {
     /// The form is that of POSIX for `std offset dst offset, start / time, end / time`, with the hours
     /// of a time from -167 to 167 that RFC 9636, section 3.3.2, adds. Its offsets count west of
     /// Greenwich, against those of `LocalTimeType`.
-    pub fn from_tz_string(text: &str) -> Result<TimeZone, TzStringError> {
+    pub fn from_tz_string(text: &str) -> Result<TimeZone, TzStringError>
+        ensures { specs.ReadsTzString text.now result }
+    {
         Ok(TimeZone::from_rule(parse_rule(text.as_bytes())?))
     }
 }
 
 /// The rule of a TZ string. The index of an error counts from the first of `bytes`.
-pub(crate) fn parse_rule(bytes: &[u8]) -> Result<Rule, TzStringError> {
+pub(crate) fn parse_rule(bytes: &[u8]) -> Result<Rule, TzStringError>
+    ensures { specs.ReadsAsRule bytes.now result }
+    ensures is_rule { elim result [ Ok rule ↦ specs.IsRule rule | Err _ ↦ Unit ] }
+{
     let mut parser = Parser { cursor: Cursor::new(bytes) };
     let name = parser.designation()?;
     let standard_offset = parser.utc_offset()?;
@@ -94,7 +101,13 @@ pub(crate) fn parse_rule(bytes: &[u8]) -> Result<Rule, TzStringError> {
 
 /// The offset of `seconds`, which the text gives at `index`. The most hours of an offset keep it, and an
 /// hour more, within the bounds of `UtcOffset`, so no text comes to the error.
-fn offset_at(seconds: i32, index: usize) -> Result<UtcOffset, TzStringError> {
+fn offset_at(seconds: i32, index: usize) -> Result<UtcOffset, TzStringError>
+    ensures {
+        result ≡ specs.checked
+          [ (specs.is_offset seconds, specs.tz_fault specs.TzStringErrorKind.NumberOutOfRange index) ]
+          (record { seconds = seconds })
+    }
+{
     match UtcOffset::new(seconds) {
         Some(utc_offset) => Ok(utc_offset),
         None => Err(TzStringError { kind: TzStringErrorKind::NumberOutOfRange, index }),
@@ -107,12 +120,16 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     /// The error of `kind` at the cursor.
-    fn fault(&self, kind: TzStringErrorKind) -> TzStringError {
+    fn fault(&self, kind: TzStringErrorKind) -> TzStringError
+        ensures { result ≡ specs.tz_fault kind self.now.cursor.index }
+    {
         TzStringError { kind, index: self.cursor.index() }
     }
 
     /// The error where the byte at the cursor, or the end there, does not fit the format.
-    fn unexpected(&self) -> TzStringError {
+    fn unexpected(&self) -> TzStringError
+        ensures { result ≡ specs.unexpected self.now.cursor.bytes.now self.now.cursor.index }
+    {
         self.fault(match self.cursor.peek() {
             Some(_) => TzStringErrorKind::UnexpectedByte,
             None => TzStringErrorKind::UnexpectedEnd,
@@ -120,11 +137,20 @@ impl<'a> Parser<'a> {
     }
 
     /// Steps over `byte` when it is the next one, and answers whether it was.
-    fn has_stepped_over(&mut self, byte: u8) -> bool {
-        self.cursor.peek() == Some(byte) && self.cursor.take(1).is_some()
+    fn has_stepped_over(&mut self, byte: u8) -> bool
+        ensures { result ≡ specs.is_next byte self.old.cursor.bytes.now self.old.cursor.index }
+        ensures steps { self.new.cursor.index ≡ self.old.cursor.index + cond result 1 0 }
+        ensures keeps { self.new.cursor.bytes ≡ self.old.cursor.bytes }
+    {
+        matches!(self.cursor.peek(), Some(next) if next == byte) && self.cursor.take(1).is_some()
     }
 
-    fn expect(&mut self, byte: u8) -> Result<(), TzStringError> {
+    fn expect(&mut self, byte: u8) -> Result<(), TzStringError>
+        ensures {
+            specs.StepsOver self.old.cursor self.new.cursor result
+              (specs.symbol byte self.old.cursor.bytes.now self.old.cursor.index)
+        }
+    {
         if self.has_stepped_over(byte) {
             Ok(())
         } else {
@@ -133,7 +159,12 @@ impl<'a> Parser<'a> {
     }
 
     /// A designation: letters alone, or letters, digits, `+`, and `-` between `<` and `>`.
-    fn designation(&mut self) -> Result<Designation, TzStringError> {
+    fn designation(&mut self) -> Result<Designation, TzStringError>
+        ensures {
+            specs.Reads self.old.cursor self.new.cursor (λ it. it.text) result
+              (specs.designation_at self.old.cursor.bytes.now self.old.cursor.index)
+        }
+    {
         let is_quoted = self.has_stepped_over(b'<');
         let first = self.cursor.index();
         let name = if is_quoted {
@@ -154,13 +185,24 @@ impl<'a> Parser<'a> {
     }
 
     /// An offset, which the text counts west of Greenwich.
-    fn utc_offset(&mut self) -> Result<UtcOffset, TzStringError> {
+    fn utc_offset(&mut self) -> Result<UtcOffset, TzStringError>
+        ensures {
+            specs.Reads self.old.cursor self.new.cursor (λ it. it.seconds) result
+              (specs.offset_at self.old.cursor.bytes.now self.old.cursor.index)
+        }
+        ensures range { elim result [ Ok offset ↦ offset.seconds ≤ℤ pos 89999 | Err _ ↦ Unit ] }
+    {
         let first = self.cursor.index();
         offset_at(-self.signed_time(MAX_OFFSET_HOURS)?, first)
     }
 
     /// A date, and the time after a slash or 02:00.
-    fn yearly_time(&mut self) -> Result<YearlyTime, TzStringError> {
+    fn yearly_time(&mut self) -> Result<YearlyTime, TzStringError>
+        ensures {
+            specs.Reads self.old.cursor self.new.cursor (λ it. it) result
+              (specs.yearly_time_at self.old.cursor.bytes.now self.old.cursor.index)
+        }
+    {
         let date = self.yearly_date()?;
         let seconds = if self.has_stepped_over(b'/') {
             self.signed_time(MAX_TIME_HOURS)?
@@ -170,7 +212,13 @@ impl<'a> Parser<'a> {
         Ok(YearlyTime { date, seconds })
     }
 
-    fn yearly_date(&mut self) -> Result<YearlyDate, TzStringError> {
+    fn yearly_date(&mut self) -> Result<YearlyDate, TzStringError>
+        ensures {
+            specs.Reads self.old.cursor self.new.cursor (λ it. it) result
+              (specs.date_at self.old.cursor.bytes.now self.old.cursor.index)
+        }
+        ensures range { elim result [ Ok date ↦ specs.IsYearlyDate date | Err _ ↦ Unit ] }
+    {
         if self.has_stepped_over(b'J') {
             return Ok(YearlyDate::CommonDay(self.number(1, 365)? as u16));
         }
@@ -186,7 +234,16 @@ impl<'a> Parser<'a> {
     }
 
     /// The seconds of `hh[:mm[:ss]]` with an optional sign, which counts for all three.
-    fn signed_time(&mut self, max_hours: u32) -> Result<i32, TzStringError> {
+    fn signed_time(&mut self, max_hours: u32) -> Result<i32, TzStringError>
+        requires { max_hours ≤ 167 }
+        ensures {
+            specs.Reads self.old.cursor self.new.cursor (λ it. it) result
+              (specs.signed_time max_hours self.old.cursor.bytes.now self.old.cursor.index)
+        }
+        ensures range {
+            elim result [ Ok seconds ↦ magnitude seconds ≤ max_hours * 3600 + 3599 | Err _ ↦ Unit ]
+        }
+    {
         let is_negative = self.has_stepped_over(b'-');
         if !is_negative {
             self.has_stepped_over(b'+');
@@ -202,7 +259,14 @@ impl<'a> Parser<'a> {
     }
 
     /// A number of one digit or more, from `min` to `max`.
-    fn number(&mut self, min: u32, max: u32) -> Result<u32, TzStringError> {
+    fn number(&mut self, min: u32, max: u32) -> Result<u32, TzStringError>
+        requires { max ≤ 365 }
+        ensures {
+            specs.Reads self.old.cursor self.new.cursor (λ it. it) result
+              (specs.number min max self.old.cursor.bytes.now self.old.cursor.index)
+        }
+        ensures range { elim result [ Ok value ↦ min ≤ value × value ≤ max | Err _ ↦ Unit ] }
+    {
         let first = self.cursor.index();
         let digits = self.cursor.take_while(|byte| byte.is_ascii_digit());
         if digits.is_empty() {
@@ -219,6 +283,8 @@ impl<'a> Parser<'a> {
 }
 
 impl fmt::Display for TzStringErrorKind {
+    ghost shows = { λ kind. Some (specs.exactly (specs.tz_string_kind_text kind)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
             TzStringErrorKind::UnexpectedEnd => "unexpected end of the TZ string",
@@ -232,6 +298,8 @@ impl fmt::Display for TzStringErrorKind {
 }
 
 impl fmt::Display for TzStringError {
+    ghost shows = { λ error. Some (specs.exactly (specs.tz_string_text error)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} at index {}", self.kind, self.index)
     }
