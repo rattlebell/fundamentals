@@ -1,0 +1,233 @@
+-- The grammar of crontab(5) of Vixie cron, with the shorthands and a sixth field for the second. A word such as
+-- `field_at` says what the text from `index` on holds and where the rest starts, or the first fault.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌
+from Rattle.core.specs.Numbers.Decimal use value_after
+from Rattle.core.specs.Text.Char use is_ascii_alphabetic, is_ascii_digit
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__cron.specs.Calendar use Schedule
+from Rattle.rattlebell__cron.specs.Values use set_of
+from Rattle.rattlebell__cron.types use
+    error-Fault as Fault, error-Field as Field, error-ParseError as ParseError, parse-FieldContent,
+    parse-Item as Item
+from Rattle.rattlebell__datetime.specs.Checks use checked
+from Rattle.rattlebell__timezone.specs.Steps use run_at, then
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use any
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+abbrev pub is_blank : ℕ → Bool
+is_blank byte = eqb byte 0x20 || eqb byte 0x09
+
+abbrev pub is_filled : ℕ → Bool
+is_filled byte = not (is_blank byte)
+
+-- The index of the first byte from `index` on that fails the test.
+abbrev pub run_end : (test : ℕ → Bool) (text : List ℕ) (index : ℕ) → ℕ
+run_end test text index = index + length (run_at test text index)
+
+-- ---- The fields
+
+abbrev pub least : Field → ℕ
+least Field.DayOfMonth = 1
+least Field.Month = 1
+least _ = 0
+
+abbrev pub greatest : Field → ℕ
+greatest Field.Hour = 23
+greatest Field.DayOfMonth = 31
+greatest Field.Month = 12
+greatest Field.DayOfWeek = 7
+greatest _ = 59
+
+abbrev pub is_week : Field → Bool
+is_week Field.DayOfWeek = true
+is_week _ = false
+
+-- The names of the values, from the least one on.
+abbrev pub names : Field → List (List ℕ)
+names Field.Month = [
+    bytes "jan", bytes "feb", bytes "mar", bytes "apr", bytes "may", bytes "jun", bytes "jul", bytes "aug",
+    bytes "sep", bytes "oct", bytes "nov", bytes "dec" ]
+names Field.DayOfWeek = [
+    bytes "sun", bytes "mon", bytes "tue", bytes "wed", bytes "thu", bytes "fri", bytes "sat" ]
+names _ = []
+
+-- The value with this name, in letters of either case, where the first of the names is that of `value`.
+abbrev pub value_named : (word : List ℕ) → (names : List (List ℕ)) → (value : ℕ) → Option ℕ
+value_named _ [] _ = none
+value_named word (name ∷ rest) value =
+    cond (text_eq (in_lowercase word) name) (some value) (value_named word rest (value + 1))
+
+-- ---- What stands at an index
+
+-- A field ends at a blank or with the text.
+abbrev pub byte_at : (text : List ℕ) (index : ℕ) → Option ℕ
+byte_at text index = elim (get_elem? text index) [ some byte ↦ cond (is_blank byte) none (some byte) | none ↦ none ]
+
+abbrev pub is_next : (byte : ℕ) (text : List ℕ) (index : ℕ) → Bool
+is_next byte text index = elim (byte_at text index) [ some it ↦ eqb it byte | none ↦ false ]
+
+abbrev pub fault_at : Field → (index : ℕ) → Fault → ParseError
+fault_at field index fault = ParseError.Field field index fault
+
+-- What is wrong where a value is due and none starts.
+abbrev pub no_value : (text : List ℕ) (index : ℕ) → Fault
+no_value text index =
+    elim (byte_at text index) [
+      some byte ↦ cond (eqb byte 0x2c || eqb byte 0x2d || eqb byte 0x2f) Fault.MissingValue (Fault.UnexpectedByte byte)
+    | none ↦ Fault.MissingValue ]
+
+-- ---- What a field holds
+
+-- One digit or more, however many.
+abbrev pub number_at : Field → (text : List ℕ) (index : ℕ) → Result (ℕ × ℕ) ParseError
+number_at field text index =
+    let digits = run_at is_ascii_digit text index in
+    cond (eqb (length digits) 0) (Err (fault_at field index (no_value text index)))
+      (Ok (value_after 0 digits, index + length digits))
+
+abbrev pub name_at : Field → (text : List ℕ) (index : ℕ) → Result (ℕ × ℕ) ParseError
+name_at field text index =
+    let word = run_at is_ascii_alphabetic text index in
+    elim (value_named word (names field) (least field)) [
+      some value ↦ Ok (value, index + length word)
+    | none ↦ Err (fault_at field index Fault.UnknownName) ]
+
+-- A letter starts a name where the field has names.
+abbrev pub value_at : Field → (text : List ℕ) (index : ℕ) → Result (ℕ × ℕ) ParseError
+value_at field text index =
+    cond (ltb 0 (length (names field)) && ltb 0 (length (run_at is_ascii_alphabetic text index)))
+      (name_at field text index)
+      (then (number_at field text index) λ (value, next).
+        checked [ (leb (least field) value && leb value (greatest field),
+            fault_at field index (Fault.OutOfRange (least field) (greatest field))) ] (value, next))
+
+-- An item of the list of a field: every `step`th value from `first` to `last`.
+abbrev pub item : (first last step : ℕ) → Item
+item first last step = record { first = first; last = last; step = step; }
+
+abbrev pub step_at : Field → (text : List ℕ) (index : ℕ) → Result (ℕ × ℕ) ParseError
+step_at field text index =
+    then (number_at field text index) λ (step, next).
+    checked [ (ltb 0 step, fault_at field index Fault.ZeroStep) ] (step, next)
+
+-- After `*` or a range.
+abbrev pub stepped : Field → (first last : ℕ) (text : List ℕ) (index : ℕ) → Result (Item × ℕ) ParseError
+stepped field first last text index =
+    cond (is_next 0x2f text index)
+      (then (step_at field text (index + 1)) λ (step, next). Ok (item first last step, next))
+      (Ok (item first last 1, index))
+
+-- A range that ends with 0 as the day of the week ends with Sunday after the other days.
+abbrev pub range_end : Field → (first last : ℕ) → ℕ
+range_end field first last = cond (is_week field && eqb last 0 && ltb 0 first) 7 last
+
+-- `*`, a value, or a range.
+abbrev pub item_at : Field → (text : List ℕ) (index : ℕ) → Result (Item × ℕ) ParseError
+item_at field text index =
+    cond (is_next 0x2a text index) (stepped field (least field) (greatest field) text (index + 1)) (
+      then (value_at field text index) λ (first, next).
+      cond (is_next 0x2d text next)
+        (then (value_at field text (next + 1)) λ (last, next).
+          then (checked [ (leb first (range_end field first last), fault_at field index Fault.BackwardRange) ] next)
+          λ next. stepped field first (range_end field first last) text next)
+        (cond (is_next 0x2f text next) (Err (fault_at field next Fault.StepAfterValue))
+          (Ok (item first first 1, next))))
+
+-- Items with a `,` between two. No text has room for more of them than for bytes, so `most` bounds nothing.
+abbrev pub items_at : Field → (most : ℕ) (text : List ℕ) (index : ℕ) → Result (List Item × ℕ) ParseError
+items_at field zero text index = then (item_at field text index) λ (it, next). Ok ([ it ], next)
+items_at field (suc most) text index =
+    then (item_at field text index) λ (it, next).
+    cond (is_next 0x2c text next)
+      (then (items_at field most text (next + 1)) λ (rest, next). Ok (it ∷ rest, next))
+      (Ok ([ it ], next))
+
+abbrev pub is_in : (value : ℕ) → Item → Bool
+is_in value it = leb it.first value && leb value it.last && eqb ((value - it.first) % it.step) 0
+
+-- The day 7 of the week is Sunday, as 0 is.
+abbrev pub is_named : Field → List Item → (value : ℕ) → Bool
+is_named field items value =
+    cond (is_week field)
+      (cond (eqb value 0) (any (is_in 0) items || any (is_in 7) items) (ltb value 7 && any (is_in value) items))
+      (any (is_in value) items)
+
+-- What a field says: its values, and whether its first character is `*`.
+abbrev pub FieldContent : Type 0
+FieldContent = parse-FieldContent ℕ
+
+abbrev pub values_of : Field → List Item → ℕ
+values_of field items = set_of (is_named field items) 60
+
+-- The next field, after any blanks before it.
+abbrev pub field_at : Field → (text : List ℕ) (index : ℕ) → Result (FieldContent × ℕ) ParseError
+field_at field text index =
+    let start = run_end is_blank text index in
+    then (items_at field (length text) text start) λ (items, next).
+    elim (byte_at text next) [
+      some byte ↦ Err (fault_at field next (Fault.UnexpectedByte byte))
+    | none ↦ Ok (record { values = values_of field items; has_star = is_next 0x2a text start; }, next) ]
+
+-- ---- The whole expression
+
+-- How many fields start in a text that goes on inside of a field, or between two.
+abbrev pub count_fields : (is_inside : Bool) → (text : List ℕ) → ℕ
+count_fields _ [] = 0
+count_fields is_inside (byte ∷ rest) =
+    cond (is_blank byte) (count_fields false rest) (cond is_inside 0 1 + count_fields true rest)
+
+-- The second of an expression of five fields.
+abbrev pub on_the_minute : FieldContent
+on_the_minute = record { values = values_of Field.Second [ item 0 0 1 ]; has_star = false; }
+
+abbrev pub fields_read : (text : List ℕ) → Result Schedule ParseError
+fields_read text =
+    let count = count_fields false text in
+    cond (eqb count 5 || eqb count 6)
+      (then (cond (eqb count 6) (field_at Field.Second text 0) (Ok (on_the_minute, 0))) λ (second, index).
+        then (field_at Field.Minute text index) λ (minute, index).
+        then (field_at Field.Hour text index) λ (hour, index).
+        then (field_at Field.DayOfMonth text index) λ (day_of_month, index).
+        then (field_at Field.Month text index) λ (month, index).
+        then (field_at Field.DayOfWeek text index) λ (day_of_week, _).
+        Ok (record {
+          calendar = record {
+            seconds = second.values;
+            minutes = minute.values;
+            hours = hour.values;
+            days_of_month = day_of_month.values;
+            months = month.values;
+            days_of_week = day_of_week.values;
+            needs_both_days = day_of_month.has_star || day_of_week.has_star;
+          };
+          is_wildcard = second.has_star || minute.has_star || hour.has_star;
+        }))
+      (Err (ParseError.FieldCount count))
+
+-- The five fields that a shorthand stands for.
+abbrev pub expansion : (word : List ℕ) → Option (List ℕ)
+expansion word =
+    cond (text_eq word (bytes "@yearly") || text_eq word (bytes "@annually")) (some (bytes "0 0 1 1 *")) (
+      cond (text_eq word (bytes "@monthly")) (some (bytes "0 0 1 * *")) (
+        cond (text_eq word (bytes "@weekly")) (some (bytes "0 0 * * 0")) (
+          cond (text_eq word (bytes "@daily") || text_eq word (bytes "@midnight")) (some (bytes "0 0 * * *")) (
+            cond (text_eq word (bytes "@hourly")) (some (bytes "0 * * * *")) none))))
+
+-- A shorthand is a word that starts with `@` and stands alone in the text.
+abbrev pub described : (text : List ℕ) → Result Schedule ParseError
+described text =
+    let start = run_end is_blank text 0 in
+    let is_alone = eqb (run_end is_blank text (run_end is_filled text start)) (length text) in
+    cond (is_next 0x40 text start)
+      (elim (cond is_alone (expansion (run_at is_filled text start)) none) [
+        some fields ↦ fields_read fields
+      | none ↦ Err ParseError.UnknownShorthand ])
+      (fields_read text)
