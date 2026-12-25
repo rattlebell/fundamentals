@@ -13,11 +13,11 @@ can call them. It proves their results too:
   `to_be_bytes` writes the number of a residue, so a number that went in comes back as it was.
 - `inverse_modulo_prime` gives the power by the modulus less 2, and `lemmas/Primes.antt` proves that it is
   the inverse where the modulus is a prime.
-- `is_equal`, `swap_if`, and `Clone` do what they say for every residue.
+- `is_equal` is true exactly when both residues hold the same limbs, which for two reduced residues of
+  one modulus means the same number.
+- `swap_if` and `Clone` do what they say for every residue, and each error shows its text.
 - `sum_of_multiples` adds up each term as often as its number says, by calls of `add` alone. What the
   sum is worth follows from what the caller proves of `add`; `lemmas/Sums.antt` holds that step.
-
-No contract covers the texts of the two errors.
 
 ## Example
 
