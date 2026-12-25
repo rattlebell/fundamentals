@@ -1,0 +1,213 @@
+-- The JSON of OTLP over HTTP: the messages of opentelemetry-proto 1.9.0, their fields in order, and the two requests. A
+-- plain field at its default is left out, as proto3 does.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.core.specs.Numbers.Decimal use of_integer, of_natural
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__json.specs use array_of, compact
+from Rattle.rattlebell__json.types use Bool as JsonBool, value-Value as Json
+from Rattle.rattlebell__tracing.specs.Contexts use Context, flags_of, is_remote, span_of, trace_of, tracestate_of
+from Rattle.rattlebell__tracing.specs.JsonParts use
+    Slot, json_bytes, json_double, json_natural, json_object, json_string, nonempty_array, nonempty_string,
+    nonzero_number
+from Rattle.rattlebell__tracing.specs.Scalars use id_text, level_name, redacted_text, severity, unix_nanos
+from Rattle.rattlebell__tracing.specs.Spans use
+    attributes_of_span, context_of_span, end_of, events_of, kind_of, links_of, name_of, parent_of, span_of_ended,
+    start_of, status_of, target_of
+from Rattle.rattlebell__tracing.specs.Tracestate use written_state
+from Rattle.rattlebell__tracing.specs.Values use dropped_of
+from Rattle.rattlebell__tracing.types use
+    Array, Bool as Boolean, Bytes, Client, Consumer, Double, Empty, Error, Int, Internal, Map, Ok, Producer, Redacted,
+    Server, String, Unset, attributes-Attributes, attributes-Attributes-pair-list, attributes-Attributes-pair-list-cons,
+    attributes-Attributes-pair-list-nil, attributes-Attributes-pair-make, log_record-LogRecord, make, span-EndedSpan,
+    span-Event, span-Link, span-SpanKind, span-Status, timestamp-Timestamp, value-Value, value-Value-list,
+    value-Value-list-cons, value-Value-list-nil
+from native.Bool use eqb
+from std.Bool use Bool, cond, false
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+-- ---- `AnyValue` and `KeyValue`
+
+abbrev pub string_value : List ℕ → Json
+string_value text = json_object [ (bytes "stringValue", some (json_string text)) ]
+
+-- The name of the member says the type, so it stands even beside a default.
+abbrev mutual
+  pub any_value : value-Value → Json
+  any_value Empty = json_object []
+  any_value (String text) = string_value text
+  any_value (Boolean it) = json_object [ (bytes "boolValue", some (JsonBool it)) ]
+  any_value (Int n) = json_object [ (bytes "intValue", some (json_string (of_integer n))) ]
+  any_value (Double double) = json_object [ (bytes "doubleValue", some (json_double double)) ]
+  any_value (Bytes its_bytes) = json_object [ (bytes "bytesValue", some (json_bytes its_bytes)) ]
+  any_value (Array items) =
+      json_object [ (bytes "arrayValue", some (json_object [ (bytes "values", nonempty_array (any_values items)) ])) ]
+  any_value (Map attributes) =
+      json_object [ (bytes "kvlistValue", some (json_object [ (bytes "values", key_values attributes) ])) ]
+  any_value Redacted = string_value redacted_text
+
+  pub any_values : value-Value-list → List Json
+  any_values value-Value-list-nil = []
+  any_values (value-Value-list-cons first rest) = any_value first ∷ any_values rest
+
+  pub key_values : attributes-Attributes → Option Json
+  key_values (make entries _) = nonempty_array (key_value_items entries)
+
+  pub key_value_items : attributes-Attributes-pair-list → List Json
+  key_value_items attributes-Attributes-pair-list-nil = []
+  key_value_items (attributes-Attributes-pair-list-cons (attributes-Attributes-pair-make key first) rest) =
+      json_object [ (bytes "key", some (json_string key)), (bytes "value", some (any_value first)) ]
+      ∷ key_value_items rest
+
+abbrev pub attribute_fields : attributes-Attributes → List Slot
+attribute_fields attributes = [
+  (bytes "attributes", key_values attributes),
+  (bytes "droppedAttributesCount", nonzero_number (dropped_of attributes))
+]
+
+-- ---- The parts of a span
+
+-- A JSON number may lose digits of 64 bits, so the nanoseconds are a string.
+abbrev pub nonzero_time : timestamp-Timestamp → Option Json
+nonzero_time time = cond (eqb (unix_nanos time) 0) none (some (json_string (of_natural (unix_nanos time))))
+
+-- The flags of the trace, then the bit that says that the next one is known, and whether the context is remote.
+abbrev pub span_flags : Context → (is_remote : Bool) → ℕ
+span_flags context is_remote = flags_of context + 0x100 + cond is_remote 0x200 0
+
+abbrev pub id_fields : Context → List Slot
+id_fields context = [
+  (bytes "traceId", some (json_string (id_text (trace_of context)))),
+  (bytes "spanId", some (json_string (id_text (span_of context))))
+]
+
+abbrev pub state_field : Context → Slot
+state_field context = (bytes "traceState", nonempty_string (written_state (tracestate_of context)))
+
+abbrev pub event_message : span-Event → Json
+event_message event =
+    json_object ([ (bytes "timeUnixNano", nonzero_time event.time), (bytes "name", nonempty_string event.name) ]
+      ++ attribute_fields event.attributes)
+
+abbrev pub event_messages : List span-Event → List Json
+event_messages = map event_message
+
+abbrev pub link_message : span-Link → Json
+link_message link =
+    let context = link.context in
+    json_object (id_fields context ++ [ state_field context ] ++ attribute_fields link.attributes
+      ++ [ (bytes "flags", nonzero_number (span_flags context (is_remote context))) ])
+
+abbrev pub link_messages : List span-Link → List Json
+link_messages = map link_message
+
+-- The numbers of `Span.SpanKind`.
+abbrev pub kind_number : span-SpanKind → ℕ
+kind_number Internal = 1
+kind_number Server = 2
+kind_number Client = 3
+kind_number Producer = 4
+kind_number Consumer = 5
+
+abbrev pub status_message : span-Status → Option Json
+status_message Unset = none
+status_message Ok = some (json_object [ (bytes "code", some (json_natural 1)) ])
+status_message (Error description) =
+    some (json_object [ (bytes "message", nonempty_string description), (bytes "code", some (json_natural 2)) ])
+
+-- ---- A span and a record
+
+-- Whether the parent came from another program.
+abbrev pub has_remote_parent : Option Context → Bool
+has_remote_parent none = false
+has_remote_parent (some parent) = is_remote parent
+
+abbrev pub span_fields : span-EndedSpan → List Slot
+span_fields ended =
+    let span = span_of_ended ended in
+    let context = context_of_span span in
+    id_fields context ++ [
+      state_field context,
+      (bytes "parentSpanId", elim (parent_of span) [
+      | none ↦ none
+      | some parent ↦ some (json_string (id_text (span_of parent)))
+      ]),
+      (bytes "flags", nonzero_number (span_flags context (has_remote_parent (parent_of span)))),
+      (bytes "name", nonempty_string (name_of span)),
+      (bytes "kind", some (json_natural (kind_number (kind_of span)))),
+      (bytes "startTimeUnixNano", nonzero_time (start_of span)),
+      (bytes "endTimeUnixNano", nonzero_time (end_of ended))
+    ] ++ attribute_fields (attributes_of_span span) ++ [
+      (bytes "events", nonempty_array (event_messages (events_of span).0)),
+      (bytes "droppedEventsCount", nonzero_number (events_of span).1),
+      (bytes "links", nonempty_array (link_messages (links_of span).0)),
+      (bytes "droppedLinksCount", nonzero_number (links_of span).1),
+      (bytes "status", status_message (status_of span))
+    ]
+
+abbrev pub span_message : span-EndedSpan → Json
+span_message ended = json_object (span_fields ended)
+
+-- A record that originates here was observed when it was made.
+abbrev pub record_message : log_record-LogRecord → Json
+record_message log =
+    json_object ([
+      (bytes "timeUnixNano", nonzero_time log.time),
+      (bytes "observedTimeUnixNano", nonzero_time log.time),
+      (bytes "severityNumber", some (json_natural (severity log.level))),
+      (bytes "severityText", some (json_string (level_name log.level))),
+      (bytes "body", some (string_value log.message))
+    ] ++ attribute_fields log.attributes ++ elim log.context [
+    | none ↦ []
+    | some context ↦ (bytes "flags", nonzero_number (flags_of context)) ∷ id_fields context
+    ])
+
+-- ---- A request
+
+-- The items of one target.
+abbrev pub Group : Type 0
+Group = List ℕ × List Json
+
+-- The item goes to the end of its group, and a new target makes a new group behind the others.
+abbrev pub in_group : (target : List ℕ) → Json → List Group → List Group
+in_group target item [] = [ (target, [ item ]) ]
+in_group target item (first ∷ rest) =
+    cond (text_eq first.0 target) ((first.0, first.1 ++ [ item ]) ∷ rest) (first ∷ in_group target item rest)
+
+abbrev pub grouped_after : (before : List Group) → List (List ℕ × Json) → List Group
+grouped_after before [] = before
+grouped_after before ((target, item) ∷ rest) = grouped_after (in_group target item before) rest
+
+abbrev pub grouped : List (List ℕ × Json) → List Group
+grouped = grouped_after []
+
+abbrev pub scope_message : (items_name : List ℕ) → Group → Json
+scope_message items_name (target, items) =
+    json_object [
+      (bytes "scope", some (json_object [ (bytes "name", nonempty_string target) ])),
+      (items_name, some (array_of items))
+    ]
+
+-- The names are those of the three lists, from the outside in. Each item stands beside its target.
+abbrev pub request : (resources_name scopes_name items_name : List ℕ) → (resource : attributes-Attributes)
+    → List (List ℕ × Json) → List ℕ
+request resources_name scopes_name items_name resource items =
+    let scopes = map (scope_message items_name) (grouped items) in
+    let of_resource =
+      json_object [
+        (bytes "resource", some (json_object (attribute_fields resource))),
+        (scopes_name, nonempty_array scopes)
+      ] in
+    compact (json_object [ (resources_name, some (array_of [ of_resource ])) ])
+
+abbrev pub traces_request : (resource : attributes-Attributes) → List span-EndedSpan → List ℕ
+traces_request resource spans =
+    request (bytes "resourceSpans") (bytes "scopeSpans") (bytes "spans") resource
+      (map (λ ended. (target_of (span_of_ended ended), span_message ended)) spans)
+
+abbrev pub logs_request : (resource : attributes-Attributes) → List log_record-LogRecord → List ℕ
+logs_request resource logs =
+    request (bytes "resourceLogs") (bytes "scopeLogs") (bytes "logRecords") resource
+      (map (λ log. (log.target, record_message log)) logs)

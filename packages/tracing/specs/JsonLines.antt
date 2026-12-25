@@ -1,0 +1,163 @@
+-- The line of JSON for a collector: a record, a span, and what they hold, with the values as OpenTelemetry's "AnyValue
+-- representation for non-OTLP protocols" has them.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌
+from Rattle.core.specs.Text.Characters use characters_of
+from Rattle.core.specs.Text.Utf8 use encode
+from Rattle.rattlebell__hex.specs use encoded
+from Rattle.rattlebell__json.specs use array_of, compact, number_of, object_of, signed
+from Rattle.rattlebell__json.types use Bool as JsonBool, Null, Number, value-Value as Json
+from Rattle.rattlebell__tracing.specs.Contexts use Context, flags_text, span_of, trace_of
+from Rattle.rattlebell__tracing.specs.Escapes use is_unsafe
+from Rattle.rattlebell__tracing.specs.JsonParts use
+    Slot, filled, json_bytes, json_double, json_object, json_string, nonempty_array, nonempty_string, nonzero_number
+from Rattle.rattlebell__tracing.specs.Scalars use ShowsInstant, id_text, level_name, redacted_text, unix_nanos
+from Rattle.rattlebell__tracing.specs.Spans use
+    attributes_of_span, context_of_span, description_of, end_of, events_of, kind_name, kind_of, links_of, name_of,
+    parent_of, span_of_ended, start_of, status_name, status_of, target_of
+from Rattle.rattlebell__tracing.specs.Values use dropped_of, entries_of
+from Rattle.rattlebell__tracing.types use
+    Array, Bool as Boolean, Bytes, Double, Empty, Int, Map, Redacted, String, attributes-Attributes,
+    attributes-Attributes-pair-list, attributes-Attributes-pair-list-cons, attributes-Attributes-pair-list-nil,
+    attributes-Attributes-pair-make, log_record-LogRecord, make, span-EndedSpan, span-Event, span-Link, value-Value,
+    value-Value-list, value-Value-list-cons, value-Value-list-nil
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond, false
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- Values
+
+abbrev mutual
+  pub json_value : value-Value → Json
+  json_value Empty = Null
+  json_value (String text) = json_string text
+  json_value (Boolean it) = JsonBool it
+  json_value (Int n) = Number (number_of (signed n))
+  json_value (Double double) = json_double double
+  json_value (Bytes its_bytes) = json_bytes its_bytes
+  json_value (Array items) = array_of (json_items items)
+  json_value (Map attributes) = json_map attributes
+  json_value Redacted = json_string redacted_text
+
+  pub json_items : value-Value-list → List Json
+  json_items value-Value-list-nil = []
+  json_items (value-Value-list-cons first rest) = json_value first ∷ json_items rest
+
+  pub json_map : attributes-Attributes → Json
+  json_map (make entries _) = object_of (filled [] (json_slots entries))
+
+  pub json_slots : attributes-Attributes-pair-list → List Slot
+  json_slots attributes-Attributes-pair-list-nil = []
+  json_slots (attributes-Attributes-pair-list-cons (attributes-Attributes-pair-make key first) rest) =
+      (key, some (json_value first)) ∷ json_slots rest
+
+abbrev pub nonempty_map : attributes-Attributes → Option Json
+nonempty_map attributes = cond (eqb (length (entries_of attributes)) 0) none (some (json_map attributes))
+
+-- ---- A record and a span
+
+-- The attributes and how many were dropped, which stand side by side in each object.
+abbrev pub attribute_slots : attributes-Attributes → List Slot
+attribute_slots attributes = [
+  (bytes "attributes", nonempty_map attributes),
+  (bytes "dropped_attributes", nonzero_number (dropped_of attributes))
+]
+
+abbrev pub context_slots : Context → List Slot
+context_slots context = [
+  (bytes "trace_id", some (json_string (id_text (trace_of context)))),
+  (bytes "span_id", some (json_string (id_text (span_of context)))),
+  (bytes "trace_flags", some (json_string (flags_text context)))
+]
+
+-- `time` is the text of the instant.
+abbrev pub json_record : (time : List ℕ) → log_record-LogRecord → Json
+json_record time log =
+    json_object ([
+      (bytes "time", some (json_string time)),
+      (bytes "level", some (json_string (level_name log.level))),
+      (bytes "target", some (json_string log.target)),
+      (bytes "message", some (json_string log.message))
+    ] ++ attribute_slots log.attributes ++ elim log.context [ none ↦ [] | some context ↦ context_slots context ])
+
+abbrev pub json_event : (time : List ℕ) → span-Event → Json
+json_event time event =
+    json_object ([ (bytes "name", some (json_string event.name)), (bytes "time", some (json_string time)) ]
+      ++ attribute_slots event.attributes)
+
+abbrev pub json_link : span-Link → Json
+json_link link = json_object (context_slots link.context ++ attribute_slots link.attributes)
+
+abbrev pub json_links : List span-Link → List Json
+json_links = map json_link
+
+-- `start` and `end` are the texts of the instants, and `events` the JSON of the events.
+abbrev pub span_slots : (start end : List ℕ) (events : List Json) → span-EndedSpan → List Slot
+span_slots start end events ended =
+    let span = span_of_ended ended in
+    [
+      (bytes "time", some (json_string start)),
+      (bytes "end", some (json_string end)),
+      (bytes "target", some (json_string (target_of span))),
+      (bytes "span", some (json_string (name_of span))),
+      (bytes "kind", some (json_string (kind_name (kind_of span)))),
+      (bytes "status", elim (status_name (status_of span)) [ none ↦ none | some name ↦ some (json_string name) ]),
+      (bytes "status_message", nonempty_string (description_of (status_of span)))
+    ] ++ attribute_slots (attributes_of_span span) ++ [
+      (bytes "events", nonempty_array events),
+      (bytes "dropped_events", nonzero_number (events_of span).1),
+      (bytes "links", nonempty_array (json_links (links_of span).0)),
+      (bytes "dropped_links", nonzero_number (links_of span).1)
+    ] ++ context_slots (context_of_span span) ++ [
+      (bytes "parent_span_id", elim (parent_of span) [
+      | none ↦ none
+      | some parent ↦ some (json_string (id_text (span_of parent)))
+      ])
+    ]
+
+abbrev pub json_span : (start end : List ℕ) (events : List Json) → span-EndedSpan → Json
+json_span start end events ended = json_object (span_slots start end events ended)
+
+-- An instant has one text alone, as `made_once` of the laws of `datetime` shows. So one value fits each of these.
+abbrev pub ShowsRecord : log_record-LogRecord → Json → Type 0
+ShowsRecord log json = (time : List ℕ) × ShowsInstant (unix_nanos log.time) time × (json ≡ json_record time log)
+
+abbrev pub ShowsEvent : span-Event → Json → Type 0
+ShowsEvent event json = (time : List ℕ) × ShowsInstant (unix_nanos event.time) time × (json ≡ json_event time event)
+
+abbrev pub ShowEvents : List span-Event → List Json → Type 0
+ShowEvents [] [] = Unit {0}
+ShowEvents (event ∷ events) (json ∷ others) = ShowsEvent event json × ShowEvents events others
+ShowEvents _ _ = ⊥
+
+abbrev pub ShowsSpan : span-EndedSpan → Json → Type 0
+ShowsSpan ended json =
+    let span = span_of_ended ended in
+    (start : List ℕ) × (end : List ℕ) × (events : List Json)
+    × ShowsInstant (unix_nanos (start_of span)) start
+    × ShowsInstant (unix_nanos (end_of ended)) end
+    × ShowEvents (events_of span).0 events
+    × (json ≡ json_span start end events ended)
+
+-- ---- One line
+
+-- An unsafe character is below U+10000, so its escape has four digits.
+abbrev pub json_escape : (character : ℕ) → List ℕ
+json_escape character = bytes "\\u" ++ encoded false [ character / 256, character % 256 ]
+
+abbrev pub escaped : (characters : List ℕ) → List ℕ
+escaped [] = []
+escaped (character ∷ rest) =
+    cond (is_unsafe character) (json_escape character) (encode character) ++ escaped rest
+
+-- JSON leaves some of the unsafe characters as they are. They stand only within its strings, where an escape says the
+-- same.
+abbrev pub json_line : Json → List ℕ
+json_line json = escaped (characters_of (compact json))
+
+abbrev pub IsJsonLine : (Shows : Json → Type 0) (line : List ℕ) → Type 0
+IsJsonLine Shows line = (json : Json) × Shows json × (line ≡ json_line json)

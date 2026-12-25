@@ -1,0 +1,191 @@
+-- The line of a record and of a span for a terminal. A text from outside stands bare only where it can imitate no part
+-- of the grammar, and in quotes anywhere else.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Decimal use of_integer, of_natural
+from Rattle.core.specs.Text.Characters use characters_of
+from Rattle.core.specs.Text.Escape use default
+from Rattle.core.specs.Text.Utf8 use encode, encode_all
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__base64.specs use encoded
+from Rattle.rattlebell__base64.types use Standard
+from Rattle.rattlebell__datetime.specs.Rfc3339 use fraction_digits
+from Rattle.rattlebell__tracing.specs.Contexts use Context, span_of, trace_of
+from Rattle.rattlebell__tracing.specs.Escapes use is_unsafe
+from Rattle.rattlebell__tracing.specs.Scalars use
+    ShowsInstant, double_text, id_text, level_name, redacted_text, unix_nanos
+from Rattle.rattlebell__tracing.specs.Spans use
+    attributes_of_span, context_of_span, description_of, duration, events_of, kind_name, kind_of, links_of, name_of,
+    parent_of, span_of_ended, start_of, status_name, status_of, target_of
+from Rattle.rattlebell__tracing.specs.Values use dropped_of, entries_of
+from Rattle.rattlebell__tracing.types use
+    Array, Bool as Boolean, Bytes, Double, Empty, Int, Map, Redacted, String, attributes-Attributes,
+    attributes-Attributes-pair-list, attributes-Attributes-pair-list-cons, attributes-Attributes-pair-list-nil,
+    attributes-Attributes-pair-make, log_record-LogRecord, make, span-EndedSpan, span-Status, value-Value,
+    value-Value-list, value-Value-list-cons, value-Value-list-nil
+from RattleLanguage.Options use any
+from native.Bool use eqb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- Texts
+
+-- The escape of a string literal of Rust.
+abbrev pub escape : (character : ℕ) → List ℕ
+escape character = encode_all (default character)
+
+abbrev pub quoted_characters : (characters : List ℕ) → List ℕ
+quoted_characters [] = []
+quoted_characters (character ∷ rest) =
+    cond (eqb character 0x22 || eqb character 0x5c || is_unsafe character) (escape character) (encode character)
+    ++ quoted_characters rest
+
+abbrev pub quoted : (text : List ℕ) → List ℕ
+quoted text = bytes "\"" ++ quoted_characters (characters_of text) ++ bytes "\""
+
+-- A quote, a backslash, a brace, and `=` are parts of the grammar, and a space at an end would not be seen.
+abbrev pub is_bare : (text : List ℕ) → Bool
+is_bare text =
+    not (eqb (length text) 0)
+    && not (text_eq (take 1 text) (bytes " "))
+    && not (text_eq (drop (length text - 1) text) (bytes " "))
+    && not (any
+      (λ c. eqb c 0x22 || eqb c 0x5c || eqb c 0x7b || eqb c 0x7d || eqb c 0x3d || is_unsafe c)
+      (characters_of text))
+
+abbrev pub message_text : (message : List ℕ) → List ℕ
+message_text message = cond (is_bare message) message (quoted message)
+
+-- A target, a key, and a value end at a space, a bracket, or a comma, so none stands in a bare one.
+abbrev pub is_word : (text : List ℕ) → Bool
+is_word text =
+    is_bare text
+    && not (any
+      (λ c. eqb c 0x20 || eqb c 0x5b || eqb c 0x5d || eqb c 0x28 || eqb c 0x29 || eqb c 0x2c)
+      (characters_of text))
+
+abbrev pub word : (text : List ℕ) → List ℕ
+word text = cond (is_word text) text (quoted text)
+
+-- An array of this word alone would read as the place of a secret.
+abbrev pub quoted_if_redacted : (text : List ℕ) → List ℕ
+quoted_if_redacted text = cond (text_eq text (bytes "redacted")) (quoted text) (word text)
+
+-- ---- Values
+
+abbrev pub space_unless : (is_first : Bool) → List ℕ
+space_unless is_first = cond is_first [] (bytes " ")
+
+abbrev mutual
+  pub value_text : value-Value → List ℕ
+  value_text Empty = bytes "null"
+  value_text (String text) = quoted_if_redacted text
+  value_text (Boolean it) = cond it (bytes "true") (bytes "false")
+  value_text (Int n) = of_integer n
+  value_text (Double double) = double_text double
+  value_text (Bytes its_bytes) = quoted_if_redacted (encoded Standard true its_bytes)
+  value_text (Array items) = bytes "[" ++ items_text true items ++ bytes "]"
+  value_text (Map attributes) = attributes_text attributes
+  value_text Redacted = redacted_text
+
+  pub items_text : (is_first : Bool) → value-Value-list → List ℕ
+  items_text _ value-Value-list-nil = []
+  items_text is_first (value-Value-list-cons first rest) =
+      space_unless is_first ++ value_text first ++ items_text false rest
+
+  pub attributes_text : attributes-Attributes → List ℕ
+  attributes_text (make entries _) = bytes "{" ++ entries_text true entries ++ bytes "}"
+
+  pub entries_text : (is_first : Bool) → attributes-Attributes-pair-list → List ℕ
+  entries_text _ attributes-Attributes-pair-list-nil = []
+  entries_text is_first (attributes-Attributes-pair-list-cons (attributes-Attributes-pair-make key first) rest) =
+      space_unless is_first ++ word key ++ bytes "=" ++ value_text first ++ entries_text false rest
+
+-- ---- A duration
+
+-- The digits behind the point, up to the last that isn't zero. There is no point for no digits.
+abbrev pub fraction : (places rest : ℕ) → List ℕ
+fraction places rest = cond (eqb rest 0) [] (bytes "." ++ fraction_digits places rest)
+
+-- In a unit of as many nanoseconds as a power of ten says.
+abbrev pub in_unit : (places : ℕ) (name : List ℕ) (nanoseconds : ℕ) → List ℕ
+in_unit places name nanoseconds =
+    of_natural (nanoseconds / 10 ^ places) ++ fraction places (nanoseconds % 10 ^ places) ++ name
+
+-- The largest unit of which it is one at least. The sign of micro is U+00B5.
+abbrev pub duration_text : (nanoseconds : ℕ) → List ℕ
+duration_text nanoseconds =
+    cond (ltb nanoseconds (10 ^ 3)) (in_unit 0 (bytes "ns") nanoseconds) (
+      cond (ltb nanoseconds (10 ^ 6)) (in_unit 3 (encode 0xb5 ++ bytes "s") nanoseconds) (
+        cond (ltb nanoseconds (10 ^ 9)) (in_unit 6 (bytes "ms") nanoseconds) (in_unit 9 (bytes "s") nanoseconds)))
+
+-- ---- Fields
+
+abbrev pub line_field : (name value : List ℕ) → List ℕ
+line_field name value = bytes " " ++ name ++ bytes "=" ++ value
+
+abbrev pub count_field : (name : List ℕ) (count : ℕ) → List ℕ
+count_field name count = cond (eqb count 0) [] (line_field name (of_natural count))
+
+abbrev pub id_fields : Context → List ℕ
+id_fields context =
+    line_field (bytes "trace_id") (id_text (trace_of context))
+    ++ line_field (bytes "span_id") (id_text (span_of context))
+
+abbrev pub status_field : span-Status → List ℕ
+status_field status = elim (status_name status) [
+  | none ↦ []
+  | some name ↦
+      line_field (bytes "status") name
+      ++ cond (eqb (length (description_of status)) 0) [] (bytes "(" ++ quoted (description_of status) ++ bytes ")")
+]
+
+-- ---- The lines
+
+-- The level of a record, or what stands in its place for a span. The shortest has four letters and the longest five.
+abbrev pub padded : (word : List ℕ) → List ℕ
+padded word = cond (ltb (length word) 5) (word ++ bytes " ") word
+
+-- `time` is the text of the instant.
+abbrev pub line_head : (time its_word target message : List ℕ) → attributes-Attributes → List ℕ
+line_head time its_word target message attributes =
+    time ++ bytes " " ++ padded its_word ++ bytes " " ++ word target ++ bytes ": " ++ message_text message
+    ++ cond (eqb (length (entries_of attributes)) 0) [] (bytes " " ++ attributes_text attributes)
+
+abbrev pub record_line : (time : List ℕ) → log_record-LogRecord → List ℕ
+record_line time log =
+    line_head time (level_name log.level) log.target log.message log.attributes
+    ++ count_field (bytes "dropped_attributes") (dropped_of log.attributes)
+    ++ elim log.context [ none ↦ [] | some context ↦ id_fields context ]
+
+abbrev pub span_line : (time : List ℕ) → span-EndedSpan → List ℕ
+span_line time ended =
+    let span = span_of_ended ended in
+    line_head time (bytes "SPAN") (target_of span) (name_of span) (attributes_of_span span)
+    ++ line_field (bytes "kind") (kind_name (kind_of span))
+    ++ line_field (bytes "duration") (duration_text (duration ended))
+    ++ status_field (status_of span)
+    ++ count_field (bytes "events") (length (events_of span).0)
+    ++ count_field (bytes "links") (length (links_of span).0)
+    ++ count_field (bytes "dropped_attributes") (dropped_of (attributes_of_span span))
+    ++ count_field (bytes "dropped_events") (events_of span).1
+    ++ count_field (bytes "dropped_links") (links_of span).1
+    ++ id_fields (context_of_span span)
+    ++ elim (parent_of span) [ none ↦ [] | some parent ↦ line_field (bytes "parent_id") (id_text (span_of parent)) ]
+
+-- An instant has one text alone, as `made_once` of the laws of `datetime` shows. So one line fits each of these.
+abbrev pub IsLineHead : (nanoseconds : ℕ) (its_word target message : List ℕ) → attributes-Attributes → (line : List ℕ)
+    → Type 0
+IsLineHead nanoseconds its_word target message attributes line =
+    (time : List ℕ) × ShowsInstant nanoseconds time × (line ≡ line_head time its_word target message attributes)
+
+abbrev pub IsRecordLine : log_record-LogRecord → (line : List ℕ) → Type 0
+IsRecordLine log line = (time : List ℕ) × ShowsInstant (unix_nanos log.time) time × (line ≡ record_line time log)
+
+abbrev pub IsSpanLine : span-EndedSpan → (line : List ℕ) → Type 0
+IsSpanLine ended line =
+    (time : List ℕ) × ShowsInstant (unix_nanos (start_of (span_of_ended ended))) time × (line ≡ span_line time ended)

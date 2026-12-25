@@ -6,14 +6,14 @@
 //! The members stand in the order of the messages. A plain field at its default is left out, as proto3
 //! does; a member of the `oneof` of `AnyValue` never is, since its presence names the type.
 
-use std::collections::BTreeMap;
+use std::lang::rust::native::BTreeMap;
 
 use rattlebell__json::Value as Json;
 
 use crate::attributes::Attributes;
 use crate::json_parts::{
     build_json_object, build_nonempty_json_array, build_redacted_json, bytes_to_json, double_to_json,
-    nonempty_text_to_json, nonzero_to_json, text_to_json,
+    natural_to_json, nonempty_text_to_json, nonzero_to_json, text_to_json,
 };
 use crate::log_record::LogRecord;
 use crate::span::{EndedSpan, Event, Link, Status};
@@ -28,31 +28,47 @@ const HAS_IS_REMOTE: u32 = 0x100;
 const IS_REMOTE: u32 = 0x200;
 
 /// The body of a POST to `/v1/traces`: the given spans of the program `resource` describes.
-pub fn otlp_traces(resource: &Attributes, spans: &[EndedSpan]) -> String {
-    let spans = spans.iter().map(|span| (span.span().target(), span_to_json(span)));
-    build_request(resource, ["resourceSpans", "scopeSpans", "spans"], spans)
+pub fn otlp_traces(resource: &Attributes, spans: &[EndedSpan]) -> String
+    ensures { result ≡ specs.traces_request resource.now spans.now }
+{
+    let mut items = Vec::with_capacity(spans.len());
+    for span in spans {
+        items.push((span.span().target(), span_to_json(span)));
+    }
+    build_request(resource, "resourceSpans", "scopeSpans", "spans", items)
 }
 
 /// The body of a POST to `/v1/logs`: the given records of the program `resource` describes.
-pub fn otlp_logs(resource: &Attributes, records: &[LogRecord]) -> String {
-    let records = records.iter().map(|record| (record.target.as_str(), record_to_json(record)));
-    build_request(resource, ["resourceLogs", "scopeLogs", "logRecords"], records)
+pub fn otlp_logs(resource: &Attributes, records: &[LogRecord]) -> String
+    ensures { result ≡ specs.logs_request resource.now records.now }
+{
+    let mut items = Vec::with_capacity(records.len());
+    for record in records {
+        items.push((record.target.as_str(), record_to_json(record)));
+    }
+    build_request(resource, "resourceLogs", "scopeLogs", "logRecords", items)
 }
 
 /// The request for `items`, each with its target, under the names of its three lists from the outside
 /// in.
-fn build_request<'a>(
+fn build_request(
     resource: &Attributes,
-    names: [&str; 3],
-    items: impl Iterator<Item = (&'a str, Json)>,
-) -> String {
-    let [resources_name, scopes_name, items_name] = names;
-    let scopes = group_by_target(items).into_iter().map(|(target, items)| {
-        build_json_object([
+    resources_name: &str,
+    scopes_name: &str,
+    items_name: &str,
+    items: Vec<(&str, Json)>,
+) -> String
+    ensures {
+        result ≡ specs.request resources_name.now scopes_name.now items_name.now resource.now (specs.named items)
+    }
+{
+    let mut scopes = Vec::new();
+    for (target, items) in group_by_target(items) {
+        scopes.push(build_json_object([
             ("scope", Some(build_json_object([("name", nonempty_text_to_json(target))]))),
             (items_name, Some(Json::Array(items))),
-        ])
-    });
+        ]));
+    }
     let resource = build_json_object([
         ("attributes", nonempty_attributes_to_json(resource)),
         ("droppedAttributesCount", nonzero_to_json(resource.dropped())),
@@ -63,44 +79,66 @@ fn build_request<'a>(
 }
 
 /// The items of each target, the targets in the order of their first item.
-fn group_by_target<'a>(items: impl Iterator<Item = (&'a str, Json)>) -> Vec<(&'a str, Vec<Json>)> {
+fn group_by_target<'a>(items: Vec<(&'a str, Json)>) -> Vec<(&'a str, Vec<Json>)>
+    ensures { specs.named result ≡ specs.grouped (specs.named items) }
+{
     let mut groups: Vec<(&'a str, Vec<Json>)> = Vec::new();
     // A tree and no hash map, whose seed is fixed, so that chosen targets could all collide.
     let mut places: BTreeMap<&'a str, usize> = BTreeMap::new();
     for (target, item) in items {
-        let place = *places.entry(target).or_insert(groups.len());
-        match groups.get_mut(place) {
-            Some((_, items)) => items.push(item),
-            None => groups.push((target, vec![item])),
+        match places.get(target) {
+            Some(place) => groups[*place].1.push(item),
+            None => {
+                places.insert(target, groups.len());
+                groups.push((target, vec![item]));
+            }
         }
     }
     groups
 }
 
-fn span_to_json(ended: &EndedSpan) -> Json {
+fn span_to_json(ended: &EndedSpan) -> Json
+    ensures { result ≡ specs.span_message ended.now }
+{
     let span = ended.span();
     let context = span.context();
+    let (parent_span_id, is_remote) = match span.parent() {
+        None => (None, false),
+        Some(parent) => (Some(Json::String(parent.span_id().to_string())), parent.is_remote()),
+    };
     build_json_object([
-        ("traceId", Some(text_to_json(context.trace_id()))),
-        ("spanId", Some(text_to_json(context.span_id()))),
+        ("traceId", Some(Json::String(context.trace_id().to_string()))),
+        ("spanId", Some(Json::String(context.span_id().to_string()))),
         ("traceState", nonempty_trace_state_to_json(context)),
-        ("parentSpanId", span.parent().map(|parent| text_to_json(parent.span_id()))),
-        ("flags", nonzero_to_json(compute_span_flags(context, span.parent()))),
+        ("parentSpanId", parent_span_id),
+        ("flags", nonzero_to_json(compute_span_flags(context, is_remote))),
         ("name", nonempty_text_to_json(span.name())),
-        ("kind", Some(Json::from(span.kind() as u64))),
+        ("kind", Some(natural_to_json(span.kind() as u64))),
         ("startTimeUnixNano", nonzero_time_to_json(span.start())),
         ("endTimeUnixNano", nonzero_time_to_json(ended.end())),
         ("attributes", nonempty_attributes_to_json(span.attributes())),
         ("droppedAttributesCount", nonzero_to_json(span.attributes().dropped())),
-        ("events", build_nonempty_json_array(span.events().iter().map(event_to_json))),
+        ("events", build_nonempty_json_array(events_to_json(span.events()))),
         ("droppedEventsCount", nonzero_to_json(span.dropped_events())),
-        ("links", build_nonempty_json_array(span.links().iter().map(link_to_json))),
+        ("links", build_nonempty_json_array(links_to_json(span.links()))),
         ("droppedLinksCount", nonzero_to_json(span.dropped_links())),
         ("status", nonempty_status_to_json(span.status())),
     ])
 }
 
-fn event_to_json(event: &Event) -> Json {
+fn events_to_json(events: &[Event]) -> Vec<Json>
+    ensures { result ≡ specs.event_messages events.now }
+{
+    let mut messages = Vec::with_capacity(events.len());
+    for event in events {
+        messages.push(event_to_json(event));
+    }
+    messages
+}
+
+fn event_to_json(event: &Event) -> Json
+    ensures { result ≡ specs.event_message event.now }
+{
     build_json_object([
         ("timeUnixNano", nonzero_time_to_json(event.time)),
         ("name", nonempty_text_to_json(&event.name)),
@@ -109,47 +147,74 @@ fn event_to_json(event: &Event) -> Json {
     ])
 }
 
-fn link_to_json(link: &Link) -> Json {
+fn links_to_json(links: &[Link]) -> Vec<Json>
+    ensures { result ≡ specs.link_messages links.now }
+{
+    let mut messages = Vec::with_capacity(links.len());
+    for link in links {
+        messages.push(link_to_json(link));
+    }
+    messages
+}
+
+fn link_to_json(link: &Link) -> Json
+    ensures { result ≡ specs.link_message link.now }
+{
+    let context = &link.context;
     build_json_object([
-        ("traceId", Some(text_to_json(link.context.trace_id()))),
-        ("spanId", Some(text_to_json(link.context.span_id()))),
-        ("traceState", nonempty_trace_state_to_json(&link.context)),
+        ("traceId", Some(Json::String(context.trace_id().to_string()))),
+        ("spanId", Some(Json::String(context.span_id().to_string()))),
+        ("traceState", nonempty_trace_state_to_json(context)),
         ("attributes", nonempty_attributes_to_json(&link.attributes)),
         ("droppedAttributesCount", nonzero_to_json(link.attributes.dropped())),
-        ("flags", nonzero_to_json(compute_span_flags(&link.context, Some(&link.context)))),
+        ("flags", nonzero_to_json(compute_span_flags(context, context.is_remote()))),
     ])
 }
 
-fn record_to_json(record: &LogRecord) -> Json {
-    let context = record.context.as_ref();
+fn record_to_json(record: &LogRecord) -> Json
+    ensures { result ≡ specs.record_message record.now }
+{
+    let (flags, trace_id, span_id) = match &record.context {
+        None => (None, None, None),
+        Some(context) => (
+            nonzero_to_json(context.trace_flags() as u32),
+            Some(Json::String(context.trace_id().to_string())),
+            Some(Json::String(context.span_id().to_string())),
+        ),
+    };
     build_json_object([
         ("timeUnixNano", nonzero_time_to_json(record.time)),
         // The time it was observed, which is the same for a record that originates here.
         ("observedTimeUnixNano", nonzero_time_to_json(record.time)),
-        ("severityNumber", Some(Json::from(record.level.severity_number() as u64))),
+        ("severityNumber", Some(natural_to_json(record.level.severity_number() as u64))),
         ("severityText", Some(text_to_json(record.level.name()))),
         ("body", Some(build_string_value(&record.message))),
         ("attributes", nonempty_attributes_to_json(&record.attributes)),
         ("droppedAttributesCount", nonzero_to_json(record.attributes.dropped())),
-        ("flags", context.and_then(|context| nonzero_to_json(context.trace_flags() as u32))),
-        ("traceId", context.map(|context| text_to_json(context.trace_id()))),
-        ("spanId", context.map(|context| text_to_json(context.span_id()))),
+        ("flags", flags),
+        ("traceId", trace_id),
+        ("spanId", span_id),
     ])
 }
 
-/// The `SpanFlags`: the trace flags of `context`, and whether `origin`, the parent of a span or the
-/// context of a link, came from another program.
-fn compute_span_flags(context: &SpanContext, origin: Option<&SpanContext>) -> u32 {
-    let is_remote = origin.is_some_and(|origin| origin.is_remote());
+/// The `SpanFlags`: the trace flags of `context`, and whether the parent of a span or the context of a
+/// link came from another program.
+fn compute_span_flags(context: &SpanContext, is_remote: bool) -> u32
+    ensures { result ≡ specs.span_flags context.now is_remote }
+{
     context.trace_flags() as u32 | HAS_IS_REMOTE | if is_remote { IS_REMOTE } else { 0 }
 }
 
-fn nonempty_trace_state_to_json(context: &SpanContext) -> Option<Json> {
+fn nonempty_trace_state_to_json(context: &SpanContext) -> Option<Json>
+    ensures { result ≡ specs.nonempty_string (specs.written_state (specs.tracestate_of context.now)) }
+{
     nonempty_text_to_json(&context.state().to_string())
 }
 
 /// The message `Status`, or `None` for `Status::Unset`, whose message would be empty.
-fn nonempty_status_to_json(status: &Status) -> Option<Json> {
+fn nonempty_status_to_json(status: &Status) -> Option<Json>
+    ensures { result ≡ specs.status_message status.now }
+{
     let code = match status {
         Status::Unset => return None,
         Status::Ok => 1u64,
@@ -157,35 +222,49 @@ fn nonempty_status_to_json(status: &Status) -> Option<Json> {
     };
     Some(build_json_object([
         ("message", nonempty_text_to_json(status.description())),
-        ("code", Some(Json::from(code))),
+        ("code", Some(natural_to_json(code))),
     ]))
 }
 
 /// The nanoseconds as a decimal string, since a JSON number may lose digits of 64 bits.
-fn nonzero_time_to_json(time: Timestamp) -> Option<Json> {
+fn nonzero_time_to_json(time: Timestamp) -> Option<Json>
+    ensures { result ≡ specs.nonzero_time time }
+{
     let nanos = time.unix_nanos();
-    (nanos != 0).then(|| text_to_json(nanos))
+    if nanos == 0 { None } else { Some(Json::String(nanos.to_string())) }
 }
 
 /// The list of `KeyValue` of `attributes`, or `None` for none.
-fn nonempty_attributes_to_json(attributes: &Attributes) -> Option<Json> {
-    build_nonempty_json_array(attributes.iter().map(|(key, value)| {
-        build_json_object([("key", Some(text_to_json(key))), ("value", Some(value_to_json(value)))])
-    }))
+fn nonempty_attributes_to_json(attributes: &Attributes) -> Option<Json>
+    ensures { result ≡ specs.key_values attributes.now }
+{
+    let mut members = Vec::new();
+    for (key, value) in attributes {
+        members.push(build_json_object([
+            ("key", Some(text_to_json(key))),
+            ("value", Some(value_to_json(value))),
+        ]));
+    }
+    build_nonempty_json_array(members)
 }
 
 /// The message `AnyValue` of `value`.
-fn value_to_json(value: &Value) -> Json {
+fn value_to_json(value: &Value) -> Json
+    ensures { result ≡ specs.any_value value.now }
+{
     let (name, member) = match value {
         Value::Empty => return build_json_object([]),
         Value::String(content) => return build_string_value(content),
         Value::Bool(is_true) => ("boolValue", Json::Bool(*is_true)),
-        Value::Int(number) => ("intValue", text_to_json(number)),
+        Value::Int(number) => ("intValue", Json::String(number.to_string())),
         Value::Double(number) => ("doubleValue", double_to_json(*number)),
         Value::Bytes(content) => ("bytesValue", bytes_to_json(content)),
         Value::Array(items) => {
-            let values = build_nonempty_json_array(items.iter().map(value_to_json));
-            ("arrayValue", build_json_object([("values", values)]))
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(value_to_json(item));
+            }
+            ("arrayValue", build_json_object([("values", build_nonempty_json_array(values))]))
         }
         Value::Map(entries) => {
             ("kvlistValue", build_json_object([("values", nonempty_attributes_to_json(entries))]))
@@ -196,6 +275,8 @@ fn value_to_json(value: &Value) -> Json {
 }
 
 /// The message `AnyValue` of a text.
-fn build_string_value(content: &str) -> Json {
+fn build_string_value(content: &str) -> Json
+    ensures { result ≡ specs.string_value content.now }
+{
     build_json_object([("stringValue", Some(text_to_json(content)))])
 }
