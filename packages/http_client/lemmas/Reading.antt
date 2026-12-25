@@ -1,0 +1,408 @@
+-- What the readers of a head and of the trailers make of a text, of the same text with more bytes behind it, and of what
+-- stands before the rest they leave.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.rattlebell__http_client.specs.Headers use continued
+from Rattle.rattlebell__http_client.specs.Lemmas.Lines use broken_grows, too_long_grows, whole_grows, whole_splits
+from Rattle.rattlebell__http_client.specs.Responses use
+    Line, Read, broken, field_of, is_folded, less, line_of, read_after, read_fields, read_head, read_lines, reads,
+    refuses, status_line, too_long, unended, waits, whole, with_line
+from Rattle.rattlebell__http_client.specs.Syntax use is_field_text, line_end, trimmed
+from Rattle.rattlebell__http_client.types use
+    HeadTooLarge, InvalidLineEnd, error-ResponseError, headers-Field, headers-Headers, response-FieldReader,
+    response-HeadReader, response-ResponseHead, response-StatusLine
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from native.Bool use eqb
+from native.List use length, lengths
+from std.Bool use false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- One line and the lines after it
+
+abbrev after_field : (rest : List ℕ) → Result response-FieldReader error-ResponseError
+    → Read response-FieldReader headers-Headers
+after_field rest (Err error) = refuses error
+after_field rest (Ok next) = read_fields next rest
+
+abbrev pub after_line : response-FieldReader → (text : List ℕ) → Line → Read response-FieldReader headers-Headers
+after_line reader text unended = waits reader text
+after_line reader text too_long = refuses HeadTooLarge
+after_line reader text broken = refuses InvalidLineEnd
+after_line reader text (whole [] rest) = reads reader.headers rest
+after_line reader text (whole (x ∷ line) rest) = after_field rest (with_line (less reader (x ∷ line)) (x ∷ line))
+
+rest_is_shorter : (most : ℕ) (text line rest : List ℕ) → line_of most text ≡ whole line rest
+    → suc (length rest) ≤ length text
+rest_is_shorter most text line rest is = grind (whole_splits most text line rest is, lengths)
+
+-- A fuel of the length of the text reads what any more reads.
+same_lines : (one two : ℕ) (reader : response-FieldReader) (text : List ℕ)
+    → length text ≤ one → length text ≤ two
+    → read_lines one reader text ≡ read_lines two reader text
+same_lines zero zero reader text _ _ = refl
+same_lines zero (suc two) reader [] _ _ = grind only
+same_lines zero (suc two) reader (x ∷ text) within _ = absurd (grind only within)
+same_lines (suc one) zero reader [] _ _ = grind only
+same_lines (suc one) zero reader (x ∷ text) _ within = absurd (grind only within)
+same_lines (suc one) (suc two) reader text within within' =
+    by_line (line_of reader.bytes_left text) refl (same_lines one two)
+  where
+  Later : Type 0
+  Later = (next : response-FieldReader) (rest : List ℕ) → length rest ≤ one → length rest ≤ two
+      → read_lines one next rest ≡ read_lines two next rest
+
+  by_line : (line : Line) → line_of reader.bytes_left text ≡ line → Later
+      → read_lines (suc one) reader text ≡ read_lines (suc two) reader text
+  by_line unended is _ = grind only is
+  by_line too_long is _ = grind only is
+  by_line broken is _ = grind only is
+  by_line (whole [] rest) is _ = grind only is
+  by_line (whole (x ∷ line) rest) is later = by_field (with_line (less reader (x ∷ line)) (x ∷ line)) refl
+    where
+    short : suc (length rest) ≤ length text
+    short = rest_is_shorter reader.bytes_left text (x ∷ line) rest is
+
+    by_field : (made : Result response-FieldReader error-ResponseError)
+        → with_line (less reader (x ∷ line)) (x ∷ line) ≡ made
+        → read_lines (suc one) reader text ≡ read_lines (suc two) reader text
+    by_field (Err error) made = grind only (is, made)
+    by_field (Ok next) made =
+        grind only (is, made, later next rest (omega only (short, within)) (omega only (short, within')))
+
+-- The fields of a text are those of its first line and of the text after it.
+pub fields_step : (reader : response-FieldReader) (text : List ℕ)
+    → read_fields reader text ≡ after_line reader text (line_of reader.bytes_left text)
+fields_step reader [] = grind only
+fields_step reader (y ∷ text) = by_line (line_of reader.bytes_left (y ∷ text)) refl
+  where
+  by_line : (line : Line) → line_of reader.bytes_left (y ∷ text) ≡ line
+      → read_lines (suc (length text)) reader (y ∷ text) ≡ after_line reader (y ∷ text) line
+  by_line unended is = grind only is
+  by_line too_long is = grind only is
+  by_line broken is = grind only is
+  by_line (whole [] rest) is = grind only is
+  by_line (whole (x ∷ line) rest) is = by_field (with_line (less reader (x ∷ line)) (x ∷ line)) refl
+    where
+    short : suc (length rest) ≤ length (y ∷ text)
+    short = rest_is_shorter reader.bytes_left (y ∷ text) (x ∷ line) rest is
+
+    by_field : (made : Result response-FieldReader error-ResponseError)
+        → with_line (less reader (x ∷ line)) (x ∷ line) ≡ made
+        → read_lines (suc (length text)) reader (y ∷ text) ≡ after_field rest made
+    by_field (Err error) made = grind only (is, made)
+    by_field (Ok next) made =
+        grind only (is, made, same_lines (length text) (length rest) next rest (omega only short) omega)
+
+-- ---- More bytes
+
+-- What a reader made of a text, once `more` stands behind it: one that waited reads on from what it left.
+abbrev pub grown : {Reader Value : Type 0} → (Reader → List ℕ → Read Reader Value) → (more : List ℕ)
+    → Read Reader Value → Read Reader Value
+grown read more (waits next rest) = read next (rest ++ more)
+grown read more (reads value rest) = reads value (rest ++ more)
+grown read more (refuses error) = refuses error
+
+grown_lines : (fuel : ℕ) (reader : response-FieldReader) (text more : List ℕ) → length text ≤ fuel
+    → read_fields reader (text ++ more) ≡ grown read_fields more (read_fields reader text)
+grown_lines zero reader [] more _ = grind only
+grown_lines zero reader (x ∷ text) more within = absurd (grind only within)
+grown_lines (suc fuel) reader text more within =
+    by_line (line_of reader.bytes_left text) refl (grown_lines fuel)
+  where
+  Later : Type 0
+  Later = (next : response-FieldReader) (rest more : List ℕ) → length rest ≤ fuel
+      → read_fields next (rest ++ more) ≡ grown read_fields more (read_fields next rest)
+
+  -- Both sides by the first line alone.
+  by_after : (line longer : Line)
+      → line_of reader.bytes_left text ≡ line
+      → line_of reader.bytes_left (text ++ more) ≡ longer
+      → after_line reader (text ++ more) longer ≡ grown read_fields more (after_line reader text line)
+      → read_fields reader (text ++ more) ≡ grown read_fields more (read_fields reader text)
+  by_after line longer is is_longer same =
+      fields_step reader (text ++ more) ∙ ap (after_line reader (text ++ more)) is_longer ∙ same
+        ∙ sym (ap (λ it. grown read_fields more it) (fields_step reader text ∙ ap (after_line reader text) is))
+
+  by_line : (line : Line) → line_of reader.bytes_left text ≡ line → Later
+      → read_fields reader (text ++ more) ≡ grown read_fields more (read_fields reader text)
+  by_line unended is _ =
+      sym (ap (λ it. grown read_fields more it) (fields_step reader text ∙ ap (after_line reader text) is))
+  by_line too_long is _ = by_after too_long too_long is (too_long_grows reader.bytes_left text more is) refl
+  by_line broken is _ = by_after broken broken is (broken_grows reader.bytes_left text more is) refl
+  by_line (whole [] rest) is _ =
+      by_after (whole [] rest) (whole [] (rest ++ more)) is (whole_grows reader.bytes_left text more [] rest is) refl
+  by_line (whole (x ∷ line) rest) is later =
+      by_after (whole (x ∷ line) rest) (whole (x ∷ line) (rest ++ more)) is
+        (whole_grows reader.bytes_left text more (x ∷ line) rest is)
+        (by_field (with_line (less reader (x ∷ line)) (x ∷ line)))
+    where
+    short : suc (length rest) ≤ length text
+    short = rest_is_shorter reader.bytes_left text (x ∷ line) rest is
+
+    by_field : (made : Result response-FieldReader error-ResponseError)
+        → after_field (rest ++ more) made ≡ grown read_fields more (after_field rest made)
+    by_field (Err error) = refl
+    by_field (Ok next) = later next rest more (omega only (short, within))
+
+pub fields_grow : (reader : response-FieldReader) (text more : List ℕ)
+    → read_fields reader (text ++ more) ≡ grown read_fields more (read_fields reader text)
+fields_grow reader text more = grown_lines (length text) reader text more omega
+
+-- What the fields after a status line make of the head.
+abbrev after_status : response-StatusLine → Read response-FieldReader headers-Headers
+    → Read response-HeadReader response-ResponseHead
+after_status status (refuses error) = refuses error
+after_status status (waits fields rest) = waits (record { status_line = some status; fields = fields }) rest
+after_status status (reads headers rest) = reads (record {
+    response = record { status = status.status; headers = headers };
+    is_http_1_0 = status.is_http_1_0
+  }) rest
+
+pub after_is : (status : response-StatusLine) (fields : response-FieldReader) (text : List ℕ)
+    → read_after status fields text ≡ after_status status (read_fields fields text)
+after_is status fields text = by_read (read_fields fields text)
+  where
+  by_read : (read : Read response-FieldReader headers-Headers)
+      → elim read [
+          | refuses error ↦ refuses error
+          | waits fields rest ↦ waits (record { status_line = some status; fields = fields }) rest
+          | reads headers rest ↦ reads (record {
+              response = record { status = status.status; headers = headers };
+              is_http_1_0 = status.is_http_1_0
+            }) rest
+        ] ≡ after_status status read
+  by_read (refuses error) = refl
+  by_read (waits fields rest) = refl
+  by_read (reads headers rest) = refl
+
+after_grows : (status : response-StatusLine) (fields : response-FieldReader) (text more : List ℕ)
+    → read_after status fields (text ++ more) ≡ grown read_head more (read_after status fields text)
+after_grows status fields text more =
+    after_is status fields (text ++ more) ∙ ap (after_status status) (fields_grow fields text more)
+      ∙ by_read (read_fields fields text) ∙ sym (ap (λ it. grown read_head more it) (after_is status fields text))
+  where
+  by_read : (read : Read response-FieldReader headers-Headers)
+      → after_status status (grown read_fields more read) ≡ grown read_head more (after_status status read)
+  by_read (refuses error) = refl
+  by_read (waits next rest) = sym (after_is status next (rest ++ more))
+  by_read (reads headers rest) = refl
+
+abbrev pub reader_with : Option response-StatusLine → response-FieldReader → response-HeadReader
+reader_with status fields = record { status_line = status; fields = fields }
+
+-- What the status line makes of the head.
+abbrev pub after_first : response-HeadReader → (text : List ℕ) → Line → Read response-HeadReader response-ResponseHead
+after_first reader text unended = waits reader text
+after_first reader text too_long = refuses HeadTooLarge
+after_first reader text broken = refuses InvalidLineEnd
+after_first reader text (whole line rest) = elim (status_line line) [
+  | Err error ↦ refuses error
+  | Ok status ↦ read_after status (less reader.fields line) rest
+]
+
+-- A reader that has no status line yet.
+pub first_is : (fields : response-FieldReader) (text : List ℕ)
+    → read_head (reader_with none fields) text
+      ≡ after_first (reader_with none fields) text (line_of fields.bytes_left text)
+first_is fields text = by_line (line_of fields.bytes_left text) refl
+  where
+  by_line : (line : Line) → line_of fields.bytes_left text ≡ line
+      → read_head (reader_with none fields) text ≡ after_first (reader_with none fields) text line
+  by_line unended is = grind only is
+  by_line too_long is = grind only is
+  by_line broken is = grind only is
+  by_line (whole line rest) is = grind only is
+
+pub head_grows : (reader : response-HeadReader) (text more : List ℕ)
+    → read_head reader (text ++ more) ≡ grown read_head more (read_head reader text)
+head_grows reader text more = by_status reader.status_line reader.fields
+  where
+  by_status : (status : Option response-StatusLine) (fields : response-FieldReader)
+      → read_head (reader_with status fields) (text ++ more)
+        ≡ grown read_head more (read_head (reader_with status fields) text)
+  by_status (some status) fields = after_grows status fields text more
+  by_status none fields = by_line (line_of fields.bytes_left text) refl
+    where
+    first : response-HeadReader
+    first = reader_with none fields
+
+    by_after : (line longer : Line)
+        → line_of fields.bytes_left text ≡ line
+        → line_of fields.bytes_left (text ++ more) ≡ longer
+        → after_first first (text ++ more) longer ≡ grown read_head more (after_first first text line)
+        → read_head first (text ++ more) ≡ grown read_head more (read_head first text)
+    by_after line longer is is_longer same =
+        first_is fields (text ++ more) ∙ ap (after_first first (text ++ more)) is_longer ∙ same
+          ∙ sym (ap (λ it. grown read_head more it) (first_is fields text ∙ ap (after_first first text) is))
+
+    by_line : (line : Line) → line_of fields.bytes_left text ≡ line
+        → read_head first (text ++ more) ≡ grown read_head more (read_head first text)
+    by_line unended is =
+        sym (ap (λ it. grown read_head more it) (first_is fields text ∙ ap (after_first first text) is))
+    by_line too_long is = by_after too_long too_long is (too_long_grows fields.bytes_left text more is) refl
+    by_line broken is = by_after broken broken is (broken_grows fields.bytes_left text more is) refl
+    by_line (whole line rest) is =
+        by_after (whole line rest) (whole line (rest ++ more)) is (whole_grows fields.bytes_left text more line rest is)
+          (by_made (status_line line))
+      where
+      by_made : (made : Result response-StatusLine error-ResponseError)
+          → elim made [
+              | Err error ↦ refuses error
+              | Ok status ↦ read_after status (less fields line) (rest ++ more)
+            ]
+            ≡ grown read_head more (elim made [
+              | Err error ↦ refuses error
+              | Ok status ↦ read_after status (less fields line) rest
+            ])
+      by_made (Err error) = refl
+      by_made (Ok status) = after_grows status (less fields line) rest more
+
+-- ---- What is left
+
+-- The rest stands at the end of the text.
+abbrev pub EndsIn : (rest text : List ℕ) → Type 0
+EndsIn rest text = (front : List ℕ) × (text ≡ front ++ rest)
+
+ends_later : {rest middle text : List ℕ} → EndsIn rest middle → EndsIn middle text → EndsIn rest text
+ends_later {rest = rest} (front, is) (before, is') =
+    (before ++ front, is' ∙ ap (λ it. before ++ it) is ∙ sym (append_assoc before front rest))
+
+after_the_line : (most : ℕ) (text line rest : List ℕ) → line_of most text ≡ whole line rest → EndsIn rest text
+after_the_line most text line rest is = (line ++ line_end, (whole_splits most text line rest is).0)
+
+continued_length : (fields : List headers-Field) (text : List ℕ) (headers : headers-Headers)
+    → continued (record { fields = fields }) text ≡ some headers
+    → length headers.fields ≡ length fields
+continued_length [] text headers is = absurd (grind only is)
+continued_length (field ∷ []) text headers is = grind only is
+continued_length (field ∷ next ∷ rest) text headers is =
+    by_rest (continued (record { fields = next ∷ rest }) text) refl (continued_length (next ∷ rest) text)
+  where
+  by_rest : (made : Option headers-Headers) → continued (record { fields = next ∷ rest }) text ≡ made
+      → ((later : headers-Headers) → continued (record { fields = next ∷ rest }) text ≡ some later
+        → length later.fields ≡ length (next ∷ rest))
+      → length headers.fields ≡ length (field ∷ next ∷ rest)
+  by_rest none made _ = absurd (grind only (is, made))
+  by_rest (some later) made same = grind only (is, made, same later made)
+
+-- The fields of a reader, and those it may still take.
+abbrev pub most_fields : response-FieldReader → ℕ
+most_fields reader = length reader.headers.fields + reader.fields_left
+
+line_adds : (reader next : response-FieldReader) (line : List ℕ) → with_line reader line ≡ Ok next
+    → most_fields next ≡ most_fields reader
+line_adds reader next line is = by_bool (is_folded line)
+    (λ folded. by_bool (is_field_text (trimmed line))
+      (λ text. by_folded folded text (continued reader.headers (trimmed line)) refl)
+      (λ other. absurd (grind only (folded, other, is))))
+    (λ first. by_bool (eqb reader.fields_left 0)
+      (λ full. absurd (grind only (first, full, is)))
+      (λ free. by_field first free (field_of line) refl))
+  where
+  by_folded : is_folded line ≡ true → is_field_text (trimmed line) ≡ true
+      → (made : Option headers-Headers) → continued reader.headers (trimmed line) ≡ made
+      → most_fields next ≡ most_fields reader
+  by_folded folded text none made = absurd (grind only (folded, text, made, is))
+  by_folded folded text (some headers) made =
+      grind only (folded, text, made, is, continued_length reader.headers.fields (trimmed line) headers made)
+
+  by_field : is_folded line ≡ false → eqb reader.fields_left 0 ≡ false
+      → (made : Option (List ℕ × List ℕ)) → field_of line ≡ made
+      → most_fields next ≡ most_fields reader
+  by_field first free none made = absurd (grind only (first, free, made, is))
+  by_field first free (some (name, value)) made = grind (first, free, made, is, lengths)
+
+abbrev pub LeavesFields : (most : ℕ) (text : List ℕ) → Read response-FieldReader headers-Headers → Type 0
+LeavesFields most text (waits next rest) = EndsIn rest text × (most_fields next ≤ most)
+LeavesFields most text (reads headers rest) = EndsIn rest text × (length headers.fields ≤ most)
+LeavesFields most text (refuses _) = ⊤
+
+leaves_lines : (fuel most : ℕ) (reader : response-FieldReader) (text : List ℕ) → length text ≤ fuel
+    → most_fields reader ≤ most
+    → LeavesFields most text (read_fields reader text)
+leaves_lines zero most reader (x ∷ text) within _ = absurd (grind only within)
+leaves_lines zero most reader [] _ fits = (([], refl), fits)
+leaves_lines (suc fuel) most reader text within fits =
+    subst (LeavesFields most text) (sym (fields_step reader text))
+      (by_line (line_of reader.bytes_left text) refl (leaves_lines fuel most))
+  where
+  Later : Type 0
+  Later = (next : response-FieldReader) (rest : List ℕ) → length rest ≤ fuel → most_fields next ≤ most
+      → LeavesFields most rest (read_fields next rest)
+
+  further : (rest : List ℕ) (read : Read response-FieldReader headers-Headers) → EndsIn rest text
+      → LeavesFields most rest read → LeavesFields most text read
+  further rest (waits next left) ends (later, fits) = (ends_later later ends, fits)
+  further rest (reads headers left) ends (later, fits) = (ends_later later ends, fits)
+  further rest (refuses _) _ _ = tt
+
+  by_line : (line : Line) → line_of reader.bytes_left text ≡ line → Later
+      → LeavesFields most text (after_line reader text line)
+  by_line unended _ _ = (([], refl), fits)
+  by_line too_long _ _ = tt
+  by_line broken _ _ = tt
+  by_line (whole [] rest) is _ = (after_the_line reader.bytes_left text [] rest is, omega only fits)
+  by_line (whole (x ∷ line) rest) is later = by_field (with_line (less reader (x ∷ line)) (x ∷ line)) refl
+    where
+    short : suc (length rest) ≤ length text
+    short = rest_is_shorter reader.bytes_left text (x ∷ line) rest is
+
+    by_field : (made : Result response-FieldReader error-ResponseError)
+        → with_line (less reader (x ∷ line)) (x ∷ line) ≡ made
+        → LeavesFields most text (after_field rest made)
+    by_field (Err error) _ = tt
+    by_field (Ok next) made =
+        let same = line_adds (less reader (x ∷ line)) next (x ∷ line) made in
+        further rest (read_fields next rest) (after_the_line reader.bytes_left text (x ∷ line) rest is)
+          (later next rest (omega only (short, within)) (omega only (same, fits)))
+
+-- A reader leaves the end of the text, and has no more fields than it may take.
+pub fields_leave : (most : ℕ) (reader : response-FieldReader) (text : List ℕ) → most_fields reader ≤ most
+    → LeavesFields most text (read_fields reader text)
+fields_leave most reader text = leaves_lines (length text) most reader text omega
+
+abbrev pub LeavesHead : (most : ℕ) (text : List ℕ) → Read response-HeadReader response-ResponseHead → Type 0
+LeavesHead most text (waits next rest) = EndsIn rest text × (most_fields next.fields ≤ most)
+LeavesHead most text (reads head rest) = EndsIn rest text × (length head.response.headers.fields ≤ most)
+LeavesHead most text (refuses _) = ⊤
+
+pub head_leaves : (most : ℕ) (reader : response-HeadReader) (text : List ℕ) → most_fields reader.fields ≤ most
+    → LeavesHead most text (read_head reader text)
+head_leaves most reader text fits = by_status reader.status_line reader.fields fits
+  where
+  by_after : (status : response-StatusLine) (rest : List ℕ) → EndsIn rest text
+      → (read : Read response-FieldReader headers-Headers) → LeavesFields most rest read
+      → LeavesHead most text (after_status status read)
+  by_after status rest ends (waits next left) (later, fits) = (ends_later later ends, fits)
+  by_after status rest ends (reads headers left) (later, fits) = (ends_later later ends, fits)
+  by_after status rest ends (refuses _) _ = tt
+
+  read_on : (status : response-StatusLine) (fields : response-FieldReader) (rest : List ℕ) → EndsIn rest text
+      → most_fields fields ≤ most → LeavesHead most text (read_after status fields rest)
+  read_on status fields rest ends fits =
+      subst (LeavesHead most text) (sym (after_is status fields rest))
+        (by_after status rest ends (read_fields fields rest) (fields_leave most fields rest fits))
+
+  by_status : (status : Option response-StatusLine) (fields : response-FieldReader) → most_fields fields ≤ most
+      → LeavesHead most text (read_head (reader_with status fields) text)
+  by_status (some status) fields fits = read_on status fields text ([], refl) fits
+  by_status none fields fits =
+      subst (LeavesHead most text) (sym (first_is fields text)) (by_line (line_of fields.bytes_left text) refl)
+    where
+    by_line : (line : Line) → line_of fields.bytes_left text ≡ line
+        → LeavesHead most text (after_first (reader_with none fields) text line)
+    by_line unended _ = (([], refl), fits)
+    by_line too_long _ = tt
+    by_line broken _ = tt
+    by_line (whole line rest) is = by_made (status_line line)
+      where
+      by_made : (made : Result response-StatusLine error-ResponseError) → LeavesHead most text (elim made [
+          | Err error ↦ refuses error
+          | Ok status ↦ read_after status (less fields line) rest
+        ])
+      by_made (Err error) = tt
+      by_made (Ok status) =
+          read_on status (less fields line) rest (after_the_line fields.bytes_left text line rest is) fits
