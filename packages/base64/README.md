@@ -45,8 +45,8 @@ For both alphabets, with and without padding, and for all inputs:
 - `decode` takes a text only when it is the one `encode` writes for the bytes it returns.
 - Any other text gives the one `DecodeError` that "API" above names for it, with the index, the byte, and the counts it
   holds. The contract leaves no second answer for any text.
-- `Display` of `DecodeError` writes exactly the text `shown` gives for the error for a plain `{}`, and fails only when
-  its writer does. A later version may word a text anew.
+- `Display` of `DecodeError` writes exactly the text of the error for a plain `{}`, and fails only when its writer does.
+  A later version may word a text anew.
 
 The contracts stand beside the functions in `src/`, in the words of `specs/Lib.antt`. `lemmas/Laws.antt` holds what
 follows for the proofs of a caller, such as that two lists of bytes never have the same text. Import it from

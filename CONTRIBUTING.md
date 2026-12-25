@@ -47,17 +47,21 @@ A package may state contracts, and `bell check` then proves them. `packages/base
 place:
 
 - `src/`: the contract of a function stands between its signature and its body, as `requires` and `ensures`, also in a
-  module of the Rust dialect. It is part of the public surface of the package, and so are the specs it names.
+  module of the Rust dialect. The contract of a public function is part of the public surface of the package, and so are
+  the specs it names.
 - `specs/`: the words the contracts are written in. A spec stands apart from the code: it follows the RFC or the
   standard of the format, and names no function and no constant of the package, since it would change along with a fault
-  there. `specs/Lib.antt` exports what a contract writes as `specs.<name>`.
-- `lemmas/`: laws of the specs that the proofs of other packages may import, listed in `specs/Lemmas.antt`.
+  there. `specs/Lib.antt` exports what a contract writes as `specs.<name>`. A word that only the contract of a private
+  function writes stands last there, under a comment that says so, since it may change with that function.
+- `lemmas/`: `Laws.antt` holds what follows from the specs, for the proofs of other packages to import. Any other file
+  there serves the proofs of the package alone, and a comment in `specs/Lemmas.antt`, which lists them all, says so.
 - `proofs/`: the loop invariants in `Invariants.antt`, and an answer to each goal the tactic leaves open. `Lib.antt`
   names the default tactic, without which no contract of the dialect is proven. No other package names these files, so
   they may change freely.
 
 No proof takes an axiom. Before a contract is merged, plant a fault in the code or in the contract and see that
-`bell check` accepts it no more: it says `refused`, or `undecided` where the fault breaks a written proof. The README of the package says what is proven, in words a caller reads without the specs.
+`bell check` accepts it no more: it says `refused`, or `undecided` where the fault breaks a written proof. The README
+of the package says what is proven, in words a caller reads without the specs.
 
 ## The verified build
 

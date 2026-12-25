@@ -45,7 +45,7 @@ hold applies here.
 | --------------------------------- | ------------------------------------------------------------------------------------------ |
 | `packages/<name>`                 | a package: manifest, `LICENSE`, `README.md`, `src/`, `CHANGELOG.md` from its first release |
 | `packages/<name>/specs`           | what the contracts of the package say, in a package that states any                        |
-| `packages/<name>/lemmas`          | laws of its specs that the proofs of other packages may import                             |
+| `packages/<name>/lemmas`          | laws of its specs, of which `Laws.antt` is for the proofs of other packages                |
 | `packages/<name>/proofs`          | the proofs of its contracts                                                                |
 | `tests`                           | `fundamentals_tests`, the one private test program of every package                        |
 | `tests/src/<name>.rt`             | the checks of one package against known answers                                            |
