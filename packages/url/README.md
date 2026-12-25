@@ -5,7 +5,8 @@ keeps each part as written and refuses what the RFC does not take, `Url` shows i
 `Url::join` resolves a reference by section 5.2. Percent-encoding over named sets, and the pairs of a form-encoded
 query, come with it. Bad input is an `Err`, never a panic, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+Every function is total, and every public one states what it returns; `bell check` proves both, as [Proofs](#proofs)
+says.
 
 ## Example
 
@@ -73,6 +74,32 @@ assert_eq!(parse("http://a b/"), Err(ParseError::InvalidByte { part: Part::Host,
 - `join` does not decode `%2e`, so `%2e%2e/` is no dot segment: decode a joined path before you use it for a file or an
   access rule.
 - `form_decode` refuses a bad escape and a name or value that is not UTF-8, where WHATWG keeps the bytes.
+
+## Proofs
+
+`bell check` accepts the package, without an axiom and without an unproven part. What that shows:
+
+- **Every function is total** (`#![total]`): none panics and each ends, so a `#[total]` caller can call them all.
+- **Exact results.** The `ensures` of `parse`, of `join` and the other methods of `Url`, and of the functions that
+  encode and decode leaves one right result for each input, the error and its offset included. `Display` states its
+  exact text for `Url`, `Part`, and each error. The definitions the contracts name stand in `specs/`, each module there
+  for the one of its name under `src/`.
+- **A `Url` is what its text reads as.** The text of a `Url`, parsed or joined, parses back to that `Url`. The clause
+  `reads_back` of `parse`, `join`, and each method hands this to the proofs of a caller.
+- **Laws a caller can cite**, in `lemmas/`:
+  - `Percent`: decoding gives back the bytes that were encoded. A `PathSegment` text fits a path and has no `/`, `?`, or
+    `#`; a `QueryComponent` text fits a query and has no `&`, `=`, `+`, or `#`.
+  - `Form`: `form_decode` gives back the pairs that `form_encode` wrote, and their text fits a query.
+  - `Url` and `Valid`: two `Url` values with one text are equal, and what each part of a `Url` holds.
+  - `Graphic`: the text of a `Url` is graphic ASCII, with no space and no line break.
+  - `Resolve` and `DotSegments`: `join` takes the scheme of the reference, else that of the base, and what section 5.2.4
+    leaves of a path has no `.` or `..` segment.
+
+What it does not show:
+
+- That the definitions in `specs/` say what the RFC says. They follow its sections, and the tests hold its examples.
+- What `Debug` writes, the `***` for the user info included; a test holds that.
+- How long a call takes.
 
 ## License
 

@@ -1,0 +1,105 @@
+-- Encoding, then decoding, and what an encoded text holds.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from Rattle.rattlebell__url.specs.Chars use escaped, hex_value, is_one_of, takes
+from Rattle.rattlebell__url.specs.Lemmas.Chars use Free
+from Rattle.rattlebell__url.specs.Parse use fault, has_escapes
+from Rattle.rattlebell__url.specs.Percent use as_written, decoded, encoded, hex_digit, keeps
+from Rattle.rattlebell__url.types use
+    Path, PathSegment, Query, QueryComponent, Unreserved, error-Part, percent-EncodeSet
+from RattleGenerated.Prelude use Ok, ⊤
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+-- A `u8` as a clause sees it.
+abbrev pub AreBytes : List ℕ → Type 0
+AreBytes [] = ⊤
+AreBytes (byte ∷ rest) = (byte < 256) × AreBytes rest
+
+pub digit_gives : (value : ℕ) → value < 16 → hex_value (hex_digit value) ≡ some value
+digit_gives value h = grind only (h)
+
+pub digits_give : (byte : ℕ) → byte < 256 → escaped (hex_digit (byte / 16)) (hex_digit (byte % 16)) ≡ some byte
+digits_give byte h =
+    let same : byte / 16 * 16 + byte % 16 ≡ byte = omega in
+    grind only (digit_gives (byte / 16) omega, digit_gives (byte % 16) omega, same)
+
+kept_is_plain : (set : percent-EncodeSet) (byte : ℕ) → keeps set byte ≡ true → eqb byte 0x25 ≡ false
+kept_is_plain Unreserved byte h = grind only h
+kept_is_plain PathSegment byte h = grind only h
+kept_is_plain QueryComponent byte h = grind only h
+
+-- Where a `+` stands for a space, the set must not keep it.
+gives_back : (plus_is_space : Bool) (set : percent-EncodeSet) (offset : ℕ) (bytes : List ℕ)
+    → (plus_is_space ≡ true → keeps set 0x2b ≡ false)
+    → AreBytes bytes
+    → decoded plus_is_space offset (encoded set bytes) ≡ Ok bytes
+gives_back _ _ _ [] _ _ = refl
+gives_back plus_is_space set offset (byte ∷ rest) no_plus are =
+    let plain : keeps set byte ≡ true → as_written plus_is_space byte ≡ byte = λ kept. grind only (no_plus, kept) in
+    grind only (digits_give byte are.0, kept_is_plain set byte, plain,
+        gives_back plus_is_space set (offset + 1) rest no_plus are.1,
+      gives_back plus_is_space set (offset + 3) rest no_plus are.1)
+
+pub decoded_encoded : (set : percent-EncodeSet) (offset : ℕ) (bytes : List ℕ)
+    → AreBytes bytes
+    → decoded false offset (encoded set bytes) ≡ Ok bytes
+decoded_encoded set offset bytes are = gives_back false set offset bytes (λ h. absurd (grind only h)) are
+
+-- A form text may hold it too.
+pub form_decoded_encoded : (offset : ℕ) (bytes : List ℕ)
+    → AreBytes bytes
+    → decoded true offset (encoded QueryComponent bytes) ≡ Ok bytes
+form_decoded_encoded offset bytes are = gives_back true QueryComponent offset bytes (λ _. refl) are
+
+-- ---- Where an encoded text may stand
+
+pub encoded_fits : (set : percent-EncodeSet) (own : error-Part) (offset : ℕ) (bytes : List ℕ)
+    → ((byte : ℕ) → keeps set byte ≡ true → takes own byte ≡ true)
+    → (takes own 0x25 ≡ false) × (has_escapes own ≡ true)
+    → AreBytes bytes
+    → fault own offset (encoded set bytes) ≡ none
+encoded_fits _ _ _ [] _ _ _ = refl
+encoded_fits set own offset (byte ∷ rest) kept percent are =
+    grind only (kept byte, percent, digits_give byte are.0, encoded_fits set own (offset + 1) rest kept percent are.1,
+      encoded_fits set own (offset + 3) rest kept percent are.1)
+
+pub digit_outside : (stops : List ℕ) (value : ℕ)
+    → value < 16
+    → ((byte : ℕ) → is_one_of stops byte ≡ true → hex_value byte ≡ none)
+    → is_one_of stops (hex_digit value) ≡ false
+digit_outside stops value h outside = grind only (digit_gives value h, outside (hex_digit value))
+
+pub encoded_free : (set : percent-EncodeSet) (stops bytes : List ℕ)
+    → ((byte : ℕ) → is_one_of stops byte ≡ true → (keeps set byte ≡ false) × (hex_value byte ≡ none))
+    → is_one_of stops 0x25 ≡ false
+    → AreBytes bytes
+    → Free stops (encoded set bytes)
+encoded_free _ _ [] _ _ _ = refl
+encoded_free set stops (byte ∷ rest) outside percent are =
+    let digits : (byte : ℕ) → is_one_of stops byte ≡ true → hex_value byte ≡ none = λ byte is. (outside byte is).1 in
+    let bound = are.0 in
+    grind only (outside byte, percent, digit_outside stops (byte / 16) omega digits,
+        digit_outside stops (byte % 16) omega digits,
+      encoded_free set stops rest outside percent are.1)
+
+-- One segment of a path: no `/`, `?`, or `#`.
+pub segment_fits : (offset : ℕ) (bytes : List ℕ)
+    → AreBytes bytes
+    → (fault Path offset (encoded PathSegment bytes) ≡ none)
+      × Free [ 0x2f, 0x3f, 0x23 ] (encoded PathSegment bytes)
+segment_fits offset bytes are =
+    (encoded_fits PathSegment Path offset bytes (λ byte kept. grind only kept) (refl, refl) are,
+      encoded_free PathSegment [ 0x2f, 0x3f, 0x23 ] bytes (λ byte is. grind only is) refl are)
+
+-- One name or value of a query: no `&`, `=`, `+`, or `#`.
+pub component_fits : (offset : ℕ) (bytes : List ℕ)
+    → AreBytes bytes
+    → (fault Query offset (encoded QueryComponent bytes) ≡ none)
+      × Free [ 0x26, 0x3d, 0x2b, 0x23 ] (encoded QueryComponent bytes)
+component_fits offset bytes are =
+    (encoded_fits QueryComponent Query offset bytes (λ byte kept. grind only kept) (refl, refl) are,
+      encoded_free QueryComponent [ 0x26, 0x3d, 0x2b, 0x23 ] bytes (λ byte is. grind only is) refl are)

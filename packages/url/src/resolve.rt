@@ -23,7 +23,10 @@ impl Url {
     ///
     /// Percent escapes are not decoded: `%2e%2e/` is no dot segment and stays. A caller who uses
     /// the path of a target for a file or an access rule decodes it first.
-    pub fn join(&self, reference: &Url) -> Url {
+    pub fn join(&self, reference: &Url) -> Url
+        ensures target { result ≡ specs.resolve.joined self.now reference.now }
+        ensures reads_back { specs.parse.reads_back result }
+    {
         let (authority, path, query) = if reference.scheme.is_some() || reference.authority.is_some() {
             (reference.authority.clone(), remove_dot_segments(reference.path.as_str()), reference.query.clone())
         } else if reference.path.is_empty() {
@@ -42,15 +45,16 @@ impl Url {
 
 /// `path` with `/.` or `./` before it where its text would else read as an authority or a
 /// scheme, as `Url::join` documents.
-fn shown_apart(path: String, has_scheme: bool, has_authority: bool) -> String {
+fn shown_apart(path: String, has_scheme: bool, has_authority: bool) -> String
+    ensures { result ≡ specs.resolve.shown_apart has_scheme has_authority path }
+{
     if has_authority {
         return path;
     }
-    let bytes = path.as_bytes();
-    if bytes.starts_with(b"//") {
+    if let [b'/', b'/', ..] = path.as_bytes() {
         return format!("/.{}", path);
     }
-    if !has_scheme && scheme_end(bytes).is_some() {
+    if !has_scheme && scheme_end(path.as_bytes()).is_some() {
         return format!("./{}", path);
     }
     path
@@ -58,77 +62,74 @@ fn shown_apart(path: String, has_scheme: bool, has_authority: bool) -> String {
 
 /// Section 5.2.3: the relative `path` after the last `/` of the base path, or after a `/` when
 /// the base has an authority and an empty path.
-fn merge(base: &Url, path: &str) -> String {
+fn merge(base: &Url, path: &str) -> String
+    ensures { result ≡ specs.resolve.merged base.now path.now }
+{
     let mut merged = String::new();
     if base.authority.is_some() && base.path.is_empty() {
         merged.push('/');
     } else {
-        let end = base.path.as_str().rfind('/').map_or(0, |at| at + 1);
+        let end = last_slash(base.path.as_str()).map_or(0, |at| at + 1);
         merged.push_str(&base.path.as_str()[0..end]);
     }
     merged.push_str(path);
     merged
 }
 
-/// Section 5.2.4: `path` without its `.` and `..` segments, by the rules A to E of step 2, which
-/// each branch names.
+/// Section 5.2.4: `path` without its `.` and `..` segments. Each turn of the loop is one round of
+/// step 2, and each branch names its rule, A to E.
 ///
-/// The RFC replaces a prefix `/./` or `/../` of the input with `/`; a branch here skips all but
-/// the last `/`, which leaves that replacement in the input. The output keeps the start of each
-/// segment it took, so removing the last one is a truncation and the work stays linear in the
-/// length of the path.
-fn remove_dot_segments(path: &str) -> String {
-    let input = path.as_bytes();
-    let mut output = String::with_capacity(input.len());
-    let mut starts: Vec<usize> = Vec::new();
+/// `path[index..end]` is the input. Where the RFC replaces a prefix of it with `/`, a branch skips
+/// all but one `/` of the input. Removing the last segment of the output reads back only what it
+/// removes, so the work stays linear in the length of the path.
+fn remove_dot_segments(path: &str) -> String
+    ensures { result ≡ specs.resolve.without_dots path.now }
+{
+    let bytes = path.as_bytes();
+    let mut output = String::with_capacity(bytes.len());
     let mut index = 0;
-    while index < input.len() {
-        let rest = &input[index..input.len()];
-        if rest.starts_with(b"../") {
-            // A: remove the prefix `../`.
-            index += 3;
-        } else if rest.starts_with(b"./") || rest.starts_with(b"/./") {
-            // A: remove the prefix `./`; B: replace the prefix `/./` with `/`.
-            index += 2;
-        } else if is_exactly(rest, b"/.") {
-            // B: replace `/.` with `/`, then E moves it.
-            push_segment(&mut output, &mut starts, "/");
-            index = input.len();
-        } else if rest.starts_with(b"/../") {
-            // C: replace the prefix `/../` with `/` and remove the last segment of the output.
-            pop_segment(&mut output, &mut starts);
-            index += 3;
-        } else if is_exactly(rest, b"/..") {
-            // C: replace `/..` with `/` and remove the last segment of the output;
-            // then E moves the `/`.
-            pop_segment(&mut output, &mut starts);
-            push_segment(&mut output, &mut starts, "/");
-            index = input.len();
-        } else if is_exactly(rest, b".") || is_exactly(rest, b"..") {
+    let mut end = bytes.len();
+    while index < end {
+        match &bytes[index..end] {
+            // A: remove the prefix `../` or `./`.
+            [b'.', b'.', b'/', ..] => index += 3,
+            [b'.', b'/', ..] => index += 2,
+            // B: replace the prefix `/./`, or `/.` at the end, with `/`.
+            [b'/', b'.', b'/', ..] => index += 2,
+            [b'/', b'.'] => end = index + 1,
+            // C: the same for `/../` and `/..`, and remove the last segment of the output.
+            [b'/', b'.', b'.', b'/', ..] => {
+                remove_last_segment(&mut output);
+                index += 3;
+            }
+            [b'/', b'.', b'.'] => {
+                remove_last_segment(&mut output);
+                end = index + 1;
+            }
             // D: remove an input of `.` or `..`.
-            index = input.len();
-        } else {
+            [b'.'] | [b'.', b'.'] => index = end,
             // E: move the first segment, with its leading `/` if any, to the output.
-            let end = find_any(input, index + 1, input.len(), b"/");
-            push_segment(&mut output, &mut starts, &path[index..end]);
-            index = end;
+            _ => {
+                let segment_end = find_any(bytes, index + 1, end, b"/");
+                output.push_str(&path[index..segment_end]);
+                index = segment_end;
+            }
         }
     }
     output
 }
 
-fn is_exactly(rest: &[u8], text: &[u8]) -> bool {
-    rest.len() == text.len() && rest.starts_with(text)
+/// Removes the last segment of `output` with the `/` before it, if any.
+fn remove_last_segment(output: &mut String)
+    ensures { output.new ≡ specs.resolve.without_last output.old }
+{
+    output.truncate(last_slash(output.as_str()).unwrap_or(0));
 }
 
-fn push_segment(output: &mut String, starts: &mut Vec<usize>, segment: &str) {
-    starts.push(output.len());
-    output.push_str(segment);
-}
-
-/// Removes the last segment of the output with the `/` before it, if any.
-fn pop_segment(output: &mut String, starts: &mut Vec<usize>) {
-    if let Some(start) = starts.pop() {
-        output.truncate(start);
-    }
+/// The position of the last `/` of `text`.
+fn last_slash(text: &str) -> Option<usize>
+    requires { specs.str.is_utf8 text.now ≡ true }
+    ensures { result ≡ specs.resolve.last_slash text.now }
+{
+    text.rfind('/')
 }

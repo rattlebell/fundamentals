@@ -1,0 +1,178 @@
+-- The reading of a URI reference: the split of RFC 3986, appendix B, and the grammar of each part. `offset` is the
+-- place of a text in the whole, for the errors. A `Url` and an authority hold each part as written.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.core.specs.Text.Char use is_ascii_alphabetic, is_ascii_digit
+from Rattle.rattlebell__url.specs.Chars use escaped, since, takes, until
+from Rattle.rattlebell__url.specs.Host use literal, name_or_ipv4
+from Rattle.rattlebell__url.specs.Results use and_then
+from Rattle.rattlebell__url.specs.Url use of_parts, shown
+from Rattle.rattlebell__url.types use
+    Fragment, Host, InvalidByte, InvalidIpLiteral, InvalidPercentEscape, Path, Port, PortOutOfRange, Query, Scheme,
+    UserInfo, error-ParseError, error-Part, host-Host, url-Authority, url-Url
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, map, none, some
+from std.Path use ◌≡◌
+
+abbrev pub Reading : Type 0 → Type 0
+Reading A = Result A error-ParseError
+
+abbrev pub unless : {A : Type 0} → Option error-ParseError → Reading A → Reading A
+unless none next = next
+unless (some error) _ = Err error
+
+-- What follows `mark`, when the text starts with it.
+abbrev pub after_mark : (mark : ℕ) (text : List ℕ) → Option (List ℕ)
+after_mark _ [] = none
+after_mark mark (byte ∷ rest) = cond (eqb byte mark) (some rest) none
+
+-- ---- The bytes of a part
+
+-- A `%` in a scheme is a byte like any other.
+abbrev pub has_escapes : error-Part → Bool
+has_escapes Scheme = false
+has_escapes _ = true
+
+abbrev mutual
+  -- The first byte a part does not take, or the first `%` that starts no escape.
+  pub fault : (part : error-Part) (offset : ℕ) (text : List ℕ) → Option error-ParseError
+  fault _ _ [] = none
+  fault part offset (byte ∷ rest) =
+      cond (takes part byte) (fault part (offset + 1) rest) (
+        cond (eqb byte 0x25 && has_escapes part) (fault_after_percent part offset rest)
+            (some (InvalidByte part offset byte)))
+
+  -- The same from the text after a `%` that stands at `offset`.
+  pub fault_after_percent : (part : error-Part) (offset : ℕ) (text : List ℕ) → Option error-ParseError
+  fault_after_percent part offset (high ∷ low ∷ later) = elim (escaped high low) [
+        none ↦ some (InvalidPercentEscape part offset)
+      | some _ ↦ fault part (offset + 3) later
+      ]
+  fault_after_percent part offset _ = some (InvalidPercentEscape part offset)
+
+-- Section 3.1: a letter first. An empty scheme reports the `:` after it.
+abbrev pub scheme_fault : (name : List ℕ) → Option error-ParseError
+scheme_fault [] = some (InvalidByte Scheme 0 0x3a)
+scheme_fault (byte ∷ rest) =
+    cond (is_ascii_alphabetic byte) (fault Scheme 0 (byte ∷ rest)) (some (InvalidByte Scheme 0 byte))
+
+-- ---- The authority, section 3.2
+
+-- The number of some digits, when `value` stands before them. A port ends at 65535.
+abbrev pub number_from : (start offset value : ℕ) (digits : List ℕ) → Reading ℕ
+number_from _ _ value [] = Ok value
+number_from start offset value (byte ∷ rest) =
+    let more = value * 10 + (byte - 0x30) in
+    cond (is_ascii_digit byte)
+        (cond (ltb 0xffff more) (Err (PortOutOfRange start)) (number_from start (offset + 1) more rest))
+      (Err (InvalidByte Port offset byte))
+
+abbrev pub parsed_port : (offset : ℕ) (digits : List ℕ) → Reading (Option ℕ)
+parsed_port _ [] = Ok none
+parsed_port offset (byte ∷ rest) = and_then (number_from offset offset 0 (byte ∷ rest)) λ value. Ok (some value)
+
+abbrev pub authority_of :
+    (user_info : Option (List ℕ)) (host : host-Host) (host_text : List ℕ) (port_text : Option (List ℕ))
+        (port : Option ℕ)
+    → url-Authority
+authority_of user_info host host_text port_text port = record {
+    user_info = map (λ text. record { field-0 = text }) user_info;
+    host = host; host_text = host_text; port_text = port_text; port = port;
+  }
+
+-- What stands after the host: nothing, or a `:` and the port.
+abbrev pub parsed_after_host :
+    (user_info : Option (List ℕ)) (host : host-Host) (host_text : List ℕ) (offset : ℕ) (text : List ℕ)
+        → Reading url-Authority
+parsed_after_host user_info host host_text _ [] = Ok (authority_of user_info host host_text none none)
+parsed_after_host user_info host host_text offset (byte ∷ digits) =
+    cond (eqb byte 0x3a)
+      (and_then (parsed_port (offset + 1) digits) λ port. Ok (authority_of user_info host host_text (some digits) port))
+      (Err (InvalidByte Host offset byte))
+
+-- The host after its `[`, which stands at `offset`.
+abbrev pub parsed_literal : (user_info : Option (List ℕ)) (offset : ℕ) (text : List ℕ) → Reading url-Authority
+parsed_literal user_info offset text =
+    let inside = until [ 0x5d ] text in
+    elim (after_mark 0x5d (since [ 0x5d ] text)) [
+      none ↦ Err (InvalidIpLiteral offset)
+    | some rest ↦ and_then (literal offset inside) λ host.
+        parsed_after_host user_info host (0x5b ∷ inside ++ [ 0x5d ]) (offset + length inside + 2) rest
+    ]
+
+abbrev pub parsed_host : (user_info : Option (List ℕ)) (offset : ℕ) (text : List ℕ) → Reading url-Authority
+parsed_host user_info offset text = elim (after_mark 0x5b text) [
+      some rest ↦ parsed_literal user_info offset rest
+    | none ↦
+        let name = until [ 0x3a ] text in
+        unless (fault Host offset name) (
+          parsed_after_host user_info (name_or_ipv4 name) name (offset + length name) (since [ 0x3a ] text))
+    ]
+
+abbrev pub parsed_authority : (offset : ℕ) (text : List ℕ) → Reading url-Authority
+parsed_authority offset text = elim (after_mark 0x40 (since [ 0x40 ] text)) [
+      none ↦ parsed_host none offset text
+    | some rest ↦
+        let user_info = until [ 0x40 ] text in
+        unless (fault UserInfo offset user_info) (parsed_host (some user_info) (offset + length user_info + 1) rest)
+    ]
+
+-- ---- The whole, from the back to the front: each reads a text that starts with its part
+
+mod _ (scheme : Option (List ℕ)) (authority : Option url-Authority) where
+  abbrev pub parsed_fragment : (path : List ℕ) (query : Option (List ℕ)) (offset : ℕ) (text : List ℕ) → Reading url-Url
+  parsed_fragment path query offset text = elim (after_mark 0x23 text) [
+        none ↦ Ok (of_parts scheme authority path query none)
+      | some fragment ↦
+          unless (fault Fragment (offset + 1) fragment) (Ok (of_parts scheme authority path query (some fragment)))
+      ]
+
+  abbrev pub parsed_query : (path : List ℕ) (offset : ℕ) (text : List ℕ) → Reading url-Url
+  parsed_query path offset text = elim (after_mark 0x3f text) [
+        none ↦ parsed_fragment path none offset text
+      | some rest ↦
+          let query = until [ 0x23 ] rest in
+          unless (fault Query (offset + 1) query) (
+            parsed_fragment path (some query) (offset + 1 + length query) (since [ 0x23 ] rest))
+      ]
+
+  abbrev pub parsed_path : (offset : ℕ) (text : List ℕ) → Reading url-Url
+  parsed_path offset text =
+      let path = until [ 0x3f, 0x23 ] text in
+      unless (fault Path offset path) (parsed_query path (offset + length path) (since [ 0x3f, 0x23 ] text))
+
+-- What follows a `//`.
+abbrev pub after_slashes : (text : List ℕ) → Option (List ℕ)
+after_slashes text = elim (after_mark 0x2f text) [ none ↦ none | some rest ↦ after_mark 0x2f rest ]
+
+abbrev pub parsed_after_scheme : (scheme : Option (List ℕ)) (offset : ℕ) (text : List ℕ) → Reading url-Url
+parsed_after_scheme scheme offset text = elim (after_slashes text) [
+      none ↦ parsed_path scheme none offset text
+    | some rest ↦
+        let authority = until [ 0x2f, 0x3f, 0x23 ] rest in
+        and_then (parsed_authority (offset + 2) authority) λ authority_read.
+          parsed_path scheme (some authority_read) (offset + 2 + length authority) (since [ 0x2f, 0x3f, 0x23 ] rest)
+    ]
+
+-- The text before a `:` that no `/`, `?`, or `#` precedes, and the text after it.
+abbrev pub before_colon : (text : List ℕ) → List ℕ
+before_colon = until [ 0x3a, 0x2f, 0x3f, 0x23 ]
+
+abbrev pub after_colon : (text : List ℕ) → Option (List ℕ)
+after_colon text = after_mark 0x3a (since [ 0x3a, 0x2f, 0x3f, 0x23 ] text)
+
+abbrev pub parsed : (text : List ℕ) → Reading url-Url
+parsed text = elim (after_colon text) [
+      none ↦ parsed_after_scheme none 0 text
+    | some rest ↦
+        let scheme = before_colon text in
+        unless (scheme_fault scheme) (parsed_after_scheme (some scheme) (length scheme + 1) rest)
+    ]
+
+-- A `Url` is what its own text reads as.
+abbrev pub reads_back : url-Url → Type 0
+reads_back url = parsed (shown url) ≡ Ok url

@@ -1,0 +1,430 @@
+-- What the parts of a `Url` hold beside each other when its text reads back as it, and the way back from there.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.rattlebell__url.specs.Chars use hex_value, is_one_of, since, takes, until
+from Rattle.rattlebell__url.specs.Host use literal, name_or_ipv4
+from Rattle.rattlebell__url.specs.Lemmas.Chars use Free, Stopped, begins_with_stop, cut
+from Rattle.rattlebell__url.specs.Lemmas.Url use authority_shows
+from Rattle.rattlebell__url.specs.Parse use
+    Reading, after_colon, after_slashes, before_colon, fault, fault_after_percent, number_from, parsed,
+    parsed_after_host, parsed_after_scheme, parsed_authority, parsed_fragment, parsed_host, parsed_path, parsed_query,
+    reads_back, scheme_fault
+from Rattle.rattlebell__url.specs.Results use and_then
+from Rattle.rattlebell__url.specs.Url use
+    authority, ended, fragment, of_parts, path, query, scheme, shown, shown_authority, started
+from Rattle.rattlebell__url.types use
+    Fragment, Host, Path, Query, Scheme, UserInfo, error-Part, host-Host, url-Authority, url-Url
+from RattleGenerated.Prelude use Err, Ok
+from native.Bool use eqb
+from native.List use length
+from std.Bool use false, true
+from std.List use List, append_assoc, [], ◌++◌, ◌∷◌
+from std.Option use Option, map, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- An offset changes only errors
+
+mutual
+  pub fault_moves : (own : error-Part) (offset other : ℕ) (text : List ℕ)
+      → fault own offset text ≡ none
+      → fault own other text ≡ none
+  fault_moves _ _ _ [] _ = refl
+  fault_moves own offset other (byte ∷ rest) h =
+      grind only (h, fault_moves own (offset + 1) (other + 1) rest, escape_moves own offset other rest)
+
+  escape_moves : (own : error-Part) (offset other : ℕ) (text : List ℕ)
+      → fault_after_percent own offset text ≡ none
+      → fault_after_percent own other text ≡ none
+  escape_moves _ _ _ [] h = absurd (grind only h)
+  escape_moves _ _ _ [ _ ] h = absurd (grind only h)
+  escape_moves own offset other (high ∷ low ∷ later) h = grind only (h, fault_moves own (offset + 3) (other + 3) later)
+
+number_moves : (start other_start offset other value number : ℕ) (digits : List ℕ)
+    → number_from start offset value digits ≡ Ok number
+    → number_from other_start other value digits ≡ Ok number
+number_moves _ _ _ _ _ _ [] h = grind only h
+number_moves start other_start offset other value number (byte ∷ rest) h =
+    grind only (h, number_moves start other_start (offset + 1) (other + 1) (value * 10 + (byte - 0x30)) number rest)
+
+after_host_moves : (own : url-Authority) (user_info : Option (List ℕ)) (host : host-Host) (host_text text : List ℕ)
+    (offset other : ℕ)
+    → parsed_after_host user_info host host_text offset text ≡ Ok own
+    → parsed_after_host user_info host host_text other text ≡ Ok own
+after_host_moves _ _ _ _ [] _ _ h = grind only h
+after_host_moves _ _ _ _ [ byte ] offset other h = grind only h
+after_host_moves _ _ _ _ (byte ∷ digit ∷ digits) offset other h =
+    grind only (h, λ (number : ℕ).
+        number_moves (offset + 1) (other + 1) (offset + 1) (other + 1) 0 number (digit ∷ digits))
+
+literal_moves : (offset other : ℕ) (inside : List ℕ) (host : host-Host)
+    → literal offset inside ≡ Ok host
+    → literal other inside ≡ Ok host
+literal_moves _ _ _ _ h = grind only h
+
+host_moves : (own : url-Authority) (user_info : Option (List ℕ)) (offset other : ℕ) (text : List ℕ)
+    → parsed_host user_info offset text ≡ Ok own
+    → parsed_host user_info other text ≡ Ok own
+host_moves own user_info offset other [] h = grind only h
+host_moves own user_info offset other (byte ∷ rest) h =
+    let name = until [ 0x3a ] (byte ∷ rest) in
+    let inside = until [ 0x5d ] rest in
+    grind only (h, fault_moves Host offset other name, literal_moves offset other inside,
+      after_host_moves own user_info (name_or_ipv4 name) name (since [ 0x3a ] (byte ∷ rest)) (offset + length name)
+        (other + length name),
+      λ (host : host-Host) (after : List ℕ). after_host_moves own user_info host (0x5b ∷ inside ++ [ 0x5d ]) after
+        (offset + length inside + 2) (other + length inside + 2))
+
+authority_moves : (own : url-Authority) (offset other : ℕ) (text : List ℕ)
+    → parsed_authority offset text ≡ Ok own
+    → parsed_authority other text ≡ Ok own
+authority_moves own offset other text h =
+    let user_info = until [ 0x40 ] text in
+    grind only (h, fault_moves UserInfo offset other user_info, host_moves own none offset other text,
+      host_moves own (some user_info) (offset + length user_info + 1) (other + length user_info + 1))
+
+-- ---- The bytes of a part
+
+mutual
+  -- A text without fault holds no byte that its part neither takes nor reads in an escape.
+  pub clean : (own : error-Part) (stops text : List ℕ) (offset : ℕ)
+      → ((byte : ℕ) → is_one_of stops byte ≡ true
+          → (takes own byte ≡ false) × (eqb byte 0x25 ≡ false) × (hex_value byte ≡ none))
+      → fault own offset text ≡ none
+      → Free stops text
+  clean _ _ [] _ _ _ = refl
+  clean own stops (byte ∷ rest) offset outside h =
+      grind only (h, outside byte, clean own stops rest (offset + 1) outside,
+        clean_escape own stops rest offset outside)
+
+  clean_escape : (own : error-Part) (stops text : List ℕ) (offset : ℕ)
+      → ((byte : ℕ) → is_one_of stops byte ≡ true
+          → (takes own byte ≡ false) × (eqb byte 0x25 ≡ false) × (hex_value byte ≡ none))
+      → fault_after_percent own offset text ≡ none
+      → Free stops text
+  clean_escape _ _ [] _ _ h = absurd (grind only h)
+  clean_escape _ _ [ _ ] _ _ h = absurd (grind only h)
+  clean_escape own stops (high ∷ low ∷ later) offset outside h =
+      grind only (h, outside high, outside low, clean own stops later (offset + 3) outside)
+
+mutual
+  -- Two texts without fault have none together.
+  pub both_fit : (own : error-Part) (front back : List ℕ) (offset : ℕ)
+      → fault own offset front ≡ none
+      → fault own 0 back ≡ none
+      → fault own offset (front ++ back) ≡ none
+  both_fit own [] back offset _ fits = fault_moves own 0 offset back fits
+  both_fit own (byte ∷ front) back offset h fits =
+      grind only (h, λ (less : fault own (offset + 1) front ≡ none). both_fit own front back (offset + 1) less fits,
+        λ (less : fault_after_percent own offset front ≡ none). both_escape own front back offset less fits)
+
+  both_escape : (own : error-Part) (front back : List ℕ) (offset : ℕ)
+      → fault_after_percent own offset front ≡ none
+      → fault own 0 back ≡ none
+      → fault_after_percent own offset (front ++ back) ≡ none
+  both_escape _ [] _ _ h _ = absurd (grind only h)
+  both_escape _ [ _ ] _ _ h _ = absurd (grind only h)
+  both_escape own (high ∷ low ∷ front) back offset h fits =
+      grind only (h, λ (less : fault own (offset + 3) front ≡ none). both_fit own front back (offset + 3) less fits)
+
+-- ---- What holds in a `Url` that reads back
+
+abbrev pub Rooted : (path : List ℕ) → Type 0
+Rooted = Stopped [ 0x2f ]
+
+abbrev pub own_text : url-Authority → List ℕ
+own_text it = ended 0x40
+    (map (λ user_info. user_info.field-0) it.user_info) ++ it.host_text ++ started 0x3a it.port_text
+
+pub record AuthorityFits (own : url-Authority) : Type 0 where
+  pub reads : parsed_authority 0 (own_text own) ≡ Ok own
+  pub free : Free [ 0x2f, 0x3f, 0x23 ] (own_text own)
+
+abbrev pub Fits : (own : error-Part) (text : List ℕ) → Type 0
+Fits own text = fault own 0 text ≡ none
+
+pub record Valid (scheme : Option (List ℕ)) (authority : Option url-Authority) (path : List ℕ)
+    (query fragment : Option (List ℕ)) : Type 0 where
+  pub scheme_fits : (name : List ℕ) → scheme ≡ some name → scheme_fault name ≡ none
+  pub authority_fits : (own : url-Authority) → authority ≡ some own → AuthorityFits own
+  pub path_fits : Fits Path path
+  pub query_fits : (text : List ℕ) → query ≡ some text → Fits Query text
+  pub fragment_fits : (text : List ℕ) → fragment ≡ some text → Fits Fragment text
+  -- What keeps the path apart from the part in front.
+  pub rooted : (own : url-Authority) → authority ≡ some own → Rooted path
+  pub no_authority : authority ≡ none → after_slashes path ≡ none
+  pub no_scheme : scheme ≡ none → authority ≡ none → after_colon path ≡ none
+
+-- ---- From the parts to the text and back to the parts
+
+mod _ (scheme : Option (List ℕ)) (authority : Option url-Authority) (path : List ℕ) where
+  fragment_reads : (query fragment : Option (List ℕ)) (offset : ℕ)
+      → ((text : List ℕ) → fragment ≡ some text → Fits Fragment text)
+      → parsed_fragment scheme authority path query offset (started 0x23 fragment)
+          ≡ Ok (of_parts scheme authority path query fragment)
+  fragment_reads query none offset _ = refl
+  fragment_reads query (some text) offset fits = grind only (fault_moves Fragment 0 (offset + 1) text (fits text refl))
+
+  query_reads : (query fragment : Option (List ℕ)) (offset : ℕ)
+      → ((text : List ℕ) → query ≡ some text → Fits Query text)
+      → ((text : List ℕ) → fragment ≡ some text → Fits Fragment text)
+      → parsed_query scheme authority path offset (started 0x3f query ++ started 0x23 fragment)
+        ≡ Ok (of_parts scheme authority path query fragment)
+  query_reads none none offset _ fits = refl
+  query_reads none (some text) offset _ fits = grind only (fragment_reads none (some text) offset fits)
+  query_reads (some text) fragment offset fits more =
+      let free : Free [ 0x23 ] text = clean Query [ 0x23 ] text 0 (λ byte is. grind only (is)) (fits text refl) in
+      let sides = cut [ 0x23 ] text (started 0x23 fragment) free (λ byte rest is. grind only (is)) in
+      grind only (sides, fault_moves Query 0 (offset + 1) text (fits text refl),
+        fragment_reads (some text) fragment (offset + 1 + length text) more)
+
+abbrev behind : (query fragment : Option (List ℕ)) → List ℕ
+behind query fragment = started 0x3f query ++ started 0x23 fragment
+
+behind_stops : (query fragment : Option (List ℕ)) → Stopped [ 0x3f, 0x23 ] (behind query fragment)
+behind_stops none none byte rest is = absurd (cc only is)
+behind_stops none (some _) byte rest is = grind only (is)
+behind_stops (some _) _ byte rest is = grind only (is)
+
+path_step : (scheme : Option (List ℕ)) (authority : Option url-Authority) (offset : ℕ) (text path rest : List ℕ)
+    (url : url-Url)
+    → until [ 0x3f, 0x23 ] text ≡ path
+    → since [ 0x3f, 0x23 ] text ≡ rest
+    → fault Path offset path ≡ none
+    → parsed_query scheme authority path (offset + length path) rest ≡ Ok url
+    → parsed_path scheme authority offset text ≡ Ok url
+path_step scheme authority offset text path rest url front back fits next = rw front (rw back (rw fits next))
+
+path_reads : (scheme : Option (List ℕ)) (authority : Option url-Authority) (path : List ℕ)
+    (query fragment : Option (List ℕ)) (offset : ℕ)
+    → Valid scheme authority path query fragment
+    → parsed_path scheme authority offset (path ++ behind query fragment)
+      ≡ Ok (of_parts scheme authority path query fragment)
+path_reads scheme authority path query fragment offset valid =
+    let free : Free [ 0x3f, 0x23 ] path =
+        clean Path [ 0x3f, 0x23 ] path 0 (λ byte is. grind only (is)) valid.path_fits in
+    let sides = cut [ 0x3f, 0x23 ] path (behind query fragment) free (behind_stops query fragment) in
+    path_step scheme authority offset (path ++ behind query fragment) path (behind query fragment)
+      (of_parts scheme authority path query fragment) sides.0 sides.1 (fault_moves Path 0 offset path valid.path_fits)
+      (query_reads scheme authority path query fragment (offset + length path) valid.query_fits valid.fragment_fits)
+
+-- Two slashes of a text before a stop stand in the text.
+no_slashes : (path back : List ℕ)
+    → Stopped [ 0x3f, 0x23 ] back
+    → after_slashes path ≡ none
+    → after_slashes (path ++ back) ≡ none
+no_slashes [] [] _ _ = refl
+no_slashes [] (byte ∷ rest) stopped _ = grind only (stopped byte rest refl)
+no_slashes [ one ] [] _ h = h
+no_slashes [ one ] (byte ∷ rest) stopped h = grind only (h, stopped byte rest refl)
+no_slashes (_ ∷ _ ∷ _) _ _ h = grind only h
+
+no_colon : (path back : List ℕ)
+    → Stopped [ 0x3f, 0x23 ] back
+    → after_colon path ≡ none
+    → after_colon (path ++ back) ≡ none
+no_colon [] [] _ _ = refl
+no_colon [] (byte ∷ rest) stopped _ = grind only (stopped byte rest refl)
+no_colon (byte ∷ path) back stopped h =
+    grind only (h, λ (less : after_colon path ≡ none). no_colon path back stopped less)
+
+rooted_stops : (path back : List ℕ)
+    → Rooted path
+    → Stopped [ 0x3f, 0x23 ] back
+    → Stopped [ 0x2f, 0x3f, 0x23 ] (path ++ back)
+rooted_stops [] back _ stopped byte rest is = grind only (stopped byte rest is)
+rooted_stops (first ∷ path) back rooted _ byte rest is = grind only (is, rooted first path refl)
+
+after_scheme_reads : (scheme : Option (List ℕ)) (authority : Option url-Authority) (path : List ℕ)
+    (query fragment : Option (List ℕ)) (offset : ℕ)
+    → Valid scheme authority path query fragment
+    → parsed_after_scheme scheme offset (shown_authority authority ++ (path ++ behind query fragment))
+      ≡ Ok (of_parts scheme authority path query fragment)
+after_scheme_reads scheme none path query fragment offset valid =
+    grind only (no_slashes path (behind query fragment) (behind_stops query fragment) (valid.no_authority refl),
+      path_reads scheme none path query fragment offset valid)
+after_scheme_reads scheme (some own) path query fragment offset valid =
+    let fits = valid.authority_fits own refl in
+    let rest = path ++ behind query fragment in
+    let sides = cut [ 0x2f, 0x3f, 0x23 ] (own_text own) rest fits.free
+      (rooted_stops path (behind query fragment) (valid.rooted own refl) (behind_stops query fragment)) in
+    grind only (sides, append_assoc, authority_moves own 0 (offset + 2) (own_text own) fits.reads,
+      path_reads scheme (some own) path query fragment (offset + 2 + length (own_text own)) valid)
+
+scheme_free : (name : List ℕ) → scheme_fault name ≡ none → Free [ 0x3a, 0x2f, 0x3f, 0x23 ] name
+scheme_free [] h = refl
+scheme_free (byte ∷ rest) h =
+    clean Scheme [ 0x3a, 0x2f, 0x3f, 0x23 ] (byte ∷ rest) 0 (λ byte is. grind only (is)) (grind only h)
+
+colon_step : (text : List ℕ) (url : url-Url)
+    → after_colon text ≡ none
+    → parsed_after_scheme none 0 text ≡ Ok url
+    → parsed text ≡ Ok url
+colon_step text url plain next = rw plain next
+
+pub reads_whole : (scheme : Option (List ℕ)) (authority : Option url-Authority) (path : List ℕ)
+    (query fragment : Option (List ℕ))
+    → Valid scheme authority path query fragment
+    → reads_back (of_parts scheme authority path query fragment)
+reads_whole (some name) authority path query fragment valid =
+    let rest = shown_authority authority ++ (path ++ behind query fragment) in
+    let fits = valid.scheme_fits name refl in
+    let sides = cut [ 0x3a, 0x2f, 0x3f, 0x23 ] name (0x3a ∷ rest) (scheme_free name fits)
+        (λ byte rest is. grind only (is)) in
+    grind only (sides, fits, append_assoc,
+      after_scheme_reads (some name) authority path query fragment (length name + 1) valid)
+reads_whole none (some own) path query fragment valid =
+    let text = shown_authority (some own) ++ (path ++ behind query fragment) in
+    let url = of_parts none (some own) path query fragment in
+    let same : shown url ≡ text = grind only (append_assoc) in
+    ap parsed same ∙ colon_step text url (grind only) (after_scheme_reads none (some own) path query fragment 0 valid)
+reads_whole none none path query fragment valid =
+    let text = path ++ behind query fragment in
+    let url = of_parts none none path query fragment in
+    let same : shown url ≡ text = append_assoc path (started 0x3f query) (started 0x23 fragment) in
+    ap parsed same ∙ colon_step text url
+        (no_colon path (behind query fragment) (behind_stops query fragment) (valid.no_scheme refl refl))
+      (after_scheme_reads none none path query fragment 0 valid)
+
+-- ---- From a text that was read to the parts
+
+abbrev pub ValidUrl : url-Url → Type 0
+ValidUrl url = Valid (scheme url) (authority url) (path url) (query url) (fragment url)
+
+mod _ (own_scheme : Option (List ℕ)) (own_authority : Option url-Authority) (url : url-Url) where
+  fragment_parts : (own_path : List ℕ) (own_query : Option (List ℕ)) (offset : ℕ) (text : List ℕ)
+      → parsed_fragment own_scheme own_authority own_path own_query offset text ≡ Ok url
+      → (scheme url ≡ own_scheme) × (authority url ≡ own_authority) × (path url ≡ own_path) × (query url ≡ own_query)
+        × ((piece : List ℕ) → fragment url ≡ some piece → Fits Fragment piece)
+  fragment_parts own_path own_query offset [] h =
+      (grind only h, grind only h, grind only h, grind only h, λ piece is. absurd (grind only (h, is)))
+  fragment_parts own_path own_query offset (byte ∷ rest) h =
+      (grind only h, grind only h, grind only h, grind only h,
+        λ piece is. grind only (h, is, fault_moves Fragment (offset + 1) 0 rest))
+
+  query_parts : (own_path : List ℕ) (offset : ℕ) (text : List ℕ)
+      → parsed_query own_scheme own_authority own_path offset text ≡ Ok url
+      → (scheme url ≡ own_scheme) × (authority url ≡ own_authority) × (path url ≡ own_path)
+        × ((piece : List ℕ) → query url ≡ some piece → Fits Query piece)
+        × ((piece : List ℕ) → fragment url ≡ some piece → Fits Fragment piece)
+  query_parts own_path offset [] h =
+      let (one, two, three, four, five) = fragment_parts own_path none offset [] h in
+      (one, two, three, λ piece is. absurd (grind only (four, is)), five)
+  query_parts own_path offset (byte ∷ rest) h =
+      let own = until [ 0x23 ] rest in
+      let plain = fragment_parts own_path none offset (byte ∷ rest) in
+      let marked = fragment_parts own_path (some own) (offset + 1 + length own) (since [ 0x23 ] rest) in
+      (grind only (h, plain, marked), grind only (h, plain, marked), grind only (h, plain, marked),
+        λ piece is. grind only (h, is, plain, marked, fault_moves Query (offset + 1) 0 own),
+        λ piece is. grind only (h, is, plain, marked))
+
+  path_parts : (offset : ℕ) (text : List ℕ)
+      → parsed_path own_scheme own_authority offset text ≡ Ok url
+      → (scheme url ≡ own_scheme) × (authority url ≡ own_authority) × (path url ≡ until [ 0x3f, 0x23 ] text)
+        × Fits Path (path url)
+        × ((piece : List ℕ) → query url ≡ some piece → Fits Query piece)
+        × ((piece : List ℕ) → fragment url ≡ some piece → Fits Fragment piece)
+  path_parts offset text h =
+      let own = until [ 0x3f, 0x23 ] text in
+      let fits : fault Path offset own ≡ none = grind only h in
+      let next : parsed_query own_scheme own_authority own (offset + length own) (since [ 0x3f, 0x23 ] text) ≡ Ok url =
+        grind only (h, fits) in
+      let (one, two, three, four, five) = query_parts own (offset + length own) (since [ 0x3f, 0x23 ] text) next in
+      (one, two, three, rw three (fault_moves Path offset 0 own fits), four, five)
+
+until_free : (stops text : List ℕ) → Free stops (until stops text)
+until_free _ [] = refl
+until_free stops (byte ∷ rest) = grind only (until_free stops rest)
+
+plain_slashes : (stops text : List ℕ) → after_slashes text ≡ none → after_slashes (until stops text) ≡ none
+plain_slashes _ [] _ = refl
+plain_slashes stops [ one ] h = grind only (h)
+plain_slashes stops (one ∷ other ∷ rest) h = grind only (h)
+
+plain_colon : (stops text : List ℕ) → after_colon text ≡ none → after_colon (until stops text) ≡ none
+plain_colon _ [] _ = refl
+plain_colon stops (byte ∷ rest) h = grind only (h, plain_colon stops rest)
+
+-- The path after an authority starts with the `/` that ended it, or is empty.
+rooted_rest : (rest : List ℕ) → Rooted (until [ 0x3f, 0x23 ] (since [ 0x2f, 0x3f, 0x23 ] rest))
+rooted_rest rest byte more is =
+    let text = since [ 0x2f, 0x3f, 0x23 ] rest in
+    go text (begins_with_stop [ 0x2f, 0x3f, 0x23 ] rest) byte more is
+  where
+    go : (text : List ℕ) → Stopped [ 0x2f, 0x3f, 0x23 ] text → Rooted (until [ 0x3f, 0x23 ] text)
+    go [] _ byte more is = absurd (cc only is)
+    go (first ∷ text) stopped byte more is = grind only (is, stopped first text refl)
+
+authority_of_text : (offset : ℕ) (text : List ℕ) (own : url-Authority)
+    → Free [ 0x2f, 0x3f, 0x23 ] text
+    → parsed_authority offset text ≡ Ok own
+    → AuthorityFits own
+authority_of_text offset text own free h =
+    let shows : shown_authority (some own) ≡ 0x2f ∷ 0x2f ∷ text = authority_shows offset text own h in
+    let same : own_text own ≡ text = grind only shows in
+    record { reads = rw same (authority_moves own offset 0 text h); free = rw same free }
+
+both_ok : {A B : Type 0} (found : Reading A) (next : A → Reading B) (value : B)
+    → and_then found next ≡ Ok value
+    → (one : A) × (found ≡ Ok one) × (next one ≡ Ok value)
+both_ok (Ok one) next value h = (one, refl, h)
+both_ok (Err _) next value h = absurd (grind only h)
+
+mod _ (own_scheme : Option (List ℕ)) (offset : ℕ) (text : List ℕ) (url : url-Url)
+    (scheme_fits : (name : List ℕ) → own_scheme ≡ some name → scheme_fault name ≡ none)
+    (plain : own_scheme ≡ none → after_colon text ≡ none) where
+  after_scheme_parts : (found : Option (List ℕ))
+      → after_slashes text ≡ found
+      → parsed_after_scheme own_scheme offset text ≡ Ok url
+      → ValidUrl url
+  after_scheme_parts none at h =
+      let next : parsed_path own_scheme none offset text ≡ Ok url = grind only (h, at) in
+      let (one, two, three, four, five, six) = path_parts own_scheme none url offset text next in
+      record {
+        scheme_fits = λ name is. scheme_fits name (sym one ∙ is);
+        authority_fits = λ own is. absurd (grind only (two, is));
+        path_fits = four;
+        query_fits = five;
+        fragment_fits = six;
+        rooted = λ own is. absurd (grind only (two, is));
+        no_authority = λ _. rw three (plain_slashes [ 0x3f, 0x23 ] text at);
+        no_scheme = λ is _. rw three (plain_colon [ 0x3f, 0x23 ] text (plain (sym one ∙ is)));
+      }
+  after_scheme_parts (some rest) at h =
+      let own_text = until [ 0x2f, 0x3f, 0x23 ] rest in
+      let left = since [ 0x2f, 0x3f, 0x23 ] rest in
+      let read_next = λ (own : url-Authority). parsed_path own_scheme (some own) (offset + 2 + length own_text) left in
+      let both : and_then (parsed_authority (offset + 2) own_text) read_next ≡ Ok url = grind only (h, at) in
+      let (read, reads, next) = both_ok (parsed_authority (offset + 2) own_text) read_next url both in
+      let (one, two, three, four, five, six) =
+          path_parts own_scheme (some read) url (offset + 2 + length own_text) left next in
+      record {
+        scheme_fits = λ name is. scheme_fits name (sym one ∙ is);
+        authority_fits = λ own is.
+          authority_of_text (offset + 2) own_text own (until_free [ 0x2f, 0x3f, 0x23 ] rest)
+            (grind only (reads, two, is));
+        path_fits = four;
+        query_fits = five;
+        fragment_fits = six;
+        rooted = λ own is. rw three (rooted_rest rest);
+        no_authority = λ is. absurd (grind only (two, is));
+        no_scheme = λ _ is. absurd (grind only (two, is));
+      }
+
+pub parsed_parts : (text : List ℕ) (url : url-Url) → parsed text ≡ Ok url → ValidUrl url
+parsed_parts text url h = go (after_colon text) refl
+  where
+    go : (found : Option (List ℕ)) → after_colon text ≡ found → ValidUrl url
+    go none at =
+        after_scheme_parts none 0 text url (λ _ is. absurd (cc only is)) (λ _. at) (after_slashes text) refl
+          (grind only (h, at))
+    go (some rest) at =
+        let name = before_colon text in
+        let fits : scheme_fault name ≡ none = grind only (h, at) in
+        after_scheme_parts (some name) (length name + 1) rest url (λ own is. grind only (fits, is))
+          (λ is. absurd (cc only is)) (after_slashes rest) refl (grind only (h, at, fits))
+
+pub parts : (url : url-Url) → reads_back url → ValidUrl url
+parts url h = parsed_parts (shown url) url h
+
+pub reads : (url : url-Url) → ValidUrl url → reads_back url
+reads url valid = reads_whole (scheme url) (authority url) (path url) (query url) (fragment url) valid

@@ -2,10 +2,13 @@
 
 //! Reading a URI reference: the split of RFC 3986, appendix B, then the grammar of each part.
 
-use crate::chars::{escape_at, find_any, is_path_byte, is_query_byte, is_reg_name_byte, is_user_info_byte};
+use crate::chars::{escape_at, find_any};
 use crate::error::{ParseError, Part};
-use crate::host::{name_or_ipv4, parse_ip_literal};
+use crate::host::{Host, name_or_ipv4, parse_ip_literal};
 use crate::url::{Authority, Url, UserInfo};
+
+ghost { from native.List use get_elem? };
+ghost { from std.Option use some };
 
 /// The URI reference written in `text`: an absolute URI such as `http://a/b?q#f`, or a relative
 /// reference such as `//g`, `/g`, `g?y`, or `#s`.
@@ -14,44 +17,87 @@ use crate::url::{Authority, Url, UserInfo};
 /// Each part must hold only the bytes the RFC takes in it, and each `%` must start an escape of
 /// two hexadecimal digits; nothing is repaired or normalised. The work is linear in the length
 /// of the text. The first fault from the start is the `ParseError`.
-pub fn parse(text: &str) -> Result<Url, ParseError> {
+pub fn parse(text: &str) -> Result<Url, ParseError>
+    ensures reads { result ≡ specs.parse.parsed text.now }
+    ensures reads_back { (url : _) → result ≡ Ok url → specs.parse.reads_back url }
+{
     let bytes = text.as_bytes();
-    let end = bytes.len();
-    let mut index = 0;
-    let mut scheme = None;
-    if let Some(colon) = scheme_end(bytes) {
-        check_scheme(bytes, colon)?;
-        scheme = Some(String::from(&text[0..colon]));
-        index = colon + 1;
+    let Some(colon) = scheme_end(bytes) else { return parse_after_scheme(text, 0, None) };
+    check_scheme(bytes, colon)?;
+    parse_after_scheme(text, colon + 1, Some(String::from(&text[0..colon])))
+}
+
+// The next three functions each read the rest of the text from `start` on. Each is called where
+// that rest decides what the whole text reads as, so each answers for `text` itself.
+
+/// The reference of `scheme` whose other parts stand in `text[start..]`:
+/// `[ "//" authority ] path [ "?" query ] [ "#" fragment ]`.
+fn parse_after_scheme(text: &str, start: usize, scheme: Option<String>) -> Result<Url, ParseError>
+    requires boundary { specs.str.IsBoundary text.now start }
+    requires whole {
+        specs.parse.parsed text.now ≡ specs.parse.parsed_after_scheme scheme start (drop start text.now)
     }
-    let mut authority = None;
-    if bytes[index..end].starts_with(b"//") {
-        let authority_end = find_any(bytes, index + 2, end, b"/?#");
-        authority = Some(parse_authority(text, index + 2, authority_end)?);
-        index = authority_end;
+    ensures { result ≡ specs.parse.parsed text.now }
+{
+    let bytes = text.as_bytes();
+    if let [b'/', b'/', ..] = &bytes[start..bytes.len()] {
+        let end = find_any(bytes, start + 2, bytes.len(), b"/?#");
+        let authority = parse_authority(text, start + 2, end)?;
+        return parse_path(text, end, scheme, Some(authority));
     }
-    let path_end = find_any(bytes, index, end, b"?#");
-    check_part(bytes, index, path_end, Part::Path, is_path_byte)?;
-    let path = String::from(&text[index..path_end]);
-    index = path_end;
-    let mut query = None;
-    if index < end && bytes[index] == b'?' {
-        let query_end = find_any(bytes, index + 1, end, b"#");
-        check_part(bytes, index + 1, query_end, Part::Query, is_query_byte)?;
-        query = Some(String::from(&text[index + 1..query_end]));
-        index = query_end;
+    parse_path(text, start, scheme, None)
+}
+
+/// The same from the path on.
+fn parse_path(
+    text: &str, start: usize, scheme: Option<String>, authority: Option<Authority>,
+) -> Result<Url, ParseError>
+    requires boundary { specs.str.IsBoundary text.now start }
+    requires whole {
+        specs.parse.parsed text.now ≡ specs.parse.parsed_path scheme authority start (drop start text.now)
     }
-    let mut fragment = None;
-    if index < end && bytes[index] == b'#' {
-        check_part(bytes, index + 1, end, Part::Fragment, is_query_byte)?;
-        fragment = Some(String::from(&text[index + 1..end]));
+    ensures { result ≡ specs.parse.parsed text.now }
+{
+    let bytes = text.as_bytes();
+    let path_end = find_any(bytes, start, bytes.len(), b"?#");
+    check_part(bytes, start, path_end, Part::Path)?;
+    let path = String::from(&text[start..path_end]);
+    if path_end == bytes.len() || bytes[path_end] != b'?' {
+        return parse_fragment(text, path_end, scheme, authority, path, None);
     }
-    Ok(Url { scheme, authority, path, query, fragment })
+    let end = find_any(bytes, path_end + 1, bytes.len(), b"#");
+    check_part(bytes, path_end + 1, end, Part::Query)?;
+    let query = String::from(&text[path_end + 1..end]);
+    parse_fragment(text, end, scheme, authority, path, Some(query))
+}
+
+/// The same from the `#` on.
+fn parse_fragment(
+    text: &str, start: usize, scheme: Option<String>, authority: Option<Authority>, path: String, query: Option<String>,
+) -> Result<Url, ParseError>
+    requires boundary { specs.str.IsBoundary text.now start }
+    requires whole {
+        specs.parse.parsed text.now
+          ≡ specs.parse.parsed_fragment scheme authority path query start (drop start text.now)
+    }
+    ensures { result ≡ specs.parse.parsed text.now }
+{
+    let bytes = text.as_bytes();
+    if start == bytes.len() || bytes[start] != b'#' {
+        return Ok(Url { scheme, authority, path, query, fragment: None });
+    }
+    check_part(bytes, start + 1, bytes.len(), Part::Fragment)?;
+    let fragment = String::from(&text[start + 1..bytes.len()]);
+    Ok(Url { scheme, authority, path, query, fragment: Some(fragment) })
 }
 
 /// The position of the `:` that ends the scheme of `bytes`: the first of `:`, `/`, `?`, and `#`,
 /// when it is a `:`. A text without one has no scheme.
-pub(crate) fn scheme_end(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn scheme_end(bytes: &[u8]) -> Option<usize>
+    ensures {
+        result ≡ specs.map (λ _. length (specs.parse.before_colon bytes.now)) (specs.parse.after_colon bytes.now)
+    }
+{
     let stop = find_any(bytes, 0, bytes.len(), b":/?#");
     if stop < bytes.len() && bytes[stop] == b':' {
         return Some(stop);
@@ -60,70 +106,90 @@ pub(crate) fn scheme_end(bytes: &[u8]) -> Option<usize> {
 }
 
 /// The authority in `text[start..end]`: `[ user-info "@" ] host [ ":" port ]`.
-fn parse_authority(text: &str, start: usize, end: usize) -> Result<Authority, ParseError> {
+fn parse_authority(text: &str, start: usize, end: usize) -> Result<Authority, ParseError>
+    requires { specs.str.IsRange text.now start end }
+    ensures { result ≡ specs.parse.parsed_authority start (specs.between text.now start end) }
+{
     let bytes = text.as_bytes();
-    let mut user_info = None;
-    let mut host_start = start;
     let at = find_any(bytes, start, end, b"@");
-    if at < end {
-        check_part(bytes, start, at, Part::UserInfo, is_user_info_byte)?;
-        user_info = Some(UserInfo(String::from(&text[start..at])));
-        host_start = at + 1;
+    if at == end {
+        return parse_host_and_port(text, start, end, None);
     }
-    let (host, host_end) = if host_start < end && bytes[host_start] == b'[' {
-        let close = find_any(bytes, host_start, end, b"]");
-        if close == end {
-            return Err(ParseError::InvalidIpLiteral { offset: host_start });
-        }
-        let host = parse_ip_literal(&text[host_start + 1..close], host_start)?;
-        let after = close + 1;
-        if after < end && bytes[after] != b':' {
-            return Err(ParseError::InvalidByte { part: Part::Host, offset: after, byte: bytes[after] });
-        }
-        (host, after)
-    } else {
-        let colon = find_any(bytes, host_start, end, b":");
-        check_part(bytes, host_start, colon, Part::Host, is_reg_name_byte)?;
-        (name_or_ipv4(&text[host_start..colon]), colon)
-    };
-    let mut port_text = None;
-    let mut port = None;
-    if host_end < end {
-        port = parse_port(bytes, host_end + 1, end)?;
-        port_text = Some(String::from(&text[host_end + 1..end]));
-    }
-    Ok(Authority { user_info, host, host_text: String::from(&text[host_start..host_end]), port_text, port })
+    check_part(bytes, start, at, Part::UserInfo)?;
+    parse_host_and_port(text, at + 1, end, Some(UserInfo(String::from(&text[start..at]))))
 }
 
-/// Checks `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )` in `bytes[0..end]`, where `end` is the
-/// position of the `:` that ends the scheme.
-fn check_scheme(bytes: &[u8], end: usize) -> Result<(), ParseError> {
-    if end == 0 {
-        return Err(ParseError::InvalidByte { part: Part::Scheme, offset: 0, byte: b':' });
+/// The authority of `user_info` whose host and port stand in `text[start..end]`: `host [ ":" port ]`.
+fn parse_host_and_port(
+    text: &str, start: usize, end: usize, user_info: Option<UserInfo>,
+) -> Result<Authority, ParseError>
+    requires { specs.str.IsRange text.now start end }
+    ensures {
+        result ≡ specs.parse.parsed_host (specs.map (λ it. it.field-0) user_info) start
+            (specs.between text.now start end)
     }
-    let mut index = 0;
-    while index < end {
-        let byte = bytes[index];
-        let fits = if index == 0 {
-            byte.is_ascii_alphabetic()
-        } else {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
-        };
-        if !fits {
-            return Err(ParseError::InvalidByte { part: Part::Scheme, offset: index, byte });
+{
+    let bytes = text.as_bytes();
+    if start < end && bytes[start] == b'[' {
+        let close = find_any(bytes, start, end, b"]");
+        if close == end {
+            return Err(ParseError::InvalidIpLiteral { offset: start });
         }
-        index += 1;
+        let host = parse_ip_literal(&text[start + 1..close], start)?;
+        return parse_after_host(text, close + 1, end, user_info, host, &text[start..close + 1]);
     }
-    Ok(())
+    let colon = find_any(bytes, start, end, b":");
+    check_part(bytes, start, colon, Part::Host)?;
+    let name = &text[start..colon];
+    parse_after_host(text, colon, end, user_info, name_or_ipv4(name), name)
+}
+
+/// The authority of `user_info` and `host`, which is written `host_text`, with the port in
+/// `text[start..end]`: `[ ":" port ]`.
+fn parse_after_host(
+    text: &str, start: usize, end: usize, user_info: Option<UserInfo>, host: Host, host_text: &str,
+) -> Result<Authority, ParseError>
+    requires { specs.str.IsRange text.now start end }
+    ensures {
+        result ≡ specs.parse.parsed_after_host (specs.map (λ it. it.field-0) user_info) host host_text.now start
+            (specs.between text.now start end)
+    }
+{
+    let bytes = text.as_bytes();
+    let mut port_text = None;
+    let mut port = None;
+    if start < end {
+        if bytes[start] != b':' {
+            return Err(ParseError::InvalidByte { part: Part::Host, offset: start, byte: bytes[start] });
+        }
+        port = parse_port(bytes, start + 1, end)?;
+        port_text = Some(String::from(&text[start + 1..end]));
+    }
+    Ok(Authority { user_info, host, host_text: String::from(host_text), port_text, port })
+}
+
+/// Checks the scheme before the `:` at `end` of `bytes`: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
+/// An empty scheme reports its `:`, which is no letter either.
+fn check_scheme(bytes: &[u8], end: usize) -> Result<(), ParseError>
+    requires { get_elem? bytes.now end ≡ some 0x3a }
+    ensures { result ≡ specs.parse.unless (specs.parse.scheme_fault (specs.between bytes.now 0 end)) (Ok tt) }
+{
+    if !bytes[0].is_ascii_alphabetic() {
+        return Err(ParseError::InvalidByte { part: Part::Scheme, offset: 0, byte: bytes[0] });
+    }
+    check_part(bytes, 0, end, Part::Scheme)
 }
 
 /// The number of the port in `bytes[start..end]`, or `None` when it has no digit.
-fn parse_port(bytes: &[u8], start: usize, end: usize) -> Result<Option<u16>, ParseError> {
+fn parse_port(bytes: &[u8], start: usize, end: usize) -> Result<Option<u16>, ParseError>
+    requires { start ≤ end × end ≤ length bytes.now }
+    ensures { result ≡ specs.parse.parsed_port start (specs.between bytes.now start end) }
+{
     let mut value: u32 = 0;
     let mut index = start;
     while index < end {
         let byte = bytes[index];
-        if !byte.is_ascii_digit() {
+        if !Part::Port.takes(byte) {
             return Err(ParseError::InvalidByte { part: Part::Port, offset: index, byte });
         }
         value = value * 10 + (byte - b'0') as u32;
@@ -138,19 +204,22 @@ fn parse_port(bytes: &[u8], start: usize, end: usize) -> Result<Option<u16>, Par
     Ok(Some(value as u16))
 }
 
-/// Checks that `bytes[start..end]` holds only percent escapes and bytes `takes` lets stand for
-/// themselves in `part`.
-fn check_part(bytes: &[u8], start: usize, end: usize, part: Part, takes: fn(u8) -> bool) -> Result<(), ParseError> {
+/// Checks that `bytes[start..end]` holds only bytes that stand for themselves in `part` and percent
+/// escapes, which every part but the scheme has.
+fn check_part(bytes: &[u8], start: usize, end: usize, part: Part) -> Result<(), ParseError>
+    requires { start ≤ end × end ≤ length bytes.now }
+    ensures { result ≡ specs.parse.unless (specs.parse.fault part start (specs.between bytes.now start end)) (Ok tt) }
+{
     let mut index = start;
     while index < end {
         let byte = bytes[index];
-        if byte == b'%' {
+        if part.takes(byte) {
+            index += 1;
+        } else if byte == b'%' && !matches!(part, Part::Scheme) {
             if escape_at(bytes, index, end).is_none() {
                 return Err(ParseError::InvalidPercentEscape { part, offset: index });
             }
             index += 3;
-        } else if takes(byte) {
-            index += 1;
         } else {
             return Err(ParseError::InvalidByte { part, offset: index, byte });
         }
