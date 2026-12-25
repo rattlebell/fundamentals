@@ -1,9 +1,11 @@
 -- How a text is read as a version. Each step reads from an index on, and gives what it read with the
--- index after it, or the first fault.
+-- index after it, or a fault.
 from native.Bool use eqb, ltb
 from native.List use drop, get_elem?, length
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌^◌
 from Rattle.core.specs.Numbers.Decimal use of_natural, value_after
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.core.specs.Sequences.Slice use between, IsRange
 from Rattle.core.specs.Text.Char use is_ascii_digit
 from Rattle.core.specs.Text.Escape use hex_digits
 from Rattle.core.specs.Traits.Iterator.Drained use while_passing
@@ -14,16 +16,22 @@ from Rattle.rattlebell__semver.types use
     version-Identifier, version-parser-VersionError, version-Version
 from RattleGenerated.Prelude use Err, Ok, Result
 from RattleOwnership.References use RefValue
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, ◌&&◌, ◌||◌
 from std.List use all, List, map, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
 from std.Option use none, Option, some
+from std.Path use ◌≡◌
 
 abbrev pub on_ok : {A B E : Type 0} → Result A E → (A → Result B E) → Result B E
 on_ok (Ok it) next = next it
 on_ok (Err error) _ = Err error
 
+abbrev pub byte_passes : (ℕ → Bool) → Option ℕ → Bool
+byte_passes _ none = false
+byte_passes test (some byte) = test byte
+
 abbrev pub holds_at : List ℕ → (index byte : ℕ) → Bool
-holds_at bytes index byte = elim (get_elem? bytes index) [ none ↦ false | some it ↦ eqb it byte ]
+holds_at bytes index byte = byte_passes (λ it. eqb it byte) (get_elem? bytes index)
 
 -- The bytes from `start` on, up to the first that fails the test.
 abbrev pub run_from : (ℕ → Bool) → List ℕ → (start : ℕ) → List ℕ
@@ -32,12 +40,11 @@ run_from test bytes start = while_passing test (drop start bytes)
 abbrev pub run_end : (ℕ → Bool) → List ℕ → (start : ℕ) → ℕ
 run_end test bytes start = start + length (run_from test bytes start)
 
--- ---- Parts between separators
-
-abbrev pub starts_with : List ℕ → List ℕ → Bool
-starts_with [] _ = true
-starts_with (_ ∷ _) [] = false
-starts_with (x ∷ xs) (y ∷ ys) = eqb x y && starts_with xs ys
+-- The bytes from `start` to `end` stand within the text, and are the run from `start` on, which is not empty.
+abbrev pub IsFullRun : (ℕ → Bool) → List ℕ → (start end : ℕ) → Type 0
+IsFullRun test bytes start end =
+    IsRange bytes start end × (between bytes start end ≡ run_from test bytes start)
+    × (run_from test bytes start ≢ [])
 
 abbrev pub to_first : {A : Type 0} → A → List (List A) → List (List A)
 to_first item [] = [ [ item ] ]
@@ -50,16 +57,14 @@ abbrev pub split_after : {A : Type 0} (byte_of : A → ℕ) (separator : List �
 split_after _ _ _ [] = [ [] ]
 split_after byte_of separator (suc skipped) (_ ∷ rest) = split_after byte_of separator skipped rest
 split_after byte_of separator zero (item ∷ rest) =
-    cond (starts_with separator (byte_of item ∷ map byte_of rest))
+    cond (starts_with eqb (byte_of item ∷ map byte_of rest) separator)
       ([] ∷ split_after byte_of separator (length separator - 1) rest)
       (to_first item (split_after byte_of separator zero rest))
 
 abbrev pub split_at : {A : Type 0} (byte_of : A → ℕ) (separator : List ℕ) → List A → List (List A)
 split_at byte_of separator = split_after byte_of separator zero
 
--- ---- Numbers
-
--- The number some digits write, when the first stands at `start`.
+-- The number some digits write, when the first stands at `start`. The byte 48 is `0`.
 abbrev pub number_of : (start : ℕ) (digits : List ℕ) → Result ℕ version-parser-VersionError
 number_of start digits =
     let value = value_after 0 digits in
@@ -72,17 +77,17 @@ number_at bytes start =
     cond (eqb (length digits) 0) (Err (MissingNumber start))
       (on_ok (number_of start digits) λ number. Ok (number, start + length digits))
 
+-- The index after the dot, the byte 46, that is due at `index`.
 abbrev pub dot_at : List ℕ → (index : ℕ) → Result ℕ version-parser-VersionError
 dot_at bytes index = cond (holds_at bytes index 46) (Ok (index + 1)) (Err (MissingDot index))
 
--- ---- Identifiers between dots
-
+-- A byte of an identifier, or a dot, the byte 46.
 abbrev pub is_dotted_byte : ℕ → Bool
 is_dotted_byte byte = is_identifier_byte byte || eqb byte 46
 
 -- The words between the dots at the front, up to the first byte that is neither in a word nor a dot.
 abbrev pub dotted_words : List ℕ → List (List ℕ)
-dotted_words bytes = split_at (λ byte. byte) [ 46 ] (while_passing is_dotted_byte bytes)
+dotted_words bytes = split_at (λ byte. byte) (ascii ".") (while_passing is_dotted_byte bytes)
 
 -- The index after words, when the first starts at `first` and a dot stands between two.
 abbrev pub words_end : (first : ℕ) → List (List ℕ) → ℕ
@@ -100,6 +105,7 @@ first_empty _ [] = none
 first_empty first ([] ∷ _) = some first
 first_empty first ((byte ∷ word) ∷ words) = first_empty (suc (first + length (byte ∷ word))) words
 
+-- The text ends where a word is due, or holds a dot, a `+`, or a byte that has no place there.
 abbrev pub empty_word_error : List ℕ → (index : ℕ) → version-parser-VersionError
 empty_word_error bytes index = elim (get_elem? bytes index) [
     | none ↦ EmptyIdentifier index
@@ -145,14 +151,13 @@ identifier_of start word =
     cond (all word is_ascii_digit) (on_ok (number_of start word) λ number. Ok (Numeric number))
       (Ok (Text word))
 
+-- The byte 45 is `-`, and 43 is `+`.
 abbrev pub prerelease_at : List ℕ → (start : ℕ)
     → Result (List version-Identifier × ℕ) version-parser-VersionError
 prerelease_at bytes start = marked_at bytes start 45 identifier_of
 
 abbrev pub build_at : List ℕ → (start : ℕ) → Result (List (List ℕ) × ℕ) version-parser-VersionError
 build_at bytes start = marked_at bytes start 43 λ _ word. Ok word
-
--- ---- Versions
 
 abbrev pub parse_version : List ℕ → Result version-Version version-parser-VersionError
 parse_version bytes =
@@ -167,8 +172,6 @@ parse_version bytes =
       | none ↦ Ok (version major.0 minor.0 patch.0 prerelease.0 build.0)
       | some byte ↦ Err (UnexpectedByte build.1 byte)
     ]
-
--- ---- The text of a fault
 
 abbrev pub error_text : version-parser-VersionError → List ℕ
 error_text (MissingNumber index) = ascii "no number at index " ++ of_natural index

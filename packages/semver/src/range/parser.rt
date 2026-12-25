@@ -6,6 +6,8 @@ use super::desugar::{caret_range, compared_range, hyphen_range, tilde_range, Par
 use super::error::{RangeError, RangeErrorKind};
 use super::{Comparator, ComparatorSet, Operator, Range};
 
+ghost { from std.Option use none, some };
+
 /// How a comparator starts: a caret, a tilde, or an operator, where none means `=`.
 enum Form {
     Caret,
@@ -40,6 +42,7 @@ impl PlacedText {
         requires rises { specs.AreOrdered usize_bits (specs.placed_text self.now) }
         ensures { result ≡ specs.fault_in (specs.between (specs.placed_text self.now) first last) kind }
     {
+        prove! { specs.places_of (specs.placed_text self.now) ≡ self.now.places };
         let index = self.places[first];
         RangeError { kind, index, length: self.places[last - 1] + 1 - index }
     }
@@ -122,7 +125,8 @@ fn trimmed(text: &PlacedText, start: usize, end: usize) -> PlacedText
     requires fits { specs.IsRange text.now.bytes start end }
     ensures { specs.placed_text result ≡ specs.trim (specs.between (specs.placed_text text.now) start end) }
 {
-    let first = run_end(&text.bytes[..end], start, is_space);
+    let first = run_end(&text.bytes[..end], start, |byte| byte == b' ');
+    prove! { first ≡ specs.run_end specs.is_space (take end text.now.bytes) start };
     let mut last = end;
     while last > first && text.bytes[last - 1] == b' ' {
         last -= 1;
@@ -138,6 +142,9 @@ struct Match {
     end: usize,
 }
 
+/// The match that takes nothing, before the first one and where none starts.
+const NO_MATCH: Match = Match { first: 0, last: 0, end: 0 };
+
 /// The text of which each match that `matcher` finds, read from the left, loses its gap.
 fn without_gaps<F: Fn(&[u8], usize) -> Option<Match>>(text: &PlacedText, matcher: F) -> PlacedText
     ghost match_at: { List ℕ → ℕ → Option types.range-parser-Match }
@@ -148,10 +155,10 @@ fn without_gaps<F: Fn(&[u8], usize) -> Option<Match>>(text: &PlacedText, matcher
     ensures { specs.placed_text result ≡ specs.without_gaps match_at (specs.placed_text text.now) }
 {
     let mut result = PlacedText::new();
-    let mut found = Match { first: 0, last: 0, end: 0 };
+    let mut found = NO_MATCH;
     for index in 0..text.bytes.len() {
         if index >= found.end {
-            found = matcher(text.bytes.as_slice(), index).unwrap_or(Match { first: 0, last: 0, end: 0 });
+            found = matcher(text.bytes.as_slice(), index).unwrap_or(NO_MATCH);
         }
         if index < found.first || index >= found.last {
             result.push(text.bytes[index], text.places[index]);
@@ -200,10 +207,16 @@ fn parse_alternative(text: &PlacedText) -> Result<ComparatorSet, RangeError>
     ensures { result ≡ specs.read_set (specs.placed_text text.now) }
 {
     if let Some((from, to, start, to_end)) = hyphen_partials(&text.bytes) {
+        prove! { specs.hyphen_ends text.now.bytes ≡ some (from, to, start, to_end) };
         let comparators = hyphen_range(&from, &to).map_err(|kind| text.error(kind, start, to_end))?;
         return Ok(ComparatorSet::from_comparators(comparators));
     }
     let joined = join_after_markers(&join_comparator_operators(text));
+    prove! {
+        specs.placed_text joined
+        ≡ specs.without_gaps specs.marker_match (specs.without_gaps specs.operator_match (specs.placed_text text.now))
+    };
+    prove! { specs.hyphen_ends text.now.bytes ≡ none };
     Ok(ComparatorSet::from_comparators(comparators_in(&joined)?))
 }
 
@@ -220,7 +233,12 @@ fn comparators_in(text: &PlacedText) -> Result<Vec<Comparator>, RangeError>
             continue;
         }
         let start = index;
-        index = run_end(&text.bytes, start, is_no_space);
+        index = run_end(&text.bytes, start, |byte| byte != b' ');
+        prove! {
+            let placed = specs.placed_text text.now in
+            start < index × index ≤ length text.now.bytes
+            × (specs.words (drop start placed) ≡ specs.between placed start index ∷ specs.words (drop index placed))
+        };
         let desugared = comparators_of(&text.bytes[start..index]).map_err(|kind| text.error(kind, start, index))?;
         comparators.extend(desugared);
     }
@@ -244,6 +262,7 @@ fn hyphen_partials(bytes: &[u8]) -> Option<(Partial, Partial, usize, usize)>
     if !has_dash {
         return None;
     }
+    prove! { from_end + 3 ≤ length bytes.now };
     let (to, to_end) = parse_partial(bytes, after_one_space(bytes, from_end + 3)).ok()?;
     // HYPHENRANGE takes one space at the end, which removing build metadata can leave.
     if after_one_space(bytes, to_end) < bytes.len() {
@@ -268,8 +287,16 @@ fn operator_match(bytes: &[u8], prefix_ends: &[usize], index: usize) -> Option<M
 {
     let operator_start = after_one_space(bytes, index);
     let operator_end = operator_start + operator_length(bytes.get(operator_start..)?);
+    prove! {
+        let start = specs.after_one_space bytes.now index in
+        operator_end ≡ start + specs.operator_length (specs.form_at (drop start bytes.now))
+    };
     let version_start = after_one_space(bytes, operator_end);
     let number_start = *prefix_ends.get(version_start)?;
+    prove! {
+        specs.ArePrefixEnds bytes.now prefix_ends.now
+        → number_start ≡ specs.run_end specs.is_prefix_byte bytes.now version_start
+    };
     if number_start == index || !starts_part(bytes, number_start) {
         return None;
     }
@@ -337,18 +364,6 @@ fn is_prefix_byte(byte: u8) -> bool
     ensures { result ≡ specs.is_prefix_byte byte }
 {
     matches!(byte, b'v' | b'=' | b' ')
-}
-
-fn is_space(byte: u8) -> bool
-    ensures { result ≡ eqb byte 32 }
-{
-    byte == b' '
-}
-
-fn is_no_space(byte: u8) -> bool
-    ensures { result ≡ not (eqb byte 32) }
-{
-    byte != b' '
 }
 
 fn starts_part(bytes: &[u8], index: usize) -> bool
