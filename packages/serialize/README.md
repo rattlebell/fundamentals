@@ -16,7 +16,7 @@ the lawful `BTreeMap<String, _>`, of simple types or of such types again.
   the limit gives that fault, whatever the type.
 - `json::to_string` returns for them exactly the text of `specs/Compact.antt`, or the first fault with its path, and so
   it does for `&T`, `&str`, `&[T]`, and the lawful `HashMap`. In any format they write exactly the events of
-  `specs/Writing.antt`, if its `Sink` states what it takes.
+  `specs/Writing.antt`, if its `Sink` states what it takes. Both hold for a value without an `f32` that is NaN.
 - Every function is total, none panics and each ends, but for the reading named below. So a `#[total]` caller can call
   the writers for each type above and for a derived one of them, and the three readers for each type above but a tuple
   that holds a type of parts. Its proof takes the default tactic, one line in its `proofs/Lib.antt`.
@@ -44,8 +44,9 @@ Not proven:
 - That reading a tuple ends if it holds a type of parts. Its result is exact all the same.
 - What the `BTreeMap` and the `HashMap` of `std::collections` are written and read as, because the library states no
   order and no content for them. They are total.
-- Which bits a NaN has that is written as an `f32`, the text for a hole with options such as `{:>60}`, the text `Debug`
-  writes, and that the memory and the stack suffice.
+- What an `f32` that is NaN is written as, in any format, and so what `to_string` returns for a value that holds one,
+  the error `NotFinite` too. The library leaves open which NaN it becomes as an `f64`. The tests alone show the error.
+- The text for a hole with options such as `{:>60}`, the text `Debug` writes, and that the memory and the stack suffice.
 
 ## Example
 
