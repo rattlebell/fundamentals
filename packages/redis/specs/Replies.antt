@@ -1,0 +1,124 @@
+-- What a reply says to the methods that read it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.rattlebell__redis.specs.Errors use shown_error
+from Rattle.rattlebell__redis.specs.Numbers use double_of, integer_of, nearest_double, value_of
+from Rattle.rattlebell__redis.types use
+    Array, Boolean, Bulk, Double, Error, Integer, Map, Server, Set, Simple, Unexpected, Verbatim,
+    error-ServerError, reply-Reply, reply-Reply-Map-pair, reply-Reply-Map-pair-list,
+    reply-Reply-Map-pair-list-cons, reply-Reply-Map-pair-list-nil, reply-Reply-Map-pair-list-view,
+    reply-Reply-Map-pair-make, reply-Reply-list, reply-Reply-list-cons, reply-Reply-list-nil, reply-Reply-list-view,
+    reply-ReplyError
+from RattleGenerated.Prelude use Err, Ok, Result, ◌%◌
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use pos, ℤ
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+-- ---- Counting
+
+-- The elements in a reply, over all its levels, as `Limits::max_elements` counts them: each element of an array and
+-- of a set is one, and each key and each value of a map. It is also what gets less as the code goes into a reply.
+abbrev mutual
+  pub elements : reply-Reply → ℕ
+  elements (Array items) = elements_of items
+  elements (Set items) = elements_of items
+  elements (Map pairs) = elements_of_pairs pairs
+  elements _ = 0
+
+  pub elements_of : reply-Reply-list → ℕ
+  elements_of reply-Reply-list-nil = 0
+  elements_of (reply-Reply-list-cons first rest) = suc (elements first + elements_of rest)
+
+  pub elements_of_pair : reply-Reply-Map-pair → ℕ
+  elements_of_pair (reply-Reply-Map-pair-make key value) = suc (elements key + suc (elements value))
+
+  pub elements_of_pairs : reply-Reply-Map-pair-list → ℕ
+  elements_of_pairs reply-Reply-Map-pair-list-nil = 0
+  elements_of_pairs (reply-Reply-Map-pair-list-cons first rest) = elements_of_pair first + elements_of_pairs rest
+
+-- ---- Reading
+
+abbrev pub text_of : reply-Reply → Option (List ℕ)
+text_of (Simple text) = some text
+text_of (Bulk text) = some text
+text_of (Verbatim _ text) = some text
+text_of _ = none
+
+abbrev pub integer_in : reply-Reply → Option ℤ
+integer_in (Integer value) = some value
+integer_in reply = elim (text_of reply) [ some text ↦ integer_of text | none ↦ none ]
+
+abbrev pub double_in : reply-Reply → Option Float
+double_in (Double value) = some (value_of value)
+double_in (Integer value) = some (nearest_double value)
+double_in reply = elim (text_of reply) [
+  | some text ↦ elim (double_of text) [ some value ↦ some (value_of value) | none ↦ none ]
+  | none ↦ none
+]
+
+abbrev pub boolean_in : reply-Reply → Option Bool
+boolean_in (Boolean value) = some value
+boolean_in (Integer (pos (suc zero))) = some true
+boolean_in (Integer (pos zero)) = some false
+boolean_in _ = none
+
+abbrev pub as_result : reply-Reply → Result reply-Reply error-ServerError
+as_result (Error error) = Err error
+as_result reply = Ok reply
+
+-- What a reader answers for a reply of another shape than it expects.
+abbrev pub unexpected : (expected : List ℕ) → reply-Reply → reply-ReplyError
+unexpected _ (Error error) = Server error
+unexpected expected _ = Unexpected (record { now = expected })
+
+abbrev pub bytes_in : reply-Reply → Result (List ℕ) reply-ReplyError
+bytes_in reply = elim (text_of reply) [ some text ↦ Ok text | none ↦ Err (unexpected (bytes "a string") reply) ]
+
+abbrev pub items_in : reply-Reply → Result (List reply-Reply) reply-ReplyError
+items_in (Array items) = Ok (reply-Reply-list-view items)
+items_in (Set items) = Ok (reply-Reply-list-view items)
+items_in reply = Err (unexpected (bytes "an array") reply)
+
+-- ---- Pairs
+
+abbrev pub paired : {A : Type 0} → List A → List (A × A)
+paired (first ∷ second ∷ rest) = (first, second) ∷ paired rest
+paired _ = []
+
+abbrev pub no_pairs : {A : Type 0} → Result A reply-ReplyError
+no_pairs = Err (Unexpected (record { now = bytes "pairs" }))
+
+-- The pair that one item holds.
+abbrev pub pair_in : reply-Reply → Result (reply-Reply × reply-Reply) reply-ReplyError
+pair_in item = elim (items_in item) [
+  | Ok (key ∷ value ∷ []) ↦ Ok (key, value)
+  | Ok _ ↦ no_pairs
+  | Err error ↦ Err error
+]
+
+-- Those of all the items, or the error of the first that holds none.
+abbrev pub pair_in_each : List reply-Reply → Result (List (reply-Reply × reply-Reply)) reply-ReplyError
+pair_in_each [] = Ok []
+pair_in_each (item ∷ rest) = elim (pair_in item) [
+  | Ok pair ↦ elim (pair_in_each rest) [ Ok pairs ↦ Ok (pair ∷ pairs) | Err error ↦ Err error ]
+  | Err error ↦ Err error
+]
+
+-- An array whose first item is an array has a pair in each item, and any other array the two parts in turn.
+abbrev pub pairs_in_items : List reply-Reply → Result (List (reply-Reply × reply-Reply)) reply-ReplyError
+pairs_in_items (Array first ∷ rest) = pair_in_each (Array first ∷ rest)
+pairs_in_items items = elim (length items % 2) [ zero ↦ Ok (paired items) | suc _ ↦ no_pairs ]
+
+abbrev pub pairs_in : reply-Reply → Result (List (reply-Reply × reply-Reply)) reply-ReplyError
+pairs_in (Map pairs) = Ok (reply-Reply-Map-pair-list-view pairs)
+pairs_in (Array items) = pairs_in_items (reply-Reply-list-view items)
+pairs_in reply = Err (unexpected (bytes "pairs") reply)
+
+-- ---- Showing
+
+abbrev pub shown_reply_error : reply-ReplyError → List ℕ
+shown_reply_error (Server error) = shown_error error
+shown_reply_error (Unexpected expected) = bytes "expected " ++ expected.now ++ bytes " in the reply"
