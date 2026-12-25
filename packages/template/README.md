@@ -26,19 +26,28 @@ brings the text of each template and sends the page.
 
 - After an `insert` or a `with`, `get` finds the new value under its name and what it found before under every other.
 - A collected record holds what its pairs leave, set one after the other, so of a repeated name the last value stays.
-- The scanner lets a value stand only where a browser is in a state of its place, by the tokenizer of the HTML standard,
-  and after the value the browser is in that state again, whatever the value holds. Only an `Html` has to end between
-  elements itself.
-- The text of a value holds no `<`, `>`, `"`, or `'`, and a browser reads it back as the text of the value, also right
-  after a static `&` or a `<pre>`; only a carriage return and a U+0000 come back as something else. The JSON of a value
-  holds no `<`, `>`, or `&`.
+- The text of a value that is no `Html` holds no `<`, `>`, `"`, or `'` once it is escaped for HTML, and the JSON of a
+  value holds no `<`, `>`, or `&`.
 - A value that is a whole URL has one of the four schemes or none, or it leads nowhere. After the start of a URL it is
   one component, which decodes to the text of the value.
 
+Two more laws speak of the private types of the scanner and the writer, so they stand in files of `lemmas/` that may
+change with those:
+
+- The scanner lets a value stand only where a browser is in a state of its place, by the tokenizer of the HTML standard,
+  and after the value the browser is in that state again, whatever the value holds (`Scanner.antt`, `Places.antt`,
+  `Joins.antt`, `Statics.antt`). Only an `Html` has to end between elements itself. The law leaves out `plaintext`, what
+  stands in an `svg` or a `math`, and a `noscript` with scripting, as "What the escaping does not cover" says.
+- A browser reads the text of a value that is no `Html` back as it was, also right after a static `&` or a `<pre>`
+  (`References.antt`). A carriage return and a U+0000 come back as something else, a line feed that starts a value right
+  after a carriage return is read as one with it, and an `Html` that ends in an open character reference changes how the
+  text after it is read.
+
 Not proven: what `parse`, `Templates::get`, and `render` answer, so also that they hand every text and value to the
 scanner and the writer, which is tested; that `specs/Markup.antt`, `specs/References.antt`, and `specs/Schemes.antt` say
-what the standards say, which a reader has to compare; the text of `Debug`; any text for a hole with options such as
-`{:>60}`; and that the memory and the stack suffice.
+what the standards say, and that `url_names` in `specs/Scanning.antt` lists the attributes that hold a URL, both of
+which a reader has to compare; the text of `Debug`; any text for a hole with options such as `{:>60}`; and that the
+memory and the stack suffice.
 
 ## Example
 
