@@ -1,5 +1,8 @@
 #![dialect(Rust)]
 
+use std::lang::rust::native::PartialEq;
+use std::marker::Model;
+
 use rattlebell__tls_keys::{FinishedMismatch, TrafficKeys, TranscriptHash};
 
 use crate::alert::AlertDescription;
@@ -8,6 +11,9 @@ use crate::error::TlsError;
 use crate::message_kind::MessageKind;
 use crate::messages::HandshakeMessage;
 use crate::record::{ContentType, Protection, CHANGE_CIPHER_SPEC, MAX_CONTENT_LEN};
+
+ghost { from native.List use drop, length };
+ghost { from Rattle.rattlebell__tls.types use InvalidFinished };
 
 /// The most bytes of a protected record after its header (RFC 8446, 5.2).
 const MAX_SEALED_LEN: usize = MAX_CONTENT_LEN + 256;
@@ -34,15 +40,33 @@ pub(crate) struct Inbound {
     /// The content of the handshake records that is not taken as a message yet.
     messages: Vec<u8>,
     max_message_len: usize,
+    ghost within: { read ≤ length received },
+}
+
+/// In a contract the bytes that are read are gone.
+impl Model for Inbound {
+    ghost Value = { specs.Inbound };
+    ghost Inbound = {
+        λ protection received read messages max_message_len. record {
+            protection = protection;
+            unread = drop read received;
+            messages = messages;
+            max_message_len = max_message_len;
+        }
+    };
 }
 
 impl Inbound {
-    pub(crate) fn new(max_message_len: usize) -> Inbound {
+    pub(crate) fn new(max_message_len: usize) -> Inbound
+        ensures { result ≡ specs.new_inbound max_message_len }
+    {
         Inbound { protection: Protection::Plain, received: Vec::new(), read: 0, messages: Vec::new(), max_message_len }
     }
 
     /// Takes the next bytes of the stream. After the end of the direction it drops them, as 6.1 asks.
-    pub(crate) fn receive(&mut self, bytes: &[u8]) {
+    pub(crate) fn receive(&mut self, bytes: &[u8])
+        ensures { self.new ≡ specs.with_more bytes.now self.old }
+    {
         if self.is_ended() {
             return;
         }
@@ -54,7 +78,9 @@ impl Inbound {
     /// The next thing that arrived whole, or `None` until more bytes come.
     ///
     /// An alert that ends the connection is the error itself.
-    pub(crate) fn next(&mut self) -> Result<Option<Received>, TlsError> {
+    pub(crate) fn next(&mut self) -> Result<Option<Received>, TlsError>
+        ensures { specs.Next self.old result self.new }
+    {
         loop {
             if let Some(message) = self.next_message()? {
                 return Ok(Some(Received::Message(message)));
@@ -69,7 +95,7 @@ impl Inbound {
                     continue;
                 }
                 // It may stand anywhere until the Finished of the server, so also inside a message.
-                ContentType::ChangeCipherSpec if content == CHANGE_CIPHER_SPEC => {
+                ContentType::ChangeCipherSpec if PartialEq::eq(content.as_slice(), CHANGE_CIPHER_SPEC.as_slice()) => {
                     return Ok(Some(Received::ChangeCipherSpec));
                 }
                 ContentType::ChangeCipherSpec => return Err(TlsError::InvalidChangeCipherSpec),
@@ -82,7 +108,9 @@ impl Inbound {
     }
 
     /// Takes the next handshake message off the content that came, if it is whole.
-    fn next_message(&mut self) -> Result<Option<HandshakeMessage>, TlsError> {
+    fn next_message(&mut self) -> Result<Option<HandshakeMessage>, TlsError>
+        ensures { (result, self.new) ≡ specs.next_message self.old }
+    {
         let Some((code, length)) = read_message_header(&self.messages) else {
             return Ok(None);
         };
@@ -95,7 +123,9 @@ impl Inbound {
     }
 
     /// The content type and the content of the next record, if it is whole.
-    fn next_record(&mut self) -> Result<Option<(ContentType, Vec<u8>)>, TlsError> {
+    fn next_record(&mut self) -> Result<Option<(ContentType, Vec<u8>)>, TlsError>
+        ensures { specs.NextRecord self.old result self.new }
+    {
         let Some((header, rest)) = self.received[self.read..].split_first_chunk::<5>() else {
             return Ok(None);
         };
@@ -119,20 +149,24 @@ impl Inbound {
         };
         self.read += header.len() + length;
         match keys {
-            Some(keys) => open_record(keys, header, fragment).map(Some),
+            Some(keys) => Ok(Some(open_record(keys, header, fragment)?)),
             None => Ok(Some((content_type, fragment.to_vec()))),
         }
     }
 
     /// Puts the first keys, or those of the application data, in place of what stood there.
-    pub(crate) fn replace_keys(&mut self, keys: TrafficKeys) -> Result<(), TlsError> {
+    pub(crate) fn replace_keys(&mut self, keys: TrafficKeys) -> Result<(), TlsError>
+        ensures { (result, self.new) ≡ specs.replace_keys keys self.old }
+    {
         self.check_boundary()?;
         self.protection = Protection::Keyed(keys);
         Ok(())
     }
 
     /// Goes on to the keys after a KeyUpdate of the server.
-    pub(crate) fn update_keys(&mut self) -> Result<(), TlsError> {
+    pub(crate) fn update_keys(&mut self) -> Result<(), TlsError>
+        ensures { (result, self.new) ≡ specs.update_inbound self.old }
+    {
         self.check_boundary()?;
         if let Protection::Keyed(keys) = &mut self.protection {
             keys.update();
@@ -141,12 +175,19 @@ impl Inbound {
     }
 
     /// Checks that the message before a change of the keys was the end of its record, 5.1.
-    fn check_boundary(&self) -> Result<(), TlsError> {
+    fn check_boundary(&self) -> Result<(), TlsError>
+        ensures { result ≡ specs.check_boundary self.now }
+    {
         self.messages.is_empty().then_some(()).ok_or(TlsError::MessageAcrossKeyChange)
     }
 
     /// Checks the content of a Finished of the server after the messages of `hash`.
-    pub(crate) fn verify_finished(&self, hash: &TranscriptHash, received: &[u8]) -> Result<(), FinishedMismatch> {
+    pub(crate) fn verify_finished(&self, hash: &TranscriptHash, received: &[u8]) -> Result<(), FinishedMismatch>
+        ensures {
+            specs.map_error (λ _. InvalidFinished) result
+            ≡ specs.check_finished self.now.protection hash.now.bytes received.now
+        }
+    {
         match &self.protection {
             Protection::Keyed(keys) => keys.verify_finished(hash, received),
             Protection::Plain | Protection::Ended => Err(FinishedMismatch),
@@ -154,12 +195,16 @@ impl Inbound {
     }
 
     /// Ends the direction: its keys and its bytes are dropped, and so is all that still comes.
-    pub(crate) fn end(&mut self) {
+    pub(crate) fn end(&mut self)
+        ensures { self.new ≡ specs.ended_inbound self.old }
+    {
         *self = Inbound::new(self.max_message_len);
         self.protection = Protection::Ended;
     }
 
-    pub(crate) fn is_ended(&self) -> bool {
+    pub(crate) fn is_ended(&self) -> bool
+        ensures { result ≡ specs.is_ended self.now.protection }
+    {
         matches!(self.protection, Protection::Ended)
     }
 }
@@ -169,7 +214,11 @@ fn open_record(
     keys: &mut TrafficKeys,
     header: &[u8],
     sealed: &[u8],
-) -> Result<(ContentType, Vec<u8>), TlsError> {
+) -> Result<(ContentType, Vec<u8>), TlsError>
+    ensures {
+        (answer : _) × specs.Opens keys.old header.now sealed.now keys.new answer × (result ≡ specs.opened answer)
+    }
+{
     let mut content = keys.open(header, sealed).map_err(|_| TlsError::RecordNotAuthentic)?;
     // The limit counts the content type and the padding.
     if content.len() > MAX_CONTENT_LEN + 1 {
@@ -187,7 +236,9 @@ fn open_record(
 
 /// What an alert says, 6. Its level means nothing in TLS 1.3, and every alert but two is an error, an unknown one
 /// too.
-fn read_alert(content: &[u8]) -> Result<Received, TlsError> {
+fn read_alert(content: &[u8]) -> Result<Received, TlsError>
+    ensures { result ≡ specs.read_alert content.now }
+{
     let code = match *content {
         [] => return Err(TlsError::EmptyRecord),
         [_level, code] => code,

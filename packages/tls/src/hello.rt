@@ -1,5 +1,7 @@
 #![dialect(Rust)]
 
+use std::lang::rust::native::PartialEq;
+
 use rattlebell__datetime::DateTime;
 use rattlebell__tls_keys::CipherSuite;
 use rattlebell__x25519::PublicKey;
@@ -21,6 +23,19 @@ pub(crate) const TLS_1_3: u16 = 0x0304;
 /// hardware, so ChaCha20 is the fastest here.
 pub(crate) const CIPHER_SUITES: [CipherSuite; 3] =
     [CipherSuite::ChaCha20Poly1305Sha256, CipherSuite::Aes128GcmSha256, CipherSuite::Aes256GcmSha384];
+
+/// The signature schemes the client offers, the preferred one first (4.2.3).
+const SIGNATURE_SCHEMES: [SignatureScheme; 9] = [
+    SignatureScheme::EcdsaSecp256r1Sha256,
+    SignatureScheme::EcdsaSecp384r1Sha384,
+    SignatureScheme::Ed25519,
+    SignatureScheme::RsaPssRsaeSha256,
+    SignatureScheme::RsaPssRsaeSha384,
+    SignatureScheme::RsaPssRsaeSha512,
+    SignatureScheme::RsaPkcs1Sha256,
+    SignatureScheme::RsaPkcs1Sha384,
+    SignatureScheme::RsaPkcs1Sha512,
+];
 
 /// The number of the group X25519 (RFC 8446, 4.2.7).
 pub(crate) const X25519: u16 = 0x001d;
@@ -45,16 +60,14 @@ pub(crate) struct ClientHello {
 impl ClientHello {
     /// The message, RFC 8446, 4.1.2, with the cookie of a HelloRetryRequest if there was one. `None` when the
     /// extensions are together too long.
-    pub(crate) fn encode(&self, expectations: &Expectations, cookie: Option<&[u8]>) -> Option<Vec<u8>> {
+    pub(crate) fn encode(&self, expectations: &Expectations, cookie: Option<&[u8]>) -> Option<Vec<u8>>
+        ensures { result ≡ specs.client_hello self.now expectations.now (specs.map (λ it. it.now) cookie) }
+    {
         Writer::message(MessageKind::ClientHello, |body| {
             body.write_u16(TLS_1_2);
             body.write_bytes(&self.random);
             body.write_vector::<1>(|field| field.write_bytes(&self.session_id));
-            body.write_vector::<2>(|suites| {
-                for suite in CIPHER_SUITES {
-                    suites.write_u16(suite.code());
-                }
-            });
+            body.write_vector::<2>(|suites| write_codes(suites, CIPHER_SUITES, |suite| suite.code()));
             // The one compression method, none.
             body.write_vector::<1>(|methods| methods.write_u8(0));
             body.write_vector::<2>(|extensions| self.write_extensions(extensions, expectations, cookie));
@@ -62,11 +75,19 @@ impl ClientHello {
     }
 
     /// Checks that a server echoes the session id, 4.1.3.
-    pub(crate) fn check_session_id(&self, echo: &[u8]) -> Result<(), TlsError> {
-        (echo == self.session_id).then_some(()).ok_or(TlsError::SessionIdMismatch)
+    pub(crate) fn check_session_id(&self, echo: &[u8]) -> Result<(), TlsError>
+        ensures { result ≡ specs.check_session_id self.now echo.now }
+    {
+        PartialEq::eq(echo, self.session_id.as_slice()).then_some(()).ok_or(TlsError::SessionIdMismatch)
     }
 
-    fn write_extensions(&self, extensions: &mut Writer, expectations: &Expectations, cookie: Option<&[u8]>) {
+    fn write_extensions(&self, extensions: &mut Writer, expectations: &Expectations, cookie: Option<&[u8]>)
+        ensures {
+            extensions.new
+            ≡ specs.joined extensions.old
+                (specs.hello_extensions self.now expectations.now (specs.map (λ it. it.now) cookie))
+        }
+    {
         if let Some(name) = expectations.server_name.as_dns_name() {
             write_extension(extensions, ExtensionType::ServerName, |field| {
                 field.write_vector::<2>(|list| {
@@ -79,11 +100,7 @@ impl ClientHello {
             field.write_vector::<2>(|groups| groups.write_u16(X25519));
         });
         write_extension(extensions, ExtensionType::SignatureAlgorithms, |field| {
-            field.write_vector::<2>(|schemes| {
-                for scheme in SignatureScheme::ALL {
-                    schemes.write_u16(scheme.code());
-                }
-            });
+            field.write_vector::<2>(|schemes| write_codes(schemes, SIGNATURE_SCHEMES, |scheme| scheme.code()));
         });
         if !expectations.config.alpn_protocols().is_empty() {
             write_extension(extensions, ExtensionType::ApplicationLayerProtocolNegotiation, |field| {
@@ -107,7 +124,26 @@ impl ClientHello {
     }
 }
 
-fn write_extension(extensions: &mut Writer, kind: ExtensionType, write: impl FnOnce(&mut Writer)) {
+/// Writes the number `code` gives each of `values`, in 2 bytes.
+fn write_codes<T: Copy, const N: usize>(list: &mut Writer, values: [T; N], code: impl Fn(T) -> u16)
+    requires { (value : _) → impl-Fn-Fn.pre code value }
+    ensures {
+        (code_of : _) → specs.Tells (impl-Fn-Fn.post code) code_of
+        → list.new ≡ specs.joined list.old (specs.numbers (specs.each code_of values))
+    }
+{
+    for value in values {
+        list.write_u16(code(value));
+    }
+}
+
+fn write_extension(extensions: &mut Writer, kind: ExtensionType, write: impl FnOnce(&mut Writer))
+    requires { (writer : _) → impl-FnOnce-FnOnce.pre write writer }
+    ensures {
+        (content : specs.Written) × impl-FnOnce-FnOnce.post write (record { old = Some []; new = content }) tt
+        × (extensions.new ≡ specs.joined extensions.old (specs.field kind content))
+    }
+{
     extensions.write_u16(kind.code());
     extensions.write_vector::<2>(write);
 }
