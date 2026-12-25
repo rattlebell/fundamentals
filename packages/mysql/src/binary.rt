@@ -2,11 +2,14 @@
 
 //! The binary protocol of prepared statements: a row into values, and parameters into bytes.
 
+ghost { from RattleLanguage.Options use all };
+ghost { from native.Bool use leb };
+
 use crate::column::{self, Column, ValueKind};
 use crate::error::ProtocolError;
 use crate::temporal::{Date, DateTime, Time};
 use crate::text;
-use crate::value::Value;
+use crate::value::{widened, Value};
 use crate::wire::{write_length_encoded, Reader};
 
 /// The bit of the first column in the bitmap of a row, whose bits before it stay unused.
@@ -37,17 +40,21 @@ pub fn read_row(payload: &[u8], columns: &[Column]) -> Result<Vec<Value>, Protoc
     Ok(row)
 }
 
-fn is_set(bitmap: &[u8], bit: usize) -> bool {
+fn is_set(bitmap: &[u8], bit: usize) -> bool
+    ensures { result ≡ specs.is_set bitmap.now bit }
+{
     bitmap.get(bit / 8).is_some_and(|byte| byte >> (bit % 8) & 1 == 1)
 }
 
-fn read_value(reader: &mut Reader<'_>, column: &Column) -> Result<Value, ProtocolError> {
+fn read_value(reader: &mut Reader<'_>, column: &Column) -> Result<Value, ProtocolError>
+    ensures { specs.outcome result reader.new ≡ specs.read (specs.binary_value column.now) reader.old }
+{
     match column.kind() {
         ValueKind::Int => Ok(Value::Int(i64::from_le_bytes(read_integer(reader, column)?))),
         ValueKind::UInt => Ok(Value::UInt(u64::from_le_bytes(read_integer(reader, column)?))),
         // No column holds an infinity, but an expression may give one, such as a sum that overflows.
         ValueKind::Double if column.type_code == column::FLOAT => {
-            Ok(Value::Double(f64::from(f32::from_le_bytes(reader.array()?))))
+            Ok(Value::Double(widened(f32::from_le_bytes(reader.array()?))))
         }
         ValueKind::Double => Ok(Value::Double(f64::from_le_bytes(reader.array()?))),
         ValueKind::Date => Ok(Value::Date(read_date_time(reader)?.date())),
@@ -60,8 +67,10 @@ fn read_value(reader: &mut Reader<'_>, column: &Column) -> Result<Value, Protoco
     }
 }
 
-/// The bytes of an integer in the width of its column, widened to those of the same number in 64 bits.
-fn read_integer(reader: &mut Reader<'_>, column: &Column) -> Result<[u8; 8], ProtocolError> {
+/// The bytes of an integer in the width of its column, filled up to those of the same number in 64 bits.
+fn read_integer(reader: &mut Reader<'_>, column: &Column) -> Result<[u8; 8], ProtocolError>
+    ensures { specs.outcome result reader.new ≡ specs.read (specs.wide_integer column.now) reader.old }
+{
     let width = match column.type_code {
         column::TINY => 1,
         column::SHORT | column::YEAR => 2,
@@ -70,11 +79,13 @@ fn read_integer(reader: &mut Reader<'_>, column: &Column) -> Result<[u8; 8], Pro
     };
     let bytes = reader.bytes(width)?;
     let is_negative = !column.is_unsigned && bytes.last().is_some_and(|&highest| highest >= 0x80);
-    Ok(widened(bytes, if is_negative { 0xff } else { 0 }))
+    Ok(filled_up(bytes, if is_negative { 0xff } else { 0 }))
 }
 
 /// A date and time of 0, 4, 7, or 11 bytes, whose parts the server leaves out are 0.
-fn read_date_time(reader: &mut Reader<'_>) -> Result<DateTime, ProtocolError> {
+fn read_date_time(reader: &mut Reader<'_>) -> Result<DateTime, ProtocolError>
+    ensures { specs.outcome result reader.new ≡ specs.read specs.binary_date_time reader.old }
+{
     let bytes = read_parts(reader, &[0, 4, 7, 11])?;
     let [year_low, year_high, month, day, hour, minute, second, microsecond @ ..]: [u8; 11] = bytes;
     Date::new(u16::from_le_bytes([year_low, year_high]), month, day)
@@ -83,7 +94,9 @@ fn read_date_time(reader: &mut Reader<'_>) -> Result<DateTime, ProtocolError> {
 }
 
 /// A span of 0, 8, or 12 bytes, which counts its days apart from its hours.
-fn read_time(reader: &mut Reader<'_>) -> Result<Time, ProtocolError> {
+fn read_time(reader: &mut Reader<'_>) -> Result<Time, ProtocolError>
+    ensures { specs.outcome result reader.new ≡ specs.read specs.binary_time reader.old }
+{
     let bytes = read_parts(reader, &[0, 8, 12])?;
     let [sign, first, second, third, fourth, hours, minutes, seconds, microseconds @ ..]: [u8; 12] = bytes;
     let days = u32::from_le_bytes([first, second, third, fourth]);
@@ -93,21 +106,26 @@ fn read_time(reader: &mut Reader<'_>) -> Result<Time, ProtocolError> {
 }
 
 /// The parts of a date or a time behind their length, which is one of `lengths`, filled up with 0.
-fn read_parts<const N: usize>(reader: &mut Reader<'_>, lengths: &[u8]) -> Result<[u8; N], ProtocolError> {
+fn read_parts<const N: usize>(reader: &mut Reader<'_>, lengths: &[u8]) -> Result<[u8; N], ProtocolError>
+    requires fits { all (λ length. leb length N) lengths.now ≡ true }
+    ensures { specs.outcome result reader.new ≡ specs.read (specs.parts lengths.now N) reader.old }
+{
     let length = reader.u8()?;
-    if !lengths.contains(&length) {
+    // `contains` states no contract.
+    if !lengths.iter().any(|&one| length == one) {
         return Err(reader.malformed());
     }
-    Ok(widened(reader.bytes(usize::from(length))?, 0))
+    Ok(filled_up(reader.bytes(usize::from(length))?, 0))
 }
 
 /// `bytes`, and behind them `fill` up to `N` bytes.
-fn widened<const N: usize>(bytes: &[u8], fill: u8) -> [u8; N] {
-    let mut wide = [fill; N];
-    for (place, &byte) in wide.iter_mut().zip(bytes) {
-        *place = byte;
-    }
-    wide
+fn filled_up<const N: usize>(bytes: &[u8], fill: u8) -> [u8; N]
+    requires fits { length bytes.now ≤ N }
+    ensures { result ≡ specs.filled_up fill N bytes.now }
+{
+    let mut filled = [fill; N];
+    filled[..bytes.len()].copy_from_slice(bytes);
+    filled
 }
 
 /// Writes what an execute holds behind its iteration count: which parameters are `NULL`, their types,
@@ -119,13 +137,7 @@ pub fn write_parameters(output: &mut Vec<u8>, parameters: &[Value])
         return;
     }
     for eight in parameters.chunks(8) {
-        let mut nulls = 0;
-        for (bit, parameter) in eight.iter().enumerate() {
-            if matches!(parameter, Value::Null) {
-                nulls |= 1u8 << bit;
-            }
-        }
-        output.push(nulls);
+        output.push(null_byte(eight));
     }
     // The types follow, instead of those of the execute before.
     output.push(1);
@@ -137,8 +149,24 @@ pub fn write_parameters(output: &mut Vec<u8>, parameters: &[Value])
     }
 }
 
+/// The bits that say which of up to eight parameters are `NULL`, the first one lowest.
+fn null_byte(eight: &[Value]) -> u8
+    requires fits { length eight.now ≤ 8 }
+    ensures { result ≡ specs.null_byte eight.now }
+{
+    let mut nulls = 0;
+    for (bit, parameter) in eight.iter().enumerate() {
+        if matches!(parameter, Value::Null) {
+            nulls |= 1u8 << bit;
+        }
+    }
+    nulls
+}
+
 /// The type code of a parameter and the byte that says whether it is unsigned.
-fn parameter_type(parameter: &Value) -> [u8; 2] {
+fn parameter_type(parameter: &Value) -> [u8; 2]
+    ensures { result ≡ specs.parameter_type parameter.now }
+{
     match parameter {
         Value::Null => [column::NULL, 0],
         Value::Int(_) => [column::LONGLONG, 0],
@@ -153,7 +181,9 @@ fn parameter_type(parameter: &Value) -> [u8; 2] {
     }
 }
 
-fn write_value(output: &mut Vec<u8>, value: &Value) {
+fn write_value(output: &mut Vec<u8>, value: &Value)
+    ensures { output.new ≡ output.old ++ specs.value_bytes value.now }
+{
     match value {
         Value::Null => {}
         Value::Int(value) => output.extend_from_slice(&value.to_le_bytes()),
@@ -176,12 +206,16 @@ fn write_value(output: &mut Vec<u8>, value: &Value) {
     }
 }
 
-fn write_date(output: &mut Vec<u8>, date: Date) {
+fn write_date(output: &mut Vec<u8>, date: Date)
+    ensures { output.new ≡ output.old ++ specs.date_bytes date }
+{
     output.extend_from_slice(&date.year().to_le_bytes());
     output.extend_from_slice(&[date.month(), date.day()]);
 }
 
-fn write_time(output: &mut Vec<u8>, time: Time) {
+fn write_time(output: &mut Vec<u8>, time: Time)
+    ensures { output.new ≡ output.old ++ specs.time_bytes time }
+{
     let days = u32::from(time.hours() / HOURS_PER_DAY);
     let hours = (time.hours() % HOURS_PER_DAY) as u8;
     output.extend_from_slice(&[12, u8::from(time.is_negative())]);

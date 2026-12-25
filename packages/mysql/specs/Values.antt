@@ -18,13 +18,14 @@ from Rattle.rattlebell__mysql.specs.Moments use
     accepted, date, date_time, hours, is_negative, microseconds, minutes, read_date, read_date_time, read_time, seconds,
     time
 from Rattle.rattlebell__mysql.specs.Wire use
-    Reading, give, give_if, length_encoded, length_encoded_bytes, nullable_bytes, take_byte, take_bytes, take_number,
-    take_this, then, whole
+    Bytes, Reading, give, give_if, length_encoded, length_encoded_bytes, nullable_bytes, take_byte, take_bytes,
+    take_number, take_this, then, whole
 from Rattle.rattlebell__mysql.types use
     column-Column, column-ValueKind, decimal-Decimal, error-InvalidValue, error-ProtocolError, temporal-Date,
     temporal-DateTime, temporal-Time, value-Value
 from RattleGenerated.Prelude use Err, Ok, Result
 from RattleIeee.Convert use rounded
+from RattleIeee.Float use Float
 from RattleIntegers.Integer use pos, ℤ
 from RattleLanguage.Options use all, bind, only_if
 from native.Bool use eqb, leb
@@ -33,6 +34,49 @@ from std.Bool use Bool, cond, false, not, ◌&&◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
+
+-- ---- The value of what a caller holds
+
+-- MySQL holds a BOOLEAN as 0 or 1.
+abbrev pub of_bool : Bool → value-Value
+of_bool it = value-Value.Int (pos (cond it 1 0))
+
+abbrev pub of_signed : ℤ → value-Value
+of_signed = value-Value.Int
+
+abbrev pub of_unsigned : ℕ → value-Value
+of_unsigned = value-Value.UInt
+
+abbrev pub of_double : Float → value-Value
+of_double = value-Value.Double
+
+-- An `f64` holds each `f32` exactly, and every NaN becomes the same one.
+abbrev pub widened : Float → Float
+widened = rounded binary64
+
+abbrev pub of_decimal : decimal-Decimal → value-Value
+of_decimal = value-Value.Decimal
+
+abbrev pub of_text : List ℕ → value-Value
+of_text = value-Value.Text
+
+abbrev pub of_lent_text : Bytes → value-Value
+of_lent_text it = value-Value.Text it.now
+
+abbrev pub of_bytes : List ℕ → value-Value
+of_bytes = value-Value.Bytes
+
+abbrev pub of_lent_bytes : Bytes → value-Value
+of_lent_bytes it = value-Value.Bytes it.now
+
+abbrev pub of_date : temporal-Date → value-Value
+of_date = value-Value.Date
+
+abbrev pub of_time : temporal-Time → value-Value
+of_time = value-Value.Time
+
+abbrev pub of_date_time : temporal-DateTime → value-Value
+of_date_time = value-Value.DateTime
 
 -- ---- Numbers as text
 
@@ -59,7 +103,10 @@ integer_of text =
 abbrev pub is_decimal : (text : List ℕ) → Bool
 is_decimal text =
     let digits = without_minus text in
-    elim (cut_at 46 digits) [ | none ↦ is_digits digits | some (whole, fraction) ↦ is_digits whole && is_digits fraction ]
+    elim (cut_at 46 digits) [
+      | none ↦ is_digits digits
+      | some (whole, fraction) ↦ is_digits whole && is_digits fraction
+    ]
     && leb (length (kept (λ byte. not (eqb byte 46)) digits)) 81
 
 abbrev pub decimal : (text : List ℕ) → Result decimal-Decimal error-InvalidValue
@@ -67,13 +114,20 @@ decimal text = cond (is_decimal text) (Ok (record { text = text })) (Err error-I
 
 -- ---- The text protocol
 
+-- No server writes an infinity or a NaN as text.
+abbrev pub finite : Float → Option value-Value
+finite value = only_if (is_finite value) (value-Value.Double value)
+
 -- Read as an `f64`, the text of a FLOAT, such as `0.1`, is another number than the `f32` it stands for.
 abbrev pub double_of : column-Column → (text : List ℕ) → Option value-Value
 double_of column text =
     let value =
-      cond (eqb column.type_code float_type) (bind (float_of binary32 text) λ it. some (rounded binary64 it))
+      cond (eqb column.type_code float_type) (bind (float_of binary32 text) λ it. some (widened it))
         (float_of binary64 text) in
-    bind value λ it. only_if (is_finite it) (value-Value.Double it)
+    bind value finite
+
+abbrev pub if_utf8 : Bytes → Option Bytes
+if_utf8 it = only_if (is_utf8 it.now) it
 
 -- The value of a text that is UTF-8.
 abbrev pub value_of_text : column-Column → (text : List ℕ) → Option value-Value
@@ -125,13 +179,22 @@ integer_width column =
     let code = column.type_code in
     cond (eqb code 1) 1 (cond (is_one_of code [ 2, 13 ]) 2 (cond (is_one_of code [ 3, 9 ]) 4 8))
 
+-- The bytes of the same number in 64 bits, where an integer that can be negative keeps its sign.
+abbrev pub wide_integer : column-Column → Reading (List ℕ)
+wide_integer column =
+    let width = integer_width column in
+    then (take_number width) λ it.
+    give (little_endian 8 (cond column.is_unsigned it (unsigned 64 (signed (8 * width) it))))
+
+-- The bytes, and `fill` behind them up to `most` bytes.
+abbrev pub filled_up : (fill most : ℕ) → List ℕ → List ℕ
+filled_up fill most it = it ++ replicate (most - length it) fill
+
 -- The bytes behind their count, which is one of `sizes`. Those up to `most` that the server leaves out are 0.
-abbrev pub filled_up : (sizes : List ℕ) (most : ℕ) → Reading (List ℕ)
-filled_up sizes most =
+abbrev pub parts : (sizes : List ℕ) (most : ℕ) → Reading (List ℕ)
+parts sizes most =
     then take_byte λ size.
-    cond (is_one_of size sizes)
-      (then (take_bytes size) λ it. give (it.now ++ replicate (most - size) 0))
-      (λ _. none)
+    cond (is_one_of size sizes) (then (take_bytes size) λ it. give (filled_up 0 most it.now)) (λ _. none)
 
 abbrev pub number_at : (start width : ℕ) → List ℕ → ℕ
 number_at start width parts = of_little_endian (take width (drop start parts))
@@ -142,7 +205,7 @@ date_time_of_parts it =
     accepted (date_time date (number_at 4 1 it) (number_at 5 1 it) (number_at 6 1 it) (number_at 7 4 it))
 
 abbrev pub binary_date_time : Reading temporal-DateTime
-binary_date_time = then (filled_up [ 0, 4, 7, 11 ] 11) λ it. give_if (date_time_of_parts it)
+binary_date_time = then (parts [ 0, 4, 7, 11 ] 11) λ it. give_if (date_time_of_parts it)
 
 -- The days of a span stand apart from its hours.
 abbrev pub time_of_parts : List ℕ → Option temporal-Time
@@ -151,7 +214,7 @@ time_of_parts it =
     accepted (time (not (eqb (number_at 0 1 it) 0)) hours (number_at 6 1 it) (number_at 7 1 it) (number_at 8 4 it))
 
 abbrev pub binary_time : Reading temporal-Time
-binary_time = then (filled_up [ 0, 8, 12 ] 12) λ it. give_if (time_of_parts it)
+binary_time = then (parts [ 0, 8, 12 ] 12) λ it. give_if (time_of_parts it)
 
 -- A DECIMAL, a text, bytes, and a JSON have the form of the text protocol.
 abbrev pub binary_text_value : column-Column → Reading value-Value
@@ -165,7 +228,7 @@ binary_value column =
       | column-ValueKind.UInt ↦ then (take_number width) λ it. give (value-Value.UInt it)
       | column-ValueKind.Double ↦
           cond (eqb column.type_code float_type)
-            (then (take_number 4) λ it. give (value-Value.Double (rounded binary64 (to_f32 it))))
+            (then (take_number 4) λ it. give (value-Value.Double (widened (to_f32 it))))
             (then (take_number 8) λ it. give (value-Value.Double (from_bits it)))
       | column-ValueKind.Date ↦ then binary_date_time λ it. give (value-Value.Date it.date)
       | column-ValueKind.Time ↦ then binary_time λ it. give (value-Value.Time it)
