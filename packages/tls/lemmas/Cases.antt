@@ -7,11 +7,14 @@ from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Rattle.core.specs.Traits.Cmp use list_eq
 from Rattle.rattlebell__tls.specs.Codes use content_types, message_kinds, of_code
 from Rattle.rattlebell__tls.specs.Records use
-    Front, Inbound, fragment_of, front, keys_for, longest, next_message, plain, refused, sealed, waits
-from Rattle.rattlebell__tls.specs.Wire use message_header
+    Answer, Content, Front, Inbound, NextRecord, Turn, fragment_of, front, keys_for, longest, next_message, plain,
+    received_from, refused, sealed, waits
+from Rattle.rattlebell__tls.specs.Wire use and_then, message_header
 from Rattle.rattlebell__tls.types use
-    error-TlsError, messages-HandshakeMessage, record-ContentType, record-Protection
+    error-TlsError, handshake-Handshake, handshake-Phase, handshake-Sent, inbound-Received, messages-HandshakeMessage,
+    record-ContentType, record-Protection
 from Rattle.rattlebell__tls_keys.specs use TrafficKeys
+from Rattle.rattlebell__tls_keys.types use cipher_suite-CipherSuite, transcript-Transcript
 from RattleGenerated.Prelude use Err, Ok, Result
 from native.Bool use eqb, leb, ltb
 from native.List use drop, drop-append_of_le, length, length-append, length-take, take-append-drop, take-append_of_le
@@ -35,6 +38,32 @@ pub by_list {ℓ} : {A : Type 0} {P : Type ℓ} (list : List A) → (list ≡ []
     → ((first : A) (later : List A) → list ≡ first ∷ later → P) → P
 by_list [] is _ = is refl
 by_list (first ∷ later) _ is = is first later refl
+
+pub by_phase {ℓ} : {P : Type ℓ} (it : handshake-Phase)
+    → ((state : handshake-Handshake) → it ≡ handshake-Phase.Handshaking state → P)
+    → ((protocol : Option (List ℕ)) → it ≡ handshake-Phase.Connected protocol → P)
+    → ((error : error-TlsError) → it ≡ handshake-Phase.Aborted error → P) → P
+by_phase (handshake-Phase.Handshaking state) is _ _ = is state refl
+by_phase (handshake-Phase.Connected protocol) _ is _ = is protocol refl
+by_phase (handshake-Phase.Aborted error) _ _ is = is error refl
+
+pub by_sent {ℓ} : {P : Type ℓ} (it : handshake-Sent) → ((first : List ℕ) → it ≡ handshake-Sent.First first → P)
+    → ((suite : cipher_suite-CipherSuite) (transcript : transcript-Transcript)
+      → it ≡ handshake-Sent.Second suite transcript → P) → P
+by_sent (handshake-Sent.First first) is _ = is first refl
+by_sent (handshake-Sent.Second suite transcript) _ is = is suite transcript refl
+
+pub by_protection {ℓ} : {P : Type ℓ} (it : record-Protection) → (it ≡ record-Protection.Plain → P)
+    → ((keys : TrafficKeys) → it ≡ record-Protection.Keyed keys → P) → (it ≡ record-Protection.Ended → P) → P
+by_protection record-Protection.Plain is _ _ = is refl
+by_protection (record-Protection.Keyed keys) _ is _ = is keys refl
+by_protection record-Protection.Ended _ _ is = is refl
+
+-- What came of two parts that both went well.
+pub both : {A B E : Type 0} (first : Result A E) (next : A → Result B E) (value : B) → and_then first next ≡ Ok value
+    → (found : A) × (first ≡ Ok found) × (next found ≡ Ok value)
+both (Ok found) _ _ is = (found, refl, is)
+both (Err _) _ _ is = absurd (grind only is)
 
 -- What the comparison of bytes says of them.
 pub same_bytes : (left right : List ℕ) → left ≡ right → list_eq eqb left right ≡ true
@@ -129,3 +158,23 @@ message_at inbound =
     by_bool (leb (4 + size) (length inbound.messages))
       (λ is. rw (is_header, is_kind, fits, is) (whole_message size (grind only is)))
       (λ is. rw (is_header, is_kind, fits, is) (part_message (grind (fits, is))))
+
+-- ---- One turn
+
+-- It answers an error of the next message or the message itself, and else what the next record says.
+pub by_turn {ℓ} : {P : Type ℓ} (before after : Inbound) (answer : Option Answer) → Turn before answer after
+    →((error : error-TlsError) → (next_message before).0 ≡ Err error → answer ≡ some (Err error)
+        → after ≡ (next_message before).1 → P)
+    → ((message : messages-HandshakeMessage) → (next_message before).0 ≡ Ok (some message)
+        → answer ≡ some (Ok (some (inbound-Received.Message message))) → after ≡ (next_message before).1 → P)
+    → ((content : Result (Option Content) error-TlsError) (behind : Inbound) → (next_message before).0 ≡ Ok none
+        → NextRecord (next_message before).1 content behind → (answer, after) ≡ received_from content behind → P)
+    → P
+by_turn {P = P} before after answer turn fails whole waits_on = cases (next_message before).0 refl turn
+  where
+    cases : (message : Result (Option messages-HandshakeMessage) error-TlsError) → (next_message before).0 ≡ message
+        → Turn before answer after → P
+    cases (Err error) is turn = let (says, leaves) = rw is at turn in fails error is says leaves
+    cases (Ok (some message)) is turn = let (says, leaves) = rw is at turn in whole message is says leaves
+    cases (Ok none) is turn =
+        let (content, behind, reads, says) = rw is at turn in waits_on content behind is reads says
