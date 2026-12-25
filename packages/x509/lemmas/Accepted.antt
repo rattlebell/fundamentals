@@ -1,1 +1,145 @@
 -- An accepted chain has a path to an anchor.
+from Prim.Native.Nat use ◌<◌
+from Rattle.rattlebell__datetime.specs use checked
+from Rattle.rattlebell__x509.specs.Certificates use key_of
+from Rattle.rattlebell__x509.specs.Constraints use SubjectName, Verdict
+from Rattle.rattlebell__x509.specs.Paths use
+    Candidate, Finds, IsAmong, IsChecked, IsIssuer, IsPath, LeadsToAnchor, Outcome, Searches, SearchesAfter, Step, Work,
+    after_constraints, arrives, asked_name, breaks_rule, candidates_in, constraints_check, end_entity_rules, goes_back,
+    goes_on, goes_up, has_no_check_left, has_none, is_candidate, is_signed, is_stopped, is_unsigned, passes,
+    passes_over, path_of, server_key
+from Rattle.rattlebell__x509.types use
+    certificate-Certificate, chain-Chain, chain-TrustAnchor, chain-VerifiedServer, chain_error-ChainError,
+    chain_error-ChainErrorKind, limits-ChainLimits, server_name-ServerName
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from RattleIntegers.Integer use ℤ
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+-- ---- An issuer that passed its check
+
+permitted : (verdict : Verdict) {left after : Work} → after_constraints verdict left ≡ passes after → verdict.0 ≡ true
+permitted (true, _) _ = refl
+permitted (false, count) passed = absurd (grind_qf (passed))
+
+mod _ {asked : SubjectName} {seconds : ℤ} {limits : limits-ChainLimits} {is_anchor : Bool}
+    {path : List certificate-Certificate} {last issuer : certificate-Certificate} where
+
+  pub passed : {before after : Work} {outcome : Outcome}
+      → IsChecked asked seconds limits is_anchor path last issuer before outcome
+      → outcome ≡ passes after
+      → is_candidate path last issuer ≡ true
+      → IsIssuer asked seconds limits is_anchor path last issuer
+  passed (breaks_rule _) is _ = absurd (cc is)
+  passed (has_no_check_left _ _) is _ = absurd (cc is)
+  passed (is_unsigned _ _ _) is _ = absurd (cc is)
+  passed (is_signed rules _ signer) is named = record {
+    is_named = grind_qf only (named);
+    meets_rules = rules;
+    is_signer = signer;
+    permits = permitted (constraints_check asked path issuer) is;
+  }
+
+  -- The path had a place left for it.
+  pub had_place : {before after : Work} {outcome : Outcome}
+      → IsChecked asked seconds limits is_anchor path last issuer before outcome
+      → outcome ≡ passes after
+      → length path < limits.max_certificates
+  had_place (breaks_rule _) is = absurd (cc is)
+  had_place (has_no_check_left _ _) is = absurd (cc is)
+  had_place (is_unsigned _ _ _) is = absurd (cc is)
+  had_place (is_signed rules _ _) _ = grind_qf (rules)
+
+-- ---- The search
+
+mod _ (chain : chain-Chain) (anchors : List chain-TrustAnchor) (name : server_name-ServerName) (seconds : ℤ)
+    (limits : limits-ChainLimits) where
+
+  -- A candidate is a trust anchor or a certificate that the server sent.
+  abbrev IsOffered : Candidate → Type 0
+  IsOffered (true, issuer) = IsAmong issuer (map (λ anchor. anchor.certificate) anchors)
+  IsOffered (false, issuer) = IsAmong issuer chain.others
+
+  abbrev AreOffered : List Candidate → Type 0
+  AreOffered [] = ⊤
+  AreOffered (candidate ∷ later) = IsOffered candidate × AreOffered later
+
+  -- Whatever leads to an anchor on top of this path does so from the certificate of the server on.
+  abbrev IsReached : (path : List certificate-Certificate) (last : certificate-Certificate) → Type 0
+  IsReached path last =
+      (issuers : List certificate-Certificate) → LeadsToAnchor chain anchors name seconds limits path last issuers
+      → (whole : List certificate-Certificate)
+        × LeadsToAnchor chain anchors name seconds limits [ chain.end_entity ] chain.end_entity whole
+
+  abbrev AreReached : List Step → Type 0
+  AreReached [] = ⊤
+  AreReached (step ∷ below) =
+      AreOffered step.candidates × IsReached (path_of (step ∷ below)) step.certificate × AreReached below
+
+  others_offered : (others : List certificate-Certificate)
+      → ((issuer : certificate-Certificate) → IsAmong issuer others → IsAmong issuer chain.others)
+      → AreOffered (map (λ other. (false, other)) others)
+  others_offered [] _ = tt
+  others_offered (first ∷ later) are =
+      (are first (inl refl), others_offered later λ issuer among. are issuer (inr among))
+
+  anchors_offered : (some_anchors : List chain-TrustAnchor)
+      → ((issuer : certificate-Certificate) → IsAmong issuer (map (λ anchor. anchor.certificate) some_anchors)
+          → IsAmong issuer (map (λ anchor. anchor.certificate) anchors))
+      → AreOffered (candidates_in some_anchors chain.others)
+  anchors_offered [] _ = others_offered chain.others λ _ among. among
+  anchors_offered (first ∷ later) are =
+      (are first.certificate (inl refl), anchors_offered later λ issuer among. are issuer (inr among))
+
+  all_offered : AreOffered (candidates_in anchors chain.others)
+  all_offered = anchors_offered anchors λ _ among. among
+
+  -- One more certificate the server sent on top of the path.
+  reached_above : {path : List certificate-Certificate} {last issuer : certificate-Certificate}
+      → IsAmong issuer chain.others
+      → IsIssuer (asked_name name) seconds limits false path last issuer
+      → IsReached path last
+      → IsReached (path ++ [ issuer ]) issuer
+  reached_above _ _ _ [] leads = absurd leads
+  reached_above {issuer = issuer} among is_issuer reached (next ∷ later) leads =
+      reached (issuer ∷ next ∷ later) (among, is_issuer, leads)
+
+  arrived : {steps : List Step} {work : Work} {furthest : chain_error-ChainError}
+      {result : Result chain-VerifiedServer chain_error-ChainError} {server : chain-VerifiedServer}
+      → Finds chain anchors name seconds limits steps work furthest result
+      → result ≡ Ok server
+      → AreReached steps
+      → ((whole : List certificate-Certificate)
+          × LeadsToAnchor chain anchors name seconds limits [ chain.end_entity ] chain.end_entity whole)
+        × (key_of chain.end_entity ≡ some (server_key server))
+  arrived has_none is _ = absurd (cc is)
+  arrived (goes_back rest) is (_, _, below) = arrived rest is below
+  arrived (passes_over _ rest) is ((_, offered), reached, below) = arrived rest is (offered, reached, below)
+  arrived (arrives {issuer = issuer} named checked key) is ((among, _), reached, _) =
+      (reached [ issuer ] (among, passed checked refl named), grind_qf only (key, is))
+  arrived (goes_up named checked rest) is ((among, offered), reached, below) =
+      arrived rest is
+        (all_offered, reached_above among (passed checked refl named) reached, (offered, reached, below))
+  arrived (goes_on _ _ rest) is ((_, offered), reached, below) = arrived rest is (offered, reached, below)
+  arrived (is_stopped _ _) is _ = absurd (cc is)
+
+  accepted_by : {server : chain-VerifiedServer} (ruled : Result (Unit {0}) chain_error-ChainErrorKind)
+      → checked (end_entity_rules seconds limits name chain.end_entity) tt ≡ ruled
+      → SearchesAfter chain anchors name seconds limits ruled (Ok server)
+      →((issuers : List certificate-Certificate) × IsPath chain anchors name seconds limits issuers)
+        × (key_of chain.end_entity ≡ some (server_key server))
+  accepted_by (Err _) _ is = absurd (cc is)
+  accepted_by (Ok _) rules found =
+      let ((issuers, leads), key) = arrived found refl (all_offered, (λ issuers leads. (issuers, leads)), tt) in
+      ((issuers, (rules, leads)), key)
+
+  -- What was accepted has a path from the certificate of the server to an anchor, and the key is that certificate's.
+  pub accepted : {server : chain-VerifiedServer}
+      → Searches chain anchors name seconds limits (Ok server)
+      → ((issuers : List certificate-Certificate) × IsPath chain anchors name seconds limits issuers)
+        × (key_of chain.end_entity ≡ some (server_key server))
+  accepted = accepted_by (checked (end_entity_rules seconds limits name chain.end_entity) tt) refl

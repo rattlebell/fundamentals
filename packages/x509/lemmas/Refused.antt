@@ -1,1 +1,228 @@
 -- A chain that is refused for no limit of the work has no path to an anchor.
+from Prim.Native.Nat use ◌+◌
+from Rattle.rattlebell__datetime.specs use checked
+from Rattle.rattlebell__x509.specs.Constraints use SubjectName, Verdict
+from Rattle.rattlebell__x509.specs.Paths use
+    Candidate, Finds, IsAmong, IsChecked, IsIssuer, IsPath, LeadsToAnchor, Outcome, Searches, SearchesAfter, Step, Work,
+    after_constraints, arrives, asked_name, breaks_rule, candidates_in, constraints_check, end_entity_rules, fails,
+    goes_back, goes_on, goes_up, has_no_check_left, has_none, is_candidate, is_same_certificate, is_signed, is_stopped,
+    is_unsigned, passes_over, path_of, stands_on, stops
+from Rattle.rattlebell__x509.types use
+    TooManyNameComparisons, TooManySignatureChecks, certificate-Certificate, chain-Chain, chain-TrustAnchor,
+    chain-VerifiedServer, chain_error-ChainError, chain_error-ChainErrorKind, limits-ChainLimits, server_name-ServerName
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from RattleIntegers.Integer use ℤ
+from std.Bool use Bool, false, true
+from std.List use List, [], any, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+-- No limit of the work ended the search.
+abbrev pub IsNoLimit : chain_error-ChainErrorKind → Type 0
+IsNoLimit kind = (kind ≡ TooManySignatureChecks → ⊥) × (kind ≡ TooManyNameComparisons → ⊥)
+
+-- No certificate of a path stands on it twice, told by its encoding.
+abbrev pub AllDiffer : (path : List certificate-Certificate) → Type 0
+AllDiffer [] = ⊤
+AllDiffer (certificate ∷ later) =
+    (any later (λ other. is_same_certificate certificate other) ≡ false) × AllDiffer later
+
+-- ---- The check of an issuer
+
+not_permitted : (verdict : Verdict) {left after : Work} {kind : chain_error-ChainErrorKind}
+    → after_constraints verdict left ≡ fails kind after → verdict.0 ≡ false
+not_permitted verdict failed = grind_qf (failed)
+
+stopped_by : (verdict : Verdict) {left : Work} {kind : chain_error-ChainErrorKind}
+    → after_constraints verdict left ≡ stops kind → kind ≡ TooManyNameComparisons
+stopped_by verdict stopped = grind_qf (stopped)
+
+mod _ {asked : SubjectName} {seconds : ℤ} {limits : limits-ChainLimits} {is_anchor : Bool}
+    {path : List certificate-Certificate} {last issuer : certificate-Certificate} where
+  is_no_issuer : {before after : Work} {outcome : Outcome} {kind : chain_error-ChainErrorKind}
+      → IsChecked asked seconds limits is_anchor path last issuer before outcome
+      → outcome ≡ fails kind after
+      → IsIssuer asked seconds limits is_anchor path last issuer → ⊥
+  is_no_issuer (breaks_rule broken) _ is_one = absurd (cc only (broken, is_one.meets_rules))
+  is_no_issuer (has_no_check_left _ _) is _ = absurd (cc is)
+  is_no_issuer (is_unsigned _ _ unsigned) _ is_one = unsigned is_one.is_signer
+  is_no_issuer (is_signed _ _ _) is is_one =
+      absurd (cc only (not_permitted (constraints_check asked path issuer) is, is_one.permits))
+
+  stops_at_limit : {before : Work} {outcome : Outcome} {kind : chain_error-ChainErrorKind}
+      → IsChecked asked seconds limits is_anchor path last issuer before outcome
+      → outcome ≡ stops kind
+      → IsNoLimit kind → ⊥
+  stops_at_limit (breaks_rule _) is _ = absurd (cc is)
+  stops_at_limit (has_no_check_left _ _) is no_limit = no_limit.0 (grind_qf only (is))
+  stops_at_limit (is_unsigned _ _ _) is _ = absurd (cc is)
+  stops_at_limit (is_signed _ _ _) is no_limit = no_limit.1 (stopped_by (constraints_check asked path issuer) is)
+
+-- ---- Paths whose certificates differ
+
+not_among : (path : List certificate-Certificate) (first issuer : certificate-Certificate)
+    (above : List certificate-Certificate)
+    → any (path ++ issuer ∷ above) (λ other. is_same_certificate first other) ≡ false
+    → is_same_certificate first issuer ≡ false
+unfolding any
+not_among [] _ _ _ differs = grind only (differs)
+not_among (_ ∷ later) first issuer above differs = not_among later first issuer above (grind only (differs))
+
+not_twice : (path : List certificate-Certificate) (issuer : certificate-Certificate)
+    (above : List certificate-Certificate)
+    → AllDiffer (path ++ issuer ∷ above) → stands_on path issuer ≡ false
+unfolding any
+not_twice [] _ _ _ = refl
+not_twice (first ∷ later) issuer above (differs, rest) =
+    grind only (not_twice later issuer above rest, not_among later first issuer above differs)
+
+-- ---- The search
+
+mod _ (chain : chain-Chain) (anchors : List chain-TrustAnchor) (name : server_name-ServerName) (seconds : ℤ)
+    (limits : limits-ChainLimits) where
+
+  -- The first of these issuers as a candidate: it is the anchor where it is the last one too.
+  abbrev IsFirstIn : List Candidate → (issuers : List certificate-Certificate) → Type 0
+  IsFirstIn _ [] = ⊥
+  IsFirstIn candidates [ issuer ] = IsAmong (true, issuer) candidates
+  IsFirstIn candidates (issuer ∷ _ ∷ _) = IsAmong (false, issuer) candidates
+
+  -- No candidate that was left to try leads to an anchor.
+  abbrev LeadsNowhere : (path : List certificate-Certificate) (last : certificate-Certificate) → List Candidate → Type 0
+  LeadsNowhere path last candidates =
+      (issuers : List certificate-Certificate)
+      → IsFirstIn candidates issuers
+      → LeadsToAnchor chain anchors name seconds limits path last issuers
+      → AllDiffer (path ++ issuers) → ⊥
+
+  abbrev AllLeadNowhere : List Step → Type 0
+  AllLeadNowhere [] = ⊤
+  AllLeadNowhere (step ∷ below) =
+      LeadsNowhere (path_of (step ∷ below)) step.certificate step.candidates × AllLeadNowhere below
+
+  other_offered : (others : List certificate-Certificate) {issuer : certificate-Certificate}
+      → IsAmong issuer others → IsAmong {A = Candidate} (false, issuer) (map (λ other. (false, other)) others)
+  other_offered [] among = absurd among
+  other_offered (_ ∷ _) (inl is) = inl (ap (λ issuer. (false, issuer)) is)
+  other_offered (_ ∷ later) (inr among) = inr (other_offered later among)
+
+  offered_below : (some_anchors : List chain-TrustAnchor) {issuer : certificate-Certificate}
+      → IsAmong issuer chain.others → IsAmong (false, issuer) (candidates_in some_anchors chain.others)
+  offered_below [] among = other_offered chain.others among
+  offered_below (_ ∷ later) among = inr (offered_below later among)
+
+  anchor_offered : (some_anchors : List chain-TrustAnchor) {issuer : certificate-Certificate}
+      → IsAmong issuer (map (λ anchor. anchor.certificate) some_anchors)
+      → IsAmong (true, issuer) (candidates_in some_anchors chain.others)
+  anchor_offered [] among = absurd among
+  anchor_offered (_ ∷ _) (inl is) = inl (ap (λ issuer. (true, issuer)) is)
+  anchor_offered (_ ∷ later) (inr among) = inr (anchor_offered later among)
+
+  -- Whatever leads to an anchor starts with one of the candidates.
+  starts_offered : {path : List certificate-Certificate} {last : certificate-Certificate}
+      (issuers : List certificate-Certificate)
+      → LeadsToAnchor chain anchors name seconds limits path last issuers
+      → IsFirstIn (candidates_in anchors chain.others) issuers
+  starts_offered [] leads = absurd leads
+  starts_offered [ issuer ] (among, _) = anchor_offered anchors among
+  starts_offered (issuer ∷ next ∷ later) (among, _, _) = offered_below anchors among
+
+  one_more : {path : List certificate-Certificate} {last : certificate-Certificate} (candidate : Candidate)
+      (later : List Candidate)
+      → LeadsNowhere path last [ candidate ]
+      → LeadsNowhere path last later
+      → LeadsNowhere path last (candidate ∷ later)
+  one_more _ _ _ _ [] among _ _ = among
+  one_more _ _ first _ [ issuer ] (inl is) leads differ = first [ issuer ] (inl is) leads differ
+  one_more _ _ _ others [ issuer ] (inr among) leads differ = others [ issuer ] among leads differ
+  one_more _ _ first _ (issuer ∷ next ∷ above) (inl is) leads differ =
+      first (issuer ∷ next ∷ above) (inl is) leads differ
+  one_more _ _ _ others (issuer ∷ next ∷ above) (inr among) leads differ =
+      others (issuer ∷ next ∷ above) among leads differ
+
+  -- A candidate a path goes on with meets what the search asks of it.
+  goes_with : {path : List certificate-Certificate} {last : certificate-Certificate} (candidate : Candidate)
+      (issuers : List certificate-Certificate)
+      → IsFirstIn [ candidate ] issuers
+      → LeadsToAnchor chain anchors name seconds limits path last issuers
+      → AllDiffer (path ++ issuers)
+      → IsIssuer (asked_name name) seconds limits candidate.0 path last candidate.1
+        × (is_candidate path last candidate.1 ≡ true)
+  goes_with _ [] among _ _ = absurd among
+  goes_with {path} {last} _ [ issuer ] (inl is) (_, is_issuer) differ =
+      subst (λ candidate. IsIssuer (asked_name name) seconds limits candidate.0 path last candidate.1
+          × (is_candidate path last candidate.1 ≡ true)) is
+        (is_issuer, grind_qf only (is_issuer.is_named, not_twice path issuer [] differ))
+  goes_with _ [ _ ] (inr among) _ _ = absurd among
+  goes_with {path} {last} _ (issuer ∷ next ∷ above) (inl is) (_, is_issuer, _) differ =
+      subst (λ candidate. IsIssuer (asked_name name) seconds limits candidate.0 path last candidate.1
+          × (is_candidate path last candidate.1 ≡ true)) is
+        (is_issuer, grind_qf only (is_issuer.is_named, not_twice path issuer (next ∷ above) differ))
+  goes_with _ (_ ∷ _ ∷ _) (inr among) _ _ = absurd among
+
+  -- A certificate the server sent leads nowhere where nothing on top of it does.
+  nothing_above : {path : List certificate-Certificate} {last issuer : certificate-Certificate}
+      → LeadsNowhere (path ++ [ issuer ]) issuer (candidates_in anchors chain.others)
+      → LeadsNowhere path last [ (false, issuer) ]
+  nothing_above _ [] among _ _ = among
+  nothing_above _ [ _ ] (inl is) _ _ = absurd (cc (ap (λ candidate. candidate.0) is))
+  nothing_above _ [ _ ] (inr among) _ _ = among
+  nothing_above {path} above (first ∷ next ∷ later) (inl is) (_, _, leads) differ =
+      subst (λ issuer. LeadsNowhere (path ++ [ issuer ]) issuer (candidates_in anchors chain.others))
+        (sym (ap (λ candidate. candidate.1) is)) above (next ∷ later) (starts_offered (next ∷ later) leads) leads
+        (subst AllDiffer (sym (append_assoc path [ first ] (next ∷ later))) differ)
+  nothing_above _ (_ ∷ _ ∷ _) (inr among) _ _ = among
+
+  tried : {steps : List Step} {work : Work} {furthest error : chain_error-ChainError}
+      {result : Result chain-VerifiedServer chain_error-ChainError}
+      → Finds chain anchors name seconds limits steps work furthest result
+      → result ≡ Err error
+      → IsNoLimit error.kind
+      → AllLeadNowhere steps
+  tried has_none _ _ = tt
+  tried (goes_back {last = last} rest) is no_limit = (nothing_left, tried rest is no_limit)
+    where
+      nothing_left : {path : List certificate-Certificate} {last : certificate-Certificate} → LeadsNowhere path last []
+      nothing_left [] among _ _ = among
+      nothing_left [ _ ] among _ _ = among
+      nothing_left (_ ∷ _ ∷ _) among _ _ = among
+  tried (passes_over {last = last} {issuer = issuer} {is_anchor = is_anchor} {later = later} not_one rest) is no_limit =
+      let (others, below) = tried rest is no_limit in
+      (one_more (is_anchor, issuer) later
+         (λ issuers among leads differ.
+           absurd (cc only (not_one, (goes_with (is_anchor, issuer) issuers among leads differ).1))) others,
+       below)
+  tried (arrives _ _ _) is _ = absurd (cc is)
+  tried (goes_up {issuer = issuer} {later = later} _ _ rest) is no_limit =
+      let (above, (others, below)) = tried rest is no_limit in
+      (one_more (false, issuer) later (nothing_above above) others, below)
+  tried (goes_on {issuer = issuer} {is_anchor = is_anchor} {later = later} _ checked rest) is no_limit =
+      let (others, below) = tried rest is no_limit in
+      (one_more (is_anchor, issuer) later
+         (λ issuers among leads differ.
+           is_no_issuer checked refl (goes_with (is_anchor, issuer) issuers among leads differ).0) others,
+       below)
+  tried (is_stopped _ checked) is no_limit =
+      absurd (stops_at_limit checked refl (subst IsNoLimit (grind_qf only (is)) no_limit))
+
+  refused_by : {error : chain_error-ChainError} {result : Result chain-VerifiedServer chain_error-ChainError}
+      (ruled : Result (Unit {0}) chain_error-ChainErrorKind)
+      → checked (end_entity_rules seconds limits name chain.end_entity) tt ≡ ruled
+      → SearchesAfter chain anchors name seconds limits ruled result
+      → result ≡ Err error
+      → IsNoLimit error.kind
+      → (issuers : List certificate-Certificate)
+      → AllDiffer (chain.end_entity ∷ issuers)
+      → IsPath chain anchors name seconds limits issuers → ⊥
+  refused_by (Err _) broken _ _ _ _ _ (rules, _) = absurd (cc only (broken, rules))
+  refused_by (Ok _) _ found is no_limit issuers differ (_, leads) =
+      (tried found is no_limit).0 issuers (starts_offered issuers leads) leads differ
+
+  -- What was refused for no limit of the work has no path to an anchor on which each certificate stands once.
+  pub refused : {error : chain_error-ChainError}
+      → Searches chain anchors name seconds limits (Err error)
+      → IsNoLimit error.kind
+      → (issuers : List certificate-Certificate)
+      → AllDiffer (chain.end_entity ∷ issuers)
+      → IsPath chain anchors name seconds limits issuers → ⊥
+  refused found = refused_by (checked (end_entity_rules seconds limits name chain.end_entity) tt) refl found refl
