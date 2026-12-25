@@ -1,1 +1,543 @@
 -- What a text holds as an expression.
+
+from Prim.Native.Nat use pred, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Text.Char use is_ascii_alphabetic
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Traits.Iterator.Drained use while_passing
+from Rattle.rattlebell__cron.specs.Calendar use IsWithin, Schedule
+from Rattle.rattlebell__cron.specs.Expression use
+    FieldContent, byte_at, count_fields, described, expansion, fault_at, field_at, fields_read, greatest, is_blank,
+    is_filled, is_in, is_named, is_next, is_week, item, item_at, items_at, least, names, number_at, range_end, run_end,
+    step_at, stepped, value_at, value_named, values_of
+from Rattle.rattlebell__cron.specs.Lemmas.Values use in_set, one_set
+from Rattle.rattlebell__cron.specs.Reading use IsItemOf, Reads, held, item_held
+from Rattle.rattlebell__cron.types use
+    error-Fault as Fault, error-Field as Field, error-ParseError as ParseError, parse-Item as Item,
+    parse-Parser as Parser
+from Rattle.rattlebell__datetime.specs.Checks use checked
+from Rattle.rattlebell__timezone.specs.Steps use run_at, then
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use all, any
+from native.Bits use test_bit, zero-test_bit
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb
+from native.List use drop_left, get_elem?-eq-none, length, length-append
+from native.Nat use add-mod-mod, mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- The values that an item adds
+
+-- What a field names of the values that pass a test: `is_named` is this of the values in one of its items.
+abbrev pub named : Field → (passes : ℕ → Bool) → (value : ℕ) → Bool
+named field passes value =
+    cond (is_week field) (cond (eqb value 0) (passes 0 || passes 7) (ltb value 7 && passes value)) (passes value)
+
+pub at_most_59 : (field : Field) → greatest field ≤ 59
+at_most_59 field = grind only
+
+-- The values of an item before `limit`.
+abbrev pub is_before : (limit : ℕ) → Item → (value : ℕ) → Bool
+is_before limit it value = ltb value limit && is_in value it
+
+-- The value under which a set holds a number of the field.
+abbrev pub place_of : Field → (number : ℕ) → ℕ
+place_of field number = cond (is_week field && eqb number 7) 0 number
+
+pub named_same : (field : Field) (passes same : ℕ → Bool) → ((value : ℕ) → passes value ≡ same value) → (value : ℕ)
+    → named field passes value ≡ named field same value
+named_same field passes same are value = grind only (are 0, are 7, are value)
+
+-- One number more that passes adds its place.
+pub named_one_more : (field : Field) (passes more : ℕ → Bool) (number : ℕ) → number ≤ greatest field
+    → ((value : ℕ) → more value ≡ (passes value || eqb value number)) → (value : ℕ)
+    → named field more value ≡ (named field passes value || eqb value (place_of field number))
+named_one_more Field.DayOfWeek passes more number below are value =
+    grind only (are 0, are 7, are value, below)
+named_one_more Field.Second _ _ _ _ are value = are value
+named_one_more Field.Minute _ _ _ _ are value = are value
+named_one_more Field.Hour _ _ _ _ are value = are value
+named_one_more Field.DayOfMonth _ _ _ _ are value = are value
+named_one_more Field.Month _ _ _ _ are value = are value
+
+-- Between two multiples of the step lies no other.
+between : (from step more : ℕ) → from % step ≡ 0 → 0 < more → more < step → 0 < (from + more) % step
+between from step more is positive less =
+    grind only (add-mod-mod more from step, mod-eq_of_lt {n = more} {m = step} less, is, positive)
+
+-- From one value of the item to the next one, only the first of the two is added.
+pub one_step_more : (it : Item) (number next : ℕ) → it.first ≤ number → number ≤ it.last
+    → (number - it.first) % it.step ≡ 0 → number < next → next ≤ number + it.step → (value : ℕ)
+    → is_before next it value ≡ (is_before number it value || eqb value number)
+one_step_more it number next above below is later near value = by_place (ltb number value && ltb value next) refl
+  where
+    by_place : (is_between : Bool) → (ltb number value && ltb value next) ≡ is_between
+        → is_before next it value ≡ (is_before number it value || eqb value number)
+    by_place true lies =
+        let far = between (number - it.first) it.step (value - number) is (grind only lies)
+          (grind only (lies, near)) in
+        let same : number - it.first + (value - number) ≡ value - it.first = grind only (lies, above) in
+        grind only (far, same, lies)
+    by_place false lies = grind only (lies, above, below, is, later)
+
+pub none_before_first : (it : Item) (value : ℕ) → is_before it.first it value ≡ false
+none_before_first it value = grind only
+
+-- A step as great as a `u32` gets reaches past every value, as the greater one does.
+pub held_alike : (first last step value : ℕ) → last ≤ 59
+    → is_in value (item first last (held step)) ≡ is_in value (item first last step)
+held_alike first last step value few = by_size (ltb step (2 ^ 32)) refl
+  where
+    by_size : (is_small : Bool) → ltb step (2 ^ 32) ≡ is_small
+        → is_in value (item first last (held step)) ≡ is_in value (item first last step)
+    by_size true is = grind only is
+    by_size false is = by_place (leb value last) refl
+      where
+        by_place : (is_there : Bool) → leb value last ≡ is_there
+            → is_in value (item first last (held step)) ≡ is_in value (item first last step)
+        by_place true below =
+            grind only (is, below, few, mod-eq_of_lt {n = value - first} {m = step} (grind only (is, below, few)),
+              mod-eq_of_lt {n = value - first} {m = 2 ^ 32 - 1} (grind only (below, few)))
+        by_place false past = grind only past
+
+-- The values of a list are those of the items before the last one and those of the last one.
+pub named_with_last : (field : Field) (before : List Item) (it : Item) (value : ℕ)
+    → is_named field (before ++ [ it ]) value ≡ (is_named field before value || is_named field [ it ] value)
+named_with_last field before it value = grind only (last before 0, last before 7, last before value)
+  where
+    last : (before : List Item) (value : ℕ)
+        → any (is_in value) (before ++ [ it ]) ≡ (any (is_in value) before || is_in value it)
+    last [] value = grind only
+    last (first ∷ before) value = grind only (last before value)
+
+-- The greatest value that a set holds for the field, where Sunday is 0 alone.
+abbrev pub top : Field → ℕ
+top field = cond (is_week field) 6 (greatest field)
+
+pub named_within : (field : Field) (it : Item) → IsItemOf field it → (value : ℕ) → is_named field [ it ] value ≡ true
+    → least field ≤ value × value ≤ top field
+named_within Field.DayOfWeek it bounds value is = grind only (bounds, is)
+named_within Field.Second it bounds value is = grind only (bounds, is)
+named_within Field.Minute it bounds value is = grind only (bounds, is)
+named_within Field.Hour it bounds value is = grind only (bounds, is)
+named_within Field.DayOfMonth it bounds value is = grind only (bounds, is)
+named_within Field.Month it bounds value is = grind only (bounds, is)
+
+-- The set holds what the items name, all of it within the bounds of the field.
+abbrev pub HasValues : Field → (before : List Item) → (set : ℕ) → Type 0
+HasValues field before set =
+    ((value : ℕ) → test_bit set value ≡ is_named field before value)
+      × ((value : ℕ) → is_named field before value ≡ true → least field ≤ value × value ≤ top field)
+
+pub no_values : (field : Field) (set : ℕ) → set ≡ 0 → HasValues field [] set
+no_values field set is =
+    (λ value. grind only (is, zero-test_bit value), λ value has. absurd (grind only has))
+
+abbrev pub held_item : Item → Item
+held_item it = item it.first it.last (held it.step)
+
+pub item_added : (field : Field) (before : List Item) (set more : ℕ) (it kept : Item)
+    → HasValues field before set → IsItemOf field kept → kept ≡ held_item it
+    → ((value : ℕ) → test_bit more value ≡ (test_bit set value || is_named field [ kept ] value))
+    → HasValues field (before ++ [ it ]) more
+item_added field before set more it kept (are, within) bounds is added =
+    (λ value. grind only (added value, are value, alike value, named_with_last field before it value),
+      λ value has. by_part value (is_named field before value) refl
+        (grind only (has, alike value, named_with_last field before it value)))
+  where
+    alike : (value : ℕ) → is_named field [ kept ] value ≡ is_named field [ it ] value
+    alike value =
+        let last : kept.last ≡ it.last = ap (λ kept. kept.last) is in
+        let few : it.last ≤ 59 = omega only (last, bounds.2, at_most_59 field) in
+        let same : (value : ℕ) → is_in value (held_item it) ≡ is_in value it =
+          λ value. held_alike it.first it.last it.step value few in
+        ap (λ kept. is_named field [ kept ] value) is
+          ∙ named_same field (λ value. any (is_in value) [ held_item it ]) (λ value. any (is_in value) [ it ])
+            (λ value. ap (λ is_there. is_there || false) (same value)) value
+
+    by_part : (value : ℕ) (is_old : Bool) → is_named field before value ≡ is_old
+        → (is_old || is_named field [ kept ] value) ≡ true → least field ≤ value × value ≤ top field
+    by_part value true old _ = within value old
+    by_part value false _ last = named_within field kept bounds value last
+
+-- ---- A reader goes forward
+
+mod _ {Error : Type 0} (index : ℕ) where
+  abbrev pub MovesOn : {A : Type 0} → Result (A × ℕ) Error → Type 0
+  MovesOn {A} read = (value : A) (next : ℕ) → read ≡ Ok (value, next) → index ≤ next
+
+  stops : {A : Type 0} (error : Error) → MovesOn {A = A} (Err error)
+  stops error value next is = absurd (grind only is)
+
+  arrives : {A : Type 0} (value : A) (place : ℕ) → index ≤ place → MovesOn (Ok (value, place))
+  arrives value place on _ next is = grind only (on, is)
+
+  either : {A : Type 0} (test : Bool) {one other : Result (A × ℕ) Error} → MovesOn one → MovesOn other
+      → MovesOn (cond test one other)
+  either true on _ = on
+  either false _ on = on
+
+  goes_on : {A B : Type 0} (read : Result (A × ℕ) Error) {after : A × ℕ → Result (B × ℕ) Error} → MovesOn read
+      → ((value : A) (next : ℕ) → index ≤ next → MovesOn (after (value, next))) → MovesOn (then read after)
+  goes_on (Ok (value, next)) on later = later value next (on value next refl)
+  goes_on (Err error) _ _ = stops error
+
+number_on : (field : Field) (text : List ℕ) (index : ℕ) → MovesOn index (number_at field text index)
+number_on field text index = either index _ (stops index _) (arrives index _ _ omega)
+
+value_on : (field : Field) (text : List ℕ) (index : ℕ) → MovesOn index (value_at field text index)
+value_on field text index =
+    either index _ (by_name (value_named (run_at is_ascii_alphabetic text index) (names field) (least field)))
+      (goes_on index (number_at field text index) (number_on field text index)
+        λ value next on. either index _ (arrives index _ next on) (stops index _))
+  where
+    by_name : (found : Option ℕ)
+        → MovesOn index (elim found [
+          some value ↦ Ok (value, index + length (run_at is_ascii_alphabetic text index))
+        | none ↦ Err (fault_at field index Fault.UnknownName) ])
+    by_name (some value) = arrives index value _ omega
+    by_name none = stops index _
+
+from_later : {A : Type 0} (index later : ℕ) {read : Result (A × ℕ) ParseError} → index ≤ later → MovesOn later read
+    → MovesOn index read
+from_later index later on more value next is = omega only (on, more value next is)
+
+stepped_on : (field : Field) (first last : ℕ) (text : List ℕ) (index : ℕ)
+    → MovesOn index (stepped field first last text index)
+stepped_on field first last text index =
+    either index (is_next 0x2f text index)
+      (goes_on index (step_at field text (index + 1))
+        (from_later index (index + 1) omega
+          (goes_on (index + 1) (number_at field text (index + 1)) (number_on field text (index + 1))
+            λ step next on. either (index + 1) _ (arrives (index + 1) _ next on) (stops (index + 1) _)))
+        λ step next on. arrives index _ next on)
+      (arrives index _ index omega)
+
+pub item_on : (field : Field) (text : List ℕ) (index : ℕ) → MovesOn index (item_at field text index)
+item_on field text index =
+    either index (is_next 0x2a text index)
+      (from_later index (index + 1) omega (stepped_on field (least field) (greatest field) text (index + 1)))
+      (goes_on index (value_at field text index) (value_on field text index) λ first next on.
+        either index (is_next 0x2d text next)
+          (goes_on index (value_at field text (next + 1))
+            (from_later index (next + 1) (omega only on) (value_on field text (next + 1)))
+            λ last after further. by_order first last after further (leb first (range_end field first last)))
+          (either index (is_next 0x2f text next) (stops index _) (arrives index _ next on)))
+  where
+    by_order : (first last after : ℕ) → index ≤ after → (is_forward : Bool)
+        → MovesOn index (then (checked [ (is_forward, fault_at field index Fault.BackwardRange) ] after)
+          λ next. stepped field first (range_end field first last) text next)
+    by_order first last after on true =
+        from_later index after on (stepped_on field first (range_end field first last) text after)
+    by_order first last after on false = stops index _
+
+-- ---- A list of items
+
+-- What follows an item: the items after a `,`, or nothing.
+abbrev pub more_at : Field → (most : ℕ) (text : List ℕ) (index : ℕ) → Result (List Item × ℕ) ParseError
+more_at field most text index =
+    cond (is_next 0x2c text index) (items_at field most text (index + 1)) (Ok ([], index))
+
+abbrev pub after_items : (before : List Item) → Result (List Item × ℕ) ParseError → Result (List Item × ℕ) ParseError
+after_items before read = then read λ (rest, next). Ok (before ++ rest, next)
+
+-- Of the list that starts at `start`, the items before `index` are read. There are bytes for at most `most` more.
+abbrev pub IsListed : Field → (text : List ℕ) (start : ℕ) (before : List Item) (index : ℕ) → Type 0
+IsListed field text start before index =
+    (most : ℕ) × length text ≤ suc (most + index)
+      × (items_at field (length text) text start ≡ after_items before (more_at field most text index))
+
+nothing_past : (byte : ℕ) (text : List ℕ) (index : ℕ) → length text ≤ index → is_next byte text index ≡ false
+nothing_past byte text index past = grind only (get_elem?-eq-none text {n = index} past)
+
+-- One item more, where the text has no byte left for a `,` once `most` is used up.
+item_read : (field : Field) (most : ℕ) (text : List ℕ) (index : ℕ) (it : Item) (next : ℕ)
+    → item_at field text index ≡ Ok (it, next) → length text ≤ most + next
+    → items_at field most text index ≡ after_items [ it ] (more_at field (pred most) text next)
+item_read field zero text index it next is short =
+    ap (λ read. then read λ (it, next). Ok ([ it ], next)) is
+      ∙ ap (λ goes_on. after_items [ it ] (cond goes_on (items_at field zero text (next + 1)) (Ok ([], next))))
+        (sym (nothing_past 0x2c text next (omega only short)))
+item_read field (suc most) text index it next is short =
+    ap (λ read. then read λ (it, next).
+      cond (is_next 0x2c text next)
+        (then (items_at field most text (next + 1)) λ (rest, next). Ok (it ∷ rest, next)) (Ok ([ it ], next))) is
+      ∙ by_comma (is_next 0x2c text next)
+  where
+    by_comma : (goes_on : Bool)
+        → cond goes_on
+            (then (items_at field most text (next + 1)) λ (rest, next). Ok (it ∷ rest, next)) (Ok ([ it ], next))
+          ≡ after_items [ it ] (cond goes_on (items_at field most text (next + 1)) (Ok ([], next)))
+    by_comma true = refl
+    by_comma false = refl
+
+item_fault : (field : Field) (most : ℕ) (text : List ℕ) (index : ℕ) (error : ParseError)
+    → item_at field text index ≡ Err error → items_at field most text index ≡ Err error
+item_fault field zero text index error is = ap (λ read. then read λ (it, next). Ok ([ it ], next)) is
+item_fault field (suc most) text index error is =
+    ap (λ read. then read λ (it, next).
+      cond (is_next 0x2c text next)
+        (then (items_at field most text (next + 1)) λ (rest, next). Ok (it ∷ rest, next)) (Ok ([ it ], next))) is
+
+joined : (before : List Item) (it : Item) (read : Result (List Item × ℕ) ParseError)
+    → after_items before (after_items [ it ] read) ≡ after_items (before ++ [ it ]) read
+joined before it (Ok (rest, next)) = ap (λ items. Ok (items, next)) (sym (append_assoc before [ it ] rest))
+joined _ _ (Err _) = refl
+
+-- What follows the items before, once it is known whether a `,` stands there.
+after_comma : (field : Field) (most : ℕ) (text : List ℕ) (before : List Item) (index : ℕ) (is_there : Bool)
+    → is_next 0x2c text index ≡ is_there
+    → after_items before (more_at field most text index)
+      ≡ after_items before (cond is_there (items_at field most text (index + 1)) (Ok ([], index)))
+after_comma field most text before index is_there =
+    ap λ goes_on. after_items before (cond goes_on (items_at field most text (index + 1)) (Ok ([], index)))
+
+pub first_listed : (field : Field) (text : List ℕ) (start : ℕ) (it : Item) (next : ℕ)
+    → item_at field text start ≡ Ok (it, next) → IsListed field text start [ it ] next
+first_listed field text start it next is =
+    (pred (length text), grind only, item_read field (length text) text start it next is omega)
+
+pub next_listed : (field : Field) (text : List ℕ) (start : ℕ) (before : List Item) (index : ℕ) (it : Item) (next : ℕ)
+    → IsListed field text start before index → is_next 0x2c text index ≡ true
+    → item_at field text (index + 1) ≡ Ok (it, next) → IsListed field text start (before ++ [ it ]) next
+next_listed field text start before index it next (most, short, listed) comma is =
+    let on = item_on field text (index + 1) it next is in
+    (pred most, grind only (short, on),
+      listed
+        ∙ after_comma field most text before index true comma
+        ∙ ap (after_items before) (item_read field most text (index + 1) it next is (omega only (short, on)))
+        ∙ joined before it (more_at field (pred most) text next))
+
+pub listed_fault : (field : Field) (text : List ℕ) (start : ℕ) (before : List Item) (index : ℕ) (error : ParseError)
+    → IsListed field text start before index → is_next 0x2c text index ≡ true
+    → item_at field text (index + 1) ≡ Err error → items_at field (length text) text start ≡ Err error
+listed_fault field text start before index error (most, _, listed) comma is =
+    listed
+      ∙ after_comma field most text before index true comma
+      ∙ ap (after_items before) (item_fault field most text (index + 1) error is)
+
+pub listed_whole : (field : Field) (text : List ℕ) (start : ℕ) (before : List Item) (index : ℕ)
+    → IsListed field text start before index → is_next 0x2c text index ≡ false
+    → items_at field (length text) text start ≡ Ok (before, index)
+listed_whole field text start before index (most, _, listed) no_comma =
+    listed
+      ∙ after_comma field most text before index false no_comma
+      ∙ ap (λ items. Ok (items, index)) (append-nil before)
+
+-- ---- A whole field
+
+-- What `field_at` makes of the items and of the byte behind them.
+abbrev ended : Field → (text : List ℕ) (index : ℕ) → List Item → (next : ℕ) → Option ℕ
+    → Result (FieldContent × ℕ) ParseError
+ended field text index items next behind =
+    elim behind [
+      some byte ↦ Err (fault_at field next (Fault.UnexpectedByte byte))
+    | none ↦ Ok (record {
+        values = values_of field items; has_star = is_next 0x2a text (run_end is_blank text index); }, next) ]
+
+abbrev field_end : Field → (text : List ℕ) (index : ℕ) → List Item × ℕ → Result (FieldContent × ℕ) ParseError
+field_end field text index (items, next) = ended field text index items next (byte_at text next)
+
+pub before_end : (byte : ℕ) (text : List ℕ) (index : ℕ) → is_next byte text index ≡ true → index < length text
+before_end byte text index is = by_place (leb (length text) index) refl
+  where
+    by_place : (is_past : Bool) → leb (length text) index ≡ is_past → index < length text
+    by_place true past = absurd (grind only (nothing_past byte text index (grind only past), is))
+    by_place false inside = grind only inside
+
+pub field_fault : (field : Field) (text : List ℕ) (index : ℕ) (error : ParseError)
+    → items_at field (length text) text (run_end is_blank text index) ≡ Err error
+    → field_at field text index ≡ Err error
+field_fault field text index error is = ap (λ read. then read (field_end field text index)) is
+
+pub fault_behind : (field : Field) (text : List ℕ) (index : ℕ) (items : List Item) (next byte : ℕ)
+    → items_at field (length text) text (run_end is_blank text index) ≡ Ok (items, next)
+    → byte_at text next ≡ some byte → field_at field text index ≡ Err (fault_at field next (Fault.UnexpectedByte byte))
+fault_behind field text index items next byte is behind =
+    ap (λ read. then read (field_end field text index)) is
+      ∙ ap (λ byte. ended field text index items next byte) behind
+
+pub field_whole : (field : Field) (text : List ℕ) (index : ℕ) (items : List Item) (next : ℕ)
+    → items_at field (length text) text (run_end is_blank text index) ≡ Ok (items, next)
+    → byte_at text next ≡ none
+    → field_at field text index
+      ≡ Ok (record {
+        values = values_of field items; has_star = is_next 0x2a text (run_end is_blank text index); }, next)
+field_whole field text index items next is behind =
+    ap (λ read. then read (field_end field text index)) is
+      ∙ ap (λ byte. ended field text index items next byte) behind
+
+-- A set with the values of the items is the set of the field.
+pub set_whole : (field : Field) (items : List Item) (set : ℕ) → HasValues field items set → set ≡ values_of field items
+set_whole field items set (are, within) =
+    one_set set (values_of field items) λ value.
+      are value ∙ sym (in_set (is_named field items) 60 value ∙ by_name value (is_named field items value) refl)
+  where
+    by_name : (value : ℕ) (is_there : Bool) → is_named field items value ≡ is_there
+        → (ltb value 60 && is_named field items value) ≡ is_named field items value
+    by_name value true is = grind only (is, within value is, at_most_59 field)
+    by_name value false is = grind only is
+
+pub values_within : (field : Field) (items : List Item) (set : ℕ) → HasValues field items set
+    → IsWithin (least field) (top field) set
+values_within field items set (are, within) = λ value has. within value (sym (are value) ∙ has)
+
+-- ---- The whole expression
+
+-- Each field takes a byte of its own.
+pub few_fields : (is_inside : Bool) (text : List ℕ) → count_fields is_inside text ≤ length text
+few_fields is_inside [] = grind only
+few_fields is_inside (byte ∷ rest) = grind only (few_fields false rest, few_fields true rest)
+
+-- ---- A shorthand
+
+-- What a run takes, when all of `front` passes and nothing at the start of `rest` does.
+run_over : (test : ℕ → Bool) (front rest : List ℕ) → all test front ≡ true → while_passing test rest ≡ []
+    → while_passing test (front ++ rest) ≡ front
+run_over test [] rest _ stops = stops
+run_over test (byte ∷ front) rest passes stops =
+    let later = run_over test front rest (grind only passes) stops in
+    grind only (passes, later)
+
+run_from : (test : ℕ → Bool) (before front rest : List ℕ) → all test front ≡ true → while_passing test rest ≡ []
+    → run_at test (before ++ (front ++ rest)) (length before) ≡ front
+run_from test before front rest passes stops =
+    ap (while_passing test) (drop_left before (front ++ rest)) ∙ run_over test front rest passes stops
+
+run_to_end : (before word after : List ℕ) → all is_blank after ≡ true
+    → run_end is_blank (before ++ (word ++ after)) (length before + length word) ≡ length (before ++ (word ++ after))
+run_to_end before word after are =
+    let same : (before ++ word) ++ (after ++ []) ≡ before ++ (word ++ after) =
+      ap (λ rest. (before ++ word) ++ rest) (append-nil after) ∙ append_assoc before word after in
+    let run : run_at is_blank (before ++ (word ++ after)) (length before + length word) ≡ after =
+      (λ i. run_at is_blank (sym same i) (sym (length-append before word) i))
+        ∙ run_from is_blank (before ++ word) after [] are refl in
+    grind only (ap length run, length-append before (word ++ after), length-append word after)
+
+no_word : (blanks : List ℕ) → all is_blank blanks ≡ true → while_passing is_filled blanks ≡ []
+no_word [] _ = refl
+no_word (byte ∷ blanks) are = grind only are
+
+starts_there : (before rest : List ℕ) → is_next 0x40 (before ++ (0x40 ∷ rest)) (length before) ≡ true
+starts_there [] rest = refl
+starts_there (_ ∷ before) rest = starts_there before rest
+
+-- What `described` makes of a text: whether it starts with `@`, and whether the word there is alone and which it is.
+abbrev by_start : (starts is_alone : Bool) (word text : List ℕ) → Result Schedule ParseError
+by_start starts is_alone word text =
+    cond starts
+      (elim (cond is_alone (expansion word) none) [
+        some fields ↦ fields_read fields
+      | none ↦ Err ParseError.UnknownShorthand ])
+      (fields_read text)
+
+-- The word of a shorthand is one that starts with `@`, and what it stands for does not.
+abbrev IsShorthand : (word fields : List ℕ) → Type 0
+IsShorthand word fields =
+    (name : List ℕ) × (word ≡ 0x40 ∷ name) × (all is_filled word ≡ true) × (described fields ≡ fields_read fields)
+
+first_of_choices : (is_it : Bool) (own : List ℕ) (others : Option (List ℕ)) (fields : List ℕ)
+    → cond is_it (some own) others ≡ some fields → ((is_it ≡ true) × (own ≡ fields)) ⊎ (others ≡ some fields)
+first_of_choices true own others fields is = inl (refl, grind only is)
+first_of_choices false own others fields is = inr is
+
+one_word : (word one fields own : List ℕ) → IsShorthand one own → text_eq word one ≡ true → own ≡ fields
+    → IsShorthand word fields
+one_word word one fields own shorthand same is =
+    subst (IsShorthand word) is (subst (λ word. IsShorthand word own) (sym ((text_eq-eq word one).0 same)) shorthand)
+
+one_of_two : (word one other fields own : List ℕ) → IsShorthand one own → IsShorthand other own
+    → (text_eq word one || text_eq word other) ≡ true → own ≡ fields → IsShorthand word fields
+one_of_two word one other fields own first second same is = by_first (text_eq word one) refl
+  where
+    by_first : (is_first : Bool) → text_eq word one ≡ is_first → IsShorthand word fields
+    by_first true it = one_word word one fields own first it is
+    by_first false it =
+        one_word word other fields own second (ap (λ is_first. is_first || text_eq word other) (sym it) ∙ same) is
+
+is_shorthand : (word fields : List ℕ) → expansion word ≡ some fields → IsShorthand word fields
+is_shorthand word fields is =
+    elim (first_of_choices _ _ _ fields is) [
+      inl (same, are) ↦
+        one_of_two word (bytes "@yearly") (bytes "@annually") fields _ (_, refl, refl, refl) (_, refl, refl, refl)
+          same are
+    | inr is ↦ elim (first_of_choices _ _ _ fields is) [
+      inl (same, are) ↦ one_word word (bytes "@monthly") fields _ (_, refl, refl, refl) same are
+    | inr is ↦ elim (first_of_choices _ _ _ fields is) [
+      inl (same, are) ↦ one_word word (bytes "@weekly") fields _ (_, refl, refl, refl) same are
+    | inr is ↦ elim (first_of_choices _ _ _ fields is) [
+      inl (same, are) ↦
+        one_of_two word (bytes "@daily") (bytes "@midnight") fields _ (_, refl, refl, refl) (_, refl, refl, refl)
+          same are
+    | inr is ↦ elim (first_of_choices _ _ _ fields is) [
+      inl (same, are) ↦ one_word word (bytes "@hourly") fields _ (_, refl, refl, refl) same are
+    | inr is ↦ absurd (grind only is) ] ] ] ] ]
+
+-- A shorthand, alone or with blanks around it, reads as the five fields that it stands for.
+pub reads_shorthand : (before word after fields : List ℕ) → all is_blank before ≡ true → all is_blank after ≡ true
+    → expansion word ≡ some fields → described (before ++ (word ++ after)) ≡ described fields
+reads_shorthand before word after fields blank_before blank_after is =
+    let (name, at, filled, as_fields) = is_shorthand word fields is in
+    let text = before ++ (word ++ after) in
+    let start_is : run_end is_blank text 0 ≡ length before =
+      ap (λ run. 0 + length run) (run_over is_blank before (word ++ after) blank_before
+        (ap (λ word. while_passing is_blank (word ++ after)) at)) ∙ omega only in
+    let word_is : run_at is_filled text (length before) ≡ word =
+      run_from is_filled before word after filled (no_word after blank_after) in
+    let last_is : run_end is_blank text (length before + length word) ≡ length text =
+      run_to_end before word after blank_after in
+    let alone_is : eqb (run_end is_blank text (run_end is_filled text (run_end is_blank text 0))) (length text) ≡ true =
+      (eqb-eq-true_iff _ _).1
+        (ap (λ start. run_end is_blank text (run_end is_filled text start)) start_is
+          ∙ ap (λ run. run_end is_blank text (length before + length run)) word_is ∙ last_is) in
+    let starts_is : is_next 0x40 text (run_end is_blank text 0) ≡ true =
+      ap (is_next 0x40 text) start_is
+        ∙ ap (λ word. is_next 0x40 (before ++ (word ++ after)) (length before)) at
+        ∙ starts_there before (name ++ after) in
+    (λ i. by_start (starts_is i) (alone_is i)
+        ((ap (run_at is_filled text) start_is ∙ word_is) i) text)
+      ∙ ap (λ found. elim found [ some fields ↦ fields_read fields | none ↦ Err ParseError.UnknownShorthand ]) is
+      ∙ sym as_fields
+
+-- ---- What a step of the parser says of the text
+
+-- A step from the index `index` of a text, in the terms of the text.
+pub stands : {A : Type 0} (old new : Parser) (result : Result A ParseError)
+    (read : List ℕ → ℕ → Result (A × ℕ) ParseError) (text : List ℕ) (index : ℕ) → Reads old new result read
+    → old.bytes.now ≡ text → old.index ≡ index → read text index ≡ then result λ it. Ok (it, new.index)
+stands old new result read text index (_, reads) of_text at_index =
+    sym (λ i. read (of_text i) (at_index i)) ∙ sym reads
+
+abbrev held_read : Result (Item × ℕ) ParseError → Result (Item × ℕ) ParseError
+held_read read = then read λ (it, next). Ok (held_item it, next)
+
+item_there : (read : Result (Item × ℕ) ParseError) (kept : Item) (next : ℕ) → held_read read ≡ Ok (kept, next)
+    → (it : Item) × (read ≡ Ok (it, next)) × (kept ≡ held_item it)
+item_there (Ok (it, _)) kept next is = (it, grind only is, grind only is)
+item_there (Err _) kept next is = absurd (grind only is)
+
+fault_there : (read : Result (Item × ℕ) ParseError) (error : ParseError) → held_read read ≡ Err error
+    → read ≡ Err error
+fault_there (Ok _) error is = absurd (grind only is)
+fault_there (Err _) error is = grind only is
+
+-- The item of the text that the parser holds.
+pub item_stands : (old new : Parser) (result : Result Item ParseError) (kept : Item) (field : Field) (text : List ℕ)
+    (index : ℕ) → Reads old new result (item_held field) → result ≡ Ok kept → old.bytes.now ≡ text
+    → old.index ≡ index → (it : Item) × (item_at field text index ≡ Ok (it, new.index)) × (kept ≡ held_item it)
+item_stands old new result kept field text index reads is of_text at_index =
+    item_there (item_at field text index) kept new.index
+      (stands old new result (item_held field) text index reads of_text at_index
+        ∙ ap (λ result. then result λ it. Ok (it, new.index)) is)
+
+pub fault_stands : (old new : Parser) (result : Result Item ParseError) (error : ParseError) (field : Field)
+    (text : List ℕ) (index : ℕ) → Reads old new result (item_held field) → result ≡ Err error
+    → old.bytes.now ≡ text → old.index ≡ index → item_at field text index ≡ Err error
+fault_stands old new result error field text index reads is of_text at_index =
+    fault_there (item_at field text index) error
+      (stands old new result (item_held field) text index reads of_text at_index
+        ∙ ap (λ result. then result λ it. Ok (it, new.index)) is)
