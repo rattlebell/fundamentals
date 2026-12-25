@@ -1,1 +1,237 @@
 -- What the signature of a certificate covers, and where both stand in its encoding.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.rattlebell__der.specs use
+    bit_string_of, bit_string_tag, default_depth, finish, inside, left, outermost, past, read_value
+from Rattle.rattlebell__der.specs.Elements use Fault, element_of, header_size
+from Rattle.rattlebell__der.specs.Lemmas.Laws use ends_with_contents, rejoined
+from Rattle.rattlebell__der.types use bit_string-BitString, reader-Element, reader-Reader
+from Rattle.rattlebell__x509.specs.Algorithms use algorithm_identifier, signature_algorithm
+from Rattle.rattlebell__x509.specs.Certificates use
+    IsCertificate, IsConcluded, before_key, claims, encoding, envelope, said_by, signature_of, signed_part, with_key
+from Rattle.rattlebell__x509.specs.Lemmas.AndThen use certified, through
+from Rattle.rattlebell__x509.specs.Reads use Parsed, in_certificate, parsed, sequence_element
+from Rattle.rattlebell__x509.types use
+    algorithm-AlgorithmIdentifier, certificate-Certificate, certificate-Claims as Claims,
+    certificate-Envelope as Envelope, certificate_error-CertificateError, public_key-PublicKey
+from RattleGenerated.Prelude use Err, Ok, Result, ThisTarget
+from RattleOwnership.References use RefValue
+from native.List use drop, drop-drop, drop_left, length, lengths, take, take-append-drop, take_left
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- What stands at the end of a list
+
+abbrev pub EndsWith : (whole end : List ℕ) → Type 0
+EndsWith whole end = (front : List ℕ) × (front ++ end ≡ whole)
+
+ends_after : (count : ℕ) (whole : List ℕ) → EndsWith whole (drop count whole)
+ends_after count whole = (take count whole, take-append-drop count whole)
+
+ends_within : (whole middle end : List ℕ) → EndsWith whole middle → EndsWith middle end → EndsWith whole end
+ends_within whole middle end (front, is) (more, is_middle) =
+    (front ++ more, append_assoc front more end ∙ ap (λ rest. front ++ rest) is_middle ∙ is)
+
+-- ---- The reads of the envelope
+
+-- An element that is read, with the reader behind it.
+abbrev pub IsNext : (reader : reader-Reader) (element : reader-Element) (after : reader-Reader) → Type 0
+IsNext reader element after = (element_of (left reader) ≡ Ok element) × (after ≡ past reader element)
+
+sequence_is_next : (reader inner after : reader-Reader) (element : reader-Element)
+    → sequence_element reader ≡ Ok ((element, inner), after)
+    → IsNext reader element after × (inner ≡ inside reader element)
+sequence_is_next reader inner after element is = go (element_of (left reader)) refl where
+  go : (found : Result reader-Element Fault) → element_of (left reader) ≡ found
+      → IsNext reader element after × (inner ≡ inside reader element)
+  go (Err fault) is_found = absurd grind_qf
+  go (Ok found) is_found = grind_qf
+
+algorithm_is_next : (reader after : reader-Reader) (identifier : algorithm-AlgorithmIdentifier)
+    → algorithm_identifier reader ≡ Ok (identifier, after)
+    → (element : reader-Element) × IsNext reader element after
+algorithm_is_next reader after identifier is =
+    through (sequence_element reader) _ is λ ((element, fields), behind) is_sequence is.
+    let is_behind : after ≡ behind = grind_qf only (is) in
+    (element, rw is_behind (sequence_is_next reader fields behind element is_sequence).0)
+
+bits_are_next : (reader after : reader-Reader) (bits : bit_string-BitString)
+    → parsed (read_value bit_string_tag bit_string_of reader) ≡ Ok (bits, after)
+    → (element : reader-Element) × IsNext reader element after
+      × (bit_string_of element.contents.now ≡ Ok bits)
+bits_are_next reader after bits is = go (element_of (left reader)) refl where
+  go : (found : Result reader-Element Fault) → element_of (left reader) ≡ found
+      → (element : reader-Element) × IsNext reader element after × (bit_string_of element.contents.now ≡ Ok bits)
+  go (Err fault) is_found = absurd grind_qf
+  go (Ok found) is_found = (found, grind_qf, grind_qf)
+
+mod _ (reader after : reader-Reader) (element : reader-Element) (is : IsNext reader element after) where
+  left_behind : left after ≡ drop (length element.encoding.now) (left reader)
+  left_behind =
+      ap left is.1 ∙ sym (drop-drop (length element.encoding.now) reader.position reader.bytes.now)
+
+  -- What is left is the element, and then what is left behind it.
+  splits : element.encoding.now ++ left after ≡ left reader
+  splits = ap (λ rest. element.encoding.now ++ rest) left_behind ∙ rejoined (left reader) element is.0
+
+  ends_behind : EndsWith (left reader) (left after)
+  ends_behind = (element.encoding.now, splits)
+
+  ends_with_element : left after ≡ [] → EndsWith (left reader) element.contents.now
+  ends_with_element is_last =
+      let is_encoding : element.encoding.now ≡ left reader =
+            sym (append-nil element.encoding.now)
+            ∙ ap (λ rest. element.encoding.now ++ rest) (sym is_last)
+            ∙ splits in
+      let (front, is_front) = ends_after (header_size element) element.encoding.now in
+      let ends = ends_with_contents (left reader) element is.0 in
+      (front, ap (λ end. front ++ end) (sym ends) ∙ is_front ∙ is_encoding)
+
+nothing_left : (reader : reader-Reader) → finish reader ≡ Ok tt → left reader ≡ []
+nothing_left reader is = go (left reader) refl where
+  go : (octets : List ℕ) → left reader ≡ octets → octets ≡ []
+  go [] is_left = refl
+  go (first ∷ rest) is_left = absurd grind_qf
+
+bits_end_contents : (contents : List ℕ) (bits : bit_string-BitString)
+    → bit_string_of contents ≡ Ok bits
+    → EndsWith contents bits.bytes.now
+bits_end_contents [] bits is = absurd grind_qf
+bits_end_contents (unused ∷ bytes) bits is = ([ unused ], grind_qf)
+
+-- ---- The envelope
+
+-- The signed part and the signature stand in the bytes in this order, and nothing follows them.
+pub record LaidOut (bytes : List ℕ) (envelope : Envelope) : Type 0 where
+  pub front : List ℕ
+  pub between : List ℕ
+  pub is_whole : front ++ (envelope.signed.encoding.now ++ (between ++ envelope.signature.now)) ≡ bytes
+  pub is_front : length front + length envelope.whole.contents.now ≡ length bytes
+
+pub laid_out : (bytes : RefValue (List ℕ)) (parts : Envelope)
+    → envelope bytes ≡ Ok parts
+    → LaidOut bytes.now parts
+laid_out bytes parts is =
+    let input = outermost bytes default_depth in
+    through (in_certificate (sequence_element input)) _ is λ ((whole, certificate), behind_whole) is_whole is.
+    through (in_certificate (finish behind_whole)) _ is λ _ is_end is.
+    through (in_certificate (sequence_element certificate)) _ is λ ((signed, fields), behind_signed) is_signed is.
+    through (in_certificate (algorithm_identifier behind_signed)) _ is λ (algorithm, behind_algorithm) is_algorithm is.
+    through (in_certificate (parsed (read_value bit_string_tag bit_string_of behind_algorithm))) _ is
+      λ (bits, rest) is_bits is.
+    through (in_certificate (finish rest)) _ is λ _ is_last is.
+    let is_parts : (parts.whole ≡ whole) × (parts.signed ≡ signed) × (parts.signature.now ≡ bits.bytes.now) =
+          grind_qf only (is) in
+    let (whole_next, is_inside) = sequence_is_next input certificate behind_whole whole (certified _ _ is_whole) in
+    let (signed_next, _) = sequence_is_next certificate fields behind_signed signed (certified _ _ is_signed) in
+    let (named, named_next) = algorithm_is_next behind_signed behind_algorithm algorithm (certified _ _ is_algorithm) in
+    let (element, bits_next, is_bit_string) = bits_are_next behind_algorithm rest bits (certified _ _ is_bits) in
+    let (front, is_front) =
+          ends_with_element input behind_whole whole whole_next (nothing_left behind_whole (certified _ _ is_end)) in
+    let ends_with_signature : EndsWith (left behind_signed) bits.bytes.now =
+          ends_within (left behind_signed) (left behind_algorithm) bits.bytes.now
+            (ends_behind behind_signed behind_algorithm named named_next)
+            (ends_within (left behind_algorithm) element.contents.now bits.bytes.now
+              (ends_with_element behind_algorithm rest element bits_next (nothing_left rest (certified _ _ is_last)))
+              (bits_end_contents element.contents.now bits is_bit_string)) in
+    let (between, is_between) = ends_with_signature in
+    let is_contents : left certificate ≡ whole.contents.now = ap left is_inside in
+    let is_split : signed.encoding.now ++ (between ++ bits.bytes.now) ≡ whole.contents.now =
+          ap (λ rest. signed.encoding.now ++ rest) is_between
+          ∙ splits certificate behind_signed signed signed_next ∙ is_contents in
+    rw (is_parts.0, is_parts.1, is_parts.2) (record {
+      front = front;
+      between = between;
+      is_whole = ap (λ rest. front ++ rest) is_split ∙ is_front;
+      is_front = grind (is_front, lengths)
+    })
+
+-- The sizes that the slices take.
+abbrev pub FitInside : (bytes : List ℕ) → Envelope → Type 0
+FitInside bytes envelope =
+    (length envelope.whole.contents.now ≤ length bytes)
+    × (length bytes - length envelope.whole.contents.now + length envelope.signed.encoding.now ≤ length bytes)
+    × (length envelope.signature.now ≤ length bytes)
+
+pub fit_inside : (bytes : List ℕ) (envelope : Envelope) → LaidOut bytes envelope → FitInside bytes envelope
+fit_inside bytes envelope laid = grind (laid.is_whole, laid.is_front, lengths)
+
+-- ---- The certificate
+
+taken_out : (front middle rest : List ℕ) (start : ℕ)
+    → start ≡ length front
+    → take (start + length middle - start) (drop start (front ++ (middle ++ rest))) ≡ middle
+taken_out front middle rest start is =
+    let count : start + length middle - start ≡ length middle = omega in
+    rw (count, is, drop_left front (middle ++ rest)) (take_left middle rest)
+
+end_of : (front end whole : List ℕ) → front ++ end ≡ whole → drop (length whole - length end) whole ≡ end
+end_of front end whole is =
+    let count : length whole - length end ≡ length front = grind (is, lengths) in
+    rw (count, sym is) (drop_left front end)
+
+-- What `from_der` keeps of the bytes: the signed part is the encoding of the TBSCertificate, the signature the contents
+-- of the BIT STRING behind it, and both stand in the encoding of the certificate, which is the bytes.
+pub record Slices (bytes : RefValue (List ℕ)) (certificate : certificate-Certificate) : Type 0 where
+  pub parts : Envelope
+  pub are_read : envelope bytes ≡ Ok parts
+  pub is_encoding : encoding certificate ≡ bytes.now
+  pub is_signed_part : signed_part certificate ≡ parts.signed.encoding.now
+  pub is_signature : signature_of certificate ≡ parts.signature.now
+  pub front : List ℕ
+  pub between : List ℕ
+  pub are_inside : front ++ (signed_part certificate ++ (between ++ signature_of certificate)) ≡ encoding certificate
+
+pub slices : ⦃this_target : ThisTarget⦄ (bytes : RefValue (List ℕ)) (certificate : certificate-Certificate)
+    → IsCertificate bytes (Ok certificate)
+    → Slices bytes certificate
+slices bytes certificate is = go (before_key bytes) refl is where
+  with_parts : (parts : Envelope) (said : Claims) (key : Option public_key-PublicKey × reader-Reader)
+      → envelope bytes ≡ Ok parts
+      → with_key bytes.now parts said key ≡ Ok certificate
+      → Slices bytes certificate
+  with_parts parts said (key, behind_key) are_read is =
+      through (said_by behind_key) _ is λ extensions _ is.
+      through (in_certificate (signature_algorithm parts.algorithm)) _ is λ algorithm _ is.
+      let laid = laid_out bytes parts are_read in
+      let is_encoding : certificate.der ≡ bytes.now = grind_qf only (is) in
+      let is_start : certificate.signed_start ≡ length laid.front = grind_qf only (is, laid.is_front) in
+      let is_end : certificate.signed_end ≡ certificate.signed_start + length parts.signed.encoding.now =
+            grind_qf only (is) in
+      let is_signature_start : certificate.signature_start ≡ length bytes.now - length parts.signature.now =
+            grind_qf only (is) in
+      let is_signed_part : signed_part certificate ≡ parts.signed.encoding.now =
+            rw (is_end, is_encoding, sym laid.is_whole)
+              (taken_out laid.front parts.signed.encoding.now (laid.between ++ parts.signature.now)
+                certificate.signed_start is_start) in
+      let is_split : (laid.front ++ (parts.signed.encoding.now ++ laid.between)) ++ parts.signature.now ≡ bytes.now =
+            append_assoc laid.front (parts.signed.encoding.now ++ laid.between) parts.signature.now
+            ∙ ap (λ rest. laid.front ++ rest)
+              (append_assoc parts.signed.encoding.now laid.between parts.signature.now)
+            ∙ laid.is_whole in
+      let is_signature : signature_of certificate ≡ parts.signature.now =
+            rw (is_signature_start, is_encoding)
+              (end_of (laid.front ++ (parts.signed.encoding.now ++ laid.between)) parts.signature.now bytes.now
+                is_split) in
+      record {
+        parts = parts;
+        are_read = are_read;
+        is_encoding = is_encoding;
+        is_signed_part = is_signed_part;
+        is_signature = is_signature;
+        front = laid.front;
+        between = laid.between;
+        are_inside = rw (is_signed_part, is_signature, is_encoding) laid.is_whole
+      }
+
+  go : (found : Parsed (Envelope × Claims) certificate_error-CertificateError)
+      → before_key bytes ≡ found
+      → IsConcluded bytes.now found (Ok certificate)
+      → Slices bytes certificate
+  go (Err error) is_found is = absurd grind_qf
+  go (Ok ((parts, said), at_key)) is_found (key, _, is) =
+      through (envelope bytes) _ is_found λ found are_read is_found.
+      through (claims found) _ is_found λ _ _ is_found.
+      let is_parts : found ≡ parts = grind_qf only (is_found) in
+      through key _ (sym is) λ value _ is.
+      with_parts parts said value (are_read ∙ ap Ok is_parts) is

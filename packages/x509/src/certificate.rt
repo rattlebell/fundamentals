@@ -3,7 +3,7 @@
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use rattlebell__datetime::DateTime;
-use rattlebell__der::{DerError, Limits, Reader};
+use rattlebell__der::{DerError, Element, Limits, Reader};
 
 use crate::algorithm::{AlgorithmIdentifier, SignatureAlgorithm};
 use crate::certificate_error::CertificateError;
@@ -60,64 +60,26 @@ impl Certificate {
     pub fn from_der(bytes: &[u8]) -> Result<Certificate, CertificateError>
         ensures { specs.IsCertificate bytes result }
     {
-        let mut input = Reader::new(bytes, Limits::default());
-        let (whole, mut certificate) = read_sequence_element(&mut input)?;
-        input.finish()?;
-        let (signed, mut fields) = read_sequence_element(&mut certificate)?;
-        let outer_algorithm = AlgorithmIdentifier::read(&mut certificate)?;
-        let signature = certificate.read_bit_string()?;
-        certificate.finish()?;
-        if signature.unused_bits() != 0 {
-            return Err(CertificateError::InvalidSignatureBits);
-        }
-        // The signed part is the first field of the certificate, and the signature ends the last one.
-        let signed_start = bytes.len() - whole.contents.len();
-        let signed_end = signed_start + signed.encoding.len();
-        let signature_start = bytes.len() - signature.as_bytes().len();
-
-        // An absent version is 1.
-        fields.read_optional_field(0, read_version_3)?.ok_or(CertificateError::UnsupportedVersion)?;
-        check_serial_number(fields.read_unsigned_integer()?)?;
-        let inner_algorithm = AlgorithmIdentifier::read(&mut fields)?;
-        // The library states what `PartialEq::eq` answers, but not what `==` of the dialect does.
-        if !PartialEq::eq(inner_algorithm.encoding, outer_algorithm.encoding) {
-            return Err(CertificateError::AlgorithmMismatch);
-        }
-
-        let (issuer, issuer_name) = read_name(&mut fields)?;
-        if issuer_name.is_empty() {
-            return Err(CertificateError::EmptyIssuer);
-        }
-        let mut validity = fields.read_sequence()?;
-        let not_before = read_time(&mut validity)?;
-        let not_after = read_time(&mut validity)?;
-        validity.finish()?;
-        let (subject, subject_name) = read_name(&mut fields)?;
+        let envelope = Envelope::read(bytes)?;
+        let (claims, mut fields) = Claims::read(&envelope)?;
         let public_key = PublicKey::read(&mut fields)?;
+        let extensions = read_extensions(fields)?;
+        let signature_algorithm = envelope.algorithm.signature_algorithm()?;
 
-        // Unique identifiers, which 4.1.2.8 forbids, are an unexpected tag here.
-        let extensions = if fields.is_empty() {
-            Extensions::none()
-        } else {
-            let mut field = fields.read_context_constructed(3)?;
-            fields.finish()?;
-            let list = field.read_sequence()?;
-            field.finish()?;
-            Extensions::read(list)?
-        };
-
+        // The signed part is the first field of the certificate, and the signature ends the last one.
+        let signed_start = bytes.len() - envelope.whole.contents.len();
         Ok(Certificate {
             der: bytes.to_vec(),
             signed_start,
-            signed_end,
-            signature_start,
-            signature_algorithm: outer_algorithm.signature_algorithm()?,
-            issuer,
-            subject,
-            not_before,
-            not_after,
+            signed_end: signed_start + envelope.signed.encoding.len(),
+            signature_start: bytes.len() - envelope.signature.len(),
+            signature_algorithm,
+            issuer: claims.issuer,
+            subject: claims.subject,
+            not_before: claims.not_before,
+            not_after: claims.not_after,
             public_key,
-            subject_names: names_of_subject(subject_name, &extensions),
+            subject_names: names_of_subject(claims.subject_name, &extensions),
             extensions,
         })
     }
@@ -186,6 +148,87 @@ impl Certificate {
             None => false,
         }
     }
+}
+
+/// The Certificate around its signed part (RFC 5280, 4.1.1).
+struct Envelope<'a> {
+    whole: Element<'a>,
+    signed: Element<'a>,
+    /// At the fields of the signed part.
+    fields: Reader<'a>,
+    algorithm: AlgorithmIdentifier<'a>,
+    signature: &'a [u8],
+}
+
+impl<'a> Envelope<'a> {
+    fn read(bytes: &'a [u8]) -> Result<Envelope<'a>, CertificateError>
+        ensures { result ≡ specs.envelope bytes }
+    {
+        let mut input = Reader::new(bytes, Limits::default());
+        let (whole, mut certificate) = read_sequence_element(&mut input)?;
+        input.finish()?;
+        let (signed, fields) = read_sequence_element(&mut certificate)?;
+        let algorithm = AlgorithmIdentifier::read(&mut certificate)?;
+        let signature = certificate.read_bit_string()?;
+        certificate.finish()?;
+        if signature.unused_bits() != 0 {
+            return Err(CertificateError::InvalidSignatureBits);
+        }
+        Ok(Envelope { whole, signed, fields, algorithm, signature: signature.as_bytes() })
+    }
+}
+
+/// The fields of the signed part in front of the key (4.1.2).
+struct Claims {
+    /// The encodings of the issuer and of the subject.
+    issuer: Vec<u8>,
+    subject: Vec<u8>,
+    subject_name: DistinguishedName,
+    not_before: DateTime,
+    not_after: DateTime,
+}
+
+impl Claims {
+    /// Reads them and answers the reader behind them, which is at the key.
+    fn read<'a>(envelope: &Envelope<'a>) -> Result<(Claims, Reader<'a>), CertificateError>
+        ensures { result ≡ specs.claims envelope.now }
+    {
+        let mut fields = envelope.fields;
+        // An absent version is 1.
+        fields.read_optional_field(0, read_version_3)?.ok_or(CertificateError::UnsupportedVersion)?;
+        check_serial_number(fields.read_unsigned_integer()?)?;
+        let algorithm = AlgorithmIdentifier::read(&mut fields)?;
+        // The library states what `PartialEq::eq` answers, but not what `==` of the dialect does.
+        if !PartialEq::eq(algorithm.encoding, envelope.algorithm.encoding) {
+            return Err(CertificateError::AlgorithmMismatch);
+        }
+
+        let (issuer, issuer_name) = read_name(&mut fields)?;
+        if issuer_name.is_empty() {
+            return Err(CertificateError::EmptyIssuer);
+        }
+        let mut validity = fields.read_sequence()?;
+        let not_before = read_time(&mut validity)?;
+        let not_after = read_time(&mut validity)?;
+        validity.finish()?;
+        let (subject, subject_name) = read_name(&mut fields)?;
+        Ok((Claims { issuer, subject, subject_name, not_before, not_after }, fields))
+    }
+}
+
+/// Reads the extensions behind the key, the last field there may be. Unique identifiers, which 4.1.2.8
+/// forbids, are an unexpected tag here.
+fn read_extensions(mut fields: Reader<'_>) -> Result<Extensions, CertificateError>
+    ensures { result ≡ specs.said_by fields }
+{
+    if fields.is_empty() {
+        return Ok(Extensions::none());
+    }
+    let mut field = fields.read_context_constructed(3)?;
+    fields.finish()?;
+    let list = field.read_sequence()?;
+    field.finish()?;
+    Extensions::read(list)
 }
 
 /// Reads the number of the version, which has to be `VERSION_3`.

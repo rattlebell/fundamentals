@@ -2,7 +2,7 @@
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use rattlebell__der::{read_integer_pair, Reader};
+use rattlebell__der::{read_integer_pair, BitString, DerError, Reader};
 use rattlebell__ecdsa::{Curve, KeyError as EcdsaKeyError, PublicKey as EcdsaKey};
 use rattlebell__ed25519::PublicKey as Ed25519Key;
 use rattlebell__rsa::{KeyError as RsaKeyError, PublicKey as RsaKey, SizeLimits};
@@ -105,34 +105,48 @@ impl PublicKey {
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Option<PublicKey>, CertificateError>
         ensures { specs.IsKeyIn reader.old (specs.answer_at result reader.new) }
     {
-        let mut fields = reader.read_sequence()?;
-        let identifier = AlgorithmIdentifier::read(&mut fields)?;
-        let bits = fields.read_bit_string()?;
-        fields.finish()?;
-
-        let key = match identifier.algorithm {
-            RSA_ENCRYPTION if identifier.has_null() => rsa_key(bits.as_bytes())?.map(Key::Rsa),
-            EC_PUBLIC_KEY => match named_curve(&identifier) {
-                Some(curve) => ecdsa_key(curve, bits.as_bytes())?.map(Key::Ecdsa),
-                None => None,
-            },
-            ED25519 if identifier.parameters.is_empty() => Some(Key::Ed25519(ed25519_key(bits.as_bytes())?)),
-            _ => None,
-        };
+        let (identifier, bits) = read_key_info(reader)?;
+        let key = key_by(&identifier, bits.as_bytes())?;
         if key.is_some() && bits.unused_bits() != 0 {
             return Err(CertificateError::InvalidPublicKey);
         }
-        Ok(key.map(|key| PublicKey { key }))
+        Ok(key)
+    }
+}
+
+/// Reads the two fields of a SubjectPublicKeyInfo.
+fn read_key_info<'a>(reader: &mut Reader<'a>) -> Result<(AlgorithmIdentifier<'a>, BitString<'a>), DerError>
+    ensures { specs.answer_at result reader.new ≡ specs.key_info reader.old }
+{
+    let mut fields = reader.read_sequence()?;
+    let identifier = AlgorithmIdentifier::read(&mut fields)?;
+    let bits = fields.read_bit_string()?;
+    fields.finish()?;
+    Ok((identifier, bits))
+}
+
+/// The key that `bytes` are under this algorithm, or `None` for one that is not supported.
+fn key_by(identifier: &AlgorithmIdentifier<'_>, bytes: &[u8]) -> Result<Option<PublicKey>, CertificateError>
+    ensures { specs.IsAnswer (specs.form_of identifier.now) bytes.now result }
+{
+    match identifier.algorithm {
+        RSA_ENCRYPTION if identifier.has_null() => rsa_key(bytes),
+        EC_PUBLIC_KEY => match named_curve(identifier) {
+            Some(curve) => ecdsa_key(curve, bytes),
+            None => Ok(None),
+        },
+        ED25519 if identifier.parameters.is_empty() => ed25519_key(bytes),
+        _ => Ok(None),
     }
 }
 
 /// The key of an RSAPublicKey (RFC 3279, 2.3.1), or `None` for one of a size the package `rsa` has not.
-fn rsa_key(bytes: &[u8]) -> Result<Option<RsaKey>, CertificateError>
-    ensures { specs.IsAnswer specs.OfRsa bytes.now (specs.keyed types.public_key-Key.Rsa result) }
+fn rsa_key(bytes: &[u8]) -> Result<Option<PublicKey>, CertificateError>
+    ensures { specs.IsAnswer specs.OfRsa bytes.now result }
 {
     let (modulus, exponent) = read_integer_pair(bytes).map_err(|_| CertificateError::InvalidPublicKey)?;
     match RsaKey::new(modulus, exponent, SizeLimits::widest()) {
-        Ok(key) => Ok(Some(key)),
+        Ok(key) => Ok(Some(PublicKey { key: Key::Rsa(key) })),
         Err(RsaKeyError::ModulusSize | RsaKeyError::ExponentTooLarge) => Ok(None),
         Err(_) => Err(CertificateError::InvalidPublicKey),
     }
@@ -152,20 +166,23 @@ fn named_curve(identifier: &AlgorithmIdentifier<'_>) -> Option<Curve>
 }
 
 /// The key of an ECPoint (RFC 5480, 2.2), or `None` for one that is not in the uncompressed form.
-fn ecdsa_key(curve: Curve, bytes: &[u8]) -> Result<Option<EcdsaKey>, CertificateError>
-    ensures { specs.IsAnswer (specs.OfCurve curve) bytes.now (specs.keyed types.public_key-Key.Ecdsa result) }
+fn ecdsa_key(curve: Curve, bytes: &[u8]) -> Result<Option<PublicKey>, CertificateError>
+    ensures { specs.IsAnswer (specs.OfCurve curve) bytes.now result }
 {
     match EcdsaKey::from_sec1(curve, bytes) {
-        Ok(key) => Ok(Some(key)),
+        Ok(key) => Ok(Some(PublicKey { key: Key::Ecdsa(key) })),
         Err(EcdsaKeyError::UnsupportedForm) => Ok(None),
         Err(_) => Err(CertificateError::InvalidPublicKey),
     }
 }
 
 /// The key of RFC 8410, section 4.
-fn ed25519_key(bytes: &[u8]) -> Result<Ed25519Key, CertificateError>
-    ensures { specs.IsAnswer specs.OfEd25519 bytes.now (specs.always_keyed types.public_key-Key.Ed25519 result) }
+fn ed25519_key(bytes: &[u8]) -> Result<Option<PublicKey>, CertificateError>
+    ensures { specs.IsAnswer specs.OfEd25519 bytes.now result }
 {
     let bytes = <&[u8; 32]>::try_from(bytes).map_err(|_| CertificateError::InvalidPublicKey)?;
-    Ed25519Key::from_bytes(bytes).map_err(|_| CertificateError::InvalidPublicKey)
+    match Ed25519Key::from_bytes(bytes) {
+        Ok(key) => Ok(Some(PublicKey { key: Key::Ed25519(key) })),
+        Err(_) => Err(CertificateError::InvalidPublicKey),
+    }
 }
