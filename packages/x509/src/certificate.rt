@@ -47,6 +47,8 @@ pub struct Certificate {
     pub(crate) extensions: Extensions,
     /// The subject as names the constraints of an issuer apply to beside those of subjectAltName.
     subject_names: Vec<SubjectName>,
+    ghost signed_inside: { signed_start ≤ signed_end × signed_end ≤ length der },
+    ghost signature_inside: { signature_start ≤ length der },
 }
 
 impl Certificate {
@@ -55,7 +57,9 @@ impl Certificate {
     /// A key or a signature of a kind that is not supported, and a critical extension that is not known,
     /// are no error here: `verify_server_chain` refuses them where the certificate stands on a path. The
     /// work and the memory grow with the length of `bytes`, which the caller bounds.
-    pub fn from_der(bytes: &[u8]) -> Result<Certificate, CertificateError> {
+    pub fn from_der(bytes: &[u8]) -> Result<Certificate, CertificateError>
+        ensures { specs.IsCertificate bytes result }
+    {
         let mut input = Reader::new(bytes, Limits::default());
         let (whole, mut certificate) = read_sequence_element(&mut input)?;
         input.finish()?;
@@ -74,7 +78,9 @@ impl Certificate {
         // An absent version is 1.
         fields.read_optional_field(0, read_version_3)?.ok_or(CertificateError::UnsupportedVersion)?;
         check_serial_number(fields.read_unsigned_integer()?)?;
-        if AlgorithmIdentifier::read(&mut fields)?.encoding != outer_algorithm.encoding {
+        let inner_algorithm = AlgorithmIdentifier::read(&mut fields)?;
+        // The library states what `PartialEq::eq` answers, but not what `==` of the dialect does.
+        if !PartialEq::eq(inner_algorithm.encoding, outer_algorithm.encoding) {
             return Err(CertificateError::AlgorithmMismatch);
         }
 
@@ -91,7 +97,7 @@ impl Certificate {
 
         // Unique identifiers, which 4.1.2.8 forbids, are an unexpected tag here.
         let extensions = if fields.is_empty() {
-            Extensions::default()
+            Extensions::none()
         } else {
             let mut field = fields.read_context_constructed(3)?;
             fields.finish()?;
@@ -117,50 +123,82 @@ impl Certificate {
     }
 
     /// The bytes `from_der` took.
-    pub fn as_der(&self) -> &[u8] {
+    pub fn as_der(&self) -> &[u8]
+        ensures { result.now ≡ specs.encoding self.now }
+    {
         &self.der
     }
 
     /// The public key, or `None` for one of a kind, a curve, or a size that is not supported.
-    pub fn public_key(&self) -> Option<&PublicKey> {
+    pub fn public_key(&self) -> Option<&PublicKey>
+        ensures { specs.map (λ it. it.now) result ≡ specs.key_of self.now }
+    {
         self.public_key.as_ref()
     }
 
     /// The names of subjectAltName.
-    pub(crate) fn alternative_names(&self) -> &[SubjectName] {
-        self.extensions.subject_alt_names.as_deref().unwrap_or_default()
+    pub(crate) fn alternative_names(&self) -> &[SubjectName]
+        ensures { result.now ≡ specs.alternative_names_of self.now }
+    {
+        match &self.extensions.subject_alt_names {
+            Some(names) => names,
+            None => &[],
+        }
     }
 
-    /// Every name the constraints of an issuer apply to (4.2.1.10).
-    pub(crate) fn constrained_names(&self) -> impl Iterator<Item = &SubjectName> {
-        self.subject_names.iter().chain(self.alternative_names())
+    /// The names the subject itself stands for. With those of subjectAltName, they are every name the
+    /// constraints of an issuer apply to (4.2.1.10).
+    pub(crate) fn subject_names(&self) -> &[SubjectName]
+        ensures { result.now ≡ self.now.subject_names }
+    {
+        &self.subject_names
+    }
+
+    /// Whether the other certificate has the same encoding, from which every other field follows.
+    pub(crate) fn is_same_as(&self, other: &Certificate) -> bool
+        ensures { result ≡ specs.is_same_certificate self.now other.now }
+    {
+        PartialEq::eq(&self.der, &other.der)
     }
 
     /// Whether the issuer has the name of the subject (4.1.2.4), byte by byte.
-    pub(crate) fn is_self_issued(&self) -> bool {
-        self.issuer == self.subject
+    pub(crate) fn is_self_issued(&self) -> bool
+        ensures { result ≡ specs.is_self_issued self.now }
+    {
+        PartialEq::eq(&self.issuer, &self.subject)
     }
 
     /// Whether the certificate names `issuer` as its issuer, byte by byte.
-    pub(crate) fn names_as_issuer(&self, issuer: &Certificate) -> bool {
-        self.issuer == issuer.subject
+    pub(crate) fn names_as_issuer(&self, issuer: &Certificate) -> bool
+        ensures { result ≡ specs.names_as_issuer self.now issuer.now }
+    {
+        PartialEq::eq(&self.issuer, &issuer.subject)
     }
 
     /// Whether `key` made the signature of the certificate.
-    pub(crate) fn is_signed_by(&self, key: &PublicKey) -> bool {
+    pub(crate) fn is_signed_by(&self, key: &PublicKey) -> bool
+        ensures { (result ≡ true) ↔ specs.IsSignedBy self.now key.now }
+    {
         let signed = &self.der[self.signed_start..self.signed_end];
         let signature = &self.der[self.signature_start..];
-        self.signature_algorithm.is_some_and(|algorithm| key.verify(algorithm, signed, signature).is_ok())
+        match self.signature_algorithm {
+            Some(algorithm) => key.verify(algorithm, signed, signature).is_ok(),
+            None => false,
+        }
     }
 }
 
 /// Reads the number of the version, which has to be `VERSION_3`.
-fn read_version_3(field: &mut Reader<'_>) -> Result<(), CertificateError> {
+fn read_version_3(field: &mut Reader<'_>) -> Result<(), CertificateError>
+    ensures { specs.answer_at result field.new ≡ specs.version_3 field.old }
+{
     (field.read_small_integer()? == VERSION_3).then_some(()).ok_or(CertificateError::UnsupportedVersion)
 }
 
 /// Reads a Name and answers its encoding beside it.
-fn read_name(fields: &mut Reader<'_>) -> Result<(Vec<u8>, DistinguishedName), DerError> {
+fn read_name(fields: &mut Reader<'_>) -> Result<(Vec<u8>, DistinguishedName), DerError>
+    ensures { specs.answer_at result fields.new ≡ specs.name fields.old }
+{
     let (element, levels) = read_sequence_element(fields)?;
     Ok((element.encoding.to_vec(), DistinguishedName::from_levels(levels)?))
 }
@@ -171,7 +209,10 @@ fn read_name(fields: &mut Reader<'_>) -> Result<(Vec<u8>, DistinguishedName), De
 /// Zero passes, since roots in use have it. RFC 5280, 4.1.2.2: "Non-conforming CAs may issue certificates
 /// with serial numbers that are negative or zero. Certificate users SHOULD be prepared to gracefully handle
 /// such certificates."
-fn check_serial_number(magnitude: &[u8]) -> Result<(), CertificateError> {
+fn check_serial_number(magnitude: &[u8]) -> Result<(), CertificateError>
+    requires { 0 < length magnitude.now }
+    ensures { result ≡ specs.serial_number_check magnitude.now }
+{
     let length = magnitude.len() + (magnitude[0] >> 7) as usize;
     if length > MAX_SERIAL_NUMBER_LEN {
         return Err(CertificateError::SerialNumberTooLong);
@@ -181,7 +222,9 @@ fn check_serial_number(magnitude: &[u8]) -> Result<(), CertificateError> {
 
 /// The names the subject itself stands for: the distinguished name where it is not empty, and, without a
 /// subjectAltName, the mail address in it (4.2.1.10).
-fn names_of_subject(subject: DistinguishedName, extensions: &Extensions) -> Vec<SubjectName> {
+fn names_of_subject(subject: DistinguishedName, extensions: &Extensions) -> Vec<SubjectName>
+    ensures { result ≡ specs.names_of_subject subject extensions.now }
+{
     let mut names = Vec::new();
     if extensions.subject_alt_names.is_none() && subject.has_email_address() {
         names.push(SubjectName::Other(RFC822_NAME));

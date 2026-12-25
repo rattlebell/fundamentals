@@ -1,0 +1,229 @@
+-- Certificates (RFC 5280, 4.1).
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Rattle.core.specs.Numbers.Decimal use value_after
+from Rattle.core.specs.Text.Char use is_ascii_digit
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__datetime.specs use DateTime, checked, date_time, field_checks
+from Rattle.rattlebell__der.specs use
+    bit_string_of, bit_string_tag, context_tag, default_depth, finish, integer_tag, left, magnitude_of, outermost,
+    read_constructed, read_element, read_value, sequence_tag
+from Rattle.rattlebell__der.types use error-DerError, reader-Element, reader-Reader
+from Rattle.rattlebell__x509.specs.Algorithms use algorithm_identifier, signature_algorithm, small_integer
+from Rattle.rattlebell__x509.specs.Constraints use SubjectName
+from Rattle.rattlebell__x509.specs.DistinguishedNames use has_email_address, is_universal, name_of_levels
+from Rattle.rattlebell__x509.specs.Extensions use extensions, no_extensions
+from Rattle.rattlebell__x509.specs.Keys use IsKeyIn, IsSignature
+from Rattle.rattlebell__x509.specs.Reads use
+    Parsed, and_then, field_of, in_certificate, is_empty, is_some, parsed, required, sequence_element
+from Rattle.rattlebell__x509.types use
+    AlgorithmMismatch, EmptyIssuer, Encoding, InvalidSignatureBits, InvalidTime, SerialNumberTooLong,
+    UnsupportedVersion, algorithm-AlgorithmIdentifier, algorithm-SignatureAlgorithm, certificate-Certificate,
+    certificate_error-CertificateError, distinguished_name-DistinguishedName, extensions-Extensions,
+    general_name-GeneralName, public_key-PublicKey
+from RattleGenerated.Prelude use Err, Ok, Result, ThisTarget
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- What a caller reads from a certificate
+
+abbrev pub encoding : certificate-Certificate → List ℕ
+encoding certificate = certificate.der
+
+-- The public key, and none for one that is not supported.
+abbrev pub key_of : certificate-Certificate → Option public_key-PublicKey
+key_of certificate = certificate.public_key
+
+abbrev pub signed_part : certificate-Certificate → List ℕ
+signed_part certificate =
+    take (certificate.signed_end - certificate.signed_start) (drop certificate.signed_start certificate.der)
+
+abbrev pub signature_of : certificate-Certificate → List ℕ
+signature_of certificate = drop certificate.signature_start certificate.der
+
+-- The key made the signature of the certificate.
+abbrev pub IsSignedBy : certificate-Certificate → public_key-PublicKey → Type 0
+IsSignedBy certificate key =
+    (algorithm : algorithm-SignatureAlgorithm)
+    × (certificate.signature_algorithm ≡ some algorithm)
+    × IsSignature algorithm key (signed_part certificate) (signature_of certificate)
+
+-- ---- Its fields
+
+-- Version, which is 3 and stands there as 2, since the default is 1.
+abbrev pub version_3 : reader-Reader → Parsed (Unit {0}) certificate_error-CertificateError
+version_3 field =
+    and_then (in_certificate (small_integer field)) λ (number, after).
+    cond (eqb number 2) (Ok (tt, after)) (Err UnsupportedVersion)
+
+-- CertificateSerialNumber takes at most 20 octets, the one of the sign included (4.1.2.2).
+abbrev pub sign_octets : (magnitude : List ℕ) → ℕ
+sign_octets [] = 0
+sign_octets (first ∷ _) = cond (leb 128 first) 1 0
+
+abbrev pub serial_number_check : (magnitude : List ℕ) → Result (Unit {0}) certificate_error-CertificateError
+serial_number_check magnitude =
+    cond (leb (length magnitude + sign_octets magnitude) 20) (Ok tt) (Err SerialNumberTooLong)
+
+-- The digits in front of a Z.
+abbrev pub digits_of : (text : List ℕ) → Option (List ℕ)
+digits_of text =
+    let count = length text - 1 in cond (text_eq (drop count text) [ 0x5a ]) (some (take count text)) none
+
+abbrev pub number_in : (at size : ℕ) → List ℕ → ℕ
+number_in at size digits = value_after 0 (take size (drop at digits))
+
+-- A year of two digits is one of 1950 to 2049 (4.1.2.5.1).
+abbrev pub whole_year : ℕ → ℕ
+whole_year year = cond (leb 50 year) (1900 + year) (2000 + year)
+
+abbrev pub date_and_time : (year : ℕ) → (rest : List ℕ) → DateTime
+date_and_time year rest =
+    date_time year (number_in 0 2 rest) (number_in 2 2 rest) (number_in 4 2 rest) (number_in 6 2 rest)
+      (number_in 8 2 rest) 0
+
+abbrev pub valid : DateTime → Result DateTime certificate_error-CertificateError
+valid at = elim (checked (field_checks at) at) [ Ok at ↦ Ok at | Err _ ↦ Err InvalidTime ]
+
+-- `YYMMDDHHMMSSZ` for a UTCTime, and `YYYYMMDDHHMMSSZ` for a GeneralizedTime (4.1.2.5).
+abbrev pub time_of : (is_utc_time : Bool) → (text : List ℕ) → Result DateTime certificate_error-CertificateError
+time_of is_utc_time text =
+    let year_size = cond is_utc_time 2 4 in
+    and_then (required InvalidTime (digits_of text)) λ digits.
+    cond (eqb (length digits) (year_size + 10) && all digits is_ascii_digit)
+      (let year = number_in 0 year_size digits in
+        valid (date_and_time (cond is_utc_time (whole_year year) year) (drop year_size digits)))
+      (Err InvalidTime)
+
+-- Time, a UTCTime or a GeneralizedTime, the types 23 and 24.
+abbrev pub time : reader-Reader → Parsed DateTime certificate_error-CertificateError
+time fields =
+    and_then (in_certificate (parsed (read_element fields))) λ (element, after).
+    cond (is_universal element.tag.class && not element.tag.is_constructed
+        && (eqb element.tag.number 23 || eqb element.tag.number 24))
+      (and_then (time_of (eqb element.tag.number 23) element.contents.now) λ at. Ok (at, after))
+      (Err InvalidTime)
+
+-- Name, with its encoding.
+abbrev pub name : reader-Reader → Parsed (List ℕ × distinguished_name-DistinguishedName) error-DerError
+name fields =
+    and_then (sequence_element fields) λ ((element, levels), after).
+    and_then (name_of_levels levels) λ name. Ok ((element.encoding.now, name), after)
+
+-- The names of the subject itself that constraints apply to: the distinguished name where it is not empty, and without
+-- a subjectAltName the mail address in it (4.2.1.10).
+abbrev pub names_of_subject : distinguished_name-DistinguishedName → extensions-Extensions → List SubjectName
+names_of_subject subject said =
+    cond (not (is_some said.subject_alt_names) && has_email_address subject) [ general_name-GeneralName.Other 1 ] []
+    ++ cond (is_empty subject.relative_names) [] [ general_name-GeneralName.Directory subject ]
+
+-- Extensions in the field [3], or none at all. Unique identifiers, which 4.1.2.8 forbids, are no such field.
+abbrev pub said_by : (fields : reader-Reader) → Result extensions-Extensions certificate_error-CertificateError
+said_by fields =
+    cond (is_empty (left fields)) (Ok no_extensions)
+      (and_then (in_certificate (parsed (read_constructed (context_tag true 3) fields))) λ (field, after).
+        and_then (in_certificate (finish after)) λ _.
+        and_then (in_certificate (parsed (read_constructed sequence_tag field))) λ (list, rest).
+        and_then (in_certificate (finish rest)) λ _. extensions list)
+
+-- ---- The whole
+
+-- The Certificate around its signed part.
+pub record Envelope : Type 0 where
+  pub whole : reader-Element
+  pub signed : reader-Element
+  -- At the fields of the signed part.
+  pub fields : reader-Reader
+  pub algorithm : algorithm-AlgorithmIdentifier
+  pub signature : List ℕ
+
+abbrev pub envelope : (bytes : RefValue (List ℕ)) → Result Envelope certificate_error-CertificateError
+envelope bytes =
+    and_then (in_certificate (sequence_element (outermost bytes default_depth))) λ ((whole, certificate), input).
+    and_then (in_certificate (finish input)) λ _.
+    and_then (in_certificate (sequence_element certificate)) λ ((signed, fields), behind_signed).
+    and_then (in_certificate (algorithm_identifier behind_signed)) λ (algorithm, behind_algorithm).
+    and_then (in_certificate (parsed (read_value bit_string_tag bit_string_of behind_algorithm))) λ (bits, rest).
+    and_then (in_certificate (finish rest)) λ _.
+    cond (eqb bits.unused_bits 0)
+      (Ok (record {
+          whole = whole; signed = signed; fields = fields; algorithm = algorithm; signature = bits.bytes.now
+        }))
+      (Err InvalidSignatureBits)
+
+-- The fields of the signed part in front of the key.
+pub record Claims : Type 0 where
+  pub issuer : List ℕ
+  pub subject : List ℕ
+  pub subject_name : distinguished_name-DistinguishedName
+  pub not_before : DateTime
+  pub not_after : DateTime
+
+abbrev pub claims : Envelope → Parsed Claims certificate_error-CertificateError
+claims envelope =
+    and_then (field_of Encoding 0 version_3 envelope.fields) λ (version, behind_version).
+    and_then (required UnsupportedVersion version) λ _.
+    and_then (in_certificate (parsed (read_value integer_tag magnitude_of behind_version))) λ (serial, behind_serial).
+    and_then (serial_number_check serial.now) λ _.
+    and_then (in_certificate (algorithm_identifier behind_serial)) λ (inner, behind_algorithm).
+    and_then (cond (text_eq inner.encoding.now envelope.algorithm.encoding.now) (Ok tt) (Err AlgorithmMismatch)) λ _.
+    and_then (in_certificate (name behind_algorithm)) λ ((issuer, issuer_name), behind_issuer).
+    and_then (cond (is_empty issuer_name.relative_names) (Err EmptyIssuer) (Ok tt)) λ _.
+    and_then (in_certificate (parsed (read_constructed sequence_tag behind_issuer))) λ (validity, behind_validity).
+    and_then (time validity) λ (not_before, behind_first).
+    and_then (time behind_first) λ (not_after, behind_second).
+    and_then (in_certificate (finish behind_second)) λ _.
+    and_then (in_certificate (name behind_validity)) λ ((subject, subject_name), behind_subject).
+    Ok (record {
+        issuer = issuer; subject = subject; subject_name = subject_name; not_before = not_before; not_after = not_after
+      }, behind_subject)
+
+-- What stands in front of the key, and the reader that is at it.
+abbrev pub before_key :
+    (bytes : RefValue (List ℕ)) → Parsed (Envelope × Claims) certificate_error-CertificateError
+before_key bytes =
+    and_then (envelope bytes) λ envelope.
+    and_then (claims envelope) λ (claims, at_key). Ok ((envelope, claims), at_key)
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  abbrev pub with_key : (bytes : List ℕ) → Envelope → Claims → Option public_key-PublicKey × reader-Reader
+      → Result certificate-Certificate certificate_error-CertificateError
+  with_key bytes envelope claims (key, behind_key) =
+      and_then (said_by behind_key) λ said.
+      and_then (in_certificate (signature_algorithm envelope.algorithm)) λ algorithm.
+      let signed_start = length bytes - length envelope.whole.contents.now in
+      Ok (record {
+          der = bytes;
+          signed_start = signed_start;
+          signed_end = signed_start + length envelope.signed.encoding.now;
+          signature_start = length bytes - length envelope.signature;
+          signature_algorithm = algorithm;
+          issuer = claims.issuer;
+          subject = claims.subject;
+          not_before = claims.not_before;
+          not_after = claims.not_after;
+          public_key = key;
+          extensions = said;
+          subject_names = names_of_subject claims.subject_name said
+        })
+
+  -- What `from_der` returns for these bytes: the first error in the order of the fields, or what they say. It is a
+  -- relation because `IsKeyIn` is one.
+  abbrev pub IsCertificate :
+      (bytes : RefValue (List ℕ)) → Result certificate-Certificate certificate_error-CertificateError → Type 0
+  IsCertificate bytes result = elim (before_key bytes) [
+    | Err error ↦ result ≡ Err error
+    | Ok ((envelope, claims), at_key) ↦
+        (key : Parsed (Option public_key-PublicKey) certificate_error-CertificateError)
+        × IsKeyIn at_key key
+        × (result ≡ and_then key (with_key bytes.now envelope claims))
+  ]
+
+-- What only the contracts of private functions name.
+
+abbrev pub AreDigits : List ℕ → Type 0
+AreDigits text = all text is_ascii_digit ≡ true

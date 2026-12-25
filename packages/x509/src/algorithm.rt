@@ -42,7 +42,9 @@ pub(crate) use with_digest;
 
 impl HashAlgorithm {
     /// The length of a digest in bytes, which is also the length of the salt a PSS signature of TLS 1.3 has.
-    pub fn output_len(&self) -> usize {
+    pub fn output_len(&self) -> usize
+        ensures { result ≡ specs.digest_length self.now }
+    {
         with_digest!(self, D => D::OUTPUT_LEN)
     }
 }
@@ -107,7 +109,9 @@ pub(crate) struct AlgorithmIdentifier<'a> {
 }
 
 impl<'a> AlgorithmIdentifier<'a> {
-    pub(crate) fn read(reader: &mut Reader<'a>) -> Result<AlgorithmIdentifier<'a>, DerError> {
+    pub(crate) fn read(reader: &mut Reader<'a>) -> Result<AlgorithmIdentifier<'a>, DerError>
+        ensures { specs.answer_at result reader.new ≡ specs.algorithm_identifier reader.old }
+    {
         let (element, mut fields) = read_sequence_element(reader)?;
         let algorithm = fields.read_object_identifier()?.as_bytes();
         let parameters = fields;
@@ -119,19 +123,26 @@ impl<'a> AlgorithmIdentifier<'a> {
     }
 
     /// Whether the parameters are NULL.
-    pub(crate) fn has_null(&self) -> bool {
-        self.parameters.peek_tag() == Ok(Some(Tag::NULL))
+    pub(crate) fn has_null(&self) -> bool
+        ensures { result ≡ specs.is_null self.now.parameters }
+    {
+        // The library states what `PartialEq::eq` answers, but not what `==` of the dialect does.
+        matches!(self.parameters.peek_tag(), Ok(Some(tag)) if PartialEq::eq(&tag, &Tag::NULL))
     }
 
     /// Whether the parameters are NULL or absent, which mean the same for a hash function and for
     /// PKCS#1 v1.5 (RFC 4055, 2.1 and 5).
-    fn has_null_or_none(&self) -> bool {
+    fn has_null_or_none(&self) -> bool
+        ensures { result ≡ specs.is_absent_or_null self.now.parameters }
+    {
         self.parameters.is_empty() || self.has_null()
     }
 
     /// The algorithm of a signature, or `None` for one that is not supported, such as one with SHA-1. Only
     /// the parameters of PSS can be malformed.
-    pub(crate) fn signature_algorithm(&self) -> Result<Option<SignatureAlgorithm>, DerError> {
+    pub(crate) fn signature_algorithm(&self) -> Result<Option<SignatureAlgorithm>, DerError>
+        ensures { result ≡ specs.signature_algorithm self.now }
+    {
         let has_none = self.parameters.is_empty();
         let has_null_or_none = self.has_null_or_none();
         Ok(match self.algorithm {
@@ -148,7 +159,9 @@ impl<'a> AlgorithmIdentifier<'a> {
     }
 
     /// The hash function, or `None` for one that is not supported.
-    fn hash_algorithm(&self) -> Option<HashAlgorithm> {
+    fn hash_algorithm(&self) -> Option<HashAlgorithm>
+        ensures { result ≡ specs.hash_algorithm self.now }
+    {
         match self.algorithm {
             SHA256 if self.has_null_or_none() => Some(HashAlgorithm::Sha256),
             SHA384 if self.has_null_or_none() => Some(HashAlgorithm::Sha384),
@@ -164,19 +177,25 @@ impl<'a> AlgorithmIdentifier<'a> {
 ///
 /// DER leaves out a salt length of 20 and a trailer of 1, the defaults. Both are taken here on purpose when
 /// they are spelled out: certificates in use have them so, and nothing else in the parameters depends on it.
-fn read_pss_parameters(mut parameters: Reader<'_>) -> Result<Option<SignatureAlgorithm>, DerError> {
+fn read_pss_parameters(mut parameters: Reader<'_>) -> Result<Option<SignatureAlgorithm>, DerError>
+    ensures { result ≡ specs.pss_parameters parameters }
+{
     let mut fields = parameters.read_sequence()?;
     let hash = fields.read_optional_field(0, AlgorithmIdentifier::read)?.and_then(|hash| hash.hash_algorithm());
     let mask_hash = match fields.read_optional_field(1, AlgorithmIdentifier::read)? {
-        Some(mut mask) if mask.algorithm == MGF1 => AlgorithmIdentifier::read(&mut mask.parameters)?.hash_algorithm(),
+        Some(mut mask) if PartialEq::eq(mask.algorithm, MGF1) => {
+            AlgorithmIdentifier::read(&mut mask.parameters)?.hash_algorithm()
+        }
         _ => None,
     };
     let salt_length = fields.read_optional_field(2, Reader::read_small_integer)?.unwrap_or(20);
     let trailer = fields.read_optional_field(3, Reader::read_small_integer)?.unwrap_or(1);
     fields.finish()?;
 
-    let Some(hash) = hash.filter(|_| hash == mask_hash && trailer == 1) else {
-        return Ok(None);
-    };
-    Ok(usize::try_from(salt_length).ok().map(|salt_length| SignatureAlgorithm::RsaPss { hash, salt_length }))
+    Ok(match (hash, mask_hash, usize::try_from(salt_length)) {
+        (Some(hash), Some(mask_hash), Ok(salt_length)) if PartialEq::eq(&hash, &mask_hash) && trailer == 1 => {
+            Some(SignatureAlgorithm::RsaPss { hash, salt_length })
+        }
+        _ => None,
+    })
 }

@@ -1,0 +1,156 @@
+#![dialect(Rust)]
+
+//! The IP address a text writes.
+//!
+//! `str::parse` gives the same addresses, but the standard library does not promise that its `from_str`
+//! ends, so no total function can call it. This is its reader, adapted from `library/std/src/net/parse.rt`
+//! of https://github.com/anthropics/rattle, which follows Rust's standard library: MIT or Apache-2.0,
+//! Copyright (c) The Rust Project Contributors and 2026 Anthropic PBC. Changed here: it reads bytes, and it
+//! leaves out the socket addresses.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// The IPv4 address in dotted decimal that `text` is, or the IPv6 address in any form of RFC 4291, section
+/// 2.2, such as `2001:db8::7`. An octet of IPv4 has no leading zero, since some readers take one to mean
+/// octal.
+pub(crate) fn parse_address(text: &[u8]) -> Option<IpAddr>
+    ensures { result ≡ specs.written_address text.now }
+{
+    if let Some((bits, [])) = take_ipv4(text) {
+        return Some(IpAddr::V4(Ipv4Addr::from_bits(bits)));
+    }
+    match take_ipv6(text) {
+        Some((bits, [])) => Some(IpAddr::V6(Ipv6Addr::from_bits(bits))),
+        _ => None,
+    }
+}
+
+// Each function below reads from the start of its text and gives the rest too.
+
+fn take_ipv4(text: &[u8]) -> Option<(u32, &[u8])>
+    ensures { specs.net_reading.seen result ≡ specs.net_reading.take_ipv4 text.now }
+{
+    let (a, rest) = take_octet(text)?;
+    let (b, rest) = take_octet(after(b'.', rest)?)?;
+    let (c, rest) = take_octet(after(b'.', rest)?)?;
+    let (d, rest) = take_octet(after(b'.', rest)?)?;
+    Some((a * 0x100_0000 + b * 0x1_0000 + c * 0x100 + d, rest))
+}
+
+/// A number up to 255 without a leading zero.
+fn take_octet(text: &[u8]) -> Option<(u32, &[u8])>
+    ensures reads { specs.net_reading.seen result ≡ specs.net_reading.take_octet text.now }
+    ensures fits { elim result [ Some it ↦ it.0 < 0x100 | None ↦ ⊤ ] }
+{
+    let (first, after_one) = take_digit(text)?;
+    let Some((second, after_two)) = take_digit(after_one) else {
+        return Some((first, after_one));
+    };
+    if first == 0 {
+        return None;
+    }
+    let Some((third, after_three)) = take_digit(after_two) else {
+        return Some((first * 10 + second, after_two));
+    };
+    let octet = first * 100 + second * 10 + third;
+    if octet <= 0xff { Some((octet, after_three)) } else { None }
+}
+
+/// A `::` stands for one or more segments that are zero.
+fn take_ipv6(text: &[u8]) -> Option<(u128, &[u8])>
+    ensures { specs.net_reading.seen result ≡ specs.net_reading.take_ipv6 text.now }
+{
+    let head = take_segments(text, 8);
+    if head.room == 0 {
+        return Some((head.bits, head.rest));
+    }
+    if head.is_dotted {
+        return None;
+    }
+    let tail = take_segments(after(b':', after(b':', head.rest)?)?, head.room - 1);
+    Some((head.bits << (16 * (head.room - 1)) << 16 | tail.bits, tail.rest))
+}
+
+#[derive(Clone, Copy)]
+struct Segments<'a> {
+    bits: u128,
+    /// How many more there could have been.
+    room: u32,
+    /// Whether the last two were written as an IPv4 address.
+    is_dotted: bool,
+    rest: &'a [u8],
+}
+
+/// The segments with single colons between them, up to `most`.
+fn take_segments(text: &[u8], most: u32) -> Segments<'_>
+    requires { most ≤ 8 }
+    ensures reads {
+        record { bits = result.bits; room = result.room; is_dotted = result.is_dotted; rest = result.rest.now }
+          ≡ specs.net_reading.take_segments text.now most
+    }
+    ensures fits { result.room ≤ most × result.bits < 2 ^ (16 * (most - result.room)) }
+{
+    let (mut bits, mut room, mut next, mut rest) = (0u128, most, text, text);
+    while room > 0 {
+        let Some((segment, end)) = take_segment(next) else { break };
+        if after(b'.', end).is_some() {
+            if room >= 2 && let Some((last, end)) = take_ipv4(next) {
+                let bits = bits * 0x1_0000_0000 + last as u128;
+                return Segments { bits, room: room - 2, is_dotted: true, rest: end };
+            }
+            break;
+        }
+        bits = bits * 0x1_0000 + segment as u128;
+        room -= 1;
+        rest = end;
+        let Some(later) = after(b':', end) else { break };
+        next = later;
+    }
+    Segments { bits, room, is_dotted: false, rest }
+}
+
+/// One to four hexadecimal digits.
+fn take_segment(text: &[u8]) -> Option<(u32, &[u8])>
+    ensures reads { specs.net_reading.seen result ≡ specs.net_reading.take_segment text.now }
+    ensures fits { elim result [ Some it ↦ it.0 < 0x1_0000 | None ↦ ⊤ ] }
+{
+    let (mut segment, mut rest) = take_hex_digit(text)?;
+    let mut room = 3u32;
+    while room > 0 {
+        let Some((digit, later)) = take_hex_digit(rest) else { break };
+        segment = segment * 16 + digit;
+        rest = later;
+        room -= 1;
+    }
+    Some((segment, rest))
+}
+
+fn take_digit(text: &[u8]) -> Option<(u32, &[u8])>
+    ensures reads { specs.net_reading.seen result ≡ specs.net_reading.take_digit text.now }
+    ensures fits { elim result [ Some it ↦ it.0 < 10 | None ↦ ⊤ ] }
+{
+    let (byte, rest) = text.split_first()?;
+    if *byte >= b'0' && *byte <= b'9' { Some(((*byte - b'0') as u32, rest)) } else { None }
+}
+
+fn take_hex_digit(text: &[u8]) -> Option<(u32, &[u8])>
+    ensures reads { specs.net_reading.seen result ≡ specs.net_reading.take_hex_digit text.now }
+    ensures fits { elim result [ Some it ↦ it.0 < 16 | None ↦ ⊤ ] }
+{
+    let (byte, rest) = text.split_first()?;
+    let digit = match *byte {
+        b'0'..=b'9' => *byte - b'0',
+        b'a'..=b'f' => *byte - b'a' + 10,
+        b'A'..=b'F' => *byte - b'A' + 10,
+        _ => return None,
+    };
+    Some((digit as u32, rest))
+}
+
+/// What follows `byte`, if the text starts with it.
+fn after(byte: u8, text: &[u8]) -> Option<&[u8]>
+    ensures { specs.net_reading.seen_text result ≡ specs.net_reading.after byte text.now }
+{
+    let (first, rest) = text.split_first()?;
+    if *first == byte { Some(rest) } else { None }
+}

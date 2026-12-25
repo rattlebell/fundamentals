@@ -20,7 +20,9 @@ pub(crate) type SubjectName = GeneralName<Option<DnsPattern>, IpAddr>;
 
 impl SubjectName {
     /// Reads one name of a subjectAltName.
-    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<SubjectName, CertificateError> {
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<SubjectName, CertificateError>
+        ensures { specs.answer_at result reader.new ≡ specs.subject_name reader.old }
+    {
         let dns = |text: &str| Some(DnsPattern::parse(text));
         GeneralName::read_with(reader, KnownExtension::SubjectAltName, dns, address_from_octets)
     }
@@ -44,7 +46,9 @@ type Subtree = GeneralName<Option<DnsName>, Network>;
 
 impl Subtree {
     /// Reads a GeneralSubtree. `minimum` has to be 0, which DER leaves out, and `maximum` absent.
-    fn read(reader: &mut Reader<'_>) -> Result<Subtree, CertificateError> {
+    fn read(reader: &mut Reader<'_>) -> Result<Subtree, CertificateError>
+        ensures { specs.answer_at result reader.new ≡ specs.subtree reader.old }
+    {
         let extension = KnownExtension::NameConstraints;
         let dns = |text: &str| if text.is_empty() { Some(None) } else { DnsName::parse(text).ok().map(Some) };
         let mut fields = reader.read_sequence()?;
@@ -52,24 +56,28 @@ impl Subtree {
         fields.is_empty().then_some(base).ok_or(CertificateError::InvalidExtension(extension))
     }
 
-    fn relation_of(&self, name: &SubjectName) -> Relation {
+    fn relation_of(&self, name: &SubjectName) -> Relation
+        ensures { result ≡ specs.relation_of self.now name.now }
+    {
         let is_inside = match (self, name) {
             (Subtree::Dns(None), SubjectName::Dns(_)) => true,
             (Subtree::Dns(Some(_)), SubjectName::Dns(None)) => return Relation::Undecidable,
             (Subtree::Dns(Some(base)), SubjectName::Dns(Some(pattern))) => pattern.is_within(base),
             (Subtree::Address(network), SubjectName::Address(address)) => network.contains(address),
             (Subtree::Directory(base), SubjectName::Directory(name)) => return name.relation_to(base),
-            (Subtree::Other(form), SubjectName::Other(other)) if form == other => return Relation::Undecidable,
+            (Subtree::Other(form), SubjectName::Other(other)) if *form == *other => return Relation::Undecidable,
             _ => return Relation::OtherForm,
         };
         if is_inside { Relation::Inside } else { Relation::Outside }
     }
 
-    /// What one `relation_of` counts for in `ChainLimits::max_name_comparisons`.
-    fn comparison_count(&self) -> usize {
+    /// Takes from `budget` what one `relation_of` counts for in `ChainLimits::max_name_comparisons`.
+    fn spend(&self, budget: &mut ComparisonBudget) -> Result<(), ChainErrorKind>
+        ensures { specs.IsAnswered (true, specs.comparisons_of self.now) budget.old.left budget.new.left result }
+    {
         match self {
-            Subtree::Directory(base) => base.attribute_count().max(1),
-            _ => 1,
+            Subtree::Directory(base) if !base.is_empty() => base.spend(budget),
+            _ => budget.spend(1),
         }
     }
 }
@@ -80,7 +88,9 @@ pub(crate) struct ComparisonBudget {
 }
 
 impl ComparisonBudget {
-    fn spend(&mut self, count: usize) -> Result<(), ChainErrorKind> {
+    pub(crate) fn spend(&mut self, count: usize) -> Result<(), ChainErrorKind>
+        ensures { specs.IsAnswered (true, count) self.old.left self.new.left result }
+    {
         self.left = self.left.checked_sub(count).ok_or(ChainErrorKind::TooManyNameComparisons)?;
         Ok(())
     }
@@ -95,7 +105,9 @@ pub(crate) struct NameConstraints {
 
 impl NameConstraints {
     /// Reads the value of the extension.
-    pub(crate) fn read(value: &mut Reader<'_>) -> Result<NameConstraints, CertificateError> {
+    pub(crate) fn read(value: &mut Reader<'_>) -> Result<NameConstraints, CertificateError>
+        ensures { specs.answer_at result value.new ≡ specs.name_constraints value.old }
+    {
         let mut fields = value.read_sequence()?;
         let permitted = read_subtrees(&mut fields, 0)?;
         let excluded = read_subtrees(&mut fields, 1)?;
@@ -103,18 +115,30 @@ impl NameConstraints {
         Ok(NameConstraints { permitted, excluded })
     }
 
+    /// `check` of each of the `names`.
+    pub(crate) fn check_all(&self, names: &[SubjectName], budget: &mut ComparisonBudget) -> Result<(), ChainErrorKind>
+        ensures { specs.IsAnswered (specs.names_check self.now names.now) budget.old.left budget.new.left result }
+    {
+        for name in names {
+            self.check(name, budget)?;
+        }
+        Ok(())
+    }
+
     /// `Ok(())` when `name` is in no excluded subtree, and in a permitted one where there are permitted
     /// ones of its form.
-    pub(crate) fn check(&self, name: &SubjectName, budget: &mut ComparisonBudget) -> Result<(), ChainErrorKind> {
+    pub(crate) fn check(&self, name: &SubjectName, budget: &mut ComparisonBudget) -> Result<(), ChainErrorKind>
+        ensures { specs.IsAnswered (specs.name_check self.now name.now) budget.old.left budget.new.left result }
+    {
         for subtree in &self.excluded {
-            budget.spend(subtree.comparison_count())?;
+            subtree.spend(budget)?;
             if matches!(subtree.relation_of(name), Relation::Inside | Relation::Undecidable) {
                 return Err(ChainErrorKind::NameNotPermitted);
             }
         }
         let mut is_concerned = false;
         for subtree in &self.permitted {
-            budget.spend(subtree.comparison_count())?;
+            subtree.spend(budget)?;
             match subtree.relation_of(name) {
                 Relation::Inside => return Ok(()),
                 Relation::OtherForm => {}
@@ -126,7 +150,9 @@ impl NameConstraints {
 }
 
 /// Reads the optional field `[number]` of GeneralSubtrees, which holds at least one where it stands.
-fn read_subtrees(fields: &mut Reader<'_>, number: u32) -> Result<Vec<Subtree>, CertificateError> {
+fn read_subtrees(fields: &mut Reader<'_>, number: u32) -> Result<Vec<Subtree>, CertificateError>
+    ensures { specs.answer_at result fields.new ≡ specs.subtrees number fields.old }
+{
     let subtrees = fields.read_optional_field(number, |list| read_one_or_more(list, Subtree::read))?;
     Ok(subtrees.unwrap_or_default())
 }

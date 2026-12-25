@@ -26,7 +26,7 @@ pub(crate) struct Authority {
 }
 
 /// What the extensions of a certificate say, whether they are critical or not.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Extensions {
     pub(crate) key_usage: Option<KeyUsage>,
     /// The names of subjectAltName, or `None` where it is absent.
@@ -49,7 +49,9 @@ struct Extension<'a> {
 }
 
 impl<'a> Extension<'a> {
-    fn read(list: &mut Reader<'a>) -> Result<Extension<'a>, CertificateError> {
+    fn read(list: &mut Reader<'a>) -> Result<Extension<'a>, CertificateError>
+        ensures { specs.answer_at result list.new ≡ specs.extension list.old }
+    {
         let mut fields = list.read_sequence()?;
         let identifier = fields.read_object_identifier()?.as_bytes();
         let is_critical = read_flag(&mut fields)?;
@@ -60,26 +62,42 @@ impl<'a> Extension<'a> {
 }
 
 impl Extensions {
+    /// What a certificate without extensions says.
+    pub(crate) fn none() -> Extensions
+        ensures { result ≡ specs.no_extensions }
+    {
+        Extensions {
+            key_usage: None,
+            subject_alt_names: None,
+            authority: None,
+            name_constraints: None,
+            allows_server_auth: None,
+            has_unknown_critical: false,
+        }
+    }
+
     /// Reads the Extensions in `list` (4.2).
     ///
     /// The sort that finds a repeated extension compares each identifier about as often as the count of
     /// them has bits; everything else reads each byte a fixed number of times.
-    pub(crate) fn read(mut list: Reader<'_>) -> Result<Extensions, CertificateError> {
+    pub(crate) fn read(mut list: Reader<'_>) -> Result<Extensions, CertificateError>
+        ensures { result ≡ specs.extensions list }
+    {
         let parts = read_one_or_more(&mut list, Extension::read)?;
-        let mut identifiers: Vec<&[u8]> = parts.iter().map(|extension| extension.identifier).collect();
-        identifiers.sort();
-        if identifiers.windows(2).any(|pair| pair[0] == pair[1]) {
+        if has_repeated(&parts) {
             return Err(CertificateError::RepeatedExtension);
         }
 
-        let mut extensions = Extensions::default();
+        let mut extensions = Extensions::none();
         for extension in parts {
             extensions.read_one(extension)?;
         }
         Ok(extensions)
     }
 
-    fn read_one(&mut self, extension: Extension<'_>) -> Result<(), CertificateError> {
+    fn read_one(&mut self, extension: Extension<'_>) -> Result<(), CertificateError>
+        ensures { specs.said_after result self.new ≡ specs.with_extension self.old extension }
+    {
         let mut value = extension.value;
         // The numbers below id-ce, 2.5.29.
         match extension.identifier {
@@ -97,16 +115,31 @@ impl Extensions {
     }
 }
 
+/// Whether two of the extensions have the same identifier.
+fn has_repeated(extensions: &[Extension<'_>]) -> bool
+    ensures { result ≡ specs.has_repeated extensions.now }
+{
+    let mut identifiers: Vec<&[u8]> = extensions.iter().map(|extension| extension.identifier).collect();
+    // The library states what `sort_by` and `PartialEq::eq` do, but not what `sort` and `==` of the dialect do.
+    identifiers.sort_by(|one, other| Ord::cmp(*one, *other));
+    identifiers.windows(2).any(|pair| PartialEq::eq(pair[0], pair[1]))
+}
+
 /// Reads a BOOLEAN DEFAULT FALSE. One that is there is TRUE, since DER leaves the default out.
-fn read_flag(fields: &mut Reader<'_>) -> Result<bool, CertificateError> {
-    if fields.peek_tag()? != Some(Tag::BOOLEAN) {
-        return Ok(false);
+fn read_flag(fields: &mut Reader<'_>) -> Result<bool, CertificateError>
+    ensures { specs.answer_at result fields.new ≡ specs.flag fields.old }
+{
+    match fields.peek_tag()? {
+        Some(tag) if PartialEq::eq(&tag, &Tag::BOOLEAN) => {}
+        _ => return Ok(false),
     }
     fields.read_boolean()?.then_some(true).ok_or(CertificateError::ExplicitDefault)
 }
 
 /// Reads a KeyUsage. DER ends a BIT STRING with named bits in one that is set (X.690, 11.2.2).
-fn read_key_usage(value: &mut Reader<'_>) -> Result<KeyUsage, CertificateError> {
+fn read_key_usage(value: &mut Reader<'_>) -> Result<KeyUsage, CertificateError>
+    ensures { specs.answer_at result value.new ≡ specs.key_usage value.old }
+{
     let bits = value.read_bit_string()?;
     let is_shortest = match bits.as_bytes().last() {
         Some(last) => last.trailing_zeros() == bits.unused_bits() as u32,
@@ -118,12 +151,16 @@ fn read_key_usage(value: &mut Reader<'_>) -> Result<KeyUsage, CertificateError> 
     Ok(KeyUsage { has_digital_signature: bits.is_set(0), has_key_cert_sign: bits.is_set(5) })
 }
 
-fn read_subject_alt_names(value: &mut Reader<'_>) -> Result<Vec<SubjectName>, CertificateError> {
+fn read_subject_alt_names(value: &mut Reader<'_>) -> Result<Vec<SubjectName>, CertificateError>
+    ensures { specs.answer_at result value.new ≡ specs.alternative_names value.old }
+{
     read_one_or_more(&mut value.read_sequence()?, SubjectName::read)
 }
 
 /// Reads a BasicConstraints and answers `None` for a certificate that is no CA.
-fn read_basic_constraints(value: &mut Reader<'_>) -> Result<Option<Authority>, CertificateError> {
+fn read_basic_constraints(value: &mut Reader<'_>) -> Result<Option<Authority>, CertificateError>
+    ensures { specs.answer_at result value.new ≡ specs.basic_constraints value.old }
+{
     let mut fields = value.read_sequence()?;
     let is_authority = read_flag(&mut fields)?;
     let max_path_length = if fields.is_empty() { None } else { Some(fields.read_small_integer()?) };
@@ -133,7 +170,9 @@ fn read_basic_constraints(value: &mut Reader<'_>) -> Result<Option<Authority>, C
 
 /// Reads an ExtKeyUsageSyntax and answers whether it lists serverAuth. anyExtendedKeyUsage alone does not
 /// count, which 4.2.1.12 leaves to the application.
-fn read_extended_key_usage(value: &mut Reader<'_>) -> Result<bool, DerError> {
+fn read_extended_key_usage(value: &mut Reader<'_>) -> Result<bool, DerError>
+    ensures { specs.answer_at result value.new ≡ specs.lists_server_auth value.old }
+{
     let purposes = read_one_or_more(&mut value.read_sequence()?, Reader::read_object_identifier)?;
-    Ok(purposes.iter().any(|purpose| purpose.as_bytes() == SERVER_AUTH))
+    Ok(purposes.iter().any(|purpose| PartialEq::eq(purpose.as_bytes(), SERVER_AUTH)))
 }
