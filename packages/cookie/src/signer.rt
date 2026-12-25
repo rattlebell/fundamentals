@@ -36,20 +36,44 @@ pub struct Signer {
 impl Signer {
     /// A signer with `key`, 32 random bytes or more. A shorter one, such as an empty setting, is
     /// `KeyTooShort`.
-    pub fn new(key: &[u8]) -> Result<Signer, KeyTooShort> {
+    pub fn new(key: &[u8]) -> Result<Signer, KeyTooShort>
+        ensures {
+            elim result [
+              | Ok signer ↦ 32 ≤ length key.now × specs.IsSigner key.now [] signer
+              | Err _ ↦ length key.now < 32
+            ]
+        }
+    {
         Ok(Signer { current: keyed(key)?, retired: Vec::new() })
     }
 
     /// The same signer that also takes what the earlier key `key` signed. It never signs with it. Call it
     /// once for each earlier key; the bound of `new` holds for it too.
-    pub fn with_retired_key(mut self, key: &[u8]) -> Result<Signer, KeyTooShort> {
+    pub fn with_retired_key(mut self, key: &[u8]) -> Result<Signer, KeyTooShort>
+        ensures {
+            elim result [
+              | Ok signer ↦
+                  32 ≤ length key.now
+                  × ((current : List ℕ) (retired : List (List ℕ))
+                    → specs.IsSigner current retired self
+                    → specs.IsSigner current (retired ++ [ key.now ]) signer)
+              | Err _ ↦ length key.now < 32
+            ]
+        }
+    {
         self.retired.push(keyed(key)?);
         Ok(self)
     }
 
     /// The signed text of `value` for the cookie `name`, under the current key. `verify` takes it back for
     /// the same name alone.
-    pub fn sign(&self, name: &str, value: &[u8]) -> String {
+    pub fn sign(&self, name: &str, value: &[u8]) -> String
+        ensures {
+            (current : List ℕ) (retired : List (List ℕ))
+            → specs.IsSigner current retired self.now
+            → result ≡ specs.signed_text current name.now value.now
+        }
+    {
         let encoded = URL_SAFE_NO_PAD.encode(value);
         let tag = tag_state(&self.current, name, &encoded).finalize();
         format!("{}.{}", encoded, URL_SAFE_NO_PAD.encode(tag.as_ref()))
@@ -57,7 +81,13 @@ impl Signer {
 
     /// The value of `signed`, which `sign` wrote for the cookie `name` under the current key or a retired
     /// one. Anything else is `InvalidSignature`, which does not say why.
-    pub fn verify(&self, name: &str, signed: &str) -> Result<Verified, InvalidSignature> {
+    pub fn verify(&self, name: &str, signed: &str) -> Result<Verified, InvalidSignature>
+        ensures {
+            (current : List ℕ) (retired : List (List ℕ))
+            → specs.IsSigner current retired self.now
+            → specs.Verifies current retired name.now signed.now result
+        }
+    {
         let (encoded, tag_text) = signed.rsplit_once('.').ok_or(InvalidSignature)?;
         let tag = URL_SAFE_NO_PAD.decode(tag_text).map_err(|_| InvalidSignature)?;
         let by_current_key = has_tag(&self.current, name, encoded, &tag);
@@ -78,18 +108,24 @@ pub struct Verified {
 
 impl Verified {
     /// The bytes that were signed.
-    pub fn value(&self) -> &[u8] {
+    pub fn value(&self) -> &[u8]
+        ensures { result.now ≡ self.now.value.field-0 }
+    {
         &self.value.0
     }
 
     /// The bytes that were signed, taken out.
-    pub fn into_value(self) -> Vec<u8> {
+    pub fn into_value(self) -> Vec<u8>
+        ensures { result ≡ self.value.field-0 }
+    {
         self.value.0
     }
 
     /// Whether the current key signed the value. When `false`, a retired key did: sign the value again
     /// and set the cookie anew, so that the retired key can go one day.
-    pub fn is_by_current_key(&self) -> bool {
+    pub fn is_by_current_key(&self) -> bool
+        ensures { result ≡ self.now.by_current_key }
+    {
         self.by_current_key
     }
 }
@@ -99,6 +135,8 @@ impl Verified {
 pub struct KeyTooShort;
 
 impl fmt::Display for KeyTooShort {
+    ghost shows = { λ _. Some (specs.exactly (specs.bytes "the key has fewer than 32 bytes")) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "the key has fewer than {} bytes", MIN_KEY_LENGTH)
     }
@@ -109,12 +147,21 @@ impl fmt::Display for KeyTooShort {
 pub struct InvalidSignature;
 
 impl fmt::Display for InvalidSignature {
+    ghost shows = { λ _. Some (specs.exactly (specs.bytes "the signature does not match the cookie")) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("the signature does not match the cookie")
     }
 }
 
-fn keyed(key: &[u8]) -> Result<Hmac<Sha256>, KeyTooShort> {
+fn keyed(key: &[u8]) -> Result<Hmac<Sha256>, KeyTooShort>
+    ensures {
+        elim result [
+          | Ok state ↦ 32 ≤ length key.now × specs.HasTaken key.now [] state
+          | Err _ ↦ length key.now < 32
+        ]
+    }
+{
     if key.len() < MIN_KEY_LENGTH {
         return Err(KeyTooShort);
     }
@@ -123,7 +170,13 @@ fn keyed(key: &[u8]) -> Result<Hmac<Sha256>, KeyTooShort> {
 
 /// A copy of `key` that has taken the whole message under the tag. The length of the name keeps the
 /// name and the value apart.
-fn tag_state(key: &Hmac<Sha256>, name: &str, encoded: &str) -> Hmac<Sha256> {
+fn tag_state(key: &Hmac<Sha256>, name: &str, encoded: &str) -> Hmac<Sha256>
+    ensures {
+        (bytes : List ℕ)
+        → specs.HasTaken bytes [] key.now
+        → specs.HasTaken bytes (specs.message name.now encoded.now) result
+    }
+{
     let mut state = key.clone();
     state.update(LABEL);
     state.update(&(name.len() as u64).to_be_bytes());
@@ -132,6 +185,12 @@ fn tag_state(key: &Hmac<Sha256>, name: &str, encoded: &str) -> Hmac<Sha256> {
     state
 }
 
-fn has_tag(key: &Hmac<Sha256>, name: &str, encoded: &str, tag: &[u8]) -> bool {
+fn has_tag(key: &Hmac<Sha256>, name: &str, encoded: &str, tag: &[u8]) -> bool
+    ensures {
+        (bytes : List ℕ)
+        → specs.HasTaken bytes [] key.now
+        → (result ≡ true ↔ tag.now ≡ specs.tag bytes name.now encoded.now)
+    }
+{
     tag_state(key, name, encoded).verify(tag).is_ok()
 }

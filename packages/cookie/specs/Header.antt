@@ -1,0 +1,111 @@
+-- The pairs of a `Cookie` header, as section 5.6 reads one: split at `;`, a name up to the first `=`, and the spaces
+-- and tabs around each dropped. A place counts the bytes of the header from 0.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Traits.Listing use place_from
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Traits.Iterator use Lifted, Steps, YieldsFirstBy
+from Rattle.core.specs.Traits.Iterator.Ending use Remaining
+from Rattle.rattlebell__cookie.specs.Chars use is_blank, is_refused_control
+from Rattle.rattlebell__cookie.specs.Checks use fault_at
+from Rattle.rattlebell__cookie.types use
+    ControlCharacter, InvalidUtf8, MissingName, header-Cookies, header-Pair, header-PairError, header-PairErrorKind,
+    header-Pairs
+from Rattle.rattlebell__datetime.specs use checked
+from Rattle.std.specs.Collections.Hashed use value_of
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub without_blank_start : List ℕ → List ℕ
+without_blank_start [] = []
+without_blank_start (byte ∷ rest) = cond (is_blank byte) (without_blank_start rest) (byte ∷ rest)
+
+abbrev pub without_blank_end : List ℕ → List ℕ
+without_blank_end [] = []
+without_blank_end (byte ∷ rest) =
+    elim (without_blank_end rest) [ [] ↦ cond (is_blank byte) [] [ byte ] | next ∷ kept ↦ byte ∷ next ∷ kept ]
+
+abbrev pub trimmed : List ℕ → List ℕ
+trimmed text = without_blank_end (without_blank_start text)
+
+-- The longest start of `text`, of `most` bytes or fewer, that is UTF-8.
+abbrev pub valid_length : (most : ℕ) (text : List ℕ) → ℕ
+valid_length zero _ = 0
+valid_length (suc most) text = cond (is_utf8 (take (suc most) text)) (suc most) (valid_length most text)
+
+abbrev pub Read : Type 0
+Read = Result (List ℕ × List ℕ) header-PairError
+
+abbrev pub error_at : header-PairErrorKind → (offset : ℕ) → header-PairError
+error_at kind offset = record { kind = kind; offset = offset }
+
+-- How many bytes stand before the first `=`, and none without one.
+abbrev pub name_size : (text : List ℕ) → ℕ
+name_size text = elim (place_from 0 text (eqb 0x3d)) [ none ↦ 0 | some size ↦ size ]
+
+-- What must hold of the pair `text`, which starts at `place`.
+abbrev pub pair_checks : (place : ℕ) (text : List ℕ) → List (Bool × header-PairError)
+pair_checks place text =
+    (ltb 0 (name_size text), error_at MissingName place)
+      ∷ fault_at (λ index. error_at ControlCharacter (place + index)) (place_from 0 text is_refused_control)
+      ++ [ (is_utf8 text, error_at InvalidUtf8 (place + valid_length (length text) text)) ]
+
+-- The name and the value of the pair `text`, which starts at `place` with a byte that is no blank, or its first fault.
+abbrev pub pair_at : (place : ℕ) (text : List ℕ) → Read
+pair_at place text =
+    checked (pair_checks place text) (trimmed (take (name_size text) text), trimmed (drop (suc (name_size text)) text))
+
+-- The pair in what stands between two semicolons, or none for a piece of blanks alone.
+abbrev pub pair_in : (place : ℕ) (piece : List ℕ) → List Read
+pair_in _ [] = []
+pair_in place (byte ∷ rest) = cond (is_blank byte) (pair_in (suc place) rest) [ pair_at place (byte ∷ rest) ]
+
+-- The pairs of `text`, whose first byte is at `place`. `fuel` bounds the pieces.
+abbrev pub pairs_from : (fuel place : ℕ) (text : List ℕ) → List Read
+pairs_from zero _ _ = []
+pairs_from (suc fuel) place text = elim (place_from 0 text (eqb 0x3b)) [
+  | none ↦ pair_in place text
+  | some size ↦ pair_in place (take size text) ++ pairs_from fuel (place + suc size) (drop (suc size) text)
+]
+
+abbrev pub pairs_of : (header : List ℕ) → List Read
+pairs_of header = pairs_from (suc (length header)) 0 header
+
+-- The names and values of the pairs that were read.
+abbrev pub taken : List Read → List (List ℕ × List ℕ)
+taken [] = []
+taken (Err _ ∷ rest) = taken rest
+taken (Ok pair ∷ rest) = pair ∷ taken rest
+
+abbrev pub is_named : (name own : List ℕ) → Bool
+is_named name own = text_eq own name
+
+-- The value of the first pair that was read and has exactly this name.
+abbrev pub value_named : (name : List ℕ) → List Read → Option (List ℕ)
+value_named name pairs = value_of (is_named name) (taken pairs)
+
+-- How a contract sees the types of the code: `Cookies` as its header, `Pairs` as the pairs it has still to give.
+abbrev pub header_of : header-Cookies → List ℕ
+header_of cookies = cookies.header.field-0.now
+
+abbrev pub read_of : Result header-Pair header-PairError → Read
+read_of (Ok pair) = Ok (pair.name.now, pair.value.field-0.now)
+read_of (Err error) = Err error
+
+abbrev pub pairs_left : header-Pairs → List Read
+pairs_left it = let left = drop it.next it.header.now in pairs_from (suc (length left)) it.next left
+
+abbrev pub GivesPair : Steps {0} header-Pairs (Result header-Pair header-PairError)
+GivesPair before item after = YieldsFirstBy read_of (pairs_left before) item (pairs_left after)
+
+abbrev pub at_most_left {ℓ} : Remaining (Lifted {ℓ} GivesPair)
+at_most_left = record {
+  at_most = λ it. length (pairs_left it);
+  shrinks = λ before x after step _. let it = step.lower in grind auto;
+}

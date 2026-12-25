@@ -1,0 +1,105 @@
+-- What the checks say of a cookie that they take, for the laws about both headers.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.core.specs.Lemmas.Traits.Listing use place_from
+from Rattle.rattlebell__cookie.specs.Chars use is_cookie_octet, is_token
+from Rattle.rattlebell__cookie.specs.Checks use fault_at
+from Rattle.rattlebell__cookie.specs.SetCookie use
+    Checks, Cookie, IsTaken, attribute_checks, host_checks, is_quoted, name_checks, secure_checks, value_fault
+from Rattle.rattlebell__cookie.types use InvalidName, InvalidValue, TooLong
+from Rattle.rattlebell__datetime.specs use checked
+from RattleGenerated.Prelude use Ok
+from RattleLanguage.Options use all
+from native.Bool use eqb, leb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub Pass : {Error : Type 0} → List (Bool × Error) → Type 0
+Pass checks = checked checks tt ≡ Ok tt
+
+pub both_pass : {Error : Type 0} (first second : List (Bool × Error))
+    → Pass (first ++ second)
+    → Pass first × Pass second
+both_pass [] second passed = (refl, passed)
+both_pass ((true, _) ∷ first) second passed = both_pass first second passed
+both_pass ((false, _) ∷ first) second passed = absurd (grind only passed)
+
+pub no_fault : {Error : Type 0} (error : ℕ → Error) (place : Option ℕ) → Pass (fault_at error place) → place ≡ none
+no_fault error none _ = refl
+no_fault error (some place) passed = absurd (grind only passed)
+
+pub all_pass : (test : ℕ → Bool) (start : ℕ) (bytes : List ℕ)
+    → place_from start bytes (λ byte. not (test byte)) ≡ none
+    → all test bytes ≡ true
+all_pass test start [] _ = refl
+all_pass test start (byte ∷ rest) found = by_test (all_pass test (suc start) rest) (test byte) refl
+  where
+    by_test : (place_from (suc start) rest (λ byte. not (test byte)) ≡ none → all test rest ≡ true)
+        → (passes : Bool) → test byte ≡ passes → all test (byte ∷ rest) ≡ true
+    by_test further true passes = grind (passes, found, further)
+    by_test _ false fails = absurd (grind (fails, found))
+
+abbrev pub size_check : Cookie → Checks
+size_check cookie =
+    let size = length cookie.name + length cookie.value in
+    [ (leb size 4096, TooLong size) ]
+
+-- The parts of `checks`, each of which a taken cookie passes.
+pub each_passes : (cookie : Cookie)
+    → IsTaken cookie
+    → Pass (name_checks cookie.name)
+      × Pass (fault_at InvalidValue (value_fault cookie.value))
+      × Pass (size_check cookie)
+      × Pass (attribute_checks cookie.attributes)
+      × Pass (secure_checks cookie.name cookie.attributes)
+      × Pass (host_checks cookie.name cookie.attributes)
+each_passes cookie taken =
+    let two = name_checks cookie.name ++ fault_at InvalidValue (value_fault cookie.value) in
+    let three = two ++ size_check cookie in
+    let four = three ++ attribute_checks cookie.attributes in
+    let five = four ++ secure_checks cookie.name cookie.attributes in
+    let (upto_five, host) = both_pass five (host_checks cookie.name cookie.attributes) taken in
+    let (upto_four, secure) = both_pass four (secure_checks cookie.name cookie.attributes) upto_five in
+    let (upto_three, attributes) = both_pass three (attribute_checks cookie.attributes) upto_four in
+    let (upto_two, size) = both_pass two (size_check cookie) upto_three in
+    let (name, value) = both_pass (name_checks cookie.name) _ upto_two in
+    (name, value, size, attributes, secure, host)
+
+pub taken_name : (cookie : Cookie) → IsTaken cookie → (0 < length cookie.name) × (all is_token cookie.name ≡ true)
+taken_name cookie taken =
+    let passed = (each_passes cookie taken).0 in
+    let place = place_from 0 cookie.name (λ byte. not (is_token byte)) in
+    (grind passed, all_pass is_token 0 cookie.name (no_fault InvalidName place (grind passed)))
+
+-- A value takes quotes around it alone.
+abbrev pub is_value_byte : ℕ → Bool
+is_value_byte byte = is_cookie_octet byte || eqb byte 0x22
+
+all_weaker : (bytes : List ℕ) → all is_cookie_octet bytes ≡ true → all is_value_byte bytes ≡ true
+all_weaker [] _ = refl
+all_weaker (byte ∷ rest) every = grind (every, all_weaker rest)
+
+-- A quote at the end joins the bytes in front of it.
+with_last : (bytes : List ℕ) → get_or bytes (length bytes - 1) 0 ≡ 0x22
+    → all is_value_byte (take (length bytes - 1) bytes) ≡ true
+    → all is_value_byte bytes ≡ true
+with_last [] _ _ = refl
+with_last (byte ∷ []) last _ = grind last
+with_last (byte ∷ next ∷ rest) last every = grind (last, every, with_last (next ∷ rest))
+
+pub taken_value : (cookie : Cookie) → IsTaken cookie → all is_value_byte cookie.value ≡ true
+taken_value cookie taken = by_quotes cookie.value (is_quoted cookie.value) refl
+    (no_fault InvalidValue (value_fault cookie.value) (each_passes cookie taken).1)
+  where
+    by_quotes : (value : List ℕ) (quoted : Bool) → is_quoted value ≡ quoted → value_fault value ≡ none
+        → all is_value_byte value ≡ true
+    by_quotes value false plain sound =
+        all_weaker value (all_pass is_cookie_octet 0 value (grind (plain, sound)))
+    by_quotes [] true quoted _ = refl
+    by_quotes (first ∷ rest) true quoted sound =
+        let inner = drop 1 (take (length (first ∷ rest) - 1) (first ∷ rest)) in
+        let every = all_weaker inner (all_pass is_cookie_octet 1 inner (grind (quoted, sound))) in
+        with_last (first ∷ rest) (grind quoted) (grind (quoted, every))

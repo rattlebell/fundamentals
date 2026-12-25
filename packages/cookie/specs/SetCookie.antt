@@ -1,0 +1,134 @@
+-- What a change of a cookie is, and what is checked of one: the grammar of section 4.1.1, and what a browser would
+-- silently ignore (sections 5.4 to 5.7).
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌
+from Rattle.core.specs.Lemmas.Traits.Listing use place_from
+from Rattle.core.specs.Text.Char use is_ascii_alphanumeric
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__cookie.specs.Chars use is_av_octet, is_cookie_octet, is_token
+from Rattle.rattlebell__cookie.specs.Checks use fault_at, if_given
+from Rattle.rattlebell__cookie.types use
+    EmptyName, ExpiresTooEarly, HostPrefixDomain, HostPrefixPath, InvalidDomain, InvalidName, InvalidPath, InvalidValue,
+    PathTooLong, SecureRequired, TooLong, ZeroMaxAge, attributes-Attributes, attributes-SameSite,
+    set_cookie-SetCookieError
+from Rattle.rattlebell__datetime.specs use DateTime, checked, date_time
+from Rattle.std.specs.Collections.Hashed use is_some
+from RattleGenerated.Prelude use Ok
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- A contract sees a `SetCookie` as this.
+pub record Cookie : Type 0 where
+  pub name : List ℕ
+  pub value : List ℕ
+  pub attributes : attributes-Attributes
+
+abbrev pub cookie_of : (name value : List ℕ) → attributes-Attributes → Cookie
+cookie_of name value attributes = record { name = name; value = value; attributes = attributes }
+
+abbrev pub Checks : Type 0
+Checks = List (Bool × set_cookie-SetCookieError)
+
+abbrev pub name_checks : (name : List ℕ) → Checks
+name_checks name =
+    (ltb 0 (length name), EmptyName) ∷ fault_at InvalidName (place_from 0 name (λ byte. not (is_token byte)))
+
+-- One pair of quotes around the whole value.
+abbrev pub is_quoted : (value : List ℕ) → Bool
+is_quoted value =
+    leb 2 (length value) && eqb (get_or value 0 0) 0x22 && eqb (get_or value (length value - 1) 0) 0x22
+
+-- The first byte that a value may not hold. The quotes around one are no part of what is searched.
+abbrev pub value_fault : (value : List ℕ) → Option ℕ
+value_fault value =
+    cond (is_quoted value) (place_from 1 (drop 1 (take (length value - 1) value)) (λ byte. not (is_cookie_octet byte)))
+      (place_from 0 value (λ byte. not (is_cookie_octet byte)))
+
+-- Whether a label ends where `rest` follows it.
+abbrev pub ends_label : (rest : List ℕ) → Bool
+ends_label [] = true
+ends_label (next ∷ _) = eqb next 0x2e
+
+-- Whether a host name (RFC 1034, section 3.1) has `byte` behind `before` bytes of a label and in front of `rest`: a dot
+-- behind a label of a byte or more, or a letter, a digit, or an inner hyphen, of which a label has 63 at most.
+abbrev pub continues_name : (before byte : ℕ) (rest : List ℕ) → Bool
+continues_name before byte rest =
+    cond (eqb byte 0x2e) (ltb 0 before) (
+      ltb before 63 && (is_ascii_alphanumeric byte || eqb byte 0x2d && ltb 0 before && not (ends_label rest)))
+
+-- The first byte that breaks a rule of host names, in `domain` from `place` on, where the label there has `before` bytes
+-- in front of `place`. A last label that is missing is a fault at the end.
+abbrev pub domain_fault : (place before : ℕ) (domain : List ℕ) → Option ℕ
+domain_fault place before [] = cond (eqb before 0) (some place) none
+domain_fault place before (byte ∷ rest) =
+    cond (ltb place 253 && continues_name before byte rest)
+      (domain_fault (suc place) (cond (eqb byte 0x2e) 0 (suc before)) rest) (some place)
+
+-- The first byte that no attribute takes, or else a space at the end, which a browser would drop.
+abbrev pub path_fault : (path : List ℕ) → Option ℕ
+path_fault path =
+    cond (eqb (get_or path 0 0) 0x2f) (elim (place_from 0 path (λ byte. not (is_av_octet byte))) [
+      | some place ↦ some place
+      | none ↦ cond (eqb (get_or path (length path - 1) 0) 0x20) (some (length path - 1)) none
+    ]) (some 0)
+
+abbrev pub path_checks : (path : List ℕ) → Checks
+path_checks path = fault_at InvalidPath (path_fault path) ++ [ (leb (length path) 1024, PathTooLong (length path)) ]
+
+abbrev pub attribute_checks : attributes-Attributes → Checks
+attribute_checks asked =
+    if_given (λ domain. fault_at InvalidDomain (domain_fault 0 0 domain)) asked.domain ++ if_given path_checks asked.path
+      ++ if_given (λ seconds. [ (ltb 0 seconds, ZeroMaxAge) ]) asked.max_age
+      ++ if_given (λ instant. [ (leb 1601 instant.year, ExpiresTooEarly) ]) asked.expires
+
+-- In any case of its letters, as browsers match it (section 5.4).
+abbrev pub has_prefix : (prefix name : List ℕ) → Bool
+has_prefix prefix name = text_eq (in_lowercase (take (length prefix) name)) (in_lowercase prefix)
+
+abbrev pub is_none : Option attributes-SameSite → Bool
+is_none (some attributes-SameSite.None) = true
+is_none _ = false
+
+-- What a browser takes only with `Secure` (sections 5.4 and 5.7).
+abbrev pub secure_checks : (name : List ℕ) → attributes-Attributes → Checks
+secure_checks name asked =
+    let needs_secure =
+      has_prefix (bytes "__Secure-") name || has_prefix (bytes "__Host-") name || is_none asked.same_site
+        || asked.partitioned in
+    [ (not needs_secure || asked.secure, SecureRequired) ]
+
+abbrev pub is_root : Option (List ℕ) → Bool
+is_root none = false
+is_root (some path) = text_eq path (bytes "/")
+
+-- A cookie with `__Host-` belongs to one host and its whole site (section 4.1.3.2).
+abbrev pub host_checks : (name : List ℕ) → attributes-Attributes → Checks
+host_checks name asked =
+    cond (has_prefix (bytes "__Host-") name)
+      [ (is_root asked.path, HostPrefixPath), (not (is_some asked.domain), HostPrefixDomain) ] []
+
+-- What must hold of a cookie, in the order in which one with several faults has the first.
+abbrev pub checks : Cookie → Checks
+checks cookie =
+    let size = length cookie.name + length cookie.value in
+    name_checks cookie.name ++ fault_at InvalidValue (value_fault cookie.value) ++ [ (leb size 4096, TooLong size) ]
+      ++ attribute_checks cookie.attributes ++ secure_checks cookie.name cookie.attributes
+      ++ host_checks cookie.name cookie.attributes
+
+-- What holds of each `SetCookie`.
+abbrev pub IsTaken : Cookie → Type 0
+IsTaken cookie = checked (checks cookie) tt ≡ Ok tt
+
+-- 1970-01-01T00:00:00Z.
+abbrev pub epoch : DateTime
+epoch = date_time 1970 1 1 0 0 0 0
+
+-- What a removal asks for in place of `asked`: an end in the past alone.
+abbrev pub expired : (asked : attributes-Attributes) → attributes-Attributes
+expired asked = record asked { max_age = none; expires = some epoch }
