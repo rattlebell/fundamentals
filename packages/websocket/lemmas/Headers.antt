@@ -1,1 +1,339 @@
 -- What more bytes do to the header of a frame, and what a whole one keeps to.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.rattlebell__websocket.specs.Frames use
+    header_from, header_of, header_size, is_control, is_masked, kind_in, length_in, length_size, long_length,
+    most_from, second_fault, with_key
+from Rattle.rattlebell__websocket.types use
+    frame-Expected, frame-Header, frame-MessageKind, receive_error-ReceiveError
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eq_of_all_below, eqb, leb, ltb
+from native.List use drop, drop-append_of_le, get_elem?, length, lengths
+from native.Nat use pow-suc
+from std.Bool use Bool, cond, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- What a goal knows of the items of a `&[u8]`.
+abbrev pub AreBytes : List ℕ → Type 0
+AreBytes bytes = (i byte : ℕ) → get_elem? bytes i ≡ some byte → byte < 256
+
+by_result {ℓ} : {A Error : Type 0} {P : Type ℓ} (it : Result (Option A) Error)
+    → ((error : Error) → it ≡ Err error → P)
+    → (it ≡ Ok none → P)
+    → ((value : A) → it ≡ Ok (some value) → P)
+    → P
+by_result (Err error) fails _ _ = fails error refl
+by_result (Ok none) _ waits _ = waits refl
+by_result (Ok (some value)) _ _ gives = gives value refl
+
+by_kind {ℓ} : {A Error : Type 0} {P : Type ℓ} (it : Result A Error)
+    → ((error : Error) → it ≡ Err error → P) → ((value : A) → it ≡ Ok value → P) → P
+by_kind (Err error) fails _ = fails error refl
+by_kind (Ok value) _ gives = gives value refl
+
+-- ---- The most that a length can still be.
+
+most_settled : (high count : ℕ) (front back : List ℕ) → count ≤ length front
+    → most_from high count (front ++ back) ≡ most_from high count front
+most_settled high zero _ _ _ = refl
+most_settled high (suc count) [] _ inside = absurd (omega only inside)
+most_settled high (suc count) (byte ∷ front) back inside =
+    most_settled (high * 256 + byte) count front back (omega only inside)
+
+-- A missing byte counts as the greatest one, so a byte that arrives makes a length no greater.
+most_falls : (low high count : ℕ) (bytes : List ℕ) → AreBytes bytes → low ≤ high
+    → most_from low count bytes ≤ most_from high count []
+most_falls low high zero _ _ less = less
+most_falls low high (suc count) [] small less =
+    most_falls (low * 256 + 255) (high * 256 + 255) count [] small (omega only less)
+most_falls low high (suc count) (byte ∷ rest) small less =
+    most_falls (low * 256 + byte) (high * 256 + 255) count rest (λ i. small (suc i))
+      (omega only (less, small 0 byte refl))
+
+most_falls_after : (high count : ℕ) (front back : List ℕ) → AreBytes back
+    → most_from high count (front ++ back) ≤ most_from high count front
+most_falls_after high count [] back small = most_falls high high count back small (omega only)
+most_falls_after high zero (_ ∷ _) back _ = omega only
+most_falls_after high (suc count) (byte ∷ front) back small =
+    most_falls_after (high * 256 + byte) count front back small
+
+most_least : (unit high count : ℕ) (bytes : List ℕ) → unit ≤ high → unit * 256 ^ count ≤ most_from high count bytes
+most_least unit high zero _ less = omega only less
+most_least unit high (suc count) [] less =
+    grind only (most_least (unit * 256) (high * 256 + 255) count [] (omega only less), pow-suc 256 count)
+most_least unit high (suc count) (byte ∷ rest) less =
+    grind only (most_least (unit * 256) (high * 256 + byte) count rest (omega only less), pow-suc 256 count)
+
+least_high : (unit high count : ℕ) → unit * 256 ^ count ≤ most_from high count [] → unit ≤ high
+least_high unit high zero less = omega only less
+least_high unit high (suc count) less =
+    let above : unit * 256 ≤ high * 256 + 255 =
+      least_high (unit * 256) (high * 256 + 255) count (grind only (less, pow-suc 256 count)) in
+    omega only above
+
+-- A length with its highest bit set keeps it, whatever the bytes that are missing are.
+too_long_stays : (high count : ℕ) (front back : List ℕ) → count < 8 → 2 ^ 63 ≤ most_from high count front
+    → 2 ^ 63 ≤ most_from high count (front ++ back)
+too_long_stays high zero _ _ _ long = long
+too_long_stays high (suc count) (byte ∷ front) back few long =
+    too_long_stays (high * 256 + byte) count front back (omega only few) long
+too_long_stays high (suc count) [] back few long =
+    let unit = 2 ^ (63 - 8 * suc count) in
+    let whole : unit * 256 ^ suc count ≡ 2 ^ 63 =
+      eq_of_all_below 8 (λ it. 2 ^ (63 - 8 * it) * 256 ^ it) (λ _. 2 ^ 63) refl (suc count) few in
+    let least = least_high unit high (suc count) (grind only (whole, long)) in
+    grind only (whole, most_least unit high (suc count) back least)
+
+long_settled : (size least : ℕ) (front back : List ℕ) → size ≤ 8 → least ≤ 2 ^ 63 → AreBytes back
+    → long_length size least front ≢ Ok none
+    → long_length size least (front ++ back) ≡ long_length size least front
+long_settled zero least front back _ _ _ _ = grind only
+long_settled (suc size) least [] back few small bytes settled = by_bool (ltb (most_from 0 (suc size) []) least)
+    (λ short. grind only (short, small, most_falls_after 0 (suc size) [] back bytes))
+    (λ fits. absurd (settled (grind only fits)))
+long_settled (suc size) least (first ∷ front) back few small bytes settled =
+    by_bool (leb (2 ^ 63) (most_from first size front))
+      (λ long. grind only (long, too_long_stays first size front back (omega only few) (grind only long)))
+      (λ in_range. by_bool (ltb (most_from first size front) least)
+        (λ short. grind only (in_range, short, small, most_falls_after first size front back bytes))
+        (λ fits. by_bool (leb size (length front))
+          (λ whole. grind (in_range, fits, whole, most_settled first size front back (grind only whole), lengths))
+          (λ cut. absurd (settled (grind only (in_range, fits, cut))))))
+
+-- ---- The whole header.
+
+length_settled : (short : ℕ) (front back : List ℕ) → AreBytes back → length_in short front ≢ Ok none
+    → length_in short (front ++ back) ≡ length_in short front
+length_settled short front back small settled = by_bool (eqb short 126)
+    (λ e. grind only (e, long_settled 2 126 front back (omega only) (omega only) small
+      (λ waits. settled (grind only (e, waits)))))
+    (λ n. by_bool (eqb short 127)
+      (λ e. grind only (n, e, long_settled 8 65536 front back (omega only) (omega only) small
+        (λ waits. settled (grind only (n, e, waits)))))
+      (λ n'. grind only (n, n')))
+
+long_inside : (size least : ℕ) (bytes : List ℕ) (it : ℕ) → long_length size least bytes ≡ Ok (some it)
+    → 0 < size → (size ≤ length bytes) × (it < 2 ^ 63)
+long_inside zero _ _ _ _ some_size = absurd (omega only some_size)
+long_inside (suc size) least [] it found _ = absurd (grind only found)
+long_inside (suc size) least (first ∷ rest) it found _ = by_bool (leb (2 ^ 63) (most_from first size rest))
+    (λ long. absurd (grind only (found, long)))
+    (λ in_range. (grind only (found, in_range), grind only (found, in_range)))
+
+long_waits : (size least : ℕ) (bytes : List ℕ) → long_length size least bytes ≡ Ok none → length bytes < size
+long_waits size least bytes waits = grind only waits
+
+length_inside : (short : ℕ) (bytes : List ℕ) (it : ℕ) → length_in short bytes ≡ Ok (some it) → short < 128
+    → (length_size short ≤ length bytes) × (it < 2 ^ 63) × (short ≤ 125 → it ≡ short)
+length_inside short bytes it found small = by_bool (eqb short 126)
+    (λ e.
+      let (inside, less) = long_inside 2 126 bytes it (grind only (e, found)) (omega only) in
+      (grind only (e, inside), less, grind only e))
+    (λ n. by_bool (eqb short 127)
+      (λ e.
+        let (inside, less) = long_inside 8 65536 bytes it (grind only (n, e, found)) (omega only) in
+        (grind only (n, e, inside), less, grind only e))
+      (λ n'. (grind only (n, n'), grind only (n, n', found, small), grind only (n, n', found))))
+
+length_waits : (short : ℕ) (bytes : List ℕ) → length_in short bytes ≡ Ok none → length bytes < length_size short
+length_waits short bytes waits = by_bool (eqb short 126)
+    (λ e. grind only (e, long_waits 2 126 bytes (grind only (e, waits))))
+    (λ n. by_bool (eqb short 127)
+      (λ e. grind only (n, e, long_waits 8 65536 bytes (grind only (n, e, waits))))
+      (λ n'. absurd (grind only (n, n', waits))))
+
+key_settled : (is_final : Bool) (kind : Option frame-MessageKind) (payload_length before : ℕ) (front back : List ℕ)
+    → with_key is_final kind payload_length before front ≢ none
+    → with_key is_final kind payload_length before (front ++ back) ≡ with_key is_final kind payload_length before front
+key_settled _ _ _ _ [] _ settled = absurd (settled refl)
+key_settled _ _ _ _ (_ ∷ []) _ settled = absurd (settled refl)
+key_settled _ _ _ _ (_ ∷ _ ∷ []) _ settled = absurd (settled refl)
+key_settled _ _ _ _ (_ ∷ _ ∷ _ ∷ []) _ settled = absurd (settled refl)
+key_settled _ _ _ _ (_ ∷ _ ∷ _ ∷ _ ∷ _) _ _ = refl
+
+key_whole : (is_final : Bool) (kind : Option frame-MessageKind) (payload_length before : ℕ) (bytes : List ℕ)
+    (header : frame-Header) (size : ℕ) → with_key is_final kind payload_length before bytes ≡ some (header, size)
+    → (header.is_final ≡ is_final) × (header.kind ≡ kind) × (header.payload_length ≡ payload_length)
+      × (size ≡ before + 4) × (4 ≤ length bytes)
+key_whole _ _ _ _ [] _ _ is = absurd (grind only is)
+key_whole _ _ _ _ (_ ∷ []) _ _ is = absurd (grind only is)
+key_whole _ _ _ _ (_ ∷ _ ∷ []) _ _ is = absurd (grind only is)
+key_whole _ _ _ _ (_ ∷ _ ∷ _ ∷ []) _ _ is = absurd (grind only is)
+key_whole _ _ _ _ (_ ∷ _ ∷ _ ∷ _ ∷ _) _ _ is =
+    (grind only is, grind only is, grind only is, grind only is, grind only)
+
+key_waits : (is_final : Bool) (kind : Option frame-MessageKind) (payload_length before : ℕ) (bytes : List ℕ)
+    → with_key is_final kind payload_length before bytes ≡ none → length bytes < 4
+key_waits _ _ _ _ [] _ = omega only
+key_waits _ _ _ _ (_ ∷ []) _ = omega only
+key_waits _ _ _ _ (_ ∷ _ ∷ []) _ = omega only
+key_waits _ _ _ _ (_ ∷ _ ∷ _ ∷ []) _ = omega only
+key_waits _ _ _ _ (_ ∷ _ ∷ _ ∷ _ ∷ _) waits = absurd (grind only waits)
+
+-- What a whole header is made of, after the byte that gives its `kind`.
+record IsWhole (is_due is_final : Bool) (kind : Option frame-MessageKind) (second : ℕ) (rest : List ℕ)
+    (header : frame-Header) (size : ℕ) : Type 0 where
+  pub no_fault : second_fault is_due kind second ≡ none
+  pub measured : length_in (second % 128) rest ≡ Ok (some header.payload_length)
+  pub same_final : header.is_final ≡ is_final
+  pub same_kind : header.kind ≡ kind
+  pub sized : size ≡ 2 + length_size (second % 128) + cond (is_masked second) 4 0
+  pub inside : size ≤ 2 + length rest
+
+by_fault {ℓ} : {P : Type ℓ} (it : Option receive_error-ReceiveError)
+    → ((error : receive_error-ReceiveError) → it ≡ some error → P) → (it ≡ none → P) → P
+by_fault (some error) fails _ = fails error refl
+by_fault none _ holds = holds refl
+
+mod _ (is_due is_final : Bool) (kind : Option frame-MessageKind) (second : ℕ) (rest : List ℕ) where
+  whole_from : (header : frame-Header) (size : ℕ)
+      → header_from is_due is_final kind (second ∷ rest) ≡ Ok (some (header, size))
+      → IsWhole is_due is_final kind second rest header size
+  whole_from header size is = by_fault (second_fault is_due kind second)
+      (λ error faulty. absurd (grind only (is, faulty)))
+      (λ no_fault. by_result (length_in (second % 128) rest)
+        (λ error fails. absurd (grind only (is, no_fault, fails)))
+        (λ waits. absurd (grind only (is, no_fault, waits)))
+        (λ it found.
+          let short = length_size (second % 128) in
+          let inside = (length_inside (second % 128) rest it found (omega only)).0 in
+          by_bool (is_masked second)
+            (λ masked.
+              let (same_final, same_kind, same_length, sized, four) =
+                key_whole is_final kind it (2 + short) (drop short rest) header size
+                  (grind only (is, no_fault, found, masked)) in
+              record {
+                no_fault = no_fault;
+                measured = grind only (found, same_length);
+                same_final = same_final;
+                same_kind = same_kind;
+                sized = grind only (sized, masked);
+                inside = grind (sized, four, lengths);
+              })
+            (λ bare. record {
+              no_fault = no_fault;
+              measured = grind only (is, no_fault, found, bare);
+              same_final = grind only (is, no_fault, found, bare);
+              same_kind = grind only (is, no_fault, found, bare);
+              sized = grind only (is, no_fault, found, bare);
+              inside = grind only (is, no_fault, found, bare, inside);
+            })))
+
+  waits_from : header_from is_due is_final kind (second ∷ rest) ≡ Ok none
+      → length rest < length_size (second % 128) + cond (is_masked second) 4 0
+  waits_from is = by_fault (second_fault is_due kind second)
+      (λ error faulty. absurd (grind only (is, faulty)))
+      (λ no_fault. by_result (length_in (second % 128) rest)
+        (λ error fails. absurd (grind only (is, no_fault, fails)))
+        (λ waits. grind only (length_waits (second % 128) rest waits))
+        (λ it found. by_bool (is_masked second)
+          (λ masked.
+            let few = key_waits is_final kind it (2 + length_size (second % 128))
+              (drop (length_size (second % 128)) rest) (grind only (is, no_fault, found, masked)) in
+            grind (masked, few, lengths))
+          (λ bare. absurd (grind only (is, no_fault, found, bare)))))
+
+  settled_from : (back : List ℕ) → AreBytes back
+      → header_from is_due is_final kind (second ∷ rest) ≢ Ok none
+      → header_from is_due is_final kind (second ∷ rest ++ back) ≡ header_from is_due is_final kind (second ∷ rest)
+  settled_from back small settled = by_fault (second_fault is_due kind second)
+      (λ error faulty. grind only faulty)
+      (λ no_fault.
+        let same = length_settled (second % 128) rest back small
+          (λ waits. settled (grind only (no_fault, waits))) in
+        by_result (length_in (second % 128) rest)
+          (λ error fails. grind only (no_fault, same, fails))
+          (λ waits. absurd (settled (grind only (no_fault, waits))))
+          (λ it found. by_bool (is_masked second)
+            (λ masked.
+              let short = length_size (second % 128) in
+              let inside = (length_inside (second % 128) rest it found (omega only)).0 in
+              let key = key_settled is_final kind it (2 + short) (drop short rest) back
+                (λ cut. settled (grind only (no_fault, found, masked, cut))) in
+              grind only (no_fault, same, found, masked, key, drop-append_of_le short rest back inside))
+            (λ bare. grind only (no_fault, same, found, bare))))
+
+-- More bytes change neither a whole header nor a fault. A number above 255 in `back` could mend a length that is not in
+-- its shortest form.
+pub header_settled : (expected : frame-Expected) (front back : List ℕ) → AreBytes back
+    → header_of expected front ≢ Ok none
+    → header_of expected (front ++ back) ≡ header_of expected front
+header_settled _ [] _ _ settled = absurd (settled refl)
+header_settled expected (first ∷ []) _ _ settled = by_kind (kind_in expected.is_continuation_due first)
+    (λ error fails. grind only fails)
+    (λ kind is. absurd (settled (grind only is)))
+header_settled expected (first ∷ second ∷ rest) back small settled =
+    by_kind (kind_in expected.is_continuation_due first)
+      (λ error fails. grind only fails)
+      (λ kind is. grind only (is, settled_from expected.is_masked (leb 128 first) kind second rest back small
+        (λ waits. settled (grind only (is, waits)))))
+
+by_whole {ℓ} : {P : Type ℓ} (expected : frame-Expected) (bytes : List ℕ) (header : frame-Header) (size : ℕ)
+    → header_of expected bytes ≡ Ok (some (header, size))
+    → ((first second : ℕ) (rest : List ℕ) → bytes ≡ first ∷ second ∷ rest
+      → kind_in expected.is_continuation_due first ≡ Ok header.kind
+      → IsWhole expected.is_masked (leb 128 first) header.kind second rest header size → P)
+    → P
+by_whole _ [] _ _ is _ = absurd (grind only is)
+by_whole expected (first ∷ []) _ _ is _ = by_kind (kind_in expected.is_continuation_due first)
+    (λ error fails. absurd (grind only (is, fails)))
+    (λ kind turned. absurd (grind only (is, turned)))
+by_whole expected (first ∷ second ∷ rest) header size is next =
+    by_kind (kind_in expected.is_continuation_due first)
+      (λ error fails. absurd (grind only (is, fails)))
+      (λ kind turned.
+        let whole = whole_from expected.is_masked (leb 128 first) kind second rest header size
+          (grind only (is, turned)) in
+        next first second rest refl (grind only (turned, whole.same_kind))
+          (subst (λ it. IsWhole expected.is_masked (leb 128 first) it second rest header size)
+            (sym whole.same_kind) whole))
+
+-- A whole header takes the bytes that its first two say, and no fewer bytes are a whole header.
+pub whole_size : (expected : frame-Expected) (bytes : List ℕ) (header : frame-Header) (size : ℕ)
+    → header_of expected bytes ≡ Ok (some (header, size)) → (size ≡ header_size bytes) × size ≤ length bytes
+whole_size expected bytes header size is = by_whole expected bytes header size is
+    λ first second rest same _ whole. (grind only (same, whole.sized), grind only (same, whole.inside))
+
+pub waiting_size : (expected : frame-Expected) (bytes : List ℕ) → header_of expected bytes ≡ Ok none
+    → length bytes < header_size bytes
+waiting_size _ [] _ = omega only
+waiting_size _ (_ ∷ []) _ = omega only
+waiting_size expected (first ∷ second ∷ rest) is = by_kind (kind_in expected.is_continuation_due first)
+    (λ error fails. absurd (grind only (is, fails)))
+    (λ kind turned. grind only
+      (waits_from expected.is_masked (leb 128 first) kind second rest (grind only (is, turned))))
+
+pub size_bounds : (bytes : List ℕ) → 2 ≤ header_size bytes × header_size bytes ≤ 14
+size_bounds [] = (omega only, omega only)
+size_bounds (_ ∷ []) = (omega only, omega only)
+size_bounds (_ ∷ second ∷ _) = (grind only, grind only)
+
+-- The first two bytes decide the size.
+pub size_settled : (front back : List ℕ) → 2 ≤ length front → header_size (front ++ back) ≡ header_size front
+size_settled [] _ two = absurd (omega only two)
+size_settled (_ ∷ []) _ two = absurd (omega only two)
+size_settled (_ ∷ _ ∷ _) _ _ = refl
+
+-- What a whole header keeps to.
+pub control_header : (expected : frame-Expected) (bytes : List ℕ) (header : frame-Header) (size : ℕ)
+    (kind : frame-MessageKind) → header_of expected bytes ≡ Ok (some (header, size)) → header.kind ≡ some kind
+    → is_control kind ≡ true → (header.is_final ≡ true) × header.payload_length ≤ 125
+control_header expected bytes header size kind is begins control = by_whole expected bytes header size is
+    λ first second rest _ turned whole.
+      let short : second % 128 ≤ 125 = grind only (whole.no_fault, begins, control) in
+      let same = (length_inside (second % 128) rest header.payload_length whole.measured (omega only)).2 short in
+      (grind only (whole.same_final, turned, begins, control), grind only (same, short))
+
+pub begun_header : (expected : frame-Expected) (bytes : List ℕ) (header : frame-Header) (size : ℕ)
+    → header_of expected bytes ≡ Ok (some (header, size)) → header.kind ≡ none → expected.is_continuation_due ≡ true
+begun_header expected bytes header size is continues = by_whole expected bytes header size is
+    λ first second rest _ turned _. grind only (turned, continues)
+
+pub length_bound : (expected : frame-Expected) (bytes : List ℕ) (header : frame-Header) (size : ℕ)
+    → header_of expected bytes ≡ Ok (some (header, size)) → header.payload_length < 2 ^ 63
+length_bound expected bytes header size is = by_whole expected bytes header size is
+    λ first second rest _ _ whole.
+      (length_inside (second % 128) rest header.payload_length whole.measured (omega only)).1
