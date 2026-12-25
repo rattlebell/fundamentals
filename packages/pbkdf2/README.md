@@ -40,7 +40,8 @@ fn check(password: &[u8], salt: &[u8], iterations: u32, stored: &[u8]) -> Result
 - `derive<H: Digest>(password: &[u8], salt: &[u8], iterations: u32, key: &mut [u8]) -> Result<(), DeriveError>`: fills
   `key`, whose length is the length derived, with `H` a hash function of `rattlebell__sha2`.
 - `DeriveError`: `ZeroIterations`, `EmptyKey`, or `KeyTooLong { length }` for more than 2^32 - 1 outputs of `H`, each
-  refused by RFC 8018. It has `Display` and the lawful `Eq`, `Ord`, and `Hash`. On an error the key is left as it was.
+  refused by RFC 8018. It has `Display` and the lawful `Eq`, `Ord`, and `Hash`. On an error the key is left as it was,
+  but for a hash function that breaks the rules of `Digest`, see [Limits](#limits).
 
 ## What the caller brings
 
@@ -59,6 +60,10 @@ fn check(password: &[u8], salt: &[u8], iterations: u32, stored: &[u8]) -> Result
   function, since HMAC pads a short key with them.
 - **Each `H::OUTPUT_LEN` bytes of the key cost the whole work again**, for you but not for an attacker who needs only the
   first. Derive no more than one output, and expand it by another function if you need more.
+- **A hash function of your own has to keep the rules of `Digest`.** For one with an output shorter than its
+  `OUTPUT_LEN`, `derive` never panics, but it gives no key of RFC 8018: it answers `KeyTooLong` at the first block that
+  begins with too short a tag, with the blocks before it written, and it does not check the tags after the first of a
+  block.
 - The password, the key, and what lies between are not erased from memory.
 
 ## License

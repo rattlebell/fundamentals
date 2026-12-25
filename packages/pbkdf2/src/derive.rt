@@ -6,7 +6,7 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use rattlebell__hmac::Hmac;
 use rattlebell__sha2::Digest;
 
-/// Why no key was derived. The key given is left as it was.
+/// Why no key was derived. The key given is left as it was, but for one case of `KeyTooLong`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DeriveError {
     /// The count of iterations is 0, and RFC 8018 asks for a positive one.
@@ -14,6 +14,9 @@ pub enum DeriveError {
     /// The key has no byte, and RFC 8018 asks for a positive length.
     EmptyKey,
     /// The key is longer than 2^32 - 1 outputs of the hash function, the most RFC 8018 allows.
+    ///
+    /// It is also the answer when a block of the key begins with a tag too short to fill it, which no
+    /// hash function that keeps the rules of `Digest` gives. The blocks before it are then written.
     KeyTooLong {
         /// The length of the key in bytes.
         length: usize,
@@ -42,6 +45,9 @@ impl fmt::Display for DeriveError {
 ///
 /// No branch and no index depends on a byte of the password or of the key. The time does tell the
 /// length of a password longer than `H::BLOCK_LEN`, which HMAC hashes first.
+///
+/// The call ends without a panic for every `H`, but an `Ok` gives the key of RFC 8018 only for an `H`
+/// that keeps the rules of `Digest`.
 pub fn derive<H: Digest>(
     password: &[u8],
     salt: &[u8],
@@ -55,7 +61,7 @@ pub fn derive<H: Digest>(
         return Err(DeriveError::EmptyKey);
     }
     let length = key.len();
-    if (length - 1) / H::OUTPUT_LEN >= u32::MAX as usize {
+    if H::OUTPUT_LEN == 0 || (length - 1) / H::OUTPUT_LEN >= u32::MAX as usize {
         return Err(DeriveError::KeyTooLong { length });
     }
 
@@ -65,7 +71,9 @@ pub fn derive<H: Digest>(
     for part in key.chunks_mut(H::OUTPUT_LEN) {
         // The check of the length holds the count of the parts within `u32`.
         index += 1;
-        fill_part(&keyed, salt, iterations, index, part);
+        if !fill_part(&keyed, salt, iterations, index, part) {
+            return Err(DeriveError::KeyTooLong { length });
+        }
     }
     Ok(())
 }
@@ -73,12 +81,18 @@ pub fn derive<H: Digest>(
 /// Fills `part` with the start of the block T_index of RFC 8018, section 5.2: the XOR of U_1 to
 /// U_iterations, where U_1 is the tag of the salt and the index, and each further one the tag of the
 /// one before.
-fn fill_part<H: Digest>(keyed: &Hmac<H>, salt: &[u8], iterations: u32, index: u32, part: &mut [u8]) {
+///
+/// Answers `false` when U_1 is shorter than `part`, which it then leaves as it was. An `H` that
+/// keeps the rules of `Digest` gives no such tag for a part of `H::OUTPUT_LEN` bytes at most.
+fn fill_part<H: Digest>(keyed: &Hmac<H>, salt: &[u8], iterations: u32, index: u32, part: &mut [u8]) -> bool {
     let mut first = keyed.clone();
     first.update(salt);
     first.update(&index.to_be_bytes());
     let mut tag = first.finalize();
-    part.copy_from_slice(&tag.as_ref()[..part.len()]);
+    let Some(start) = tag.as_ref().get(..part.len()) else {
+        return false;
+    };
+    part.copy_from_slice(start);
     for _ in 1..iterations {
         let mut next = keyed.clone();
         next.update(tag.as_ref());
@@ -87,4 +101,5 @@ fn fill_part<H: Digest>(keyed: &Hmac<H>, salt: &[u8], iterations: u32, index: u3
             *byte ^= other;
         }
     }
+    true
 }
