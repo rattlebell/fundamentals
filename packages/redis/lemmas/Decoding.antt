@@ -1,22 +1,25 @@
 -- What follows from the steps of a decoder.
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Text.Characters use utf8_of_ascii
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
 from Rattle.core.specs.Text.Utf8 use IsUtf8
 from Rattle.core.specs.Traits.Clone use AreClones, Relation
 from Rattle.rattlebell__redis.specs.Decoding use
     Answer, AreUnfilled, Decoder, Move, Moves, Reads, ReadsAfter, Step, fails, full_taken, gives, goes, holds,
-    holds_error, innermost, next_move, placed, waits
+    holds_error, innermost, most_bytes, next_move, placed, read_bytes, waits
 from Rattle.rattlebell__redis.specs.Lemmas.Errors use server_error_once
 from Rattle.rattlebell__redis.specs.Lemmas.Numbers use digits_are_all, signed_is_ascii
 from Rattle.rattlebell__redis.specs.Lemmas.Running use IsOnce, runs_once
+from Rattle.rattlebell__redis.specs.Running use Runs
 from Rattle.rattlebell__redis.specs.Wire use are_digits, without_sign
-from Rattle.rattlebell__redis.types use decode-Open, error-ProtocolError, reply-Reply
-from RattleGenerated.Prelude use ThisTarget
-from native.Bool use eqb
+from Rattle.rattlebell__redis.types use decode-Open, error-ProtocolError, limits-Limits, reply-Reply
+from RattleGenerated.Prelude use ThisTarget, usize_bits
+from RattleStatements.ThisTarget use usize_bits_cases
+from native.Bool use eqb, leb
 from native.List use get_elem?, length, set, take
 from std.Bool use true
 from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -65,6 +68,9 @@ innermost_ends [] around last found = absurd (grind only found)
 innermost_ends (first ∷ rest) around last found = by_innermost rest
     (λ nothing. grind only (found, nothing.0, nothing.1))
     (λ others inner is. grind only (found, is, innermost_ends rest others inner is))
+
+abbrev pub with_items : (last : decode-Open) → List reply-Reply → decode-Open
+with_items last items = record last { items = last.items ++ items }
 
 pub unfilled_clones : {R : Relation decode-Open}
     → ((one other : decode-Open) → R one other → (length other.items ≡ length one.items) × (other.count ≡ one.count))
@@ -136,7 +142,23 @@ moves_once (holds_error written next) _ _ _ _ _ (_, is, x) (_, is', y) =
     (ap (λ it. it.0) same, ap (λ it. it.1) same)
 moves_once (gives _ _) _ _ _ _ _ x y = grind
 
+pub read_more : (start offset count : ℕ) → start < 2 ^ 64 → offset < 2 ^ 64
+    → (offset + 2 ^ 64 - start) % 2 ^ 64 + count < 2 ^ 64
+    → ((offset + count) % 2 ^ 64 + 2 ^ 64 - start) % 2 ^ 64 ≡ (offset + 2 ^ 64 - start) % 2 ^ 64 + count
+read_more start offset count small small' fits = grind (small, small', fits)
+
 mod _ ⦃this_target : ThisTarget⦄ where
+  most_is_small : 2 ^ (usize_bits - 1) - 1 < 2 ^ 64
+  most_is_small = elim usize_bits_cases [
+    | inl is ↦ subst (λ bits. 2 ^ (bits - 1) - 1 < 2 ^ 64) (sym is) (grind)
+    | inr is ↦ subst (λ bits. 2 ^ (bits - 1) - 1 < 2 ^ 64) (sym is) (grind)
+  ]
+
+  pub most_fits : (limits : limits-Limits) → (most_bytes limits ≤ limits.max_frame_bytes) × (most_bytes limits < 2 ^ 64)
+  most_fits limits = by_bool (leb limits.max_frame_bytes (2 ^ (usize_bits - 1) - 1))
+      (λ e. (grind only e, grind only (e, most_is_small)))
+      (λ e. (grind only e, grind only (e, most_is_small)))
+
   -- A state has one step.
   pub step_once : IsOnce Step
   step_once before after other one two x y = moves_once (next_move before) before after other one two x y
@@ -150,3 +172,26 @@ mod _ ⦃this_target : ThisTarget⦄ where
   pub reads_once : {before after other : Decoder} {one two : Answer}
       → Reads before one after → Reads before two other → (one ≡ two) × (after ≡ other)
   reads_once {before = before} x y = reads_after_once before.fault x y
+
+  -- A decoder that met no fault reads by its steps.
+  pub reads_by : (it : Decoder) {answer : Answer} {after : Decoder}
+      → it.fault ≡ none → Runs Step it answer after → Reads it answer after
+  reads_by it {answer = answer} {after = after} is run =
+      subst (λ fault. ReadsAfter fault it answer after) (sym is) run
+
+  pub runs_of : (it : Decoder) {answer : Answer} {after : Decoder}
+      → it.fault ≡ none → Reads it answer after → Runs Step it answer after
+  runs_of it {answer = answer} {after = after} is reads =
+      subst (λ fault. ReadsAfter fault it answer after) is reads
+
+  -- It stands between two frames.
+  pub record StartsFrame (it : Decoder) : Type 0 where
+    pub no_fault : it.fault ≡ none
+    pub nothing_due : it.announced ≡ none
+    pub nothing_open : it.«open» ≡ []
+    pub none_counted : it.elements ≡ 0
+    pub starts_here : it.frame_offset ≡ it.inbox.offset
+    pub is_offset : it.inbox.offset < 2 ^ 64
+
+  pub nothing_read : (it : Decoder) → StartsFrame it → read_bytes it ≡ 0
+  nothing_read it starts = grind (starts.starts_here, starts.is_offset)

@@ -2,148 +2,126 @@
 from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
 from Rattle.rattlebell__redis.specs.Decoding use
-    Answer, Decoder, Move, Moves, Reads, Step, close, fails, gives, goes, heard, holds, holds_error, is_line_break,
-    is_push, most_bytes, next_move, past, placed, read_bytes, read_content, read_element, read_header, received, waits
-from Rattle.rattlebell__redis.specs.Lemmas.Decoding use by_innermost, reads_once
-from Rattle.rattlebell__redis.specs.Lemmas.Lines use line_extended
-from Rattle.rattlebell__redis.specs.Lemmas.RoundTrip use reads_by, runs_of
-from Rattle.rattlebell__redis.specs.Lemmas.Turns use HasGone, kept, line_is, move_next, next_of
+    Answer, Decoder, Move, Moves, Reads, Step, close, fails, gives, goes, heard, holds, holds_error, most_bytes,
+    next_move, past, placed, read_bytes, read_element, received, waits, with_more
+from Rattle.rattlebell__redis.specs.Lemmas.Cases use
+    AtElement, Starts, aggregate_at, at_content, at_header, closes_one, element_at, nested_push, no_break, no_byte,
+    no_type, opens_one, over_frame, over_line, reads_one, stray_break, too_deep, too_few, too_many, turn_at, unended,
+    whole_content, whole_header
+from Rattle.rattlebell__redis.specs.Lemmas.Decoding use by_innermost, reads_by, reads_once, runs_of
+from Rattle.rattlebell__redis.specs.Lemmas.Lines use extended, line_extended, line_is
+from Rattle.rattlebell__redis.specs.Lemmas.Turns use HasGone, kept, move_next, next_of
 from Rattle.rattlebell__redis.specs.Running use Runs, answers, goes_on
 from Rattle.rattlebell__redis.specs.Wire use
-    Element, Line, aggregate, broken, element_of, failure, invalid, line_of, parts, scalar, short, string, text_of_kind,
-    too_long, type_of, whole
-from Rattle.rattlebell__redis.types use
-    decode-Announced, decode-Frame, decode-Open, decode-Type, error-ProtocolError, reply-Reply
+    Element, Line, aggregate, element_of, failure, invalid, line_of, scalar, short, string, text_of_kind
+from Rattle.rattlebell__redis.types use decode-Frame, decode-Open, decode-Type, error-ProtocolError, reply-Reply
 from RattleGenerated.Prelude use Err, Ok, ThisTarget
-from native.Bool use eqb, leb, ltb
+from native.Bool use leb, ltb
 from native.List use drop, drop-append_of_le, length, lengths, take, take-append_of_le
-from std.Bool use false, ◌&&◌
+from std.Bool use false
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 mod _ ⦃this_target : ThisTarget⦄ (more : List ℕ) where
-  abbrev with_more : Decoder → Decoder
-  with_more it = record it { inbox = record it.inbox { text = it.inbox.text ++ more } }
-
   abbrev more_move : Move → Move
-  more_move (goes next) = goes (with_more next)
-  more_move (holds reply next) = holds reply (with_more next)
-  more_move (holds_error written next) = holds_error written (with_more next)
-  more_move (gives frame next) = gives frame (with_more next)
+  more_move (goes next) = goes (with_more more next)
+  more_move (holds reply next) = holds reply (with_more more next)
+  more_move (holds_error written next) = holds_error written (with_more more next)
+  more_move (gives frame next) = gives frame (with_more more next)
   more_move move = move
 
   -- A decoder that met a fault holds no bytes, whatever followed.
   abbrev answered_more : Option Answer → Decoder → Decoder
   answered_more (some (Err _)) after = after
-  answered_more _ after = with_more after
+  answered_more _ after = with_more more after
 
   past_more : (count : ℕ) (it : Decoder) → count ≤ length it.inbox.text
-      → past count (with_more it) ≡ with_more (past count it)
+      → past count (with_more more it) ≡ with_more more (past count it)
   past_more count it inside =
       ap (λ text. record (past count it) { inbox = record (past count it).inbox { text = text } })
         (drop-append_of_le count it.inbox.text more inside)
 
   heard_more : (element : Element) (offset : ℕ) (it : Decoder)
-      → heard element offset (with_more it) ≡ more_move (heard element offset it)
+      → heard element offset (with_more more it) ≡ more_move (heard element offset it)
   heard_more (scalar _) offset it = refl
   heard_more (failure _) offset it = refl
   heard_more (string kind size) offset it = by_bool (leb (read_bytes it + size + 2) (most_bytes it.limits))
       (λ fits. grind only fits) (λ long. grind only long)
-  heard_more (aggregate kind count) offset it =
-      by_bool (is_push kind && ltb 0 (length it.«open»)) (λ e. grind only e) (λ e.
-        by_bool (leb it.limits.max_depth (length it.«open»)) (λ deep. grind only (e, deep)) (λ room.
-          by_bool (ltb it.limits.max_elements (it.elements + parts kind count))
-            (λ many. grind only (e, room, many)) (λ few. grind only (e, room, few))))
+  heard_more (aggregate kind count) offset it = elim (aggregate_at it kind count) [
+    | nested_push nested ↦ grind only nested
+    | too_deep alone deep ↦ grind only (alone, deep)
+    | too_many alone room many ↦ grind only (alone, room, many)
+    | opens_one alone room few ↦ grind only (alone, room, few)
+  ]
   heard_more (invalid _) offset it = refl
 
-  header_more : (it : Decoder) → (read_header it ≡ waits → ⊥)
-      → read_header (with_more it) ≡ more_move (read_header it)
-  header_more it no_wait = with_text it.inbox.text refl
-    where
-      with_line : (type_byte : ℕ) (text : List ℕ) (type : decode-Type) (line : Line)
-          → it.inbox.text ≡ type_byte ∷ text → type_of type_byte ≡ some type
-          → line_of (it.limits.max_line_bytes + 1) text ≡ line
-          → read_header (with_more it) ≡ more_move (read_header it)
-      with_line type_byte text type short e t l = absurd (no_wait (grind only (e, t, l)))
-      with_line type_byte text type too_long e t l =
-          let longer_line = line_extended (it.limits.max_line_bytes + 1) text more (λ s. grind only (s, l)) in
-          grind only (e, t, l, longer_line)
-      with_line type_byte text type (broken _) e t l =
-          let longer_line = line_extended (it.limits.max_line_bytes + 1) text more (λ s. grind only (s, l)) in
-          grind only (e, t, l, longer_line)
-      with_line type_byte text type (whole held rest) e t l =
-          let longer_line = line_extended (it.limits.max_line_bytes + 1) text more (λ s. grind only (s, l)) in
-          let size = length held + 3 in
-          let inside : size ≤ length it.inbox.text = grind (e, line_is _ text held rest l, lengths) in
-          let same = past_more size it inside in
-          by_bool (leb (read_bytes it + size) it.limits.max_frame_bytes)
-            (λ fits.
-              grind only (e, t, l, longer_line, fits, same,
-                heard_more (element_of type held) it.inbox.offset (past size it)))
-            (λ long. grind only (e, t, l, longer_line, long))
-
-      with_type : (type_byte : ℕ) (text : List ℕ) (type : Option decode-Type)
-          → it.inbox.text ≡ type_byte ∷ text → type_of type_byte ≡ type
-          → read_header (with_more it) ≡ more_move (read_header it)
-      with_type type_byte text none e t = grind only (e, t)
-      with_type type_byte text (some type) e t = with_line type_byte text type _ e t refl
-
-      with_text : (text : List ℕ) → it.inbox.text ≡ text → read_header (with_more it) ≡ more_move (read_header it)
-      with_text [] e = absurd (no_wait (grind only e))
-      with_text (type_byte ∷ text) e = with_type type_byte text _ e refl
-
-  content_more : (announced : decode-Announced) (it : Decoder) → (read_content announced it ≡ waits → ⊥)
-      → read_content announced (with_more it) ≡ more_move (read_content announced it)
-  content_more announced it no_wait =
-      let size = announced.length in
-      let text = it.inbox.text in
-      by_bool (ltb (length text) (size + 2)) (λ less. absurd (no_wait (grind only less))) (λ enough.
-        let inside : size + 2 ≤ length text = grind only enough in
-        let still : ltb (length (text ++ more)) (size + 2) ≡ false = grind (lengths, inside) in
-        let taken = take-append_of_le size text more (grind only inside) in
-        let after : take 2 (drop size (text ++ more)) ≡ take 2 (drop size text) =
-          ap (take 2) (drop-append_of_le size text more (grind only inside))
-            ∙ take-append_of_le 2 (drop size text) more (grind (lengths, inside)) in
-        let same = past_more (size + 2) it inside in
-        let mid : Decoder = record (past (size + 2) it) { announced = none } in
-        by_bool (is_line_break (take 2 (drop size text)))
-          (λ ends.
-            grind only (enough, still, taken, after, same, ends,
-              heard_more (text_of_kind announced.kind (take size text)) announced.offset mid))
-          (λ no_end. grind only (enough, still, after, no_end)))
-
   read_more_of : (it : Decoder) → (read_element it ≡ waits → ⊥)
-      → read_element (with_more it) ≡ more_move (read_element it)
-  read_more_of it = by_announced it.announced refl
+      → read_element (with_more more it) ≡ more_move (read_element it)
+  read_more_of it no_wait = by_case (element_at it)
     where
-      by_announced : (announced : Option decode-Announced) → it.announced ≡ announced
-          → (read_element it ≡ waits → ⊥) → read_element (with_more it) ≡ more_move (read_element it)
-      by_announced none e no_wait = grind only (e, header_more it (λ is. no_wait (grind only (is, e))))
-      by_announced (some announced) e no_wait =
-          grind only (e, content_more announced it (λ is. no_wait (grind only (is, e))))
+      -- A line that has ended stays the same.
+      still : {type_byte : ℕ} {text : List ℕ} {type : decode-Type} {line : Line}
+          → Starts it type_byte text type line → (line ≡ short → ⊥)
+          → line_of (it.limits.max_line_bytes + 1) (text ++ more) ≡ extended more line
+      still {text = text} starts no_short =
+          line_extended (it.limits.max_line_bytes + 1) text more (λ is. no_short (sym starts.2 ∙ is))
+            ∙ ap (extended more) starts.2
 
-  close_more : (full : decode-Open) (it : Decoder) → close full (with_more it) ≡ more_move (close full it)
+      -- And so do a content that has come, and the two bytes behind it.
+      content_stays : (size : ℕ) → ltb (length it.inbox.text) (size + 2) ≡ false
+          → (ltb (length (it.inbox.text ++ more)) (size + 2) ≡ false)
+            × (take size (it.inbox.text ++ more) ≡ take size it.inbox.text)
+            × (take 2 (drop size (it.inbox.text ++ more)) ≡ take 2 (drop size it.inbox.text))
+      content_stays size enough =
+          let text = it.inbox.text in
+          (grind (lengths, enough), take-append_of_le size text more (grind only enough),
+            ap (take 2) (drop-append_of_le size text more (grind only enough))
+              ∙ take-append_of_le 2 (drop size text) more (grind (lengths, enough)))
+
+      by_case : AtElement it → read_element (with_more more it) ≡ more_move (read_element it)
+      by_case (at_header due (no_byte e)) = absurd (no_wait (grind only (due, e)))
+      by_case (at_header due (no_type e t)) = grind only (due, e, t)
+      by_case (at_header due (unended starts)) = absurd (no_wait (grind only (due, starts)))
+      by_case (at_header due (over_line starts)) = grind only (due, starts, still starts (λ is. grind only is))
+      by_case (at_header due (stray_break _ starts)) = grind only (due, starts, still starts (λ is. grind only is))
+      by_case (at_header due (over_frame starts long)) =
+          grind only (due, starts, still starts (λ is. grind only is), long)
+      by_case (at_header due (whole_header _ text type held rest starts fits)) =
+          let size = length held + 3 in
+          let inside : size ≤ length it.inbox.text =
+            grind (starts, (line_is _ text held rest starts.2).0, lengths) in
+          grind only (due, starts, still starts (λ is. grind only is), fits, past_more size it inside,
+            heard_more (element_of type held) it.inbox.offset (past size it))
+      by_case (at_content _ due (too_few less)) = absurd (no_wait (grind only (due, less)))
+      by_case (at_content announced due (no_break enough no_end)) =
+          grind only (due, enough, content_stays announced.length enough, no_end)
+      by_case (at_content announced due (whole_content enough ends)) =
+          let size = announced.length in
+          let mid : Decoder = record (past (size + 2) it) { announced = none } in
+          grind only (due, enough, content_stays size enough, ends, past_more (size + 2) it (grind only enough),
+            heard_more (text_of_kind announced.kind (take size it.inbox.text)) announced.offset mid)
+
+  close_more : (full : decode-Open) (it : Decoder) → close full (with_more more it) ≡ more_move (close full it)
   close_more full it = grind
 
   -- A step that does not wait stays the same when more bytes follow.
-  move_more : (it : Decoder) → (next_move it ≡ waits → ⊥) → next_move (with_more it) ≡ more_move (next_move it)
-  move_more it no_wait = by_innermost it.«open»
-      (λ e. grind only (e.0, read_more_of it (λ is. no_wait (grind only (is, e.0)))))
-      (λ around last e. by_bool (eqb (length last.items) last.count)
-        (λ full. grind only (e, full, close_more last (record it { «open» = around })))
-        (λ not_full. grind only (e, not_full, read_more_of it (λ is. no_wait (grind only (is, e, not_full))))))
+  move_more : (it : Decoder) → (next_move it ≡ waits → ⊥) → next_move (with_more more it) ≡ more_move (next_move it)
+  move_more it no_wait = elim (turn_at it.«open») [
+    | closes_one around last _ _ taken ↦ grind only (taken, close_more last (record it { «open» = around }))
+    | reads_one taken ↦ grind only (taken, read_more_of it (λ is. no_wait (grind only (is, taken))))
+  ]
 
   placed_more : (reply : reply-Reply) (next after : Decoder) (answer : Option Answer)
-      → (answer, after) ≡ placed reply next → (answer, answered_more answer after) ≡ placed reply (with_more next)
+      → (answer, after) ≡ placed reply next → (answer, answered_more answer after) ≡ placed reply (with_more more next)
   placed_more reply next after answer put = by_innermost next.«open»
       (λ is. grind only (put, is.0))
       (λ around last is. grind only (put, is))
 
   moves_more : (move : Move) (before after : Decoder) (answer : Option Answer)
       → Moves move before answer after → (answer ≡ some (Ok none) → ⊥)
-      → Moves (more_move move) (with_more before) answer (answered_more answer after)
+      → Moves (more_move move) (with_more more before) answer (answered_more answer after)
   moves_more waits _ _ _ (is, _) no_wait = absurd (no_wait is)
   moves_more (fails _ _) _ _ _ (is, same) _ = (is, grind only (is, same))
   moves_more (goes _) _ _ _ (is, same) _ = (is, grind only (is, same))
@@ -154,15 +132,15 @@ mod _ ⦃this_target : ThisTarget⦄ (more : List ℕ) where
 
   step_more : (before after : Decoder) (answer : Option Answer)
       → Step before answer after → (answer ≡ some (Ok none) → ⊥)
-      → Step (with_more before) answer (answered_more answer after)
+      → Step (with_more more before) answer (answered_more answer after)
   step_more before after answer step no_wait =
-      subst (λ move. Moves move (with_more before) answer (answered_more answer after))
+      subst (λ move. Moves move (with_more more before) answer (answered_more answer after))
         (sym (move_more before (λ is.
           no_wait (subst (λ move. Moves move before answer after) is step).0)))
         (moves_more (next_move before) before after answer step no_wait)
 
   runs_more : {before after : Decoder} {answer : Answer} → Runs Step before answer after → (answer ≡ Ok none → ⊥)
-      → Runs Step (with_more before) answer (answered_more (some answer) after)
+      → Runs Step (with_more more before) answer (answered_more (some answer) after)
   runs_more {before = before} {after = after} {answer = answer} (answers step) no_wait =
       answers (step_more before after (some answer) step (λ is. no_wait (grind only is)))
   runs_more {before = before} (goes_on {between = between} step rest) no_wait =

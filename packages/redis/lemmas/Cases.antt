@@ -1,0 +1,114 @@
+-- The cases that a turn of a decoder meets, each with what is known in it. A proof about `next_move` goes through them.
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.rattlebell__redis.specs.Decoding use Decoder, full_taken, innermost, is_line_break, is_push, read_bytes
+from Rattle.rattlebell__redis.specs.Lemmas.Decoding use by_innermost
+from Rattle.rattlebell__redis.specs.Wire use Line, broken, line_of, parts, short, too_long, type_of, whole
+from Rattle.rattlebell__redis.types use decode-Aggregate, decode-Announced, decode-Open, decode-Type
+from RattleGenerated.Prelude use ThisTarget
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- The innermost aggregate is taken out if it has all its elements, and closes. Else an element is read.
+pub data AtTurn (opens : List decode-Open) : Type 0 where
+  closes_one : (around : List decode-Open) (last : decode-Open) → innermost opens ≡ some (around, last)
+      → length last.items ≡ last.count → full_taken opens ≡ (some last, around) → AtTurn opens
+  reads_one : full_taken opens ≡ (none, opens) → AtTurn opens
+
+pub turn_at : (opens : List decode-Open) → AtTurn opens
+turn_at opens = by_innermost opens
+    (λ is. reads_one (grind only is.0))
+    (λ around last is. by_bool (eqb (length last.items) last.count)
+      (λ full. closes_one around last is (grind only full) (grind only (is, full)))
+      (λ not_full. reads_one (grind only (is, not_full))))
+
+mod _ ⦃this_target : ThisTarget⦄ (it : Decoder) where
+  -- The first byte names the type, and the bytes behind it start with this line.
+  abbrev pub Starts : (type_byte : ℕ) (text : List ℕ) (type : decode-Type) (line : Line) → Type 0
+  Starts type_byte text type line =
+      (it.inbox.text ≡ type_byte ∷ text) × (type_of type_byte ≡ some type)
+      × (line_of (it.limits.max_line_bytes + 1) text ≡ line)
+
+  pub data AtHeader : Type 0 where
+    no_byte : it.inbox.text ≡ [] → AtHeader
+    no_type : {type_byte : ℕ} {text : List ℕ} → it.inbox.text ≡ type_byte ∷ text → type_of type_byte ≡ none
+        → AtHeader
+    unended : {type_byte : ℕ} {text : List ℕ} {type : decode-Type} → Starts type_byte text type short → AtHeader
+    over_line : {type_byte : ℕ} {text : List ℕ} {type : decode-Type} → Starts type_byte text type too_long
+        → AtHeader
+    stray_break : {type_byte : ℕ} {text : List ℕ} {type : decode-Type} (index : ℕ)
+        → Starts type_byte text type (broken index) → AtHeader
+    over_frame : {type_byte : ℕ} {text : List ℕ} {type : decode-Type} {held rest : List ℕ}
+        → Starts type_byte text type (whole held rest)
+        → leb (read_bytes it + (length held + 3)) it.limits.max_frame_bytes ≡ false → AtHeader
+    whole_header : (type_byte : ℕ) (text : List ℕ) (type : decode-Type) (held rest : List ℕ)
+        → Starts type_byte text type (whole held rest)
+        → leb (read_bytes it + (length held + 3)) it.limits.max_frame_bytes ≡ true → AtHeader
+
+  pub data AtContent (size : ℕ) : Type 0 where
+    too_few : ltb (length it.inbox.text) (size + 2) ≡ true → AtContent size
+    no_break : ltb (length it.inbox.text) (size + 2) ≡ false
+        → is_line_break (take 2 (drop size it.inbox.text)) ≡ false → AtContent size
+    whole_content : ltb (length it.inbox.text) (size + 2) ≡ false
+        → is_line_break (take 2 (drop size it.inbox.text)) ≡ true → AtContent size
+
+  pub data AtElement : Type 0 where
+    at_header : it.announced ≡ none → AtHeader → AtElement
+    at_content : (announced : decode-Announced) → it.announced ≡ some announced → AtContent announced.length
+        → AtElement
+
+  -- A header announces an aggregate.
+  pub data AtAggregate (kind : decode-Aggregate) (count : ℕ) : Type 0 where
+    nested_push : (is_push kind && ltb 0 (length it.«open»)) ≡ true → AtAggregate kind count
+    too_deep : (is_push kind && ltb 0 (length it.«open»)) ≡ false
+        → leb it.limits.max_depth (length it.«open») ≡ true → AtAggregate kind count
+    too_many : (is_push kind && ltb 0 (length it.«open»)) ≡ false
+        → leb it.limits.max_depth (length it.«open») ≡ false
+        → ltb it.limits.max_elements (it.elements + parts kind count) ≡ true → AtAggregate kind count
+    opens_one : (is_push kind && ltb 0 (length it.«open»)) ≡ false
+        → leb it.limits.max_depth (length it.«open») ≡ false
+        → ltb it.limits.max_elements (it.elements + parts kind count) ≡ false → AtAggregate kind count
+
+  header_at : AtHeader
+  header_at = with_text it.inbox.text refl
+    where
+      with_line : (type_byte : ℕ) (text : List ℕ) (type : decode-Type) (line : Line)
+          → Starts type_byte text type line → AtHeader
+      with_line _ _ _ short starts = unended starts
+      with_line _ _ _ too_long starts = over_line starts
+      with_line _ _ _ (broken index) starts = stray_break index starts
+      with_line type_byte text type (whole held rest) starts =
+          by_bool (leb (read_bytes it + (length held + 3)) it.limits.max_frame_bytes)
+            (λ fits. whole_header type_byte text type held rest starts fits) (λ long. over_frame starts long)
+
+      with_type : (type_byte : ℕ) (text : List ℕ) (type : Option decode-Type)
+          → it.inbox.text ≡ type_byte ∷ text → type_of type_byte ≡ type → AtHeader
+      with_type _ _ none e t = no_type e t
+      with_type type_byte text (some type) e t = with_line type_byte text type _ (e, t, refl)
+
+      with_text : (text : List ℕ) → it.inbox.text ≡ text → AtHeader
+      with_text [] e = no_byte e
+      with_text (type_byte ∷ text) e = with_type type_byte text _ e refl
+
+  content_at : (size : ℕ) → AtContent size
+  content_at size = by_bool (ltb (length it.inbox.text) (size + 2))
+      (λ less. too_few less)
+      (λ enough. by_bool (is_line_break (take 2 (drop size it.inbox.text)))
+        (λ ends. whole_content enough ends) (λ no_end. no_break enough no_end))
+
+  pub element_at : AtElement
+  element_at = with_announced it.announced refl
+    where
+      with_announced : (announced : Option decode-Announced) → it.announced ≡ announced → AtElement
+      with_announced none due = at_header due header_at
+      with_announced (some announced) due = at_content announced due (content_at announced.length)
+
+  pub aggregate_at : (kind : decode-Aggregate) (count : ℕ) → AtAggregate kind count
+  aggregate_at kind count = by_bool (is_push kind && ltb 0 (length it.«open»)) (λ nested. nested_push nested) (λ alone.
+      by_bool (leb it.limits.max_depth (length it.«open»)) (λ deep. too_deep alone deep) (λ room.
+        by_bool (ltb it.limits.max_elements (it.elements + parts kind count))
+          (λ many. too_many alone room many) (λ few. opens_one alone room few)))
