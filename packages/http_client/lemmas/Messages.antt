@@ -1,1 +1,392 @@
 -- That an exchange reads a written response whole, and leaves the bytes behind it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.core.specs.Sequences.Slice.Nested use flattened
+from Rattle.rattlebell__http_client.specs.Exchange use
+    Exchange, Outcome, after_chunk_line, answers, body_reading, chunk_line_turn, finished, framed, gives_until_close,
+    goes, head_outcome, head_turn, is_sent, left_with, new_exchange, next_event, settles, size_turn, trailers_turn,
+    turned
+from Rattle.rattlebell__http_client.specs.Framing use frame
+from Rattle.rattlebell__http_client.specs.Headers use is_empty, no_headers
+from Rattle.rattlebell__http_client.specs.Lemmas.Cutting use
+    ReadsTo, Stops, Uses, arrived, by_byte, calls_answer, ended_answers, gives_on, reads_alike, stops
+from Rattle.rattlebell__http_client.specs.Lemmas.Lines use line_written, text_is_plain
+from Rattle.rattlebell__http_client.specs.Lemmas.Turns use after_turn, data_gives, until_gives, with_left
+from Rattle.rattlebell__http_client.specs.Lemmas.Written use
+    fields_are_read, head_is_read, size_is_read, size_line_is_text
+from Rattle.rattlebell__http_client.specs.Messages use
+    EndsBefore, WrittenBody, WrittenChunk, WrittenField, WrittenHead, content_of, declared_by, fields_text,
+    fits_framing, fits_head, fits_in, fits_line, in_chunks, is_written_body, is_written_chunk, is_written_field,
+    is_written_head, of_length, said, said_by, size_line, trailers_of, until_close, written_body, written_head
+from Rattle.rattlebell__http_client.specs.Responses use new_field_reader, new_head_reader, whole
+from Rattle.rattlebell__http_client.specs.Syntax use chunk_text, largest_number, line_end
+from Rattle.rattlebell__http_client.types use
+    ChunkEnd, ChunkLine, Closes, Data, Ended, HandsOver, Interim, MustClose, Persists, Reusable,
+    TooManyInterimResponses, Trailers, UntilClose, exchange-Connection, exchange-Event, exchange-Reading,
+    exchange-Sending, framing-Asked, framing-Framing, headers-Headers, limits-Limits
+from RattleGenerated.Prelude use Err, Ok, ⊤
+from RattleLanguage.Options use all
+from native.Bool use eqb
+from native.List use drop_left, length, lengths, take, take-nil, take_left, take_of_length-le
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, map, map-append, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The head
+
+settled : (outcome : Outcome) → turned next_event (settles outcome) ≡ outcome
+settled (Ok (event, next)) = refl
+settled (Err error) = refl
+
+-- An exchange that waits for a head gives the event of the one it gets, and leaves what stands behind it.
+pub head_is_answered : (it : Exchange) (head : WrittenHead) (behind : List ℕ)
+    → is_written_head head ≡ true → fits_head it.limits (written_head head) head.fields ≡ true
+    → let reading = exchange-Reading.Head (new_head_reader it.limits) in
+      next_event (left_with it reading (written_head head ++ behind))
+        ≡ head_outcome (left_with it reading behind) (said_by head)
+head_is_answered it head behind is fits =
+    let now = left_with it (exchange-Reading.Head (new_head_reader it.limits)) (written_head head ++ behind) in
+    after_turn now (ap (head_turn now) (head_is_read head it.limits behind is fits))
+      ∙ settled (head_outcome (left_with it now.reading behind) (said_by head))
+
+-- ---- The body
+
+-- The end of a response, with the bytes behind it, and how many bytes of a body the limits had left.
+abbrev pub end_at : Exchange → (trailers : headers-Headers) (behind : List ℕ) (left : ℕ) → Outcome
+end_at it trailers behind left = Ok (some (exchange-Event.End trailers), with_left it (Ended trailers) behind left)
+
+-- A body or a chunk that has come whole is given at once.
+data_is_read : (it : Exchange) (is_chunk : Bool) (content rest : List ℕ)
+    → 1 ≤ length content → length content ≤ it.body_bytes_left
+    → next_event (left_with it (Data (length content) is_chunk) (content ++ rest))
+      ≡ Ok (some (exchange-Event.Body content),
+        with_left it (Data 0 is_chunk) rest (it.body_bytes_left - length content))
+data_is_read it is_chunk [] rest some_bytes _ = absurd (omega only some_bytes)
+data_is_read it is_chunk (y ∷ content) rest _ fits =
+    let whole = y ∷ content in
+    let now = left_with it (Data (length whole) is_chunk) (whole ++ rest) in
+    let none_left : length whole - length whole ≡ 0 = omega in
+    after_turn now (data_gives now (length whole) is_chunk y content omega fits (take_left whole rest))
+      ∙ (λ i. Ok (some (exchange-Event.Body whole),
+        with_left it (Data (none_left i) is_chunk) (drop_left whole rest i) (it.body_bytes_left - length whole)))
+
+chunk_line_read : (it : Exchange) (chunk : WrittenChunk) (rest : List ℕ)
+    → is_written_chunk chunk ≡ true → fits_line it.limits chunk ≡ true → length chunk.content ≤ largest_number
+    → next_event (left_with it ChunkLine (size_line chunk ++ line_end ++ rest))
+      ≡ next_event (left_with it (after_chunk_line it.limits (length chunk.content)) rest)
+chunk_line_read it chunk rest is fits small =
+    let line = size_line chunk in
+    let now = left_with it ChunkLine (line ++ line_end ++ rest) in
+    after_turn now (ap (chunk_line_turn now) (line_written it.limits.max_chunk_line_bytes line rest
+        (text_is_plain line (size_line_is_text chunk is)) (grind only fits))
+      ∙ ap (λ size. size_turn now size rest) (size_is_read chunk is small))
+
+chunk_is_read : (it : Exchange) (chunk : WrittenChunk) (rest : List ℕ)
+    → is_written_chunk chunk ≡ true → fits_line it.limits chunk ≡ true → 1 ≤ length chunk.content
+    → length chunk.content ≤ it.body_bytes_left → it.body_bytes_left ≤ largest_number
+    → next_event (left_with it ChunkLine (chunk_text (size_line chunk) chunk.content ++ rest))
+      ≡ Ok (some (exchange-Event.Body chunk.content),
+        with_left it (Data 0 true) (line_end ++ rest) (it.body_bytes_left - length chunk.content))
+chunk_is_read it chunk rest is fits some_bytes within small =
+    let content = chunk.content in
+    let text : chunk_text (size_line chunk) content ++ rest
+      ≡ size_line chunk ++ line_end ++ (content ++ (line_end ++ rest)) = grind only (append_assoc) in
+    ap (λ text. next_event (left_with it ChunkLine text)) text
+      ∙ chunk_line_read it chunk (content ++ (line_end ++ rest)) is fits (omega only (within, small))
+      ∙ ap (λ reading. next_event (left_with it reading (content ++ (line_end ++ rest))))
+        (is_data (length content) some_bytes)
+      ∙ data_is_read it true content (line_end ++ rest) some_bytes within
+  where
+  is_data : (size : ℕ) → 1 ≤ size → after_chunk_line it.limits size ≡ Data size true
+  is_data zero some_bytes = absurd (omega only some_bytes)
+  is_data (suc size) _ = refl
+
+-- The end of a chunk goes on with the next line.
+chunk_end_read : (it : Exchange) (rest : List ℕ)
+    → next_event (left_with it (Data 0 true) (line_end ++ rest)) ≡ next_event (left_with it ChunkLine rest)
+chunk_end_read it rest =
+    after_turn (left_with it (Data 0 true) (line_end ++ rest)) refl
+      ∙ after_turn (left_with it ChunkEnd (line_end ++ rest)) refl
+
+trailers_are_read : (it : Exchange) (trailers : List WrittenField) (behind : List ℕ)
+    → all is_written_field trailers ≡ true → fits_head it.limits (fields_text trailers) trailers ≡ true
+    → let reading = Trailers (new_field_reader it.limits) in
+      next_event (left_with it reading (fields_text trailers ++ behind))
+        ≡ end_at it (said trailers) behind it.body_bytes_left
+trailers_are_read it trailers behind are fits =
+    let now = left_with it (Trailers (new_field_reader it.limits)) (fields_text trailers ++ behind) in
+    after_turn now (ap (trailers_turn now)
+        (fields_are_read trailers (new_field_reader it.limits) behind are (grind only fits) (grind only fits)))
+      ∙ ended_answers (left_with it (Ended (said trailers)) behind) (said trailers) refl
+
+reads_as : {it : Exchange} {events events' : List exchange-Event} {outcome outcome' : Outcome}
+    → events ≡ events' → outcome ≡ outcome' → ReadsTo it events outcome → ReadsTo it events' outcome'
+reads_as {it = it} {events' = events'} {outcome = outcome} same same' =
+    λ reads_on. subst (ReadsTo it events') same' (subst (λ events. ReadsTo it events outcome) same reads_on)
+
+-- The exchange once it has read a body.
+abbrev pub past_body : Exchange → WrittenBody → (behind : List ℕ) → Exchange
+past_body it body behind =
+    with_left it (Ended (trailers_of body)) behind (it.body_bytes_left - length (content_of body))
+
+abbrev pub body_events : WrittenBody → List exchange-Event
+body_events body = by_byte (exchange-Event.Body (content_of body))
+
+abbrev ReadsBody : Exchange → exchange-Reading → WrittenBody → (behind : List ℕ) → Type 0
+ReadsBody it reading body behind =
+    ReadsTo (left_with it reading (written_body body ++ behind)) (body_events body)
+      (Ok (some (exchange-Event.End (trailers_of body)), past_body it body behind))
+
+none_there : (text : List ℕ) → is_empty text ≡ true → text ≡ []
+none_there [] _ = refl
+none_there (x ∷ text) is = absurd (grind only is)
+
+some_there : (text : List ℕ) → is_empty text ≡ false → 1 ≤ length text
+some_there [] is = absurd (grind only is)
+some_there (x ∷ text) _ = omega
+
+chunks_are_read : (chunks : List WrittenChunk) (last : WrittenChunk) (trailers : List WrittenField) (it : Exchange)
+    (behind : List ℕ)
+    → let body = in_chunks chunks last trailers in
+      is_written_body body ≡ true → fits_framing it.limits body ≡ true
+    → length (content_of body) ≤ it.body_bytes_left → it.body_bytes_left ≤ largest_number
+    → ReadsBody it ChunkLine body behind
+chunks_are_read [] last trailers it behind is fits _ small =
+    let rest = fields_text trailers ++ behind in
+    let text : written_body (in_chunks [] last trailers) ++ behind ≡ size_line last ++ line_end ++ rest =
+      grind only (append_assoc) in
+    let empty : last.content ≡ [] = none_there last.content (grind only is) in
+    let left : it.body_bytes_left ≡ it.body_bytes_left - 0 = omega in
+    stops _
+      (ap (λ text. next_event (left_with it ChunkLine text)) text
+        ∙ chunk_line_read it last rest (grind only is) (grind only fits) (grind only empty)
+        ∙ ap (λ content. next_event (left_with it (after_chunk_line it.limits (length content)) rest)) empty
+        ∙ trailers_are_read it trailers behind (grind only is) (grind only fits)
+        ∙ ap (end_at it (said trailers) behind) left)
+      tt
+chunks_are_read (chunk ∷ chunks) last trailers it behind is fits within small =
+    let later = in_chunks chunks last trailers in
+    let rest = written_body later ++ behind in
+    let left = it.body_bytes_left - length chunk.content in
+    let text : written_body (in_chunks (chunk ∷ chunks) last trailers) ++ behind
+      ≡ chunk_text (size_line chunk) chunk.content ++ rest = grind only (append_assoc) in
+    let size : length (content_of (in_chunks (chunk ∷ chunks) last trailers))
+      ≡ length chunk.content + length (content_of later) = grind only (lengths) in
+    let next = with_left it ChunkLine rest left in
+    let left_is : left - length (content_of later)
+      ≡ it.body_bytes_left - length (content_of (in_chunks (chunk ∷ chunks) last trailers)) = omega only size in
+    reads_as (sym (map-append (λ byte. exchange-Event.Body [ byte ]) chunk.content (content_of later)))
+      (ap (end_at it (said trailers) behind) left_is)
+      (gives_on (exchange-Event.Body chunk.content)
+        (ap (λ text. next_event (left_with it ChunkLine text)) text
+          ∙ chunk_is_read it chunk rest (grind only is) (grind only fits) (some_there chunk.content (grind only is))
+            (omega only (size, within)) small)
+        (λ stop. stop)
+        (reads_alike (chunk_end_read next rest)
+          (chunks_are_read chunks last trailers next behind (grind only is) (grind only fits)
+            (omega only (size, within)) (omega only small))))
+
+-- A body of a declared length ends with its last byte.
+length_ends : (it : Exchange) (behind : List ℕ)
+    → next_event (left_with it (Data 0 false) behind) ≡ end_at it no_headers behind it.body_bytes_left
+length_ends it behind =
+    after_turn (left_with it (Data 0 false) behind) refl
+      ∙ ended_answers (left_with it (Ended no_headers) behind) no_headers refl
+
+-- A body until close ends where the server has closed its side and no byte is left.
+close_ends : (it : Exchange) (behind : List ℕ) → behind ≡ [] → it.is_closed ≡ true
+    → next_event (left_with it UntilClose behind) ≡ end_at it no_headers behind it.body_bytes_left
+close_ends it behind none_behind is_closed =
+    ap (λ text. next_event (left_with it UntilClose text)) none_behind
+      ∙ after_turn now (ap (λ content. gives_until_close now content []) (take-nil it.body_bytes_left)
+        ∙ ap (λ is_closed. cond is_closed (goes (record now { reading = Ended no_headers })) (answers none now))
+          is_closed)
+      ∙ ended_answers (left_with it (Ended no_headers) []) no_headers refl
+      ∙ ap (λ behind. end_at it no_headers behind it.body_bytes_left) (sym none_behind)
+  where
+  now : Exchange
+  now = left_with it UntilClose []
+
+-- What an exchange reads that gives a content at once, and ends.
+nothing_given : {start : Exchange} (it : Exchange) (behind : List ℕ)
+    → next_event start ≡ end_at it no_headers behind it.body_bytes_left
+    → ReadsTo start [] (end_at it no_headers behind (it.body_bytes_left - 0))
+nothing_given it behind ends =
+    let left : it.body_bytes_left ≡ it.body_bytes_left - 0 = omega in
+    stops _ (ends ∙ ap (end_at it no_headers behind) left) tt
+
+all_given : {start next : Exchange} (it : Exchange) (content behind : List ℕ)
+    → next_event start ≡ Ok (some (exchange-Event.Body content), next)
+    → next_event next ≡ end_at it no_headers behind (it.body_bytes_left - length content)
+    → ReadsTo start (by_byte (exchange-Event.Body content))
+      (end_at it no_headers behind (it.body_bytes_left - length content))
+all_given it content behind gives ends =
+    reads_as (append-nil (by_byte (exchange-Event.Body content))) refl
+      (gives_on (exchange-Event.Body content) gives (λ stop. stop) (stops _ ends tt))
+
+pub body_is_read : (body : WrittenBody) (it : Exchange) (behind : List ℕ)
+    → is_written_body body ≡ true → EndsBefore body behind it.is_closed → fits_framing it.limits body ≡ true
+    → length (content_of body) ≤ it.body_bytes_left → it.body_bytes_left ≤ largest_number
+    → ReadsBody it (body_reading (declared_by body)) body behind
+body_is_read (in_chunks chunks last trailers) it behind is _ fits within small =
+    chunks_are_read chunks last trailers it behind is fits within small
+body_is_read (of_length []) it behind _ _ _ _ _ = nothing_given it behind (length_ends it behind)
+body_is_read (of_length (x ∷ content)) it behind _ _ _ within _ =
+    let whole = x ∷ content in
+    all_given it whole behind (data_is_read it false whole behind omega within)
+      (length_ends (record it { body_bytes_left = it.body_bytes_left - length whole }) behind)
+body_is_read (until_close []) it behind _ (none_behind, is_closed) _ _ _ =
+    nothing_given it behind (close_ends it behind none_behind is_closed)
+body_is_read (until_close (x ∷ content)) it behind _ (none_behind, is_closed) _ within _ =
+    let whole = x ∷ content in
+    let now = left_with it UntilClose (whole ++ behind) in
+    let fits : take it.body_bytes_left (whole ++ behind) ≡ whole =
+      ap (λ behind. take it.body_bytes_left (whole ++ behind)) none_behind
+        ∙ ap (take it.body_bytes_left) (append-nil whole) ∙ take_of_length-le whole within in
+    all_given it whole behind
+      (after_turn now (until_gives now x content fits)
+        ∙ ap (λ text. Ok (some (exchange-Event.Body whole),
+          with_left it UntilClose text (it.body_bytes_left - length whole))) (drop_left whole behind))
+      (close_ends (record it { body_bytes_left = it.body_bytes_left - length whole }) behind none_behind is_closed)
+
+-- ---- The responses to one request
+
+abbrev waiting : Exchange → (text : List ℕ) → Exchange
+waiting it text = left_with it (exchange-Reading.Head (new_head_reader it.limits)) text
+
+-- Heads that a client takes for interim responses to what it asked.
+abbrev pub AreInterims : framing-Asked → limits-Limits → List WrittenHead → Type 0
+AreInterims asked limits [] = ⊤
+AreInterims asked limits (head ∷ heads) =
+    (is_written_head head ≡ true) × (fits_head limits (written_head head) head.fields ≡ true)
+      × (frame asked (said_by head) ≡ Ok framing-Framing.Interim) × AreInterims asked limits heads
+
+abbrev pub interim_events : List WrittenHead → List exchange-Event
+interim_events heads = map (λ head. Interim (said_by head).response) heads
+
+abbrev pub heads_text : List WrittenHead → List ℕ
+heads_text heads = flattened (map written_head heads)
+
+interims_are_read : (heads : List WrittenHead) (it : Exchange) (behind : List ℕ) {events : List exchange-Event}
+    {outcome : Outcome}
+    → AreInterims it.asked it.limits heads → length heads ≤ it.interim_responses_left
+    → ReadsTo (record (waiting it behind) { interim_responses_left = it.interim_responses_left - length heads })
+      events outcome
+    → ReadsTo (waiting it (heads_text heads ++ behind)) (interim_events heads ++ events) outcome
+interims_are_read [] it behind {events = events} {outcome = outcome} _ _ reads_on =
+    let left : it.interim_responses_left - 0 ≡ it.interim_responses_left = omega in
+    subst (λ left. ReadsTo (record (waiting it behind) { interim_responses_left = left }) events outcome) left reads_on
+interims_are_read (head ∷ heads) it behind {events = events} {outcome = outcome} (is, fits, asked_is, are) few
+    reads_on =
+    let rest = heads_text heads ++ behind in
+    let next = record it { interim_responses_left = it.interim_responses_left - 1 } in
+    let some_left : eqb it.interim_responses_left 0 ≡ false = grind only few in
+    let left : it.interim_responses_left - suc (length heads) ≡ it.interim_responses_left - 1 - length heads = omega in
+    gives_on (Interim (said_by head).response)
+      (ap (λ text. next_event (waiting it text)) (append_assoc (written_head head) (heads_text heads) behind)
+        ∙ head_is_answered it head rest is fits
+        ∙ ap (framed (waiting it rest) (said_by head).response) asked_is
+        ∙ ap (λ is_none. cond is_none (Err TooManyInterimResponses)
+          (Ok (some (Interim (said_by head).response), waiting next rest))) some_left)
+      (λ stop. stop)
+      (interims_are_read heads next behind are (omega only few)
+        (subst (λ left. ReadsTo (record (waiting it behind) { interim_responses_left = left }) events outcome) left
+          reads_on))
+
+-- The final response, its body, and the end.
+response_is_read : (it : Exchange) (head : WrittenHead) (body : WrittenBody) (behind : List ℕ) (persists : Bool)
+    → is_written_head head ≡ true → is_written_body body ≡ true → fits_in it.limits head body ≡ true
+    → it.body_bytes_left ≡ it.limits.max_body_bytes → it.body_bytes_left ≤ largest_number
+    → frame it.asked (said_by head) ≡ Ok (framing-Framing.Final (declared_by body) persists)
+    → EndsBefore body behind it.is_closed
+    → ReadsTo (waiting it (written_head head ++ (written_body body ++ behind)))
+      (exchange-Event.Response (said_by head).response ∷ body_events body)
+      (Ok (some (exchange-Event.End (trailers_of body)),
+        past_body (record it { after_end = cond persists Persists Closes }) body behind))
+response_is_read it head body behind persists is is_body fits full small asked_is ends =
+    let rest = written_body body ++ behind in
+    gives_on (exchange-Event.Response (said_by head).response)
+      (head_is_answered it head rest is (grind only fits)
+        ∙ ap (framed (waiting it rest) (said_by head).response) asked_is)
+      (λ stop. stop)
+      (body_is_read body (record it { after_end = cond persists Persists Closes }) behind is_body ends (grind only fits)
+        (grind only (fits, full)) small)
+
+-- The end of a connection that carries another protocol from here on.
+switch_is_read : (it : Exchange) (head : WrittenHead) (behind : List ℕ)
+    → is_written_head head ≡ true → fits_head it.limits (written_head head) head.fields ≡ true
+    → frame it.asked (said_by head) ≡ Ok framing-Framing.HandOver
+    → ReadsTo (waiting it (written_head head ++ behind)) [ exchange-Event.Response (said_by head).response ]
+      (Ok (some (exchange-Event.End no_headers),
+        record (left_with it (Ended no_headers) behind) { after_end = HandsOver }))
+switch_is_read it head behind is fits asked_is =
+    gives_on (exchange-Event.Response (said_by head).response)
+      (head_is_answered it head behind is fits ∙ ap (framed (waiting it behind) (said_by head).response) asked_is)
+      (λ stop. stop)
+      (stops _ (length_ends (record it { after_end = HandsOver }) behind) tt)
+
+-- Whatever parts the bytes of a response come in, and whenever a caller asks between them: it learns of each interim
+-- response, of the final one, and of each byte of its body, and the bytes behind the response are left. The connection
+-- can carry another request where both sides keep it, the request is sent whole, the server has not closed its side,
+-- and no byte is left.
+pub one_message : (asked : framing-Asked) (sending : exchange-Sending) (limits : limits-Limits)
+    (interims : List WrittenHead) (head : WrittenHead) (body : WrittenBody) (behind : List ℕ) (persists closes : Bool)
+    {last : Exchange} {events : List exchange-Event}
+    → AreInterims asked limits interims → length interims ≤ limits.max_interim_responses
+    → is_written_head head ≡ true → is_written_body body ≡ true → fits_in limits head body ≡ true
+    → limits.max_body_bytes ≤ largest_number
+    → frame asked (said_by head) ≡ Ok (framing-Framing.Final (declared_by body) persists)
+    → EndsBefore body behind closes
+    → Uses (new_exchange asked sending limits) last
+      (heads_text interims ++ (written_head head ++ (written_body body ++ behind))) closes events
+    → Stops (next_event last)
+    → (next : Exchange)
+      × (events ≡ interim_events interims ++ exchange-Event.Response (said_by head).response ∷ body_events body)
+      × (next_event last ≡ Ok (some (exchange-Event.End (trailers_of body)), next))
+      × (next.inbox.text ≡ behind)
+      × (finished next ≡ cond (is_sent sending && persists && not closes && is_empty behind) Reusable MustClose)
+one_message asked sending limits interims head body behind persists closes are few is is_body fits small asked_is ends
+    uses stop =
+    let rest = written_head head ++ (written_body body ++ behind) in
+    let start = arrived (new_exchange asked sending limits) (heads_text interims ++ rest) closes in
+    let now = record start { interim_responses_left = limits.max_interim_responses - length interims } in
+    let (same, same_end) = calls_answer refl uses stop (interims_are_read interims start rest are few
+      (response_is_read now head body behind persists is is_body fits refl small asked_is ends)) in
+    let next = past_body (record now { after_end = cond persists Persists Closes }) body behind in
+    (next, same, same_end, refl, by_end (is_sent sending) persists closes behind)
+  where
+  by_end : (is_sent persists closes : Bool) (behind : List ℕ)
+      → cond is_sent (elim (cond persists Persists Closes) [
+          | HandsOver ↦ exchange-Connection.HandedOver behind
+          | Persists ↦ cond closes MustClose (elim behind [ [] ↦ Reusable | _ ∷ _ ↦ MustClose ])
+          | Closes ↦ MustClose
+        ]) MustClose
+        ≡ cond (is_sent && persists && not closes && is_empty behind) Reusable MustClose
+  by_end false persists closes behind = refl
+  by_end true false closes behind = refl
+  by_end true true true behind = refl
+  by_end true true false [] = refl
+  by_end true true false (x ∷ behind) = refl
+
+-- The same of a response that hands the connection over to another protocol: the bytes behind its head are the first
+-- of that protocol.
+pub one_switch : (asked : framing-Asked) (sending : exchange-Sending) (limits : limits-Limits)
+    (interims : List WrittenHead) (head : WrittenHead) (behind : List ℕ) (closes : Bool)
+    {last : Exchange} {events : List exchange-Event}
+    → AreInterims asked limits interims → length interims ≤ limits.max_interim_responses
+    → is_written_head head ≡ true → fits_head limits (written_head head) head.fields ≡ true
+    → frame asked (said_by head) ≡ Ok framing-Framing.HandOver
+    → Uses (new_exchange asked sending limits) last (heads_text interims ++ (written_head head ++ behind)) closes events
+    → Stops (next_event last)
+    → (next : Exchange)
+      × (events ≡ interim_events interims ++ [ exchange-Event.Response (said_by head).response ])
+      × (next_event last ≡ Ok (some (exchange-Event.End no_headers), next))
+      × (finished next ≡ cond (is_sent sending) (exchange-Connection.HandedOver behind) MustClose)
+one_switch asked sending limits interims head behind closes are few is fits asked_is uses stop =
+    let rest = written_head head ++ behind in
+    let start = arrived (new_exchange asked sending limits) (heads_text interims ++ rest) closes in
+    let now = record start { interim_responses_left = limits.max_interim_responses - length interims } in
+    let (same, same_end) = calls_answer refl uses stop
+      (interims_are_read interims start rest are few (switch_is_read now head behind is fits asked_is)) in
+    (record (left_with now (Ended no_headers) behind) { after_end = HandsOver }, same, same_end, refl)

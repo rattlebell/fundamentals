@@ -1,0 +1,122 @@
+-- What a client sends as the body of a request, part by part, and that a reader gets back the parts joined.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Numbers.Writing use in_bits
+from Rattle.core.specs.Sequences.Slice.Nested use flattened
+from Rattle.rattlebell__http_client.specs.Exchange use Exchange, left_with, sent, sent_end
+from Rattle.rattlebell__http_client.specs.Headers use no_headers
+from Rattle.rattlebell__http_client.specs.Lemmas.Cutting use ReadsTo, by_byte
+from Rattle.rattlebell__http_client.specs.Lemmas.Messages use body_is_read, end_at
+from Rattle.rattlebell__http_client.specs.Lemmas.Written use hex_is_short, hex_is_size
+from Rattle.rattlebell__http_client.specs.Messages use
+    WrittenBody, WrittenChunk, content_of, fits_framing, in_chunks, is_written_body, written_body
+from Rattle.rattlebell__http_client.specs.Responses use in_ok
+from Rattle.rattlebell__http_client.specs.Syntax use chunk_text, largest_number
+from Rattle.rattlebell__http_client.types use
+    ChunkLine, error-SendError, exchange-Event, exchange-Sending, limits-Limits
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use leb, ltb
+from native.List use length, lengths
+from std.Bool use false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- The bytes that `send_body` gives for these parts, one call each, and `finish_body` behind them.
+abbrev pub sent_all : exchange-Sending → (parts : List (List ℕ)) → Result (List ℕ) error-SendError
+sent_all sending [] = in_ok (λ it. it.0) (sent_end sending)
+sent_all sending (part ∷ parts) = elim (sent sending part) [
+  | Err error ↦ Err error
+  | Ok (written, next) ↦ in_ok (λ rest. written ++ rest) (sent_all next parts)
+]
+
+-- A body of a declared length goes out as it is, and only where the parts have that length together.
+pub length_is_sent : (size : ℕ) (parts : List (List ℕ)) (written : List ℕ)
+    → sent_all (exchange-Sending.Sized size) parts ≡ Ok written
+    → (written ≡ flattened parts) × (length written ≡ size)
+length_is_sent zero [] written is = (grind only is, grind only is)
+length_is_sent (suc size) [] written is = absurd (grind only is)
+length_is_sent size (part ∷ parts) written is = by_bool (ltb size (length part))
+    (λ over. absurd (grind only (over, is)))
+    (λ fits. by_rest fits (sent_all (exchange-Sending.Sized (size - length part)) parts) refl
+      (length_is_sent (size - length part) parts))
+  where
+  by_rest : ltb size (length part) ≡ false → (rest : Result (List ℕ) error-SendError)
+      → sent_all (exchange-Sending.Sized (size - length part)) parts ≡ rest
+      → ((written : List ℕ) → sent_all (exchange-Sending.Sized (size - length part)) parts ≡ Ok written
+        → (written ≡ flattened parts) × (length written ≡ size - length part))
+      → (written ≡ part ++ flattened parts) × (length written ≡ size)
+  by_rest fits (Err error) made _ = absurd (grind only (fits, made, is))
+  by_rest fits (Ok rest) made later =
+      let (same, count) = later rest made in
+      let whole : written ≡ part ++ rest = grind only (fits, made, is) in
+      (whole ∙ ap (λ rest. part ++ rest) same, grind (whole, count, fits, lengths))
+
+-- ---- Chunks
+
+abbrev chunk_of : (content : List ℕ) → WrittenChunk
+chunk_of content = record { digits = in_bits false 4 (length content); extension = []; content = content }
+
+abbrev last_chunk : WrittenChunk
+last_chunk = record { digits = bytes "0"; extension = []; content = [] }
+
+-- An empty part has no chunk.
+abbrev chunks_of : (parts : List (List ℕ)) → List WrittenChunk
+chunks_of [] = []
+chunks_of ([] ∷ parts) = chunks_of parts
+chunks_of ((x ∷ part) ∷ parts) = chunk_of (x ∷ part) ∷ chunks_of parts
+
+abbrev chunked : (parts : List (List ℕ)) → WrittenBody
+chunked parts = in_chunks (chunks_of parts) last_chunk []
+
+sent_as_chunks : (parts : List (List ℕ)) → sent_all exchange-Sending.Chunked parts ≡ Ok (written_body (chunked parts))
+sent_as_chunks [] = refl
+sent_as_chunks ([] ∷ parts) = ap (in_ok (λ rest. [] ++ rest)) (sent_as_chunks parts)
+sent_as_chunks ((x ∷ part) ∷ parts) =
+    let content = x ∷ part in
+    let line = in_bits false 4 (length content) in
+    ap (in_ok (λ rest. chunk_text line content ++ rest)) (sent_as_chunks parts)
+      ∙ ap Ok (grind only (append_assoc, append-nil line))
+
+content_is : (parts : List (List ℕ)) → content_of (chunked parts) ≡ flattened parts
+content_is [] = refl
+content_is ([] ∷ parts) = content_is parts
+content_is ((x ∷ part) ∷ parts) = ap (λ rest. (x ∷ part) ++ rest) (content_is parts)
+
+are_written : (parts : List (List ℕ)) → is_written_body (chunked parts) ≡ true
+are_written [] = refl
+are_written ([] ∷ parts) = are_written parts
+are_written ((x ∷ part) ∷ parts) = grind only (hex_is_size (length (x ∷ part)), are_written parts)
+
+chunks_fit : (limits : limits-Limits) (parts : List (List ℕ))
+    → 18 ≤ limits.max_chunk_line_bytes → 2 ≤ limits.max_head_bytes → length (flattened parts) ≤ largest_number
+    → fits_framing limits (chunked parts) ≡ true
+chunks_fit limits [] line head _ = grind (line, head)
+chunks_fit limits ([] ∷ parts) line head small = chunks_fit limits parts line head small
+chunks_fit limits ((x ∷ part) ∷ parts) line head small =
+    let content = x ∷ part in
+    let size : length (content ++ flattened parts) ≡ length content + length (flattened parts) = grind only (lengths) in
+    let short = hex_is_short (length content) (omega only (size, small)) in
+    let digits = in_bits false 4 (length content) in
+    let same : length (digits ++ []) ≡ length digits = ap length (append-nil digits) in
+    let fits : leb (length (digits ++ []) + 2) limits.max_chunk_line_bytes ≡ true = grind only (same, short, line) in
+    grind only (fits, chunks_fit limits parts line head (omega only (size, small)))
+
+-- A reader that waits for the first chunk gets the parts joined, and the bytes behind the body are left. A size in
+-- hexadecimal digits has 16 at most, so a line of 18 bytes holds it.
+pub chunks_read_back : (parts : List (List ℕ)) (it : Exchange) (behind : List ℕ)
+    → 18 ≤ it.limits.max_chunk_line_bytes → 2 ≤ it.limits.max_head_bytes
+    → length (flattened parts) ≤ it.body_bytes_left → it.body_bytes_left ≤ largest_number
+    → (written : List ℕ) × (sent_all exchange-Sending.Chunked parts ≡ Ok written)
+      × ReadsTo (left_with it ChunkLine (written ++ behind)) (by_byte (exchange-Event.Body (flattened parts)))
+        (end_at it no_headers behind (it.body_bytes_left - length (flattened parts)))
+chunks_read_back parts it behind line head within small =
+    let body = chunked parts in
+    (written_body body, sent_as_chunks parts,
+      subst (λ content. ReadsTo (left_with it ChunkLine (written_body body ++ behind))
+          (by_byte (exchange-Event.Body content)) (end_at it no_headers behind (it.body_bytes_left - length content)))
+        (content_is parts)
+        (body_is_read body it behind (are_written parts) tt
+          (chunks_fit it.limits parts line head (omega only (within, small)))
+          (omega only (ap length (content_is parts), within)) small))

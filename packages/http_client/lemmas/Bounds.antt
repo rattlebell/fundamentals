@@ -1,18 +1,23 @@
 -- That no received byte is lost, and that what an exchange answers stays within its limits.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
-from Rattle.rattlebell__http_client.specs.Exchange use Answers, Exchange, Outcome, new_exchange, next_event, received
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.rattlebell__http_client.specs.Exchange use
+    Answers, Exchange, Outcome, fails, gives_part, new_exchange, next_event, received, settles, turn_at, turned
+from Rattle.rattlebell__http_client.specs.Headers use no_headers
 from Rattle.rattlebell__http_client.specs.Lemmas.Cutting use
-    Uses, asks, ends, error_stays, failed_answers, idle, receives, told
+    ReadsTo, Stops, Uses, any_cut, asks, by_byte, ended_answers, ends, error_stays, failed_answers, gives_on, idle,
+    receives, stops, told
 from Rattle.rattlebell__http_client.specs.Lemmas.Turns use
-    AnswerFits, FieldsFit, OutcomeKeeps, given, interims, next_keeps
+    AnswerFits, FieldsFit, OutcomeKeeps, after_turn, data_is, given, interims, next_keeps, taken
 from Rattle.rattlebell__http_client.types use
-    Failed, Interim, error-ResponseError, exchange-Event, exchange-Sending, framing-Asked, headers-Headers,
-    limits-Limits
+    BodyTooLarge, ClosedBeforeResponse, ClosedInsideResponse, Data, Ended, Failed, Interim, error-ResponseError,
+    exchange-Event, exchange-Sending, framing-Asked, headers-Headers, limits-Limits
 from RattleGenerated.Prelude use Err, Ok, ⊤
-from native.List use length, lengths
-from std.Bool use Bool
+from native.Bool use ltb
+from native.List use drop, length, length-append, lengths, take
+from std.Bool use Bool, cond, false, true
 from std.List use List, Sublistᴰ, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -124,6 +129,87 @@ no_byte_lost {it = it} {last = last} {content = content} (asks {next = next} {ev
       (keeps.framing ++ (given event ++ gone), whole,
         subst (λ bytes. Sublistᴰ bytes (keeps.framing ++ (given event ++ gone))) same
           (passed_by keeps.framing (passed_on (given event) order)))
+
+-- ---- A declared length
+
+-- What the next event is while so many bytes of a body are due.
+abbrev AfterLength : Exchange → (size : ℕ) → Outcome → Type 0
+AfterLength it size (Ok (some (exchange-Event.Body content), next)) =
+    (next.reading ≡ Data (size - length content) false) × (length content ≤ size)
+      × (it.inbox.text ≡ content ++ next.inbox.text)
+AfterLength it size (Ok (some (exchange-Event.End _), next)) = (size ≡ 0) × (it.inbox.text ≡ next.inbox.text)
+AfterLength it size (Ok (none, _)) = ⊤
+AfterLength it size (Err _) = ⊤
+AfterLength it size _ = ⊥
+
+length_step : (it : Exchange) (size : ℕ) → it.reading ≡ Data size false → AfterLength it size (next_event it)
+length_step it zero is =
+    subst (AfterLength it zero) (sym (after_turn it (ap (λ reading. turn_at reading it) is)
+      ∙ ended_answers (record it { reading = Ended no_headers }) no_headers refl)) (refl, refl)
+length_step it (suc left) is =
+    subst (AfterLength it (suc left))
+      (sym (after_turn it (ap (λ reading. turn_at reading it) is ∙ data_is it left false)))
+      (by_over (ltb it.body_bytes_left (suc left)))
+  where
+  by_end : (is_closed : Bool) → AfterLength it (suc left) (turned next_event (settles (cond is_closed
+      (Err (cond it.inbox.has_received ClosedInsideResponse ClosedBeforeResponse)) (Ok (none, it)))))
+  by_end true = tt
+  by_end false = tt
+
+  by_part : (content : List ℕ)
+      → (it.inbox.text ≡ content ++ drop (length content) it.inbox.text) × (length content ≤ suc left)
+      → AfterLength it (suc left) (turned next_event (gives_part it (suc left) false content))
+  by_part [] _ = by_end it.is_closed
+  by_part (x ∷ content) (parts, short) = (refl, short, parts)
+
+  by_over : (is_over : Bool) → AfterLength it (suc left) (turned next_event (cond is_over (fails BodyTooLarge)
+      (gives_part it (suc left) false (take (suc left) it.inbox.text))))
+  by_over true = tt
+  by_over false = by_part (take (suc left) it.inbox.text) (taken (suc left) it.inbox.text)
+
+length_is : {it last : Exchange} {events : List exchange-Event} {outcome : Outcome} (size : ℕ)
+    (trailers : headers-Headers)
+    → it.reading ≡ Data size false
+    → ReadsTo it events outcome → outcome ≡ Ok (some (exchange-Event.End trailers), last)
+    → (length (data_of events) ≡ size) × (it.inbox.text ≡ data_of events ++ last.inbox.text)
+length_is {it = it} size trailers is (stops outcome reached _) at_end =
+    let (none_left, same) = subst (AfterLength it size) (reached ∙ at_end) (length_step it size is) in
+    (sym none_left, same)
+length_is {it = it} {last = last} size trailers is (gives_on {next = next} {events = events} event reached on rest)
+    at_end = by_event event on (subst (AfterLength it size) reached (length_step it size is))
+      (λ left is. length_is left trailers is rest at_end)
+  where
+  by_event : (event : exchange-Event) → (Stops (Ok (some event, next)) → ⊥)
+      → AfterLength it size (Ok (some event, next))
+      → ((left : ℕ) → next.reading ≡ Data left false
+        → (length (data_of events) ≡ left) × (next.inbox.text ≡ data_of events ++ last.inbox.text))
+      → (length (data_of (by_byte event ++ events)) ≡ size)
+        × (it.inbox.text ≡ data_of (by_byte event ++ events) ++ last.inbox.text)
+  by_event (exchange-Event.End _) on _ _ = absurd (on tt)
+  by_event (Interim _) _ never _ = absurd never
+  by_event (exchange-Event.Response _) _ never _ = absurd never
+  by_event (exchange-Event.Body content) _ (reading, short, parts) later =
+      let (rest_is, behind) = later (size - length content) reading in
+      let given_is : data_of (by_byte (exchange-Event.Body content) ++ events) ≡ content ++ data_of events =
+        told_data (some (exchange-Event.Body content)) events in
+      let all : it.inbox.text ≡ (content ++ data_of events) ++ last.inbox.text =
+        parts ∙ ap (λ rest. content ++ rest) behind ∙ sym (append_assoc content (data_of events) last.inbox.text) in
+      (ap length given_is ∙ omega only (length-append content (data_of events), rest_is, short),
+        all ∙ ap (λ given. given ++ last.inbox.text) (sym given_is))
+
+-- From a head on that declares a body of so many bytes: where the response ends, the body has as many, and they are
+-- the next ones received.
+pub declared_length : {it last next : Exchange} {content : List ℕ} {closes : Bool} {events : List exchange-Event}
+    (size : ℕ) (trailers : headers-Headers)
+    → it.is_closed ≡ false → it.reading ≡ Data size false
+    → Uses it last content closes events
+    → next_event last ≡ Ok (some (exchange-Event.End trailers), next)
+    → (length (data_of events) ≡ size) × (it.inbox.text ++ content ≡ data_of events ++ next.inbox.text)
+declared_length {next = next} {events = events} size trailers is_open is uses at_end =
+    let (count, all) = length_is size trailers is
+      (any_cut (inl is_open) uses (stops _ refl (subst Stops (sym at_end) tt))) at_end in
+    let same : data_of (events ++ []) ≡ data_of events = ap data_of (append-nil events) in
+    (ap length (sym same) ∙ count, all ∙ ap (λ given. given ++ next.inbox.text) same)
 
 -- ---- The limits
 

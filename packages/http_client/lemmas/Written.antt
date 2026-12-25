@@ -1,0 +1,312 @@
+-- That the readers of a head, of trailers, and of the line of a chunk read what a server writes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Numbers.Decimal use few_digits
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.core.specs.Numbers.Radix use value_after
+from Rattle.core.specs.Numbers.Writing use digits_within, in_bits, symbol
+from Rattle.core.specs.Text.Char use digit_value, is_ascii_digit, is_ascii_hexdigit
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.rattlebell__http_client.specs.Framing use chunk_size, hex_digits_of, is_extension
+from Rattle.rattlebell__http_client.specs.Headers use added, new_field
+from Rattle.rattlebell__http_client.specs.Lemmas.Lines use line_written, text_is_plain
+from Rattle.rattlebell__http_client.specs.Lemmas.Reading use
+    after_first, after_is, after_line, after_status, fields_after, fields_step, first_is
+from Rattle.rattlebell__http_client.specs.Lemmas.Text use all_joined, value_between
+from Rattle.rattlebell__http_client.specs.Messages use
+    WrittenChunk, WrittenField, WrittenHead, fields_text, fits_head, is_size, is_written_chunk, is_written_extension,
+    is_written_field, is_written_head, reason_text, said, said_by, size_line, starts_extension, written_head
+from Rattle.rattlebell__http_client.specs.Responses use
+    field_of, is_folded, is_reason, less, line_of, new_field_reader, new_head_reader, read_after, read_fields,
+    read_head, reads, refuses, status_line, until, whole, with_line
+from Rattle.rattlebell__http_client.specs.Syntax use
+    is_blank, is_field_byte, is_field_text, is_token, is_token_byte, largest_number, line_end, number, trimmed,
+    without_blank_end
+from Rattle.rattlebell__http_client.types use limits-Limits, response-FieldReader, response-StatusLine
+from RattleGenerated.Prelude use Err, Ok
+from RattleLanguage.Options use all
+from native.Bool use eqb, ltb
+from native.List use length, lengths
+from native.Nat use pow-suc
+from std.Bool use cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- One field
+
+token_is_text : (text : List ℕ) → all is_token_byte text ≡ true → is_field_text text ≡ true
+token_is_text [] _ = refl
+token_is_text (x ∷ rest) is =
+    let here : is_field_byte x ≡ true = grind (is) in
+    grind only (here, token_is_text rest (grind only is))
+
+blanks_are_text : (text : List ℕ) → all is_blank text ≡ true → is_field_text text ≡ true
+blanks_are_text [] _ = refl
+blanks_are_text (x ∷ rest) is = grind (is, blanks_are_text rest (grind only is))
+
+until_colon : (name rest : List ℕ) → all is_token_byte name ≡ true
+    → until 0x3a (name ++ 0x3a ∷ rest) ≡ (name, 0x3a ∷ rest)
+until_colon [] rest _ = refl
+until_colon (x ∷ name) rest is =
+    let other : eqb x 0x3a ≡ false = grind (is) in
+    grind only (other, until_colon name rest (grind only is))
+
+-- The line without its end.
+abbrev field_line : WrittenField → List ℕ
+field_line it = it.name ++ bytes ":" ++ it.before ++ it.value ++ it.after
+
+name_bytes : (name : List ℕ) → is_token name ≡ true → all is_token_byte name ≡ true
+name_bytes [] is = absurd (grind only is)
+name_bytes (x ∷ name) is = is
+
+line_is_text : (it : WrittenField) → is_written_field it ≡ true → is_field_text (field_line it) ≡ true
+line_is_text it is =
+    grind only (is, all_joined is_field_byte, token_is_text it.name (name_bytes it.name (grind only is)),
+      blanks_are_text it.before (grind only is), blanks_are_text it.after (grind only is))
+
+at_colon : (it : WrittenField) → field_line it ≡ it.name ++ 0x3a ∷ (it.before ++ it.value ++ it.after)
+at_colon it = grind only (append_assoc)
+
+field_read : (it : WrittenField) → is_written_field it ≡ true
+    → field_of (field_line it) ≡ some (it.name, it.value)
+field_read it is =
+    let value = it.before ++ it.value ++ it.after in
+    let same : trimmed value ≡ it.value =
+      value_between it.before it.value it.after (grind only is) (grind only is) (grind only is) in
+    grind only (at_colon it, until_colon it.name value (name_bytes it.name (grind only is)), same, is)
+
+starts_unfolded : (name rest : List ℕ) → is_token name ≡ true → is_folded (name ++ rest) ≡ false
+starts_unfolded [] rest is = absurd (grind only is)
+starts_unfolded (x ∷ name) rest is = grind (is)
+
+line_read : (it : WrittenField) (reader : response-FieldReader) → is_written_field it ≡ true
+    → 1 ≤ reader.fields_left
+    → with_line reader (field_line it) ≡ Ok (record reader {
+        headers = added reader.headers (new_field (in_lowercase it.name) it.value false);
+        fields_left = reader.fields_left - 1
+      })
+line_read it reader is room =
+    grind only (field_read it is, at_colon it, room,
+      starts_unfolded it.name (0x3a ∷ (it.before ++ it.value ++ it.after)) (grind only is))
+
+-- ---- The fields
+
+pub fields_are_read : (fields : List WrittenField) (reader : response-FieldReader) (behind : List ℕ)
+    → all is_written_field fields ≡ true
+    → length (fields_text fields) ≤ reader.bytes_left
+    → length fields ≤ reader.fields_left
+    → read_fields reader (fields_text fields ++ behind)
+      ≡ reads (record { fields = reader.headers.fields ++ (said fields).fields }) behind
+fields_are_read [] reader behind _ fits _ =
+    fields_step reader (line_end ++ behind)
+      ∙ ap (after_line reader (line_end ++ behind)) (line_written reader.bytes_left [] behind refl (omega only fits))
+      ∙ ap (λ fields. reads (record { fields = fields }) behind) (sym (append-nil reader.headers.fields))
+fields_are_read (field ∷ fields) reader behind are fits room =
+    let line = field_line field in
+    let rest = fields_text fields ++ behind in
+    let text : fields_text (field ∷ fields) ++ behind ≡ line ++ line_end ++ rest = grind only (append_assoc) in
+    let size : length (fields_text (field ∷ fields)) ≡ length line + 2 + length (fields_text fields) =
+      grind (lengths) in
+    let is_field : is_written_field field ≡ true = grind only are in
+    let next : response-FieldReader = record {
+      headers = added reader.headers (new_field (in_lowercase field.name) field.value false);
+      bytes_left = reader.bytes_left - (length line + 2);
+      fields_left = reader.fields_left - 1
+    } in
+    ap (read_fields reader) text
+      ∙ fields_after reader next (line ++ line_end ++ rest) line rest
+        (line_written reader.bytes_left line rest (text_is_plain line (line_is_text field is_field))
+          (omega only (size, fits)))
+        (line_read field (less reader line) is_field (omega only room))
+      ∙ fields_are_read fields next behind (grind only are) (omega only (size, fits)) (omega only room)
+      ∙ ap (λ fields. reads (record { fields = fields }) behind) (append_assoc reader.headers.fields
+        [ new_field (in_lowercase field.name) field.value false ] (said fields).fields)
+
+-- ---- The head
+
+abbrev first_line : WrittenHead → List ℕ
+first_line it =
+    bytes "HTTP/1." ++ of_natural it.minor ++ bytes " " ++ of_natural it.status ++ reason_text it.reason
+
+one_digit : (n : ℕ) → n ≤ 9 → of_natural n ≡ [ 0x30 + n ]
+one_digit n small = few_digits 0 n (omega only small)
+
+three_digits : (n : ℕ) → 100 ≤ n → n ≤ 999
+    → of_natural n ≡ [ 0x30 + n / 100, 0x30 + n / 10 % 10, 0x30 + n % 10 ]
+three_digits n large small = few_digits 2 n (omega only small) ∙ grind only (large, small)
+
+digit_is_read : (n : ℕ) → n ≤ 9 → digit_value (0x30 + n) ≡ n
+digit_is_read n small = grind (small)
+
+status_is_read : (n : ℕ) → 100 ≤ n → n ≤ 999
+    → number 10 [ 0x30 + n / 100, 0x30 + n / 10 % 10, 0x30 + n % 10 ] ≡ some n
+status_is_read n large small =
+    grind (digit_is_read (n / 100) (omega only small), digit_is_read (n / 10 % 10) omega, digit_is_read (n % 10) omega,
+      large, small)
+
+first_is_text : (it : WrittenHead) → is_written_head it ≡ true → is_field_text (first_line it) ≡ true
+first_is_text it is =
+    grind (all_joined is_field_byte, one_digit it.minor (grind only is),
+      three_digits it.status (grind only is) (grind only is), is)
+
+reason_is_read : (reason : Option (List ℕ)) → is_field_text (reason_text reason) ≡ true
+    → is_reason (reason_text reason) ≡ true
+reason_is_read none _ = refl
+reason_is_read (some reason) is = grind only is
+
+first_is_read : (it : WrittenHead) → is_written_head it ≡ true
+    → status_line (first_line it) ≡ Ok (record { status = it.status; is_http_1_0 = eqb it.minor 0 })
+first_is_read it is =
+    let version = one_digit it.minor (grind only is) in
+    let status = three_digits it.status (grind only is) (grind only is) in
+    let number_is = status_is_read it.status (grind only is) (grind only is) in
+    let digit : eqb (0x30 + it.minor) 0x20 ≡ false = grind only in
+    let is_digit : is_ascii_digit (0x30 + it.minor) ≡ true = grind (is) in
+    let is_zero : eqb (0x30 + it.minor) 0x30 ≡ eqb it.minor 0 = grind in
+    ap status_line (λ i. bytes "HTTP/1." ++ version i ++ bytes " " ++ status i ++ reason_text it.reason)
+      ∙ grind only (digit, is_digit, is_zero, number_is, reason_is_read it.reason (grind only is), is)
+
+pub head_is_read : (it : WrittenHead) (limits : limits-Limits) (behind : List ℕ)
+    → is_written_head it ≡ true → fits_head limits (written_head it) it.fields ≡ true
+    → read_head (new_head_reader limits) (written_head it ++ behind) ≡ reads (said_by it) behind
+head_is_read it limits behind is fits =
+    let line = first_line it in
+    let rest = fields_text it.fields ++ behind in
+    let text : written_head it ++ behind ≡ line ++ line_end ++ rest = grind only (append_assoc) in
+    let size : length (written_head it) ≡ length line + 2 + length (fields_text it.fields) = grind (lengths) in
+    let short : length (written_head it) ≤ limits.max_head_bytes = grind only fits in
+    let line_is : line_of limits.max_head_bytes (line ++ line_end ++ rest) ≡ whole line rest =
+      line_written limits.max_head_bytes line rest (text_is_plain line (first_is_text it is))
+        (omega only (size, short)) in
+    let status : response-StatusLine = record { status = it.status; is_http_1_0 = eqb it.minor 0 } in
+    let reader : response-FieldReader = less (new_field_reader limits) line in
+    ap (read_head (new_head_reader limits)) text
+      ∙ first_is (new_field_reader limits) (line ++ line_end ++ rest)
+      ∙ ap (after_first (new_head_reader limits) (line ++ line_end ++ rest)) line_is
+      ∙ ap (λ made. elim made [ | Err error ↦ refuses error | Ok status ↦ read_after status reader rest ])
+        (first_is_read it is)
+      ∙ after_is status reader rest
+      ∙ ap (after_status status) (fields_are_read it.fields reader behind (grind only is)
+        (omega only (size, short)) (grind only fits))
+
+-- ---- The line of a chunk
+
+digits_are_text : (digits : List ℕ) → all is_ascii_hexdigit digits ≡ true → is_field_text digits ≡ true
+digits_are_text [] _ = refl
+digits_are_text (x ∷ digits) are = grind (are, digits_are_text digits (grind only are))
+
+extension_is_text : (text : List ℕ) → starts_extension text ≡ true → is_field_text text ≡ true
+extension_is_text [] is = absurd (grind only is)
+extension_is_text (x ∷ text) is = grind (is, extension_is_text text)
+
+opens_with_semicolon : (text : List ℕ) → starts_extension text ≡ true
+    → (rest : List ℕ) × (trimmed text ≡ 0x3b ∷ rest)
+opens_with_semicolon [] is = absurd (grind only is)
+opens_with_semicolon (x ∷ text) is = by_bool (is_blank x)
+    (λ blank.
+      let other : eqb x 0x3b ≡ false = grind (blank) in
+      let (rest, same) = opens_with_semicolon text (grind only (is, other)) in
+      (rest, grind only (blank, same)))
+    (λ blank. by_rest blank (without_blank_end text) refl)
+  where
+  by_rest : is_blank x ≡ false → (kept : List ℕ) → without_blank_end text ≡ kept
+      → (rest : List ℕ) × (trimmed (x ∷ text) ≡ 0x3b ∷ rest)
+  by_rest blank [] left = ([], grind only (blank, left, is))
+  by_rest blank (y ∷ kept) left = (y ∷ kept, grind only (blank, left, is))
+
+extension_is_read : (text : List ℕ) → is_written_extension text ≡ true → is_extension text ≡ true
+extension_is_read [] _ = refl
+extension_is_read (x ∷ text) is =
+    let (rest, same) = opens_with_semicolon (x ∷ text) is in
+    grind only (extension_is_text (x ∷ text) is, same)
+
+digits_end : (digits text : List ℕ) → all is_ascii_hexdigit digits ≡ true → is_written_extension text ≡ true
+    → hex_digits_of (digits ++ text) ≡ (digits, text)
+digits_end [] [] _ _ = refl
+digits_end [] (x ∷ text) _ is =
+    let other : is_ascii_hexdigit x ≡ false = grind (is) in
+    grind only other
+digits_end (x ∷ digits) text are is = grind only (are, digits_end digits text (grind only are) is)
+
+digits_are_hex : (digits : List ℕ) → all is_ascii_hexdigit digits ≡ true
+    → all (λ byte. ltb (digit_value byte) 16) digits ≡ true
+digits_are_hex [] _ = refl
+digits_are_hex (x ∷ digits) are = grind (are, digits_are_hex digits (grind only are))
+
+size_parts : (digits : List ℕ) (size : ℕ) → is_size digits size ≡ true
+    → (all is_ascii_hexdigit digits ≡ true) × (value_after 16 0 digits ≡ size)
+size_parts [] size is = absurd (grind only is)
+size_parts (x ∷ digits) size is = (grind only is, grind only is)
+
+size_number : (digits : List ℕ) (size : ℕ) → is_size digits size ≡ true → size ≤ largest_number
+    → number 16 digits ≡ some size
+size_number [] size is _ = absurd (grind only is)
+size_number (x ∷ digits) size is small =
+    let (are, value) = size_parts (x ∷ digits) size is in
+    grind only (value, small, digits_are_hex (x ∷ digits) are)
+
+written_text : (text : List ℕ) → is_written_extension text ≡ true → is_field_text text ≡ true
+written_text [] _ = refl
+written_text (x ∷ text) is = extension_is_text (x ∷ text) is
+
+pub size_line_is_text : (it : WrittenChunk) → is_written_chunk it ≡ true → is_field_text (size_line it) ≡ true
+size_line_is_text it is =
+    let (are, _) = size_parts it.digits (length it.content) (grind only is) in
+    grind only (all_joined is_field_byte it.digits it.extension, digits_are_text it.digits are,
+      written_text it.extension (grind only is))
+
+pub size_is_read : (it : WrittenChunk) → is_written_chunk it ≡ true → length it.content ≤ largest_number
+    → chunk_size (size_line it) ≡ Ok (length it.content)
+size_is_read it is small =
+    let is_digits : is_size it.digits (length it.content) ≡ true = grind only is in
+    let (are, _) = size_parts it.digits (length it.content) is_digits in
+    grind only (digits_end it.digits it.extension are (grind only is),
+      size_number it.digits (length it.content) is_digits small, extension_is_read it.extension (grind only is))
+
+-- ---- The size of a chunk as a client writes it
+
+symbol_is_hex : (digit : ℕ) → digit < 16
+    → (is_ascii_hexdigit (symbol false digit) ≡ true) × (digit_value (symbol false digit) ≡ digit)
+symbol_is_hex digit small = (grind (small), grind (small))
+
+value_with_last : (earlier : ℕ) (front : List ℕ) (last : ℕ)
+    → value_after 16 earlier (front ++ [ last ]) ≡ value_after 16 earlier front * 16 + digit_value last
+value_with_last earlier [] last = refl
+value_with_last earlier (x ∷ front) last = value_with_last (earlier * 16 + digit_value x) front last
+
+-- One digit more behind the digits of a size, or behind none.
+size_with_last : (front : List ℕ) (last n : ℕ) → last < 16
+    → (all is_ascii_hexdigit front ≡ true) × (value_after 16 0 front * 16 + last ≡ n)
+    → is_size (front ++ [ symbol false last ]) n ≡ true
+size_with_last [] last n small (_, is) = grind only (symbol_is_hex last small, is)
+size_with_last (x ∷ front) last n small (are, is) =
+    grind only (symbol_is_hex last small, are, is, all_joined is_ascii_hexdigit front [ symbol false last ],
+      value_with_last 0 (x ∷ front) (symbol false last))
+
+digits_are_size : (fuel n : ℕ) → n ≤ fuel → is_size (digits_within false 16 fuel n) n ≡ true
+digits_are_size zero n small = size_with_last [] n n (omega only small) (refl, omega)
+digits_are_size (suc fuel) n small =
+    let front = cond (ltb n 16) [] (digits_within false 16 fuel (n / 16)) in
+    let (are, is) = size_parts (digits_within false 16 fuel (n / 16)) (n / 16)
+      (digits_are_size fuel (n / 16) (omega only small)) in
+    let parts : (all is_ascii_hexdigit front ≡ true) × (value_after 16 0 front ≡ n / 16) = by_bool (ltb n 16)
+      (λ one. (grind only one, grind only one))
+      (λ more. (grind only (more, are), grind only (more, is))) in
+    size_with_last front (n % 16) n omega (parts.0, omega only (parts.1))
+
+pub hex_is_size : (n : ℕ) → is_size (in_bits false 4 n) n ≡ true
+hex_is_size n = digits_are_size n n omega
+
+few_digits_within : (fuel places n : ℕ) → n < 16 ^ suc places
+    → length (digits_within false 16 fuel n) ≤ suc places
+few_digits_within zero places n small = omega
+few_digits_within (suc fuel) zero n small = grind (small)
+few_digits_within (suc fuel) (suc places) n small =
+    let earlier = few_digits_within fuel places (n / 16) (omega only (small, pow-suc 16 (suc places))) in
+    by_bool (ltb n 16) (λ one. grind (one)) (λ more. grind (more, earlier, lengths))
+
+pub hex_is_short : (n : ℕ) → n ≤ largest_number → length (in_bits false 4 n) ≤ 16
+hex_is_short n small = few_digits_within n 15 n (omega only small)
