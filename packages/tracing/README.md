@@ -7,7 +7,40 @@ and a type that marks a value as secret. Bad input is an `Err`, never a panic, a
 **The caller brings** the time, the random bytes of the ids, and everything that sends: the package reads no clock, draws
 no randomness, and opens no connection. There is no ambient current span; a program passes its span on.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- `from_traceparent`, `TraceState::parse`, and `Filter::parse`, and the two with a limit of the caller, return exactly
+  what `specs/Contexts.antt`, `specs/Tracestate.antt`, and `specs/Filters.antt` compute for the text: what it says, or
+  the first fault with its index. `traceparent()` and `Display` of a `TraceState` write exactly the header.
+- `enabled` answers by the longest directive that covers the target.
+- `to_line`, `to_json_line`, `otlp_traces`, and `otlp_logs` return exactly the text of `specs/Lines.antt`,
+  `specs/JsonLines.antt`, and `specs/Otlp.antt`.
+- A `Sampler` takes a trace exactly when the last 7 bytes of its id reach the threshold, which leaves of the 2^56 values
+  the share that the ratio names, rounded to the nearest whole number.
+- `Attributes`, `TraceState`, and `Span` hold after each change exactly what they held, what was given, and what their
+  limits leave of it, and count what was dropped. An `EndedSpan` ends no earlier than it starts.
+- Every other function returns exactly the part, the number, or the value it names, and so does each `From`.
+- `Display` of each type writes exactly its text for a plain `{}`.
+- `==` of a `Value` or of `Attributes` holds exactly for the same value, equal values hash alike, and a clone is the same
+  value.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller. Import it from
+`Rattle.rattlebell__tracing.specs.Lemmas.Laws`:
+
+- A written `traceparent` has 55 bytes and reads back to the same ids and the same flag, and a written `tracestate` to the
+  same state. The text of an id has two digits for each byte.
+- A filter answers the same in whatever order its text names the directives, and where a level passes, a higher one does.
+- After an `insert`, attributes hold the new value under its key and what they held before under every other, and no key
+  twice. In a `TraceState` the new entry stands first, and only the last one of a full list goes, for a new key.
+- A value held to limits is no longer and no deeper than they allow, and holding it again changes nothing.
+- A sampler takes each trace that one of a lower ratio takes.
+- No line holds a character that the escape rule names, whatever the texts in it hold.
+
+Not proven: that the specs say what the standards say, which a reader has to compare; the text that `Debug` writes; any
+text for a hole with options such as `{:>60}`; and that the memory and the stack suffice.
 
 ## Example
 
@@ -188,12 +221,13 @@ redact that. The value is not erased from memory at its end.
 
 ## Lawful traits
 
-`Value`, `Double`, `Attributes`, `Event`, `Link`, `Span`, `EndedSpan`, and `LogRecord` derive the lawful `Eq` and `Hash`,
-and no `Ord`: they can hold a float by its bits, whose order is no order of numbers. So two values are equal when their
-bits are: a `NaN` equals itself, and `0.0` and `-0.0` differ. Two `Attributes` are equal when they hold the same entries in
-the same order and dropped as many. `Secret` has no comparison, no `Hash`, and no `Debug`, since each could tell something of the value; a type
-that holds one cannot derive them. `Entries` has none of these. Every other type derives the lawful `Eq`, `Ord`, and
-`Hash`.
+`Value`, `Double`, `Attributes`, `Event`, `Link`, `Span`, `EndedSpan`, and `LogRecord` have the lawful `Eq` and `Hash`, and
+no `Ord`: they can hold a float by its bits, whose order is no order of numbers. So two values are equal when their bits
+are: a `NaN` equals itself, and `0.0` and `-0.0` differ. Two `Attributes` are equal when they hold the same entries in the
+same order and dropped as many. `Value` and `Attributes` hold each other, and a derive says nothing of the result for
+such types, so these impls are written, with their proof; the others are derived. `Secret` has no comparison, no `Hash`,
+and no `Debug`, since each could tell something of the value; a type that holds one cannot derive them. `Entries` has none
+of these. Every other type derives the lawful `Eq`, `Ord`, and `Hash`.
 
 ## License
 
