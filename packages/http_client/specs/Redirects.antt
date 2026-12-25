@@ -13,7 +13,7 @@ from Rattle.rattlebell__http_client.types use
 from Rattle.rattlebell__url.specs.Parse use parsed
 from Rattle.rattlebell__url.specs.Resolve use joined
 from Rattle.rattlebell__url.specs.Url use fragment
-from Rattle.rattlebell__url.types use host-Host, url-Url
+from Rattle.rattlebell__url.types use error-ParseError as url-ParseError, host-Host, url-Url
 from RattleGenerated.Prelude use Err, Ok, Result
 from RattleLanguage.Options use any
 from native.Bool use eqb, leb
@@ -36,17 +36,21 @@ describes_content name =
     elim (after (bytes "content-") name) [ some _ ↦ true | none ↦ false ]
       || any (text_eq name) [ bytes "digest", bytes "expect", bytes "last-modified" ]
 
+abbrev pub without_content : headers-Headers → headers-Headers
+without_content = kept_by λ field. not (describes_content field.name)
+
 -- The text of a location that has no fragment takes that of the base, section 10.2.2.
 abbrev pub with_fragment : Option (List ℕ) → (text : List ℕ) → List ℕ
 with_fragment none text = text
 with_fragment (some fragment) text = cond (any (eqb 0x23) text) text (text ++ 0x23 ∷ fragment)
 
+abbrev pub joined_to : (base : url-Url) → Result url-Url url-ParseError → Result url-Url redirect-RedirectError
+joined_to base (Err _) = Err InvalidLocation
+joined_to base (Ok reference) = Ok (joined base reference)
+
 abbrev pub target_of : (base : url-Url) (location : List ℕ) → Result url-Url redirect-RedirectError
 target_of base location =
-    cond (is_utf8 location) (elim (parsed (with_fragment (fragment base) location)) [
-      | Err _ ↦ Err InvalidLocation
-      | Ok reference ↦ Ok (joined base reference)
-    ]) (Err InvalidLocation)
+    cond (is_utf8 location) (joined_to base (parsed (with_fragment (fragment base) location))) (Err InvalidLocation)
 
 abbrev pub same_host : (one other : host-Host) → Bool
 same_host (host-Host.Ipv4 one) (host-Host.Ipv4 other) = eqb one other
@@ -66,19 +70,28 @@ abbrev pub headers_for : request-Request → endpoint-Endpoint → headers-Heade
 headers_for it endpoint =
     cond (same_endpoint endpoint it.endpoint) it.headers (kept_by (λ field. not field.is_credential) it.headers)
 
+abbrev pub answered : Result request-Request error-RequestError → Result (Option request-Request) redirect-RedirectError
+answered (Err error) = Err (InvalidTarget error)
+answered (Ok next) = Ok (some next)
+
 abbrev pub redirected :
     request-Request → (status : ℕ) (url : url-Url) (headers : headers-Headers)
     → Result (Option request-Request) redirect-RedirectError
-redirected it status url headers = elim made [
-  | Err error ↦ Err (InvalidTarget error)
-  | Ok next ↦ Ok (some next)
-]
-  where
-  made : Result request-Request error-RequestError
-  made =
-      cond (turns_into_get status it.method)
-        (request Get url (kept_by (λ field. not (describes_content field.name)) headers) request-Body.Empty)
-        (request it.method url headers it.body)
+redirected it status url headers =
+    cond (turns_into_get status it.method) (answered (request Get url (without_content headers) request-Body.Empty))
+      (answered (request it.method url headers it.body))
+
+abbrev pub is_refused_downgrade : redirect-RedirectPolicy → (from to : endpoint-Endpoint) → Bool
+is_refused_downgrade policy from to = from.is_tls && not to.is_tls && not policy.is_downgrade_allowed
+
+-- What decides once the location has led to a URL, by the endpoint of that URL.
+abbrev pub answer_at :
+    redirect-RedirectPolicy → request-Request → response-Response → (url : url-Url)
+    → Result endpoint-Endpoint error-RequestError → Result (Option request-Request) redirect-RedirectError
+answer_at policy it response url (Err error) = Err (InvalidTarget error)
+answer_at policy it response url (Ok endpoint) =
+    cond (is_refused_downgrade policy it.endpoint endpoint) (Err Downgrade)
+      (redirected it response.status url (headers_for it endpoint))
 
 abbrev pub next_request :
     redirect-RedirectPolicy → request-Request → response-Response → (followed : ℕ)
@@ -90,11 +103,7 @@ next_request policy it response followed =
       | Ok (some location) ↦ cond (leb policy.max_redirects followed) (Err TooManyRedirects) (
           elim (target_of it.url location) [
             | Err error ↦ Err error
-            | Ok url ↦ elim (endpoint_of url) [
-              | Err error ↦ Err (InvalidTarget error)
-              | Ok endpoint ↦ cond (it.endpoint.is_tls && not endpoint.is_tls && not policy.is_downgrade_allowed)
-                  (Err Downgrade) (redirected it response.status url (headers_for it endpoint))
-            ]
+            | Ok url ↦ answer_at policy it response url (endpoint_of url)
           ])
     ]) (Ok none)
 
