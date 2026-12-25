@@ -4,7 +4,18 @@ X25519, the key agreement over Curve25519 of RFC 7748, sections 5 and 6.1. Two s
 public key of 32 bytes and reach the same secret. A public key that would make the secret all zeros is
 an error. No input aborts, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+Its functions are total: `bell check` proves that none panics and that each ends, so a `#[total]` caller
+can call them. It proves their results too, over the function `x25519` of `specs/Lib.antt`, which writes
+out the pseudocode of RFC 7748, section 5:
+
+- `public_key` gives `x25519` of the private key and the base point 9.
+- `agree` gives `x25519` of the private key and the bytes of the peer, and `LowOrderPoint` exactly when
+  that value is all zeros.
+- `from_bytes` and `as_bytes` keep every byte, and `LowOrderPoint` shows its text.
+
+`lemmas/Laws.antt` holds what a proof about an exchange can build on, for any two private keys: both
+sides reach the same secret, neither public key is all zeros, and `agree` refuses neither. Nothing is
+proven about how hard a secret is to guess, nor about timing, as the limits below say.
 
 ## Example
 
