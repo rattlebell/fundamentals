@@ -26,7 +26,7 @@ function does IO.
 
 `lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
 `Rattle.rattlebell__http_client.specs.Lemmas.Laws`. The first five speak of any calls of `receive`, `receive_end`, and
-`next_event` on one exchange:
+`next_event` on one exchange that receives no byte after `receive_end`:
 
 - **Any cut.** Where the bytes of a response are cut, and when `next_event` runs between them, changes no event and no
   error, the body taken byte by byte (`cut_anywhere`).
