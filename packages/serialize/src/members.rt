@@ -3,40 +3,73 @@
 //! The members of a map, read and written one by one, each with its key in the path of a fault. The
 //! maps of `std` and the fields of a struct both go through here.
 
+use std::lang::rust::native::PartialEq;
+
 use crate::error::{Error, ErrorKind};
 use crate::sink::{Serialize, Sink};
 use crate::source::{content_of, Deserialize, Source};
 
+ghost { from Rattle.core.specs.Traits.Cmp use text_eq };
+
 /// The members of the map `source`.
-pub fn open_members<S: Source>(source: S) -> Result<S::Members, Error> {
+pub fn open_members<S: Source>(source: S) -> Result<S::Members, Error>
+    ensures opens {
+        elim (S-Source.tree source types.Map) [
+            None ↦ ⊤
+          | Some it ↦ specs.Opens types.Map specs.fields_in S-Source.members_of it result
+        ]
+    }
+    ensures counted { elim (S-Source.tree source types.Map) [ None ↦ ⊤ | Some it ↦ specs.IsCounted it ] }
+{
     content_of!(source, Map)
 }
 
-/// The value of the member `key`.
-pub fn read_member<T: Deserialize, S: Source>(key: &str, source: S) -> Result<T, Error> {
-    T::deserialize(source).map_err(|error| error.in_key(key))
-}
-
 /// The error of a member whose key the map had before.
-pub fn repeated_key(key: &str) -> Error {
+pub fn repeated_key(key: &str) -> Error
+    ensures { result ≡ specs.in_key key.now (specs.at_value types.Duplicate) }
+{
     Error::new(ErrorKind::Duplicate).in_key(key)
 }
 
 /// Reads the field `name` into `slot`, which holds a value once the map had its key.
+#[partial]
 pub fn read_field<T: Deserialize, S: Source>(
     slot: &mut Option<T>,
     name: &str,
     source: S,
-) -> Result<(), Error> {
+) -> Result<(), Error>
+    ensures {
+        elim slot.old [
+          | Some _ ↦ (result ≡ Err (specs.in_key name.now (specs.at_value types.Duplicate))) × (slot.new ≡ slot.old)
+          | None ↦
+                elim result [
+                  | Ok _ ↦ (it : T) × (slot.new ≡ Some it)
+                  | Err error ↦ (slot.new ≡ None) × ((inner : types.error-Error) × (error ≡ specs.in_key name.now inner))
+                ]
+        ]
+    }
+{
     if slot.is_some() {
         return Err(repeated_key(name));
     }
-    *slot = Some(read_member(name, source)?);
+    *slot = Some(T::deserialize(source).map_err(|error| error.in_key(name))?);
     Ok(())
 }
 
 /// The value of the field `name`, which has no default, once every member is read.
-pub fn end_field<T: Deserialize>(slot: Option<T>, name: &str) -> Result<T, Error> {
+pub fn end_field<T: Deserialize>(slot: Option<T>, name: &str) -> Result<T, Error>
+    ensures {
+        elim slot [
+          | Some it ↦ result ≡ Ok it
+          | None ↦
+                elim T-Deserialize.absent [
+                  | None ↦ ⊤
+                  | Some None ↦ result ≡ Err (specs.in_key name.now (specs.at_value types.Missing))
+                  | Some (Some it) ↦ result ≡ Ok it
+                ]
+        ]
+    }
+{
     match slot.or_else(T::missing) {
         Some(value) => Ok(value),
         None => Err(Error::new(ErrorKind::Missing).in_key(name)),
@@ -44,17 +77,31 @@ pub fn end_field<T: Deserialize>(slot: Option<T>, name: &str) -> Result<T, Error
 }
 
 /// Whether `key` is the key of the field `name`.
-pub fn is_name<N: AsRef<str>>(key: &N, name: &str) -> bool {
-    key.as_ref() == name
+pub fn is_name<N: AsRef<str>>(key: &N, name: &str) -> bool
+    ensures { (own : List ℕ) × N-AsStr.as_ref_gives key.now own × (result ≡ text_eq own name.now) }
+{
+    key.as_ref().eq(&name)
 }
 
 /// The error of a member no field has the name of.
-pub fn unknown_field<N: AsRef<str>>(key: &N) -> Error {
+pub fn unknown_field<N: AsRef<str>>(key: &N) -> Error
+    ensures {
+        (own : List ℕ)
+          × N-AsStr.as_ref_gives key.now own
+          × (result ≡ specs.in_key own (specs.at_value types.UnknownField))
+    }
+{
     Error::new(ErrorKind::UnknownField).in_key(key.as_ref())
 }
 
 /// Writes the member `key`, unless its value is missing.
-pub fn write_member<T: Serialize, K: Sink>(sink: &mut K, key: &str, value: &T) -> Result<(), Error> {
+pub fn write_member<T: Serialize, K: Sink>(sink: &mut K, key: &str, value: &T) -> Result<(), Error>
+    ensures {
+        specs.GivesIfAny
+          (specs.member_written K-Sink.takes key.now (T-Serialize.omits value.now) (T-Serialize.tree value.now) sink.old)
+          result sink.new
+    }
+{
     if value.is_missing() {
         return Ok(());
     }
@@ -65,6 +112,18 @@ pub fn write_member<T: Serialize, K: Sink>(sink: &mut K, key: &str, value: &T) -
 pub fn write_under_key<K: Sink, F>(sink: &mut K, key: &str, write: F) -> Result<(), Error>
 where
     F: FnOnce(&mut K) -> Result<(), Error>,
+    ensures stops {
+        (error : types.error-Error) (after : K)
+          → K-Sink.takes sink.old (specs.writes_key key.now) ≡ Some (after, Err error)
+          → (result ≡ Err error) × (sink.new ≡ after)
+    }
+    ensures goes_on {
+        (after : K)
+          → K-Sink.takes sink.old (specs.writes_key key.now) ≡ Some (after, Ok tt)
+          → (written : Result ⊤ types.error-Error)
+            × F-FnOnce.post write (record { old = after; new = sink.new }) written
+            × (result ≡ elim written [ Ok it ↦ Ok it | Err error ↦ Err (specs.in_key key.now error) ])
+    }
 {
     sink.write_key(key)?;
     write(sink).map_err(|error| error.in_key(key))
@@ -72,6 +131,8 @@ where
 
 /// The name in the format of a field or a variant that is written `identifier` in the code: without
 /// the mark of a raw identifier.
-pub fn plain_name(identifier: &'static str) -> &'static str {
+pub fn plain_name(identifier: &'static str) -> &'static str
+    ensures { result.now ≡ specs.plain_name identifier.now }
+{
     identifier.strip_prefix("r#").unwrap_or(identifier)
 }

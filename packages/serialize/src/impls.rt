@@ -5,54 +5,122 @@
 use std::collections::{BTreeMap, HashMap};
 use std::lang::rust::native;
 
+use rattlebell__json::Value;
+
 use crate::error::{Error, ErrorKind};
-use crate::items::{ItemReader, ItemWriter};
-use crate::members::{open_members, read_member, repeated_key, write_member};
+use crate::items::{open_items, write_item, wrong_length};
+use crate::members::{open_members, repeated_key, write_member};
 use crate::sink::{Serialize, Sink};
-use crate::source::{content_of, Deserialize, Kind, Node, Source};
+use crate::source::{content_of, read_by, Deserialize, Kind, Node, Source};
+
+/// Writes `is_missing` for a type whose every value has its key written. The default body does the
+/// same, but an impl that gives `omits` has to write the method.
+macro_rules! never_missing {
+    () => {
+        fn is_missing(&self) -> bool {
+            false
+        }
+    };
+}
 
 impl Serialize for bool {
+    ghost tree = { λ value. Some (specs.scalar (specs.a_bool value)) };
+    ghost omits = { λ _. Some false };
+
     fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
         sink.write_bool(*self)
     }
+
+    never_missing! {}
+}
+
+macro_rules! read_bool {
+    ($type:tt $source:ident $method:ident) => {
+        content_of!($source, Bool)
+    };
 }
 
 impl Deserialize for bool {
-    fn deserialize<S: Source>(source: S) -> Result<bool, Error> {
-        content_of!(source, Bool)
-    }
+    ghost read = { specs.bool_read };
+    ghost alone = { Some (types.Bool, specs.bool_read) };
+    ghost absent = { Some None };
+
+    read_by! { read_bool -> [bool], else None }
 }
 
+/// Each integer type with what an integer of it is written as, what one is read as, and its width.
 macro_rules! integers {
-    ($($integer:ident)*) => {$(
+    (signed $($integer:ident $width:path;)*) => {$(
+        integers! { $integer specs::Writing::integer_tree specs::Reading::signed_read $width }
+    )*};
+    (unsigned $($integer:ident $width:path;)*) => {$(
+        integers! { $integer specs::Writing::natural_tree specs::Reading::unsigned_read $width }
+    )*};
+    ($integer:ident $tree:path $read:path $width:path) => {
         impl Serialize for $integer {
+            ghost tree = { λ value. Some ($tree value) };
+            ghost omits = { λ _. Some false };
+
             fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
                 sink.write_integer(*self as i128)
             }
+
+            never_missing! {}
         }
 
         impl Deserialize for $integer {
-            fn deserialize<S: Source>(source: S) -> Result<$integer, Error> {
-                match $integer::try_from(content_of!(source, Integer)?) {
-                    Ok(value) => Ok(value),
-                    Err(_) => Err(Error::new(ErrorKind::OutOfRange)),
-                }
-            }
+            ghost read = { $read ( $width usize_bits) };
+            ghost alone = { Some (types.Integer, $read ( $width usize_bits)) };
+            ghost absent = { Some None };
+
+            read_by! { read_integer -> [$integer], else None }
         }
-    )*};
+    };
 }
 
-integers! { i8 i16 i32 i64 isize u8 u16 u32 u64 usize }
+macro_rules! read_integer {
+    ([$integer:ident] $source:ident $method:ident) => {
+        match $integer::try_from(content_of!($source, Integer)?) {
+            Ok(value) => Ok(value),
+            Err(_) => Err(Error::new(ErrorKind::OutOfRange)),
+        }
+    };
+}
+
+integers! {
+    signed
+    i8 specs::Reading::of8;
+    i16 specs::Reading::of16;
+    i32 specs::Reading::of32;
+    i64 specs::Reading::of64;
+    isize specs::Reading::of_word;
+}
+
+integers! {
+    unsigned
+    u8 specs::Reading::of8;
+    u16 specs::Reading::of16;
+    u32 specs::Reading::of32;
+    u64 specs::Reading::of64;
+    usize specs::Reading::of_word;
+}
 
 impl Serialize for f64 {
+    ghost tree = { λ value. Some (specs.scalar (specs.a_float value)) };
+    ghost omits = { λ _. Some false };
+
     fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
         sink.write_float(*self)
     }
+
+    never_missing! {}
 }
 
 /// Writes the shortest digits that read back to the same `f32`, as `0.1`, where the digits of the
 /// widened number would be `0.10000000149011612`.
 impl Serialize for f32 {
+    ghost omits = { λ _. Some false };
+
     fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
         let shortest = match format!("{}", self).parse::<f64>() {
             Ok(value) if value as f32 == *self => value,
@@ -60,129 +128,197 @@ impl Serialize for f32 {
         };
         sink.write_float(shortest)
     }
+
+    never_missing! {}
 }
 
-macro_rules! read_floats {
-    ($($float:ident)*) => {$(
+macro_rules! read_float {
+    ([$float:ident] $source:ident $method:ident) => {
+        match $source.into_node(Kind::Float) {
+            // Not by way of an `f64`, which would round an integer twice for an `f32`.
+            Node::Integer(value) => Ok(value as $float),
+            Node::Float(wide) => {
+                let value = wide as $float;
+                if value.is_infinite() && wide.is_finite() {
+                    return Err(Error::new(ErrorKind::OutOfRange));
+                }
+                Ok(value)
+            }
+            other => Err(other.wrong_kind(Kind::Float)),
+        }
+    };
+}
+
+macro_rules! floats {
+    ($($float:ident $read:path;)*) => {$(
         /// Reads an integer too, since a format may write 2.0 as `2`. Either is read as the nearest
         /// value of the type, and a float beyond the range of `f32` is `OutOfRange` there.
         impl Deserialize for $float {
-            fn deserialize<S: Source>(source: S) -> Result<$float, Error> {
-                match source.into_node(Kind::Float) {
-                    // Not by way of an `f64`, which would round an integer twice for an `f32`.
-                    Node::Integer(value) => Ok(value as $float),
-                    Node::Float(wide) => {
-                        let value = wide as $float;
-                        if value.is_infinite() && wide.is_finite() {
-                            return Err(Error::new(ErrorKind::OutOfRange));
-                        }
-                        Ok(value)
-                    }
-                    other => Err(other.wrong_kind(Kind::Float)),
-                }
-            }
+            ghost read = { $read };
+            ghost alone = { Some (types.Float, $read ) };
+            ghost absent = { Some None };
+
+            read_by! { read_float -> [$float], else None }
         }
     )*};
 }
 
-read_floats! { f32 f64 }
+floats! {
+    f32 specs::Reading::narrow_float_read;
+    f64 specs::Reading::float_read;
+}
 
 impl Serialize for &str {
+    ghost tree = { λ value. Some (specs.scalar (specs.a_text value.now)) };
+    ghost omits = { λ _. Some false };
+
     fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
         sink.write_text(self)
     }
+
+    never_missing! {}
 }
 
 impl Serialize for String {
+    ghost tree = { λ value. Some (specs.scalar (specs.a_text value)) };
+    ghost omits = { λ _. Some false };
+
     fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
         sink.write_text(self.as_str())
     }
+
+    never_missing! {}
 }
 
+macro_rules! read_string {
+    ($type:tt $source:ident $method:ident) => {
+        Ok(content_of!($source, Text)?.into())
+    };
+}
+
+/// It has no `alone`: a source of another format doesn't say what its text is converted to.
 impl Deserialize for String {
-    fn deserialize<S: Source>(source: S) -> Result<String, Error> {
-        Ok(content_of!(source, Text)?.into())
+    ghost read = { specs.text_read };
+    ghost absent = { Some None };
+
+    read_by! { read_string -> [String], else None }
+}
+
+impl<T: Serialize> Serialize for &T {
+    ghost tree = { λ value. T-Serialize.tree value.now };
+    ghost omits = { λ value. T-Serialize.omits value.now };
+
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+        T::serialize(self, sink)
+    }
+
+    fn is_missing(&self) -> bool {
+        T::is_missing(self)
     }
 }
 
-macro_rules! written_holders {
-    ($($holder:ty)*) => {$(
-        impl<T: Serialize> Serialize for $holder {
-            fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
-                T::serialize(self, sink)
-            }
+impl<T: Serialize> Serialize for Box<T> {
+    ghost tree = { T-Serialize.tree };
+    ghost omits = { T-Serialize.omits };
 
-            fn is_missing(&self) -> bool {
-                T::is_missing(self)
-            }
-        }
-    )*};
+    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+        T::serialize(self, sink)
+    }
+
+    fn is_missing(&self) -> bool {
+        T::is_missing(self)
+    }
 }
 
-written_holders! {
-    &T
-    Box<T>
+macro_rules! read_box {
+    ($type:tt $source:ident $method:ident) => {
+        Ok(Box::new(T::$method($source)?))
+    };
 }
 
 impl<T: Deserialize> Deserialize for Box<T> {
-    fn deserialize<S: Source>(source: S) -> Result<Box<T>, Error> {
-        Ok(Box::new(T::deserialize(source)?))
-    }
+    ghost read = { T-Deserialize.read };
+    ghost absent = { T-Deserialize.absent };
 
-    fn missing() -> Option<Box<T>> {
-        T::missing().map(Box::new)
-    }
+    read_by! { read_box -> [Box<T>], else T::missing().map(Box::new) }
 }
 
 /// `None` is null.
 impl<T: Serialize> Serialize for Option<T> {
+    ghost tree = { specs.option_tree T-Serialize.tree };
+    ghost omits = { λ _. Some false };
+
     fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
         match self {
             None => sink.write_null(),
             Some(value) => value.serialize(sink),
         }
     }
+
+    never_missing! {}
+}
+
+macro_rules! read_option {
+    ($type:tt $source:ident $method:ident) => {{
+        if Source::is_null(&$source) {
+            return Ok(None);
+        }
+        Ok(Some(T::$method($source)?))
+    }};
 }
 
 /// Null is `None`, and so is a field that is not there.
 impl<T: Deserialize> Deserialize for Option<T> {
-    fn deserialize<S: Source>(source: S) -> Result<Option<T>, Error> {
-        if source.is_null() {
-            return Ok(None);
-        }
-        Ok(Some(T::deserialize(source)?))
-    }
+    ghost read = { specs.option_read T-Deserialize.read };
+    ghost absent = { Some (Some None) };
 
-    fn missing() -> Option<Option<T>> {
-        Some(None)
-    }
+    read_by! { read_option -> [Option<T>], else Some(None) }
 }
 
 impl<T: Serialize> Serialize for &[T] {
+    ghost tree = { λ items. specs.list_tree T-Serialize.tree items.now };
+    ghost omits = { λ _. Some false };
+
     fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
-        let mut items = ItemWriter::open(sink)?;
-        for item in self.iter() {
-            items.write(item)?;
+        sink.begin_list()?;
+        for (index, item) in self.iter().enumerate() {
+            write_item(sink, index, item)?;
         }
-        items.close()
+        sink.end_list()
     }
+
+    never_missing! {}
 }
 
 impl<T: Serialize> Serialize for Vec<T> {
+    ghost tree = { specs.list_tree T-Serialize.tree };
+    ghost omits = { λ _. Some false };
+
     fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
         self.as_slice().serialize(sink)
     }
+
+    never_missing! {}
+}
+
+macro_rules! read_vec {
+    ($type:tt $source:ident $method:ident) => {{
+        let mut values = Vec::new();
+        for (index, item) in open_items($source)?.enumerate() {
+            match T::$method(item) {
+                Ok(value) => values.push(value),
+                Err(error) => return Err(error.in_index(index)),
+            }
+        }
+        Ok(values)
+    }};
 }
 
 impl<T: Deserialize> Deserialize for Vec<T> {
-    fn deserialize<S: Source>(source: S) -> Result<Vec<T>, Error> {
-        let mut items = ItemReader::open(source)?;
-        let mut values = Vec::new();
-        while let Some(value) = items.next()? {
-            values.push(value);
-        }
-        Ok(values)
-    }
+    ghost read = { specs.list_read T-Deserialize.read };
+    ghost absent = { Some None };
+
+    read_by! { read_vec -> [Vec<T>], else None }
 }
 
 /// A tuple is a list of exactly its length. The derives read and write fields without names through
@@ -191,22 +327,37 @@ macro_rules! tuples {
     () => {};
     ($first:ident $($rest:ident)*) => {
         impl<$first: Serialize, $($rest: Serialize),*> Serialize for ($first, $($rest,)*) {
+            ghost omits = { λ _. Some false };
+
             fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
                 let ($first, $($rest,)*) = self;
-                let mut items = ItemWriter::open(sink)?;
-                items.write($first)?;
-                $(items.write($rest)?;)*
-                items.close()
+                sink.begin_list()?;
+                let index = 0;
+                write_item(sink, index, $first)?;
+                $(
+                    let index = index + 1;
+                    write_item(sink, index, $rest)?;
+                )*
+                sink.end_list()
             }
+
+            never_missing! {}
         }
 
         impl<$first: Deserialize, $($rest: Deserialize),*> Deserialize for ($first, $($rest,)*) {
+            ghost absent = { Some None };
+
+            #[partial]
             fn deserialize<S: Source>(source: S) -> Result<($first, $($rest,)*), Error> {
-                let length = [stringify!($first), $(stringify!($rest)),*].len();
-                let mut items = ItemReader::open(source)?;
-                let values = (items.next_of::<$first>(length)?, $(items.next_of::<$rest>(length)?,)*);
-                items.end_of(length)?;
-                Ok(values)
+                read_tuple! { [$first $($rest)*] source deserialize }
+            }
+
+            fn __from_json(value: &Value) -> Result<($first, $($rest,)*), Error> {
+                read_tuple! { [$first $($rest)*] value __from_json }
+            }
+
+            fn missing() -> Option<($first, $($rest,)*)> {
+                None
             }
         }
 
@@ -214,18 +365,68 @@ macro_rules! tuples {
     };
 }
 
+macro_rules! read_tuple {
+    ([$($part:ident)*] $source:ident $method:ident) => {{
+        let length = [$(stringify!($part)),*].len();
+        let mut items = open_items($source)?.enumerate();
+        let values = ($(
+            match items.next() {
+                Some((index, item)) => $part::$method(item).map_err(|error| error.in_index(index))?,
+                None => return Err(wrong_length(length)),
+            },
+        )*);
+        match items.next() {
+            Some(_) => Err(wrong_length(length)),
+            None => Ok(values),
+        }
+    }};
+}
+
 tuples! { T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 }
 
+/// The body that writes the members `$members`, each a key with its value.
+macro_rules! write_map {
+    ($members:expr, $sink:ident) => {{
+        $sink.begin_map()?;
+        for (key, value) in $members {
+            write_member($sink, key, value)?;
+        }
+        $sink.end_map()
+    }};
+}
+
+macro_rules! written_native_maps {
+    ($($map:ty)*) => {$(
+        impl<T: Serialize> Serialize for $map {
+            ghost tree = { specs.map_tree T-Serialize.tree T-Serialize.omits };
+            ghost omits = { λ _. Some false };
+
+            fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+                write_map! { self, sink }
+            }
+
+            never_missing! {}
+        }
+    )*};
+}
+
+written_native_maps! {
+    native::BTreeMap<String, T>
+    native::HashMap<String, T>
+}
+
+/// The library states no contract for the iterators of these two, not even that they end, so their
+/// length bounds the loop.
 macro_rules! written_maps {
     ($($map:ty)*) => {$(
         impl<T: Serialize> Serialize for $map {
+            ghost omits = { λ _. Some false };
+
             fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
-                sink.begin_map()?;
-                for (key, value) in self {
-                    write_member(sink, key, value)?;
-                }
-                sink.end_map()
+                write_map! { self.iter().take(self.len()), sink }
             }
+
+            never_missing! {}
         }
     )*};
 }
@@ -233,32 +434,46 @@ macro_rules! written_maps {
 written_maps! {
     BTreeMap<String, T>
     HashMap<String, T>
-    native::BTreeMap<String, T>
-    native::HashMap<String, T>
+}
+
+macro_rules! read_map {
+    ($type:tt $source:ident $method:ident) => {{
+        let mut map = native::BTreeMap::new();
+        for (key, value) in open_members($source)? {
+            let key: String = key.into();
+            if map.contains_key(&key) {
+                return Err(repeated_key(&key));
+            }
+            match T::$method(value) {
+                Ok(value) => map.insert(key, value),
+                Err(error) => return Err(error.in_key(&key)),
+            };
+        }
+        Ok(map)
+    }};
 }
 
 /// No `HashMap` is read: its seed is fixed unless its type names another hasher, so keys chosen to
 /// collide would make the reading quadratic.
-macro_rules! read_maps {
-    ($($map:ty)*) => {$(
-        impl<T: Deserialize> Deserialize for $map {
-            fn deserialize<S: Source>(source: S) -> Result<$map, Error> {
-                let mut map = <$map>::new();
-                for (key, value) in open_members(source)? {
-                    let key: String = key.into();
-                    if map.contains_key(&key) {
-                        return Err(repeated_key(&key));
-                    }
-                    let value = read_member(&key, value)?;
-                    map.insert(key, value);
-                }
-                Ok(map)
-            }
-        }
-    )*};
+impl<T: Deserialize> Deserialize for native::BTreeMap<String, T> {
+    ghost read = { specs.map_read T-Deserialize.read };
+    ghost absent = { Some None };
+
+    read_by! { read_map -> [native::BTreeMap<String, T>], else None }
 }
 
-read_maps! {
-    BTreeMap<String, T>
-    native::BTreeMap<String, T>
+macro_rules! read_dialect_map {
+    ($type:tt $source:ident $method:ident) => {
+        match native::BTreeMap::<String, T>::$method($source) {
+            Ok(map) => Ok(BTreeMap::from_native(map)),
+            Err(error) => Err(error),
+        }
+    };
+}
+
+/// Read as the map of the plain language, whose `insert` is known to end.
+impl<T: Deserialize> Deserialize for BTreeMap<String, T> {
+    ghost absent = { Some None };
+
+    read_by! { read_dialect_map -> [BTreeMap<String, T>], else None }
 }

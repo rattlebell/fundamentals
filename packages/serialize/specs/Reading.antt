@@ -1,0 +1,153 @@
+-- What a type is read as, for any format: one function per form, with the reader of a part as an argument.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌
+from Rattle.core.specs.Numbers.F64 use narrowed, rounded
+from Rattle.core.specs.Numbers.F64.Plain use is_finite, is_infinite
+pub from Rattle.core.specs.Numbers.Int.Widths use of16, of32, of64, of8, of_word
+from Rattle.core.specs.Traits.Cmp use text_cmp
+from Rattle.rattlebell__serialize.specs.Errors use at_value, in_index, in_key
+from Rattle.rattlebell__serialize.specs.Forms use
+    Fields, Tree, Trees, a_bool, a_field, a_float, a_text, an_integer, an_item, is_null, kind_of, list, map, no_fields,
+    no_items, scalar, wrong_kind
+from Rattle.rattlebell__serialize.types use
+    Bool as BoolOf, Duplicate, Float as FloatOf, Integer, List as ListOf, Map, Missing, Null, OutOfRange, Text, Value,
+    error-Error, patch-Patch, source-Kind
+from Rattle.std.specs.Collections.BTree use altered, has
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary32, is_nan
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What a value is read as: a value of the type, or an error. There is none where the type doesn't say.
+abbrev pub Read : Type 0 → Type 0
+Read A = Option (Result A error-Error)
+
+-- A clause says `result ≡ given_or it result`, which says nothing where there is no `it`.
+abbrev pub given_or : {A : Type 0} → Option A → A → A
+given_or none result = result
+given_or (some it) _ = it
+
+abbrev pub then : {A B : Type 0} → Read A → (A → Read B) → Read B
+then none _ = none
+then (some (Err error)) _ = some (Err error)
+then (some (Ok it)) rest = rest it
+
+abbrev pub placed : {A : Type 0} → (error-Error → error-Error) → Read A → Read A
+placed _ none = none
+placed place (some (Err error)) = some (Err (place error))
+placed _ (some (Ok it)) = some (Ok it)
+
+-- ---- One level of a value
+
+-- What a type that takes one kind makes of a value: its content, or an error with the two kinds.
+abbrev pub content_in : {A : Type 0} → source-Kind → (Tree → Option A) → Tree → Result A error-Error
+content_in kind content tree = elim (content tree) [
+  | none ↦ Err (wrong_kind kind (kind_of tree))
+  | some it ↦ Ok it
+]
+
+abbrev pub bool_in : Tree → Option Bool
+bool_in (scalar (a_bool it)) = some it
+bool_in _ = none
+
+abbrev pub integer_in : Tree → Option ℤ
+integer_in (scalar (an_integer n)) = some n
+integer_in _ = none
+
+abbrev pub text_in : Tree → Option (List ℕ)
+text_in (scalar (a_text its_bytes)) = some its_bytes
+text_in _ = none
+
+abbrev pub items_in : Tree → Option Trees
+items_in (list items) = some items
+items_in _ = none
+
+abbrev pub fields_in : Tree → Option Fields
+fields_in (map fields) = some fields
+fields_in _ = none
+
+abbrev pub bool_read : Tree → Read Bool
+bool_read tree = some (content_in BoolOf bool_in tree)
+
+abbrev pub text_read : Tree → Read (List ℕ)
+text_read tree = some (content_in Text text_in tree)
+
+-- The integer in a type of so many bits, if it is in its range.
+abbrev pub in_signed : (bits : ℕ) → ℤ → Option ℤ
+in_signed bits (pos n) = cond (ltb n (2 ^ (bits - 1))) (some (pos n)) none
+in_signed bits (negsuc n) = cond (ltb n (2 ^ (bits - 1))) (some (negsuc n)) none
+
+abbrev pub in_unsigned : (bits : ℕ) → ℤ → Option ℕ
+in_unsigned bits (pos n) = cond (ltb n (2 ^ bits)) (some n) none
+in_unsigned _ (negsuc _) = none
+
+abbrev pub integer_read : {A : Type 0} → (ℤ → Option A) → Tree → Read A
+integer_read in_type tree =
+    then (some (content_in Integer integer_in tree)) λ n.
+    some (elim (in_type n) [ none ↦ Err (at_value OutOfRange) | some it ↦ Ok it ])
+
+abbrev pub signed_read : (bits : ℕ) → Tree → Read ℤ
+signed_read bits = integer_read (in_signed bits)
+
+abbrev pub unsigned_read : (bits : ℕ) → Tree → Read ℕ
+unsigned_read bits = integer_read (in_unsigned bits)
+
+-- An integer is read as the nearest float, since a format may write 2.0 as `2`.
+abbrev pub float_read : Tree → Read Float
+float_read (scalar (an_integer n)) = some (Ok (rounded n))
+float_read (scalar (a_float it)) = some (Ok it)
+float_read tree = some (Err (wrong_kind FloatOf (kind_of tree)))
+
+-- The same in an `f32`. Nothing says which NaN a NaN becomes there.
+abbrev pub narrow_float_read : Tree → Read Float
+narrow_float_read (scalar (an_integer n)) = some (Ok (of_int binary32 n))
+narrow_float_read (scalar (a_float it)) =
+    cond (is_nan it) none
+      (some (cond (is_infinite (narrowed it) && is_finite it) (Err (at_value OutOfRange)) (Ok (narrowed it))))
+narrow_float_read tree = some (Err (wrong_kind FloatOf (kind_of tree)))
+
+-- ---- A value with parts
+
+-- What opening a list or a map gives: what goes over its parts, or an error with the two kinds.
+abbrev pub Opens : {Parts I : Type 0}
+    → source-Kind → (Tree → Option Parts) → (left : I → Parts) → Tree → Result I error-Error → Type 0
+Opens _ content left tree (Ok it) = content tree ≡ some (left it)
+Opens kind content _ tree (Err error) = (content tree ≡ none) × (error ≡ wrong_kind kind (kind_of tree))
+
+mod _ {A : Type 0} (read : Tree → Read A) where
+  abbrev pub option_read : Tree → Read (Option A)
+  option_read tree = cond (is_null tree) (some (Ok none)) (then (read tree) λ it. some (Ok (some it)))
+
+  abbrev pub patch_read : Tree → Read (patch-Patch A)
+  patch_read tree = then (option_read tree) λ it. some (Ok (elim it [ none ↦ Null | some it ↦ Value it ]))
+
+  -- The elements that are left, after those that are read, up to the first error.
+  abbrev pub items_read : (done : List A) → Trees → Read (List A)
+  items_read done no_items = some (Ok done)
+  items_read done (an_item first rest) =
+      then (placed (in_index (length done)) (read first)) λ value. items_read (done ++ [ value ]) rest
+
+  abbrev pub list_read : Tree → Read (List A)
+  list_read tree = then (some (content_in ListOf items_in tree)) (items_read [])
+
+  -- The same for the members, which come in the order of their keys. No key may come twice.
+  abbrev pub fields_read : (done : List (List ℕ × A)) → Fields → Read (List (List ℕ × A))
+  fields_read done no_fields = some (Ok done)
+  fields_read done (a_field key first rest) =
+      cond (has (text_cmp key) done) (some (Err (in_key key (at_value Duplicate))))
+        (then (placed (in_key key) (read first)) λ value.
+          fields_read (altered (text_cmp key) (some (key, value)) (some value) done) rest)
+
+  abbrev pub map_read : Tree → Read (List (List ℕ × A))
+  map_read tree = then (some (content_in Map fields_in tree)) (fields_read [])
+
+-- What a loop knows: where the types say what the whole gives, what is left gives that after what is done.
+abbrev pub StillGives : {A : Type 0} (whole now : Option A) → Type 0
+StillGives none _ = ⊤
+StillGives (some it) now = now ≡ some it

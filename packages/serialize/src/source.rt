@@ -5,6 +5,8 @@
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
+use rattlebell__json::Value;
+
 use crate::error::{Error, ErrorKind};
 
 /// The kind of a value in a format.
@@ -54,14 +56,26 @@ pub trait Source: Sized {
     /// The members of a map, each as its key and its value.
     type Members: Iterator<Item = (Self::Text, Self)>;
 
+    /// What the value holds for a type that asks for this kind, if the impl says.
+    ghost tree: { Self → types.source-Kind → Option specs.Tree } = { λ _ _. None };
+    /// The bytes of a text, the elements an iterator has left, and the members one has left.
+    ghost text_of: { Self-Text → List ℕ } = { λ _. [] };
+    ghost items_of: { Self-Items → specs.Trees } = { λ _. specs.no_items };
+    ghost members_of: { Self-Members → specs.Fields } = { λ _. specs.no_fields };
+
     /// Whether the value is null.
-    fn is_null(&self) -> bool;
+    fn is_null(&self) -> bool
+        ensures { elim (tree self.now types.Null) [ None ↦ ⊤ | Some it ↦ result ≡ specs.is_null it ] };
 
     /// Takes the value apart. `wanted` is the kind the type asks for: a format whose values are all
     /// text, as a form or a query, reads its text as that kind where it can, and a format that
     /// knows its kinds ignores it. The answer may be of any kind; the type refuses what it does not
     /// take.
-    fn into_node(self, wanted: Kind) -> Node<Self>;
+    fn into_node(self, wanted: Kind) -> Node<Self>
+        ensures holds {
+            elim (tree self wanted) [ None ↦ ⊤ | Some it ↦ specs.opened text_of items_of members_of result ≡ it ]
+        }
+        ensures counted { elim (tree self wanted) [ None ↦ ⊤ | Some it ↦ specs.IsCounted it ] };
 }
 
 /// The value of a `Source` taken apart: its kind with its content.
@@ -84,7 +98,9 @@ pub enum Node<S: Source> {
 
 impl<S: Source> Node<S> {
     /// The error of a type that takes a value of the kind `expected` and got this one.
-    pub fn wrong_kind(&self, expected: Kind) -> Error {
+    pub fn wrong_kind(&self, expected: Kind) -> Error
+        ensures { result ≡ specs.wrong_kind expected (specs.kind_of_node self.now) }
+    {
         let found = match self {
             Node::Null => Kind::Null,
             Node::Bool(_) => Kind::Bool,
@@ -110,14 +126,87 @@ macro_rules! content_of {
 
 pub(crate) use content_of;
 
+/// Writes the methods of `Deserialize`: the two that read a type, both with the body
+/// `$body! { [the type] source method }`, where `method` is the one that reads a part of the value,
+/// and `missing` with `$absent`.
+///
+/// A type with parts takes the second rule, and the parts are of its type parameter `T`. It reads
+/// them from any source by a generic method, which no proof can show to end.
+macro_rules! read_by {
+    ($body:ident -> [$type:ident], else $absent:expr) => {
+        fn deserialize<S: Source>(source: S) -> Result<$type, Error> {
+            $body! { [$type] source deserialize }
+        }
+
+        fn __from_json(value: &Value) -> Result<$type, Error> {
+            $body! { [$type] value __from_json }
+        }
+
+        fn missing() -> Option<$type> {
+            $absent
+        }
+    };
+    ($body:ident -> [$($type:tt)*], else $absent:expr) => {
+        fn missing() -> Option<$($type)*> {
+            $absent
+        }
+
+        #[partial]
+        fn deserialize<S: Source>(source: S) -> Result<$($type)*, Error> {
+            $body! { [$($type)*] source deserialize }
+        }
+
+        fn __from_json(value: &Value) -> Result<$($type)*, Error>
+            total_if {
+                ((it : _) → T-Deserialize.__from_json-total_if this-call it)
+                  × ((it : _) → T-Drop.drop-total_if this-call it)
+            }
+            panics_only_if {
+                ((it : _) × T-Deserialize.__from_json-allows this-call it panic)
+                  ⊎ ((it : _) × T-Drop.drop-allows this-call it panic)
+            }
+        {
+            $body! { [$($type)*] value __from_json }
+        }
+    };
+}
+
+pub(crate) use read_by;
+
 /// A type that is read from a value of any format. The derive of the same name writes the impl.
 pub trait Deserialize: Sized {
+    /// What a tree is read as, if the impl says.
+    ghost read: { specs.Tree → specs.Read Self } = { λ _. None };
+    /// For a type that is read from one level alone: the kind it asks its source for, and `read`.
+    ghost alone: { Option (types.source-Kind × (specs.Tree → specs.Read Self)) } = { None };
+    /// What `missing` answers, if the impl says.
+    ghost absent: { Option (Option Self) } = { None };
+
     /// The value of the type `source` holds, or the first fault with the path to it.
-    fn deserialize<S: Source>(source: S) -> Result<Self, Error>;
+    fn deserialize<S: Source>(source: S) -> Result<Self, Error>
+        ensures {
+            elim alone [
+                None ↦ ⊤
+              | Some it ↦
+                    elim (S-Source.tree source it.0) [ None ↦ ⊤ | Some tree ↦ result ≡ specs.given_or (it.1 tree) result ]
+            ]
+        };
+
+    /// The same for a value of JSON, with a contract. A call through `deserialize` could have none:
+    /// a generic method knows nothing of the iterators of its source, not even that they end.
+    #[doc(hidden)]
+    #[partial]
+    fn __from_json(value: &Value) -> Result<Self, Error>
+        ensures { result ≡ specs.given_or (read (specs.tree_of value.now)) result }
+    {
+        Self::deserialize(value)
+    }
 
     /// The value of a field of this type that the source does not have, or `None` when such a field
     /// is an error, as it is by default. `Option` answers `None` and `Patch` answers `Missing`.
-    fn missing() -> Option<Self> {
+    fn missing() -> Option<Self>
+        ensures { result ≡ specs.given_or absent result }
+    {
         None
     }
 }

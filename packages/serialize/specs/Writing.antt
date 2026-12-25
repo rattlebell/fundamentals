@@ -1,0 +1,142 @@
+-- What a value is written as, and what becomes of a sink that it is written to, for any format.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.rattlebell__serialize.specs.Errors use at_value, in_index, in_key
+from Rattle.rattlebell__serialize.specs.Forms use
+    Fields, Scalar, Tree, Trees, a_bool, a_field, a_float, a_text, an_integer, an_item, list, map, missing, no_fields,
+    no_items, no_value, scalar
+from Rattle.rattlebell__serialize.types use Missing, Null, Value, error-Error, patch-Patch
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from RattleIntegers.Integer use pos, ℤ
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- What a value is written as. There is none where the type doesn't say.
+
+abbrev pub integer_tree : ℤ → Tree
+integer_tree n = scalar (an_integer n)
+
+abbrev pub natural_tree : ℕ → Tree
+natural_tree n = scalar (an_integer (pos n))
+
+abbrev pub with : {A B : Type 0} → (A → B) → Option A → Option B
+with _ none = none
+with make (some it) = some (make it)
+
+abbrev pub with_both : {A B C : Type 0} → (A → B → C) → Option A → Option B → Option C
+with_both _ none _ = none
+with_both make (some it) other = with (make it) other
+
+mod _ {A : Type 0} (tree : A → Option Tree) where
+  abbrev pub option_tree : Option A → Option Tree
+  option_tree none = some (scalar no_value)
+  option_tree (some it) = tree it
+
+  abbrev pub patch_tree : patch-Patch A → Option Tree
+  patch_tree Missing = some missing
+  patch_tree Null = some (scalar no_value)
+  patch_tree (Value it) = tree it
+
+  abbrev pub items_tree : List A → Option Trees
+  items_tree [] = some no_items
+  items_tree (first ∷ rest) = with_both an_item (tree first) (items_tree rest)
+
+  abbrev pub list_tree : List A → Option Tree
+  list_tree items = with list (items_tree items)
+
+  -- A member whose value omits itself is left out.
+  mod _ (omits : A → Option Bool) where
+    abbrev pub fields_tree : List (List ℕ × A) → Option Fields
+    fields_tree [] = some no_fields
+    fields_tree (first ∷ rest) = elim (omits first.1) [
+      | none ↦ none
+      | some true ↦ fields_tree rest
+      | some false ↦ with_both (a_field first.0) (tree first.1) (fields_tree rest)
+    ]
+
+    abbrev pub map_tree : List (List ℕ × A) → Option Tree
+    map_tree its_members = with map (fields_tree its_members)
+
+abbrev pub patch_omits : {A : Type 0} → patch-Patch A → Bool
+patch_omits Missing = true
+patch_omits _ = false
+
+-- ---- What becomes of a sink
+
+-- One call of a sink.
+pub data Event : Type 0 where
+  writes : Scalar → Event
+  begins_list : Event
+  ends_list : Event
+  begins_map : Event
+  writes_key : (its_bytes : List ℕ) → Event
+  ends_map : Event
+
+-- A sink after a call, and what the call answered. There is none where nobody says.
+abbrev pub Answer : Type 0 → Type 0
+Answer K = Option (K × Result ⊤ error-Error)
+
+abbrev pub Gives : {K : Type 0} → K × Result ⊤ error-Error → (result : Result ⊤ error-Error) (after : K) → Type 0
+Gives answer result after = (result ≡ answer.1) × (after ≡ answer.0)
+
+abbrev pub GivesIfAny : {K : Type 0} → Answer K → (result : Result ⊤ error-Error) (after : K) → Type 0
+GivesIfAny none _ _ = ⊤
+GivesIfAny (some answer) result after = Gives answer result after
+
+-- Goes on after a call that was no error.
+abbrev pub next : {K : Type 0} → Answer K → (K → Answer K) → Answer K
+next none _ = none
+next (some (sink, Ok _)) rest = rest sink
+next (some (sink, Err error)) _ = some (sink, Err error)
+
+abbrev pub located : {K : Type 0} → (error-Error → error-Error) → Answer K → Answer K
+located _ none = none
+located _ (some (sink, Ok it)) = some (sink, Ok it)
+located place (some (sink, Err error)) = some (sink, Err (place error))
+
+mod _ {K : Type 0} (takes : K → Event → Answer K) where
+  -- One event after the other, up to the first error.
+  abbrev mutual
+    pub written : Tree → K → Answer K
+    written missing sink = some (sink, Err (at_value Missing))
+    written (scalar it) sink = takes sink (writes it)
+    written (list items) sink =
+        next (takes sink begins_list) λ sink. next (written_items 0 items sink) λ sink. takes sink ends_list
+    written (map fields) sink =
+        next (takes sink begins_map) λ sink. next (written_fields fields sink) λ sink. takes sink ends_map
+
+    pub written_items : (index : ℕ) → Trees → K → Answer K
+    written_items _ no_items sink = some (sink, Ok tt)
+    written_items index (an_item first rest) sink =
+        next (located (in_index index) (written first sink)) λ sink. written_items (suc index) rest sink
+
+    pub written_fields : Fields → K → Answer K
+    written_fields no_fields sink = some (sink, Ok tt)
+    written_fields (a_field key first rest) sink =
+        next (takes sink (writes_key key)) λ sink.
+        next (located (in_key key) (written first sink)) λ sink.
+        written_fields rest sink
+
+  abbrev pub written_if : Option Tree → K → Answer K
+  written_if none _ = none
+  written_if (some it) sink = written it sink
+
+  abbrev pub item_written : (index : ℕ) → Option Tree → K → Answer K
+  item_written index tree sink = located (in_index index) (written_if tree sink)
+
+  abbrev pub member_written : (key : List ℕ) (omits : Option Bool) → Option Tree → K → Answer K
+  member_written _ none _ _ = none
+  member_written _ (some true) _ sink = some (sink, Ok tt)
+  member_written key (some false) tree sink =
+      next (takes sink (writes_key key)) λ sink. located (in_key key) (written_if tree sink)
+
+  -- The rest of a list or a map that is begun, with its end.
+  abbrev pub rest_of_list : (index : ℕ) → Option Trees → K → Answer K
+  rest_of_list _ none _ = none
+  rest_of_list index (some items) sink = next (written_items index items sink) λ sink. takes sink ends_list
+
+  abbrev pub rest_of_map : Option Fields → K → Answer K
+  rest_of_map none _ = none
+  rest_of_map (some fields) sink = next (written_fields fields sink) λ sink. takes sink ends_map
