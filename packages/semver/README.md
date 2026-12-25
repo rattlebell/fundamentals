@@ -5,7 +5,18 @@ grammar of semver.org, and `Version` orders by the precedence of section 11. `Ra
 of node-semver 7 without its loose mode, the grammar bell reads a dependency range in, and `Range::matches` answers
 as node-semver's `satisfies` does. Bad input is an `Err`, never a panic, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+Its functions are total: `bell check` proves that none panics and that each ends, so a `#[total]` caller can call
+them. It also proves what they return:
+
+- `Version::parse` returns a version exactly for the text of a valid version, which is the text `Display` writes for
+  it, and names the first fault of any other text. `cmp_precedence` is `precedence` in `specs/Versions.antt`, section
+  11 written out, and `lemmas/Laws.antt` proves that it is a total order.
+- `Range::parse` returns what `specs/RangeReading.antt` states step by step, `matches` holds exactly when the
+  comparators say so, as `satisfies` in `specs/Ranges.antt` does, and `greatest_match` returns the first of the
+  greatest matches. The text `Display` writes for a range and for each error is stated in full.
+
+Not proven, only tested: that these specs agree with node-semver, and the bound on the work of a parse. Nothing yet
+says that the text of a range parses back to the same range.
 
 ## Example
 

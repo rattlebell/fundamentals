@@ -1,0 +1,611 @@
+-- The parser of versions takes the text of each valid version, and nothing else.
+from native.Bool use eqb, ltb
+from native.List use drop, drop-drop, drop_left, drop_of_length-le, get_elem?, length, take-append-drop
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.alloc.specs.Lists use concat, joined
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Numbers.Decimal use digits_are_all, is_numeral, last_digit
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, is_nil
+from Rattle.core.specs.Numbers.Decimal use AreDigits, digit, of_natural, value_after
+from Rattle.core.specs.Sequences.Sorting use Each
+from Rattle.core.specs.Text.Char use is_ascii_digit
+from Rattle.core.specs.Traits.Iterator.Drained use while_passing
+from Rattle.rattlebell__semver.crate.proofs.Places use item_inside
+from Rattle.rattlebell__semver.crate.proofs.Scanning use
+    AreWords, element_of_drop, marked_each, marked_found, number_found, ok_found, passing_is_front,
+    passing_passes, words_fill
+from Rattle.rattlebell__semver.crate.proofs.Tests use all_next
+from Rattle.rattlebell__semver.specs use
+    below, build_at, dot_at, dotted_words, first_empty, holds_at, identifier_of, identifier_text,
+    identifiers_of, is_dotted_byte, is_identifier_byte, IsIdentifier, IsStage, IsVersion, IsWord, marked,
+    marked_at, number_at, number_of, on_ok, parse_version, placed_words, prerelease, prerelease_at,
+    read_words, run_end, run_from, split_at, stage_of, version, version_text, words_at, words_end
+from Rattle.rattlebell__semver.types use
+    MissingNumber, Numeric, Prerelease, Release, Text, version-Identifier, version-parser-VersionError,
+    version-Stage, version-Version
+from RattleGenerated.Prelude use Err, Ok, Result
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use all, append-nil, append_assoc, List, map, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌≢◌, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ---- Numbers
+
+-- A number of two digits or more is written as its front and its last digit.
+one_more_digit : (front last : ℕ) → 1 ≤ front → last < 10
+    → of_natural (front * 10 + last) ≡ of_natural front ++ [ digit last ]
+one_more_digit front last some_front small =
+    let whole = front * 10 + last in
+    let long : ltb whole 10 ≡ false = grind in
+    let is_front : whole / 10 ≡ front = omega in
+    let is_last : whole % 10 ≡ last = omega in
+    last_digit whole ∙ (λ i. cond (long i) [] (of_natural (is_front i)) ++ [ digit (is_last i) ])
+
+digits_after : (front : ℕ) (digits : List ℕ) → 1 ≤ front → AreDigits digits
+    → of_natural (value_after front digits) ≡ of_natural front ++ digits
+digits_after front [] _ _ = sym (append-nil (of_natural front))
+digits_after front (byte ∷ rest) some_front ((low, high), later) =
+    let last = byte - digit 0 in
+    let is_byte : digit last ≡ byte = omega only low in
+    digits_after (front * 10 + last) rest (omega only some_front) later
+    ∙ ap (λ text. text ++ rest) (one_more_digit front last some_front (omega only (low, high)))
+    ∙ append_assoc (of_natural front) [ digit last ] rest
+      ∙ ap (λ byte. of_natural front ++ (byte ∷ rest)) is_byte
+
+abbrev pub has_leading_zero : List ℕ → Bool
+has_leading_zero digits = holds_at digits 0 48 && ltb 1 (length digits)
+
+-- Digits without a leading zero are the text of their value.
+pub digits_are_text : (digits : List ℕ) → digits ≢ [] → AreDigits digits → has_leading_zero digits ≡ false
+    → of_natural (value_after 0 digits) ≡ digits
+digits_are_text [] some_digit _ _ = absurd (some_digit refl)
+digits_are_text (byte ∷ rest) _ ((low, high), later) plain =
+    let first = byte - digit 0 in
+    let side : (byte ≡ 48) ⊎ (48 < byte) = omega only low in
+    elim side [
+      | inl is_zero ↦
+          let alone : rest ≡ [] = is_nil rest (grind only (plain, is_zero)) in
+          grind only (is_zero, alone)
+      | inr above ↦
+          let small : first < 10 = omega only (low, high) in
+          let is_byte : digit first ≡ byte = omega only low in
+          let one : of_natural first ≡ [ byte ] = last_digit first ∙ grind only (small, is_byte) in
+          let begins : 0 * 10 + first ≡ first = omega in
+          ap (λ value. of_natural (value_after value rest)) begins
+            ∙ digits_after first rest (omega only above) later
+          ∙ ap (λ text. text ++ rest) one
+    ]
+
+first_above_zero : (fuel n : ℕ) → n ≤ fuel → 1 ≤ n → holds_at (of_natural n) 0 48 ≡ false
+first_above_zero zero _ small some_n = absurd (omega only (small, some_n))
+first_above_zero (suc fuel) n small some_n =
+    let side : (n < 10) ⊎ (10 ≤ n) = omega in
+    elim side [
+      | inl below ↦ grind only (last_digit n, below, some_n)
+      | inr long ↦
+          let earlier = first_above_zero fuel (n / 10) (omega only (small, long)) (omega only long) in
+          let front = (is_numeral (n / 10)).0 in
+          let ends : of_natural n ≡ of_natural (n / 10) ++ [ digit (n % 10) ] =
+            last_digit n ∙ grind only long in
+          ap (λ text. holds_at text 0 48) ends ∙ first_of_front (of_natural (n / 10)) front ∙ earlier
+    ]
+  where
+    first_of_front : (front : List ℕ) {back : List ℕ} → front ≢ []
+      → holds_at (front ++ back) 0 48 ≡ holds_at front 0 48
+    first_of_front [] some_front = absurd (some_front refl)
+    first_of_front (_ ∷ _) _ = refl
+
+pub text_is_plain : (n : ℕ) → has_leading_zero (of_natural n) ≡ false
+text_is_plain zero = refl
+text_is_plain (suc n) =
+    ap (λ zero. zero && ltb 1 (length (of_natural (suc n)))) (first_above_zero (suc n) (suc n) omega omega)
+
+all_digits : (n : ℕ) → all (of_natural n) is_ascii_digit ≡ true
+all_digits n = (digits_are_all (of_natural n)).0 (is_numeral n).1
+
+-- ---- Runs at the front of a text
+
+-- What no item of passes the test on starts nothing.
+abbrev pub stops : (ℕ → Bool) → List ℕ → Bool
+stops _ [] = true
+stops test (byte ∷ _) = not (test byte)
+
+pub run_is_front : (test : ℕ → Bool) (front rest : List ℕ) → all front test ≡ true → stops test rest ≡ true
+    → while_passing test (front ++ rest) ≡ front
+unfolding all
+run_is_front test [] [] _ _ = refl
+run_is_front test [] (byte ∷ _) _ stop = grind only stop
+run_is_front test (byte ∷ front) rest passes stop =
+    grind only (passes, run_is_front test front rest (grind only passes) stop)
+
+-- A run and what stands after it.
+pub run_and_rest : (test : ℕ → Bool) (bytes : List ℕ) (start : ℕ)
+    → drop start bytes ≡ run_from test bytes start ++ drop (run_end test bytes start) bytes
+run_and_rest test bytes start =
+    let n = length (run_from test bytes start) in
+    sym (take-append-drop n (drop start bytes))
+      ∙ (λ i. passing_is_front test (drop start bytes) i ++ drop-drop n start bytes i)
+
+-- ---- What is read is what stands there
+
+number_text : (start : ℕ) (digits : List ℕ) {n : ℕ} → digits ≢ [] → AreDigits digits
+    → number_of start digits ≡ Ok n
+    → (of_natural n ≡ digits) × (n < 2 ^ 64)
+number_text start digits {n} some_digit are is =
+    elim (has_leading_zero digits) as (λ it. has_leading_zero digits ≡ it
+      → (of_natural n ≡ digits) × (n < 2 ^ 64)) [
+      | true ↦ λ leads. absurd (grind only (is, leads))
+      | false ↦ λ plain.
+          let side : (value_after 0 digits < 2 ^ 64) ⊎ (2 ^ 64 ≤ value_after 0 digits) = omega in
+          elim side [
+            | inl small ↦
+                let same : value_after 0 digits ≡ n = grind only (is, plain, small) in
+                (ap of_natural (sym same) ∙ digits_are_text digits some_digit are plain,
+                  omega only (small, same))
+            | inr large ↦ absurd (grind only (is, plain, large))
+          ]
+    ] refl
+
+number_reads : (bytes : List ℕ) (start : ℕ) {found : ℕ × ℕ} → number_at bytes start ≡ Ok found
+    → (drop start bytes ≡ of_natural found.0 ++ drop found.1 bytes) × (found.0 < 2 ^ 64)
+number_reads bytes start is =
+    let digits = run_from is_ascii_digit bytes start in
+    let (some_digit, read, ends) = number_found bytes start is in
+    let are = (digits_are_all digits).1 (passing_passes is_ascii_digit (drop start bytes)) in
+    let (is_text, small) = number_text start digits some_digit are read in
+    (run_and_rest is_ascii_digit bytes start ∙ (λ i. sym is_text i ++ drop (sym ends i) bytes), small)
+
+byte_reads : (bytes : List ℕ) (index byte : ℕ) → holds_at bytes index byte ≡ true
+    → drop index bytes ≡ byte ∷ drop (index + 1) bytes
+byte_reads bytes index byte holds =
+    elim (get_elem? bytes index) as (λ it. get_elem? bytes index ≡ it
+      → drop index bytes ≡ byte ∷ drop (index + 1) bytes) [
+      | none ↦ λ past. absurd (grind only (holds, past))
+      | some there ↦ λ found.
+          drop_next bytes index found ∙ ap (λ first. first ∷ drop (index + 1) bytes) (grind only (holds, found))
+    ] refl
+
+dot_reads : (bytes : List ℕ) (index : ℕ) {after : ℕ} → dot_at bytes index ≡ Ok after
+    → drop index bytes ≡ 46 ∷ drop after bytes
+dot_reads bytes index {after} is =
+    elim (holds_at bytes index 46) as (λ it. holds_at bytes index 46 ≡ it
+      → drop index bytes ≡ 46 ∷ drop after bytes) [
+      | false ↦ λ absent. absurd (grind only (is, absent))
+      | true ↦ λ stands.
+          let next : index + 1 ≡ after = grind only (is, stands) in
+          byte_reads bytes index 46 stands ∙ ap (λ next. 46 ∷ drop next bytes) next
+    ] refl
+
+-- Words between dots are joined to what they were read from.
+words_join : (bytes : List ℕ) → joined (λ word. word) [ 46 ] (split_at (λ byte. byte) [ 46 ] bytes) ≡ bytes
+words_join [] = refl
+words_join (byte ∷ rest) = grind (words_join rest)
+
+-- Each item shows as the word it was read from.
+items_show : {A : Type 0} (view : A → List ℕ) (read : ℕ → List ℕ → Result A version-parser-VersionError)
+    → ((first : ℕ) (word : List ℕ) (item : A) → IsWord word → read first word ≡ Ok item → view item ≡ word)
+    → (first : ℕ) (words : List (List ℕ)) {items : List A} → AreWords (placed_words first words)
+    → read_words read (placed_words first words) ≡ Ok items → map view items ≡ words
+items_show view read gives first [] {items} _ is =
+    let none_read : [] ≡ items = grind only is in
+    ap (map view) (sym none_read)
+items_show view read gives first (word ∷ words) {items} (is_word, others) is =
+    let next = suc (first + length word) in
+    let (item, given, rest_is) = ok_found (read first word) is in
+    let (later, read_later, last) = ok_found (read_words read (placed_words next words)) rest_is in
+    let all_read : item ∷ later ≡ items = grind only last in
+    ap (map view) (sym all_read)
+    ∙ (λ i. gives first word item is_word given i ∷ items_show view read gives next words others read_later i)
+
+joined_view : {A : Type 0} (view : A → List ℕ) (items : List A)
+    → joined view [ 46 ] items ≡ joined (λ word. word) [ 46 ] (map view items)
+joined_view _ [] = refl
+joined_view view (first ∷ rest) = ap (λ later. view first ++ later) (others rest)
+  where
+    others : (items : List _)
+        → concat (λ it. [ 46 ] ++ view it) items ≡ concat (λ word. [ 46 ] ++ word) (map view items)
+    others [] = refl
+    others (item ∷ items) = ap (λ later. ([ 46 ] ++ view item) ++ later) (others items)
+
+pub marked_reads : {A : Type 0} (view : A → List ℕ) (bytes : List ℕ) (start marker : ℕ)
+    (read : ℕ → List ℕ → Result A version-parser-VersionError)
+    → ((first : ℕ) (word : List ℕ) (item : A) → IsWord word → read first word ≡ Ok item → view item ≡ word)
+    → {found : List A × ℕ} → marked_at bytes start marker read ≡ Ok found
+    → drop start bytes ≡ marked marker view found.0 ++ drop found.1 bytes
+marked_reads view bytes start marker read gives {found} is =
+    elim (marked_found bytes start marker read is) [
+      | inl nothing ↦
+          subst⁻¹ (λ found. drop start bytes ≡ marked marker view found.0 ++ drop found.1 bytes) nothing refl
+      | inr (stands, are_words, read_there, ends) ↦
+          let run = while_passing is_dotted_byte (drop (start + 1) bytes) in
+          let words = split_at (λ byte. byte) [ 46 ] run in
+          let shown = items_show view read gives (start + 1) words are_words read_there in
+          let text : marked marker view found.0 ≡ marker ∷ run = marked_text view marker found.0 run shown in
+          byte_reads bytes start marker stands
+          ∙ ap (λ rest. marker ∷ rest) (run_and_rest is_dotted_byte bytes (start + 1))
+          ∙ (λ i. sym text i ++ drop (sym ends i) bytes)
+    ]
+  where
+    marked_text : {A : Type 0} (view : A → List ℕ) (marker : ℕ) (items : List A) (run : List ℕ)
+        → map view items ≡ split_at (λ byte. byte) [ 46 ] run → marked marker view items ≡ marker ∷ run
+    marked_text view marker [] run is = absurd (never_none run is)
+      where
+        never_none : (run : List ℕ) → [] ≢ split_at (λ byte. byte) [ 46 ] run
+        never_none [] is = grind only is
+        never_none (byte ∷ rest) is = grind only is
+    marked_text view marker (item ∷ items) run is =
+        ap (λ rest. marker ∷ rest) (joined_view view (item ∷ items) ∙ ap (joined (λ word. word) [ 46 ]) is
+          ∙ words_join run)
+
+identifier_reads : (first : ℕ) (word : List ℕ) (item : version-Identifier) → IsWord word
+    → identifier_of first word ≡ Ok item
+    → identifier_text item ≡ word
+identifier_reads first word item (some_byte, _) is =
+    elim (all word is_ascii_digit) as (λ it. all word is_ascii_digit ≡ it → identifier_text item ≡ word) [
+      | true ↦ λ digits.
+          let opened : on_ok (number_of first word) (λ number. Ok (Numeric number)) ≡ Ok item =
+            grind only (is, digits) in
+          let (n, read, last) = ok_found (number_of first word) opened in
+          let same : Numeric n ≡ item = grind only last in
+          ap identifier_text (sym same) ∙ (number_text first word some_byte
+            ((digits_are_all word).1 digits) read).0
+      | false ↦ λ other.
+          let same : Text word ≡ item = grind only (is, other) in
+          ap identifier_text (sym same)
+    ] refl
+
+word_reads : (first : ℕ) (word item : List ℕ) → IsWord word
+    → ◌≡◌ {A = Result (List ℕ) version-parser-VersionError} (Ok word) (Ok item) → item ≡ word
+word_reads _ _ _ _ is = grind only is
+
+stage_is_valid : (identifiers : List version-Identifier) → Each IsIdentifier identifiers
+    → IsStage (stage_of identifiers)
+stage_is_valid [] _ = tt
+stage_is_valid (_ ∷ _) valid = ((λ none. grind only none), valid)
+
+identifiers_back : (identifiers : List version-Identifier)
+    → identifiers_of (stage_of identifiers) ≡ identifiers
+identifiers_back [] = refl
+identifiers_back (_ ∷ _) = refl
+
+number_is_small : (first : ℕ) (word : List ℕ) {n : ℕ} → number_of first word ≡ Ok n → n < 2 ^ 64
+number_is_small first word is = grind is
+
+pub identifier_is_valid : (first : ℕ) (word : List ℕ) (item : version-Identifier)
+    → IsWord word → identifier_of first word ≡ Ok item → IsIdentifier item
+identifier_is_valid first word item is_word is =
+    elim (all word is_ascii_digit) as (λ it. all word is_ascii_digit ≡ it → IsIdentifier item) [
+      | true ↦ λ digits. elim (number_of first word) as (λ it. number_of first word ≡ it
+        → IsIdentifier item) [
+          | Ok n ↦ λ number.
+              let same : Numeric n ≡ item = grind only (is, digits, number) in
+              subst IsIdentifier same (number_is_small first word number)
+          | Err _ ↦ λ failed. absurd (grind only (is, digits, failed))
+        ] refl
+      | false ↦ λ other.
+          let same : Text word ≡ item = grind only (is, other) in
+          subst IsIdentifier same (is_word, other)
+    ] refl
+
+pub word_is_valid : (first : ℕ) (word item : List ℕ) → IsWord word
+    → ◌≡◌ {A = Result (List ℕ) version-parser-VersionError} (Ok word) (Ok item) → IsWord item
+word_is_valid _ word item is_word is =
+    let same : word ≡ item = grind only is in
+    subst IsWord same is_word
+
+nothing_left : {A : Type 0} (list : List A) (index : ℕ) → get_elem? list index ≡ none → drop index list ≡ []
+nothing_left list index past =
+    let side : (length list ≤ index) ⊎ (index < length list) = omega in
+    elim side [
+      | inl short ↦ drop_of_length-le list short
+      | inr inside ↦ absurd (let (_, there) = item_inside list index inside in grind only (past, there))
+    ]
+
+-- The text of a version, read from the left.
+text_in_parts : (major minor patch : ℕ) (identifiers : List version-Identifier) (build : List (List ℕ))
+    → version_text (version major minor patch identifiers build)
+      ≡ of_natural major ++ (46 ∷ (of_natural minor ++ (46 ∷ (of_natural patch
+        ++ (marked 45 identifier_text identifiers ++ marked 43 (λ word. word) build)))))
+text_in_parts major minor patch identifiers build =
+    let front = of_natural major in
+    let middle = 46 ∷ of_natural minor in
+    let last = 46 ∷ of_natural patch in
+    let pre = marked 45 identifier_text identifiers in
+    let end = marked 43 (λ word. word) build in
+    ap (λ items. ((front ++ middle) ++ last) ++ marked 45 identifier_text items ++ end)
+      (identifiers_back identifiers)
+    ∙ append_assoc ((front ++ middle) ++ last) pre end ∙ append_assoc (front ++ middle) last (pre ++ end)
+    ∙ append_assoc front middle (last ++ (pre ++ end))
+
+-- What is parsed is a valid version, and its text is what was read.
+pub parsed_is : (bytes : List ℕ) (it : version-Version) → parse_version bytes ≡ Ok it
+    → IsVersion it × (bytes ≡ version_text it)
+parsed_is bytes it is =
+    let (major, read_major, is) = ok_found (number_at bytes 0) is in
+    let (after_major, first_dot, is) = ok_found (dot_at bytes major.1) is in
+    let (minor, read_minor, is) = ok_found (number_at bytes after_major) is in
+    let (after_minor, second_dot, is) = ok_found (dot_at bytes minor.1) is in
+    let (patch, read_patch, is) = ok_found (number_at bytes after_minor) is in
+    let (identifiers, read_identifiers, is) = ok_found (prerelease_at bytes patch.1) is in
+    let (build, read_build, is) = ok_found (build_at bytes identifiers.1) is in
+    let (major_text, major_small) = number_reads bytes 0 read_major in
+    let (minor_text, minor_small) = number_reads bytes after_major read_minor in
+    let (patch_text, patch_small) = number_reads bytes after_minor read_patch in
+    let prerelease_text =
+      marked_reads identifier_text bytes patch.1 45 identifier_of identifier_reads read_identifiers in
+    let build_text =
+      marked_reads (λ word. word) bytes identifiers.1 43 (λ _ word. Ok word) word_reads read_build in
+    elim (get_elem? bytes build.1) as (λ there. get_elem? bytes build.1 ≡ there
+      → IsVersion it × (bytes ≡ version_text it)) [
+      | some byte ↦ λ more. absurd (grind only (is, more))
+      | none ↦ λ past.
+          let same : version major.0 minor.0 patch.0 identifiers.0 build.0 ≡ it = grind only (is, past) in
+          let nothing : drop build.1 bytes ≡ [] = nothing_left bytes build.1 past in
+          let valid = marked_each IsIdentifier bytes patch.1 45
+            identifier_of identifier_is_valid read_identifiers in
+          let words = marked_each IsWord bytes identifiers.1 43
+            (λ _ word. Ok word) word_is_valid read_build in
+          subst (λ it. IsVersion it × (bytes ≡ version_text it)) same
+            (((major_small, minor_small, patch_small), stage_is_valid identifiers.0 valid, words),
+              major_text
+              ∙ ap (λ rest. of_natural major.0 ++ rest) (dot_reads bytes major.1 first_dot
+              ∙ ap (λ rest. 46 ∷ rest) (minor_text
+              ∙ ap (λ rest. of_natural minor.0 ++ rest) (dot_reads bytes minor.1 second_dot
+              ∙ ap (λ rest. 46 ∷ rest) (patch_text
+              ∙ ap (λ rest. of_natural patch.0 ++ rest) (prerelease_text
+              ∙ ap (λ rest. marked 45 identifier_text identifiers.0 ++ rest) (build_text
+              ∙ ap (λ rest. marked 43 (λ word. word) build.0 ++ rest) nothing
+              ∙ append-nil (marked 43 (λ word. word) build.0)))))))
+              ∙ sym (text_in_parts major.0 minor.0 patch.0 identifiers.0 build.0))
+    ] refl
+
+-- ---- What a version shows is read back
+
+-- What follows some text in a text starts right after it.
+rest_after : (bytes front rest : List ℕ) (start : ℕ) → drop start bytes ≡ front ++ rest
+    → drop (start + length front) bytes ≡ rest
+rest_after bytes front rest start is =
+    sym (drop-drop (length front) start bytes) ∙ ap (drop (length front)) is ∙ drop_left front rest
+
+holds_front : (bytes : List ℕ) (start byte : ℕ)
+    → holds_at bytes start byte ≡ holds_at (drop start bytes) 0 byte
+holds_front bytes start byte =
+    let same : start + 0 ≡ start = omega in
+    ap (λ found. elim found [ none ↦ false | some it ↦ eqb it byte ])
+      (sym (element_of_drop bytes start 0 ∙ ap (get_elem? bytes) same))
+
+number_writes : (bytes rest : List ℕ) (start n : ℕ) → n < 2 ^ 64 → drop start bytes ≡ of_natural n ++ rest
+    → stops is_ascii_digit rest ≡ true
+    → number_at bytes start ≡ Ok (n, start + length (of_natural n))
+number_writes bytes rest start n small is stop =
+    let digits : run_from is_ascii_digit bytes start ≡ of_natural n =
+      ap (while_passing is_ascii_digit) is
+        ∙ run_is_front is_ascii_digit (of_natural n) rest (all_digits n) stop in
+    let some_digit : eqb (length (of_natural n)) 0 ≡ false = has_length (of_natural n) (is_numeral n).0 in
+    let read : number_of start (of_natural n) ≡ Ok n =
+      grind only (text_is_plain n, (is_numeral n).2, small) in
+    ap (λ digits. cond (eqb (length digits) 0) (Err (MissingNumber start))
+      (on_ok (number_of start digits) λ number. Ok (number, start + length digits))) digits
+    ∙ grind only (some_digit, read)
+  where
+    has_length : (list : List ℕ) → list ≢ [] → eqb (length list) 0 ≡ false
+    has_length [] some_item = absurd (some_item refl)
+    has_length (_ ∷ _) _ = grind
+
+dot_writes : (bytes rest : List ℕ) (index : ℕ) → drop index bytes ≡ 46 ∷ rest
+    → (dot_at bytes index ≡ Ok (index + 1)) × (drop (index + 1) bytes ≡ rest)
+dot_writes bytes rest index is =
+    let stands : holds_at bytes index 46 ≡ true =
+      holds_front bytes index 46 ∙ ap (λ left. holds_at left 0 46) is in
+    (grind only stands, rest_after bytes [ 46 ] rest index is)
+
+-- The words that joined words are read as.
+word_alone : (word : List ℕ) → all word is_identifier_byte ≡ true
+    → split_at (λ byte. byte) [ 46 ] word ≡ [ word ]
+unfolding all
+word_alone [] _ = refl
+word_alone (byte ∷ word) passes = grind (passes, word_alone word (grind only passes))
+
+word_first : (word rest : List ℕ) → all word is_identifier_byte ≡ true
+    → split_at (λ byte. byte) [ 46 ] (word ++ (46 ∷ rest)) ≡ word ∷ split_at (λ byte. byte) [ 46 ] rest
+unfolding all
+word_first [] _ _ = refl
+word_first (byte ∷ word) rest passes = grind (passes, word_first word rest (grind only passes))
+
+words_apart : (first : List ℕ) (words : List (List ℕ)) → Each IsWord (first ∷ words)
+    → split_at (λ byte. byte) [ 46 ] (joined (λ word. word) [ 46 ] (first ∷ words)) ≡ first ∷ words
+words_apart first [] ((_, passes), _) =
+    ap (split_at (λ byte. byte) [ 46 ]) (append-nil first) ∙ word_alone first passes
+words_apart first (next ∷ words) ((_, passes), others) =
+    word_first first (joined (λ word. word) [ 46 ] (next ∷ words)) passes
+      ∙ ap (λ words. first ∷ words) (words_apart next words others)
+
+append_passes : (test : ℕ → Bool) (front back : List ℕ) → all front test ≡ true → all back test ≡ true
+    → all (front ++ back) test ≡ true
+unfolding all
+append_passes _ [] _ _ passes = passes
+append_passes test (byte ∷ front) back passes others =
+    grind only (passes, append_passes test front back (grind only passes) others)
+
+word_is_dotted : (word : List ℕ) → all word is_identifier_byte ≡ true → all word is_dotted_byte ≡ true
+unfolding all
+word_is_dotted [] _ = refl
+word_is_dotted (byte ∷ word) passes = grind only (passes, word_is_dotted word (grind only passes))
+
+joined_is_dotted : (first : List ℕ) (words : List (List ℕ)) → Each IsWord (first ∷ words)
+    → all (joined (λ word. word) [ 46 ] (first ∷ words)) is_dotted_byte ≡ true
+joined_is_dotted first [] ((_, passes), _) =
+    ap (λ word. all word is_dotted_byte) (append-nil first) ∙ word_is_dotted first passes
+joined_is_dotted first (next ∷ words) ((_, passes), others) =
+    append_passes is_dotted_byte first _ (word_is_dotted first passes)
+      (all_next 46 (joined (λ word. word) [ 46 ] (next ∷ words)) is_dotted_byte
+        ∙ joined_is_dotted next words others)
+
+none_empty : (first : ℕ) (words : List (List ℕ)) → Each IsWord words → first_empty first words ≡ none
+none_empty _ [] _ = refl
+none_empty _ ([] ∷ _) ((some_byte, _), _) = absurd (some_byte refl)
+none_empty first ((byte ∷ word) ∷ words) (_, others) =
+    none_empty (suc (first + length (byte ∷ word))) words others
+
+-- Each item is shown as a word that is read as the item.
+abbrev pub AreReadBack : {A : Type 0} (view : A → List ℕ)
+    (read : ℕ → List ℕ → Result A version-parser-VersionError) → List A → Type 0
+AreReadBack view read = Each λ item. IsWord (view item) × ((first : ℕ) → read first (view item) ≡ Ok item)
+
+views_are_words : {A : Type 0} (view : A → List ℕ) (read : ℕ → List ℕ → Result A version-parser-VersionError)
+    (items : List A)
+    → AreReadBack view read items → Each IsWord (map view items)
+views_are_words _ _ [] _ = tt
+views_are_words view read (_ ∷ items) ((is_word, _), others) =
+    (is_word, views_are_words view read items others)
+
+items_read : {A : Type 0} (view : A → List ℕ) (read : ℕ → List ℕ → Result A version-parser-VersionError)
+    (first : ℕ) (items : List A)
+    → AreReadBack view read items → read_words read (placed_words first (map view items)) ≡ Ok items
+items_read _ _ _ [] _ = refl
+items_read view read first (item ∷ items) ((_, back), others) =
+    grind only (back first, items_read view read (suc (first + length (view item))) items others)
+
+marked_writes : {A : Type 0} (view : A → List ℕ) (bytes rest : List ℕ) (start marker : ℕ)
+    (read : ℕ → List ℕ → Result A version-parser-VersionError) (items : List A)
+    → AreReadBack view read items → drop start bytes ≡ marked marker view items ++ rest
+    → stops is_dotted_byte rest ≡ true → holds_at rest 0 marker ≡ false
+    → marked_at bytes start marker read ≡ Ok (items, start + length (marked marker view items))
+marked_writes view bytes rest start marker read [] _ is _ absent =
+    let no_marker : holds_at bytes start marker ≡ false =
+      holds_front bytes start marker ∙ ap (λ left. holds_at left 0 marker) is ∙ absent in
+    let same : start + 0 ≡ start = omega in
+    grind only (no_marker, same)
+marked_writes view bytes rest start marker read (item ∷ items) back is stop _ =
+    let words = map view (item ∷ items) in
+    let are_words = views_are_words view read (item ∷ items) back in
+    let text = joined (λ word. word) [ 46 ] words in
+    let stands : holds_at bytes start marker ≡ true =
+      holds_front bytes start marker ∙ ap (λ left. holds_at left 0 marker) is ∙ grind in
+    let after : drop (start + 1) bytes ≡ text ++ rest =
+      rest_after bytes [ marker ] _ start is ∙ ap (λ text. text ++ rest) (joined_view view (item ∷ items)) in
+    let run : while_passing is_dotted_byte (drop (start + 1) bytes) ≡ text =
+      ap (while_passing is_dotted_byte) after
+        ∙ run_is_front is_dotted_byte text rest
+        (joined_is_dotted (view item) (map view items) are_words) stop in
+    let split : dotted_words (drop (start + 1) bytes) ≡ words =
+      ap (split_at (λ byte. byte) [ 46 ]) run ∙ words_apart (view item) (map view items) are_words in
+    let placed : words_at bytes (start + 1)
+      ≡ Ok (placed_words (start + 1) words, words_end (start + 1) words) =
+      grind only (split, none_empty (start + 1) words are_words) in
+    let end : words_end (start + 1) words ≡ start + length (marked marker view (item ∷ items)) =
+      ap (words_end (start + 1)) (sym (words_apart (view item) (map view items) are_words))
+        ∙ words_fill (start + 1) text
+      ∙ grind only (joined_view view (item ∷ items)) in
+    grind only (stands, placed, items_read view read (start + 1) (item ∷ items) back, end)
+
+digits_are_word : (text : List ℕ) → all text is_ascii_digit ≡ true → all text is_identifier_byte ≡ true
+unfolding all
+digits_are_word [] _ = refl
+digits_are_word (byte ∷ text) digits = grind only (digits, digits_are_word text (grind only digits))
+
+identifier_writes : (item : version-Identifier) → IsIdentifier item
+    → IsWord (identifier_text item) × ((first : ℕ) → identifier_of first (identifier_text item) ≡ Ok item)
+identifier_writes (Numeric n) small =
+    (((is_numeral n).0, digits_are_word (of_natural n) (all_digits n)),
+      λ first. grind only (all_digits n, text_is_plain n, (is_numeral n).2, small))
+identifier_writes (Text text) (is_word, other) = (is_word, λ first. grind only other)
+
+each_writes : (identifiers : List version-Identifier) → Each IsIdentifier identifiers
+    → AreReadBack identifier_text identifier_of identifiers
+each_writes [] _ = tt
+each_writes (item ∷ items) (valid, others) = (identifier_writes item valid, each_writes items others)
+
+each_word_writes : (build : List (List ℕ)) → Each IsWord build
+    → AreReadBack (λ word. word) (λ _ word. Ok word) build
+each_word_writes [] _ = tt
+each_word_writes (word ∷ words) (is_word, others) = ((is_word, λ _. refl), each_word_writes words others)
+
+then_ok : {A B E : Type 0} {found : Result A E} {next : A → Result B E} {first : A} → found ≡ Ok first
+    → on_ok found next ≡ next first
+then_ok {next} is = ap (λ found. on_ok found next) is
+
+ended_at : (bytes : List ℕ) (index : ℕ) → drop index bytes ≡ [] → get_elem? bytes index ≡ none
+ended_at bytes index nothing =
+    let same : index + 0 ≡ index = omega in
+    sym (sym (ap (λ left. get_elem? left 0) nothing) ∙ element_of_drop bytes index 0
+      ∙ ap (get_elem? bytes) same)
+
+parts_parse : (major minor patch : ℕ) (identifiers : List version-Identifier) (build : List (List ℕ))
+    → major < 2 ^ 64 → minor < 2 ^ 64 → patch < 2 ^ 64 → Each IsIdentifier identifiers → Each IsWord build
+    → (bytes : List ℕ) → bytes ≡ version_text (version major minor patch identifiers build)
+    → parse_version bytes ≡ Ok (version major minor patch identifiers build)
+parts_parse major minor patch identifiers build major_small minor_small patch_small valid words bytes is =
+    let pre = marked 45 identifier_text identifiers in
+    let end = marked 43 (λ word. word) build in
+    let whole = is ∙ text_in_parts major minor patch identifiers build in
+    let read_major = number_writes bytes _ 0 major major_small whole refl in
+    let after_major = rest_after bytes (of_natural major) _ 0 whole in
+    let (dot, after_dot) = dot_writes bytes _ (0 + length (of_natural major)) after_major in
+    let at_minor = 0 + length (of_natural major) + 1 in
+    let read_minor = number_writes bytes _ at_minor minor minor_small after_dot refl in
+    let after_minor = rest_after bytes (of_natural minor) _ at_minor after_dot in
+    let (next_dot, after_next_dot) = dot_writes bytes _ (at_minor + length (of_natural minor)) after_minor in
+    let at_patch = at_minor + length (of_natural minor) + 1 in
+    let read_patch =
+      number_writes bytes (pre ++ end) at_patch patch patch_small after_next_dot (no_digit identifiers build) in
+    let at_pre = at_patch + length (of_natural patch) in
+    let after_patch = rest_after bytes (of_natural patch) (pre ++ end) at_patch after_next_dot in
+    let read_pre =
+      marked_writes identifier_text bytes end at_pre 45 identifier_of identifiers
+      (each_writes identifiers valid) after_patch
+      (no_word build) (no_hyphen build) in
+    let at_build = at_pre + length pre in
+    let after_pre : drop at_build bytes ≡ end ++ [] =
+      rest_after bytes pre end at_pre after_patch ∙ sym (append-nil end) in
+    let read_build = marked_writes (λ word. word) bytes [] at_build 43 (λ _ word. Ok word) build
+      (each_word_writes build words) after_pre refl refl in
+    let after_build = rest_after bytes end [] at_build after_pre in
+    let ended : get_elem? bytes (at_build + length end) ≡ none =
+      ended_at bytes (at_build + length end) after_build in
+    then_ok read_major ∙ then_ok dot ∙ then_ok read_minor ∙ then_ok next_dot ∙ then_ok read_patch
+      ∙ then_ok read_pre ∙ then_ok read_build
+    ∙ grind only ended
+  where
+    no_digit : (identifiers : List version-Identifier) (build : List (List ℕ))
+        → stops is_ascii_digit (marked 45 identifier_text identifiers ++ marked 43 (λ word. word) build)
+          ≡ true
+    no_digit [] [] = refl
+    no_digit [] (_ ∷ _) = refl
+    no_digit (_ ∷ _) _ = refl
+
+    no_word : (build : List (List ℕ)) → stops is_dotted_byte (marked 43 (λ word. word) build) ≡ true
+    no_word [] = refl
+    no_word (_ ∷ _) = refl
+
+    no_hyphen : (build : List (List ℕ)) → holds_at (marked 43 (λ word. word) build) 0 45 ≡ false
+    no_hyphen [] = refl
+    no_hyphen (_ ∷ _) = refl
+
+stage_back : (stage : version-Stage) → IsStage stage → stage_of (identifiers_of stage) ≡ stage
+stage_back Release _ = refl
+stage_back (Prerelease []) (some_identifier, _) = absurd (some_identifier refl)
+stage_back (Prerelease (_ ∷ _)) _ = refl
+
+identifiers_are_valid : (stage : version-Stage) → IsStage stage → Each IsIdentifier (identifiers_of stage)
+identifiers_are_valid Release _ = tt
+identifiers_are_valid (Prerelease _) (_, valid) = valid
+
+-- The text of a valid version is parsed as that version.
+pub shown_parses : (bytes : List ℕ) (it : version-Version) → IsVersion it → bytes ≡ version_text it
+    → parse_version bytes ≡ Ok it
+shown_parses bytes it ((major, minor, patch), stage, build) is =
+    let same : version it.major it.minor it.patch (prerelease it) it.build ≡ it =
+      ap (λ stage. record { major = it.major; minor = it.minor; patch = it.patch; stage = stage; build =
+        it.build }) (stage_back it.stage stage) in
+    parts_parse it.major it.minor it.patch (prerelease it) it.build major minor patch
+      (identifiers_are_valid it.stage stage) build
+      bytes (is ∙ ap version_text (sym same))
+    ∙ ap Ok same
+
+pub grammar_of : (bytes : List ℕ) {result : Result version-Version version-parser-VersionError}
+    → result ≡ parse_version bytes
+    → (it : version-Version) → result ≡ Ok it ↔ (IsVersion it × (bytes ≡ version_text it))
+grammar_of bytes is it =
+    (λ parsed. parsed_is bytes it (sym is ∙ parsed), λ (valid, text). is ∙ shown_parses bytes it valid text)

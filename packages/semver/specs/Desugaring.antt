@@ -1,0 +1,148 @@
+-- Which comparators a caret, a tilde, an x-range, an operator, and a hyphen range stand for. The parts of a
+-- partial version are always three.
+from native.Bool use eqb, ltb
+from native.List use drop, get_or
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌^◌
+from Rattle.rattlebell__semver.specs.Ranges use is_empty
+from Rattle.rattlebell__semver.specs.Reading use on_ok
+from Rattle.rattlebell__semver.specs.Versions use is_same_version, version
+from Rattle.rattlebell__semver.types use
+    InvalidComparator, Numeric, range-Comparator, range-desugar-Part, range-desugar-Partial,
+    range-error-RangeErrorKind, range-Operator, version-Identifier, version-Version
+use Rattle.rattlebell__semver.types as types
+from RattleGenerated.Prelude use Err, Ok, Result
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use any, List, map, [], ◌++◌, ◌∷◌
+
+-- ---- The numbers of a partial version
+
+-- How many numbers stand before the first wildcard.
+abbrev pub depth : List range-desugar-Part → ℕ
+depth [] = 0
+depth (types.Number _ ∷ rest) = suc (depth rest)
+depth (types.Wildcard ∷ _) = 0
+
+abbrev pub zeros : {A : Type 0} → List A → List ℕ
+zeros = map λ _. 0
+
+-- These numbers, and 0 for every part after them.
+abbrev pub floor : List range-desugar-Part → List ℕ
+floor [] = []
+floor (types.Number number ∷ rest) = number ∷ floor rest
+floor (types.Wildcard ∷ rest) = 0 ∷ zeros rest
+
+-- One more at a place, counted from 0, and 0 after it.
+abbrev pub raised : (place : ℕ) → List ℕ → Result (List ℕ) range-error-RangeErrorKind
+raised _ [] = Ok []
+raised zero (number ∷ rest) =
+    cond (ltb (number + 1) (2 ^ 64)) (Ok ((number + 1) ∷ zeros rest))
+      (Err types.range-error-RangeErrorKind.NumberTooLarge)
+raised (suc place) (number ∷ rest) = on_ok (raised place rest) λ later. Ok (number ∷ later)
+
+abbrev pub is_number : range-desugar-Part → Bool
+is_number (types.Number _) = true
+is_number types.Wildcard = false
+
+abbrev pub has_number_after_wildcard : List range-desugar-Part → Bool
+has_number_after_wildcard parts = any (drop (depth parts) parts) is_number
+
+-- ---- Bounds
+
+abbrev pub bound : (numbers : List ℕ) (prerelease : List version-Identifier) → version-Version
+bound numbers prerelease =
+    version (get_or numbers 0 0) (get_or numbers 1 0) (get_or numbers 2 0) prerelease []
+
+abbrev pub release : (numbers : List ℕ) → version-Version
+release numbers = bound numbers []
+
+-- `-0` is the lowest prerelease of these numbers.
+abbrev pub lowest : (numbers : List ℕ) → version-Version
+lowest numbers = bound numbers [ Numeric 0 ]
+
+abbrev pub lower : range-desugar-Partial → version-Version
+lower it = bound (floor it.parts) (cond (ltb (depth it.parts) 3) [] it.prerelease)
+
+-- ---- Comparators
+
+abbrev pub below : version-Version → range-Comparator
+below it = record { operator = types.Less; bound = it }
+
+-- Every version is at least `0.0.0`, so that bound is left out.
+abbrev pub at_least : version-Version → List range-Comparator
+at_least it = cond (is_same_version it (version 0 0 0 [] [])) [] [ record { operator =
+    types.GreaterOrEqual; bound = it } ]
+
+abbrev pub from_to : (first past : version-Version) → List range-Comparator
+from_to first past = at_least first ++ [ below past ]
+
+abbrev pub Comparators : Type 0
+Comparators = Result (List range-Comparator) range-error-RangeErrorKind
+
+-- The place of the first number that is not 0, or of the last number.
+abbrev pub changing : (depth : ℕ) → List ℕ → ℕ
+changing (suc (suc left)) (zero ∷ rest) = suc (changing (suc left) rest)
+changing _ _ = 0
+
+abbrev pub caret : range-desugar-Partial → Comparators
+caret it =
+    let numbers = floor it.parts in
+    cond (eqb (depth it.parts) 0) (Ok [])
+      (on_ok (raised (changing (depth it.parts) numbers) numbers) λ next.
+        Ok (from_to (lower it) (lowest next)))
+
+-- The minor number changes, or the major one where it is the only number.
+abbrev pub tilde : range-desugar-Partial → Comparators
+tilde it =
+    cond (eqb (depth it.parts) 0) (Ok [])
+      (on_ok (raised (cond (ltb 1 (depth it.parts)) 1 0) (floor it.parts)) λ next.
+        Ok (from_to (lower it) (lowest next)))
+
+-- Only no prefix and `v` may stand before a full version. `>=` with no prefix leaves `0.0.0` out.
+abbrev pub full : range-Operator → range-desugar-Partial → Comparators
+full operator it = elim it.prefix [
+    | [] ↦ elim operator [
+        | types.GreaterOrEqual ↦ Ok (at_least (lower it))
+        | other ↦ Ok [ record { operator = other; bound = lower it } ]
+      ]
+    | byte ∷ rest ↦
+        cond (eqb byte 118 && is_empty rest) (Ok [ record { operator = operator; bound = lower it } ])
+          (Err InvalidComparator)
+  ]
+
+abbrev pub partial_compared : range-Operator → List ℕ → Result (List ℕ) range-error-RangeErrorKind
+    → Comparators
+partial_compared types.Equal numbers next = on_ok next λ next. Ok (from_to (release numbers) (lowest next))
+partial_compared types.Greater _ next = on_ok next λ next. Ok (at_least (release next))
+partial_compared types.GreaterOrEqual numbers _ = Ok (at_least (release numbers))
+partial_compared types.Less numbers _ = Ok [ below (lowest numbers) ]
+partial_compared types.LessOrEqual _ next = on_ok next λ next. Ok [ below (lowest next) ]
+
+-- With no number, `<` and `>` take no version and the others take any.
+abbrev pub compared_to_any : range-Operator → List range-Comparator
+compared_to_any types.Less = [ below (lowest [ 0, 0, 0 ]) ]
+compared_to_any types.Greater = [ below (lowest [ 0, 0, 0 ]) ]
+compared_to_any _ = []
+
+abbrev pub compared : range-Operator → range-desugar-Partial → Comparators
+compared operator it =
+    let known = depth it.parts in
+    let numbers = floor it.parts in
+    cond (eqb known 3) (full operator it)
+      (cond (has_number_after_wildcard it.parts) (Err InvalidComparator)
+        (cond (eqb known 0) (Ok (compared_to_any operator))
+          (partial_compared operator numbers (raised (known - 1) numbers))))
+
+-- The end of a hyphen range takes every version that its wildcards leave open.
+abbrev pub up_to : range-desugar-Partial → Comparators
+up_to it =
+    let known = depth it.parts in
+    cond (eqb known 0) (Ok [])
+      (cond (ltb known 3)
+        (on_ok (raised (known - 1) (floor it.parts)) λ next. Ok [ below (lowest next) ])
+        (cond (is_empty it.prerelease) (full types.LessOrEqual it)
+          (Ok [ record { operator = types.LessOrEqual; bound = lower it } ])))
+
+abbrev pub hyphen : (from to : range-desugar-Partial) → Comparators
+hyphen from to =
+    on_ok (cond (eqb (depth from.parts) 3) (full types.GreaterOrEqual from) (Ok (at_least (lower from)))) λ first.
+    on_ok (up_to to) λ last. Ok (first ++ last)

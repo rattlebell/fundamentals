@@ -1,0 +1,316 @@
+-- How a text is read as a range, in the steps of node-semver 7. Between the steps a text is a list of bytes,
+-- each with its place in the range as it was written.
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, get_or, length
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.alloc.specs.Lists use concat
+from Rattle.core.specs.Lemmas.Traits.Iterator use zip
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.core.specs.Sequences.Slice use between
+from Rattle.core.specs.Text.Char use is_ascii_digit, is_within
+from Rattle.core.specs.Text.Characters use characters_of
+from Rattle.core.specs.Text.Utf8 use encode
+from Rattle.core.specs.Traits.Iterator.Drained use kept, while_passing
+from Rattle.rattlebell__semver.specs.Desugaring use caret, compared, hyphen, tilde
+from Rattle.rattlebell__semver.specs.Literals use ascii
+from Rattle.rattlebell__semver.specs.Ranges use is_empty, range_of, set_of
+from Rattle.rattlebell__semver.specs.Reading use
+    dotted_words, holds_at, number_at, on_ok, prerelease_at, read_all, run_end, run_from, split_at,
+    starts_with, words_end
+from Rattle.rattlebell__semver.types use
+    InvalidComparator, range-Comparator, range-ComparatorSet, range-desugar-Part, range-desugar-Partial,
+    range-error-RangeError, range-error-RangeErrorKind, range-parser-Form, range-parser-Match,
+    range-parser-PlacedText, range-Range, version-parser-VersionError
+use Rattle.rattlebell__semver.types as types
+from RattleGenerated.Prelude use Err, Ok, Result
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, map, [], ◌++◌, ◌∷◌
+from std.Option use none, Option, some
+from std.Path use ◌≡◌
+
+abbrev pub Placed : Type 0
+Placed = List (ℕ × ℕ)
+
+abbrev pub bytes_of : Placed → List ℕ
+bytes_of = map λ item. item.0
+
+abbrev pub places_of : Placed → List ℕ
+places_of = map λ item. item.1
+
+abbrev pub placed_text : range-parser-PlacedText → Placed
+placed_text it = zip it.bytes it.places
+
+abbrev pub placed_texts : List range-parser-PlacedText → List Placed
+placed_texts = map placed_text
+
+-- Bytes that stand one after the other from a place on.
+abbrev pub placed_from : (place : ℕ) (bytes : List ℕ) → Placed
+placed_from _ [] = []
+placed_from place (byte ∷ bytes) = (byte, place) ∷ placed_from (suc place) bytes
+
+-- The places rise from `least` on and stay below `past`.
+abbrev pub Rises : (least past : ℕ) → Placed → Type 0
+Rises least past [] = Unit {0}
+Rises least past (item ∷ rest) = (least ≤ item.1) × (suc item.1 ≤ past) × Rises (suc item.1) past rest
+
+-- The places rise, and the index after the last one fits in `bits` bits.
+abbrev pub AreOrdered : (bits : ℕ) → Placed → Type 0
+AreOrdered bits text = (past : ℕ) × (past < 2 ^ bits) × Rises 0 past text
+
+-- ---- Whitespace
+
+-- What `\s` takes in JavaScript.
+abbrev pub is_javascript_whitespace : ℕ → Bool
+is_javascript_whitespace c =
+    is_within 0x9 0xd c || eqb c 0x20 || eqb c 0xa0 || eqb c 0x1680 || is_within 0x2000 0x200a c
+      || eqb c 0x2028 || eqb c 0x2029
+    || eqb c 0x202f || eqb c 0x205f || eqb c 0x3000 || eqb c 0xfeff
+
+-- Each run of whitespace becomes one space at the place of its first character.
+abbrev pub collapsed : (after_space : Bool) (place : ℕ) (characters : List ℕ) → Placed
+collapsed _ _ [] = []
+collapsed after_space place (c ∷ rest) =
+    let next = place + length (encode c) in
+    cond (is_javascript_whitespace c) (cond after_space [] [ (32, place) ] ++ collapsed true next rest)
+      (placed_from place (encode c) ++ collapsed false next rest)
+
+abbrev pub trim_start : Placed → Placed
+trim_start [] = []
+trim_start (item ∷ rest) = cond (eqb item.0 32) (trim_start rest) (item ∷ rest)
+
+abbrev pub trim_end : Placed → Placed
+trim_end [] = []
+trim_end (item ∷ rest) = cond (eqb item.0 32 && is_empty (trim_end rest)) [] (item ∷ trim_end rest)
+
+abbrev pub trim : Placed → Placed
+trim text = trim_end (trim_start text)
+
+-- ---- Matches that lose a gap
+
+abbrev pub no_match : range-parser-Match
+no_match = record { first = 0; last = 0; end = 0 }
+
+abbrev pub or_no_match : Option range-parser-Match → range-parser-Match
+or_no_match none = no_match
+or_no_match (some found) = found
+
+-- What stays of a text of which each match, read from the left, loses its bytes `first..last`. `now` is the
+-- match read last, and the next one is looked for from its `end` on.
+abbrev pub cut_out : (match_at : ℕ → Option range-parser-Match) (now : range-parser-Match) (index : ℕ)
+    → Placed → Placed
+cut_out _ _ _ [] = []
+cut_out match_at now index (item ∷ rest) =
+    let found = cond (ltb index now.end) now (or_no_match (match_at index)) in
+    cond (leb found.first index && ltb index found.last) (cut_out match_at found (suc index) rest)
+      (item ∷ cut_out match_at found (suc index) rest)
+
+-- Every match of a text loses its gap.
+abbrev pub without_gaps : (match_at : List ℕ → ℕ → Option range-parser-Match) → Placed → Placed
+without_gaps match_at text = cut_out (match_at (bytes_of text)) no_match 0 text
+
+-- The index after the words between dots from `start` on, up to the first empty one, or `none` where that is the
+-- first.
+abbrev pub full_words_end : List ℕ → (start : ℕ) → Option ℕ
+full_words_end bytes start =
+    elim (while_passing (λ word. not (is_empty word)) (dotted_words (drop start bytes))) [
+      | [] ↦ none
+      | word ∷ words ↦ some (words_end start (word ∷ words))
+    ]
+
+-- Build metadata goes whole: a `+` and the full words after it.
+abbrev pub build_metadata : List ℕ → (index : ℕ) → Option ℕ
+build_metadata bytes index = cond (holds_at bytes index 43) (full_words_end bytes (index + 1)) none
+
+abbrev pub build_match : List ℕ → (index : ℕ) → Option range-parser-Match
+build_match bytes index = elim (build_metadata bytes index) [
+    | none ↦ none
+    | some end ↦ some (record { first = index; last = end; end = end })
+  ]
+
+-- ---- Partial versions
+
+abbrev pub is_prefix_byte : ℕ → Bool
+is_prefix_byte byte = eqb byte 118 || eqb byte 61 || eqb byte 32
+
+-- For each index and the one after them, the table holds the index after the prefix that starts there.
+abbrev pub ArePrefixEnds : (bytes ends : List ℕ) → Type 0
+ArePrefixEnds bytes ends =
+    (length ends ≡ length bytes + 1)
+    × ((index : ℕ) → index ≤ length bytes → get_or ends index 0 ≡ run_end is_prefix_byte bytes index)
+
+abbrev pub is_wildcard_byte : ℕ → Bool
+is_wildcard_byte byte = eqb byte 120 || eqb byte 88 || eqb byte 42
+
+abbrev pub byte_passes : (ℕ → Bool) → Option ℕ → Bool
+byte_passes _ none = false
+byte_passes test (some byte) = test byte
+
+abbrev pub part_at : List ℕ → (start : ℕ) → Result (range-desugar-Part × ℕ) version-parser-VersionError
+part_at bytes start =
+    cond (byte_passes is_wildcard_byte (get_elem? bytes start)) (Ok (types.Wildcard, start + 1))
+      (on_ok (number_at bytes start) λ number. Ok (types.Number number.0, number.1))
+
+-- At most so many parts, each after a dot.
+abbrev pub parts_after : (most : ℕ) → List ℕ → (index : ℕ)
+    → Result (List range-desugar-Part × ℕ) version-parser-VersionError
+parts_after zero _ index = Ok ([], index)
+parts_after (suc most) bytes index =
+    cond (holds_at bytes index 46)
+      (on_ok (part_at bytes (index + 1)) λ part.
+        on_ok (parts_after most bytes part.1) λ later. Ok (part.0 ∷ later.0, later.1))
+      (Ok ([], index))
+
+-- The parts that are left out are wildcards, and only after three parts may a prerelease stand.
+abbrev pub partial_at : List ℕ → (start : ℕ) → Result (range-desugar-Partial × ℕ) version-parser-VersionError
+partial_at bytes start =
+    on_ok (part_at bytes (run_end is_prefix_byte bytes start)) λ major.
+    on_ok (parts_after 2 bytes major.1) λ later.
+    on_ok (cond (eqb (length later.0) 2) (prerelease_at bytes later.1) (Ok ([], later.1))) λ prerelease.
+    Ok (record {
+          prefix = run_from is_prefix_byte bytes start;
+          parts = major.0 ∷ get_or later.0 0 types.Wildcard ∷ get_or later.0 1 types.Wildcard ∷ [];
+          prerelease = prerelease.0;
+        }, prerelease.1)
+
+-- ---- Operators
+
+-- How a comparator starts, with the length of that in bytes.
+abbrev pub form_at : List ℕ → range-parser-Form × ℕ
+form_at bytes =
+    cond (starts_with (ascii "^") bytes) (types.Caret, 1)
+      (cond (starts_with (ascii "~>") bytes) (types.Tilde, 2)
+        (cond (starts_with (ascii "~") bytes) (types.Tilde, 1)
+          (cond (starts_with (ascii "<=") bytes) (types.Compare types.LessOrEqual, 2)
+            (cond (starts_with (ascii ">=") bytes) (types.Compare types.GreaterOrEqual, 2)
+              (cond (starts_with (ascii "<") bytes) (types.Compare types.Less, 1)
+                (cond (starts_with (ascii ">") bytes) (types.Compare types.Greater, 1)
+                  (types.Compare types.Equal, cond (starts_with (ascii "=") bytes) 1 0)))))))
+
+abbrev pub operator_length : range-parser-Form × ℕ → ℕ
+operator_length (types.Compare _, length) = length
+operator_length _ = 0
+
+abbrev pub marker_length : range-parser-Form × ℕ → Option ℕ
+marker_length (types.Compare _, _) = none
+marker_length (_, length) = some length
+
+abbrev pub after_one_space : List ℕ → (index : ℕ) → ℕ
+after_one_space bytes index = cond (holds_at bytes index 32) (index + 1) index
+
+abbrev pub starts_part : List ℕ → (index : ℕ) → Bool
+starts_part bytes index =
+    byte_passes (λ byte. is_ascii_digit byte || is_wildcard_byte byte) (get_elem? bytes index)
+
+-- An operator and the prefix of the version after it, which lose one space between them.
+abbrev pub operator_match : List ℕ → (index : ℕ) → Option range-parser-Match
+operator_match bytes index =
+    let operator_start = after_one_space bytes index in
+    let operator_end = operator_start + operator_length (form_at (drop operator_start bytes)) in
+    let version_start = after_one_space bytes operator_end in
+    let number_start = run_end is_prefix_byte bytes version_start in
+    cond (eqb number_start index || not (starts_part bytes number_start)) none
+      (some (record { first = operator_end; last = version_start; end = number_start }))
+
+-- A caret or a tilde and one space after it, which become their first byte.
+abbrev pub marker_match : List ℕ → (index : ℕ) → Option range-parser-Match
+marker_match bytes index = elim (marker_length (form_at (drop index bytes))) [
+    | none ↦ none
+    | some length ↦
+        let end = index + length in
+        cond (holds_at bytes end 32) (some (record { first = index + 1; last = end + 1; end = end + 1 })) none
+  ]
+
+-- ---- Comparators
+
+abbrev pub fault_kind : version-parser-VersionError → range-error-RangeErrorKind
+fault_kind (types.version-parser-VersionError.NumberTooLarge _) =
+    types.range-error-RangeErrorKind.NumberTooLarge
+fault_kind _ = InvalidComparator
+
+abbrev pub on_fault : {A E F : Type 0} → (E → F) → Result A E → Result A F
+on_fault _ (Ok it) = Ok it
+on_fault change (Err error) = Err (change error)
+
+-- A fault in some of the text spans it from its first place to its last.
+abbrev pub fault_in : Placed → range-error-RangeErrorKind → range-error-RangeError
+fault_in text kind =
+    let places = places_of text in
+    let index = get_or places 0 0 in
+    record { kind = kind; index = index; length = get_or places (length places - 1) 0 + 1 - index }
+
+abbrev pub desugared : range-parser-Form → range-desugar-Partial
+    → Result (List range-Comparator) range-error-RangeErrorKind
+desugared types.Caret it = caret it
+desugared types.Tilde it = tilde it
+desugared (types.Compare operator) it = compared operator it
+
+abbrev pub comparators_of : (word : List ℕ) → Result (List range-Comparator) range-error-RangeErrorKind
+comparators_of word =
+    let form = form_at word in
+    on_ok (on_fault fault_kind (partial_at word form.1)) λ partial.
+    cond (ltb partial.1 (length word)) (Err InvalidComparator) (desugared form.0 partial.0)
+
+-- The parts between spaces.
+abbrev pub words : Placed → List Placed
+words text = kept (λ word. not (is_empty word)) (split_at (λ item. item.0) (ascii " ") text)
+
+abbrev pub read_word : Placed → Result (List range-Comparator) range-error-RangeError
+read_word word = on_fault (fault_in word) (comparators_of (bytes_of word))
+
+abbrev pub comparators_in : Placed → Result (List range-Comparator) range-error-RangeError
+comparators_in text =
+    on_ok (read_all read_word (words text)) λ comparators. Ok (concat (λ it. it) comparators)
+
+-- The two ends of a hyphen range that is the whole text, where the first starts, and the index after the
+-- second.
+abbrev pub hyphen_ends : List ℕ → Option (range-desugar-Partial × range-desugar-Partial × ℕ × ℕ)
+hyphen_ends bytes =
+    let start = after_one_space bytes (after_one_space bytes 0) in
+    elim (partial_at bytes start) [
+      | Err _ ↦ none
+      | Ok from ↦
+          cond (holds_at bytes from.1 32 && holds_at bytes (from.1 + 1) 45 && holds_at bytes (from.1 + 2) 32)
+            (elim (partial_at bytes (after_one_space bytes (from.1 + 3))) [
+              | Err _ ↦ none
+              | Ok to ↦ cond (ltb (after_one_space bytes to.1) (length bytes)) none
+                (some (from.0, to.0, start, to.1))
+            ])
+            none
+    ]
+
+abbrev pub read_set : Placed → Result range-ComparatorSet range-error-RangeError
+read_set text = elim (hyphen_ends (bytes_of text)) [
+    | some (from, to, start, end) ↦
+        on_ok (on_fault (fault_in (between text start end)) (hyphen from to)) λ comparators.
+          Ok (set_of comparators)
+    | none ↦
+        on_ok (comparators_in (without_gaps marker_match (without_gaps operator_match text))) λ comparators.
+        Ok (set_of comparators)
+  ]
+
+-- ---- Ranges
+
+-- The texts between `||`, without spaces at their ends.
+abbrev pub alternatives : Placed → List Placed
+alternatives text = map trim (split_at (λ item. item.0) (ascii "||") text)
+
+abbrev pub read_alternative : Placed → Result range-ComparatorSet range-error-RangeError
+read_alternative alternative = read_set (without_gaps build_match alternative)
+
+abbrev pub read_range : Placed → Result range-Range range-error-RangeError
+read_range text = on_ok (read_all read_alternative (alternatives text)) λ sets. Ok (range_of sets)
+
+abbrev pub parse_range : List ℕ → Result range-Range range-error-RangeError
+parse_range bytes = read_range (collapsed false 0 (characters_of bytes))
+
+-- ---- The text of a fault
+
+abbrev pub fault_text : range-error-RangeErrorKind → List ℕ
+fault_text InvalidComparator = ascii " is not in the grammar"
+fault_text types.range-error-RangeErrorKind.NumberTooLarge =
+    ascii " holds a number above " ++ of_natural (2 ^ 64 - 1)
+
+abbrev pub range_error_text : range-error-RangeError → List ℕ
+range_error_text it =
+    ascii "the comparator of " ++ of_natural it.length ++ ascii " bytes at index " ++ of_natural it.index
+      ++ fault_text it.kind

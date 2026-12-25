@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use crate::version::{identifier_end, parse_number, parse_prerelease, VersionError};
+use crate::version::{holds_at, is_identifier_byte, parse_number, parse_prerelease, run_end, VersionError};
 
 use super::desugar::{caret_range, compared_range, hyphen_range, tilde_range, Part, Partial};
 use super::error::{RangeError, RangeErrorKind};
@@ -17,26 +17,29 @@ enum Form {
 struct PlacedText {
     bytes: Vec<u8>,
     places: Vec<usize>,
+    ghost valid: { length bytes ≡ length places },
 }
 
 impl PlacedText {
-    fn new() -> PlacedText {
+    fn new() -> PlacedText
+        ensures { specs.placed_text result ≡ [] }
+    {
         PlacedText { bytes: Vec::new(), places: Vec::new() }
     }
 
-    fn push(&mut self, byte: u8, place: usize) {
+    fn push(&mut self, byte: u8, place: usize)
+        ensures { specs.placed_text self.new ≡ specs.placed_text self.old ++ [ (byte, place) ] }
+    {
         self.bytes.push(byte);
         self.places.push(place);
     }
 
-    fn extend_from(&mut self, source: &PlacedText, first: usize, last: usize) {
-        for position in first..last {
-            self.push(source.bytes[position], source.places[position]);
-        }
-    }
-
     /// The span in the range of `bytes[first..last]`, as an error of `kind`.
-    fn error(&self, kind: RangeErrorKind, first: usize, last: usize) -> RangeError {
+    fn error(&self, kind: RangeErrorKind, first: usize, last: usize) -> RangeError
+        requires stands { (first < last) × (last ≤ length self.now.bytes) }
+        requires rises { specs.AreOrdered usize_bits (specs.placed_text self.now) }
+        ensures { result ≡ specs.fault_in (specs.between (specs.placed_text self.now) first last) kind }
+    {
         let index = self.places[first];
         RangeError { kind, index, length: self.places[last - 1] + 1 - index }
     }
@@ -45,7 +48,9 @@ impl PlacedText {
 impl Range {
     /// The range that `text` writes in the grammar of node-semver 7 without its loose mode, as
     /// node-semver's `validRange` reads it with default options. The first fault is an `Err`.
-    pub fn parse(text: &str) -> Result<Range, RangeError> {
+    pub fn parse(text: &str) -> Result<Range, RangeError>
+        ensures { result ≡ specs.parse_range text.now }
+    {
         let collapsed = collapse_whitespace(text);
         let mut alternatives = Vec::new();
         for alternative in split_alternatives(&collapsed) {
@@ -56,7 +61,9 @@ impl Range {
 }
 
 /// Whitespace as JavaScript's `\s` reads it, at which node-semver splits a range.
-fn is_javascript_whitespace(character: char) -> bool {
+fn is_javascript_whitespace(character: char) -> bool
+    ensures { result ≡ specs.is_javascript_whitespace character }
+{
     matches!(
         character,
         '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
@@ -66,26 +73,34 @@ fn is_javascript_whitespace(character: char) -> bool {
 
 /// The range with each run of whitespace as one space at the place of its first character; the
 /// ends are left to `trimmed`.
-fn collapse_whitespace(text: &str) -> PlacedText {
+fn collapse_whitespace(text: &str) -> PlacedText
+    ensures { specs.placed_text result ≡ specs.collapsed false 0 (specs.characters_of text.now) }
+    ensures rises { specs.Rises 0 (length text.now) (specs.placed_text result) }
+{
     let bytes = text.as_bytes();
     let mut collapsed = PlacedText::new();
+    let mut after_space = false;
     for (place, character) in text.char_indices() {
         if is_javascript_whitespace(character) {
-            if collapsed.bytes.last() != Some(&b' ') {
+            if !after_space {
                 collapsed.push(b' ', place);
             }
+            after_space = true;
             continue;
         }
         for position in place..place + character.len_utf8() {
             collapsed.push(bytes[position], position);
         }
+        after_space = false;
     }
     collapsed
 }
 
 /// The alternatives between the `||` of the range, read from the left, each without spaces at
 /// its ends.
-fn split_alternatives(text: &PlacedText) -> Vec<PlacedText> {
+fn split_alternatives(text: &PlacedText) -> Vec<PlacedText>
+    ensures { specs.placed_texts result ≡ specs.alternatives (specs.placed_text text.now) }
+{
     let mut alternatives = Vec::new();
     let mut start = 0;
     let mut index = 0;
@@ -102,50 +117,74 @@ fn split_alternatives(text: &PlacedText) -> Vec<PlacedText> {
     alternatives
 }
 
-fn trimmed(text: &PlacedText, start: usize, end: usize) -> PlacedText {
-    let mut first = start;
+/// `bytes[start..end]` without spaces at its ends.
+fn trimmed(text: &PlacedText, start: usize, end: usize) -> PlacedText
+    requires fits { specs.IsRange text.now.bytes start end }
+    ensures { specs.placed_text result ≡ specs.trim (specs.between (specs.placed_text text.now) start end) }
+{
+    let first = run_end(&text.bytes[..end], start, is_space);
     let mut last = end;
-    while first < last && text.bytes[first] == b' ' {
-        first += 1;
-    }
     while last > first && text.bytes[last - 1] == b' ' {
         last -= 1;
     }
-    let mut part = PlacedText::new();
-    part.extend_from(text, first, last);
-    part
+    PlacedText { bytes: text.bytes[first..last].to_vec(), places: text.places[first..last].to_vec() }
+}
+
+/// A match in a text up to the index `end`, which loses its bytes `first..last`.
+#[derive(Clone, Copy)]
+struct Match {
+    first: usize,
+    last: usize,
+    end: usize,
+}
+
+/// The text of which each match that `matcher` finds, read from the left, loses its gap.
+fn without_gaps<F: Fn(&[u8], usize) -> Option<Match>>(text: &PlacedText, matcher: F) -> PlacedText
+    ghost match_at: { List ℕ → ℕ → Option types.range-parser-Match }
+    requires finds {
+        (bytes : _) (index : ℕ) (it : _)
+          → bytes.now ≡ text.now.bytes → F-Fn.post matcher (bytes, index) it → it ≡ match_at text.now.bytes index
+    }
+    ensures { specs.placed_text result ≡ specs.without_gaps match_at (specs.placed_text text.now) }
+{
+    let mut result = PlacedText::new();
+    let mut found = Match { first: 0, last: 0, end: 0 };
+    for index in 0..text.bytes.len() {
+        if index >= found.end {
+            found = matcher(text.bytes.as_slice(), index).unwrap_or(Match { first: 0, last: 0, end: 0 });
+        }
+        if index < found.first || index >= found.last {
+            result.push(text.bytes[index], text.places[index]);
+        }
+    }
+    result
 }
 
 /// The text without its build metadata, a `+` and dot-separated identifiers, which node-semver
 /// 7.8 drops wherever it stands.
-fn without_build_metadata(text: &PlacedText) -> PlacedText {
-    let bytes = text.bytes.as_slice();
-    let mut kept = PlacedText::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        match build_metadata_end(bytes, index) {
-            Some(end) => index = end,
-            None => {
-                kept.push(bytes[index], text.places[index]);
-                index += 1;
-            }
-        }
-    }
-    kept
+fn without_build_metadata(text: &PlacedText) -> PlacedText
+    ensures { specs.placed_text result ≡ specs.without_gaps specs.build_match (specs.placed_text text.now) }
+{
+    without_gaps(text, |bytes, index| {
+        let end = build_metadata_end(bytes, index)?;
+        Some(Match { first: index, last: end, end })
+    })
 }
 
 /// Where the build metadata that starts at `index` ends, past its `+` and each identifier after
 /// it, or `None` where no `+` with an identifier stands. Reads each identifier once.
-fn build_metadata_end(bytes: &[u8], index: usize) -> Option<usize> {
-    if bytes[index] != b'+' {
+fn build_metadata_end(bytes: &[u8], index: usize) -> Option<usize>
+    ensures { result ≡ specs.build_metadata bytes.now index }
+{
+    if !holds_at(bytes, index, b'+') {
         return None;
     }
-    let mut end = identifier_end(bytes, index + 1);
+    let mut end = run_end(bytes, index + 1, is_identifier_byte);
     if end == index + 1 {
         return None;
     }
-    while bytes.get(end).copied() == Some(b'.') {
-        let next = identifier_end(bytes, end + 1);
+    while holds_at(bytes, end, b'.') {
+        let next = run_end(bytes, end + 1, is_identifier_byte);
         if next == end + 1 {
             break;
         }
@@ -156,27 +195,36 @@ fn build_metadata_end(bytes: &[u8], index: usize) -> Option<usize> {
 
 /// The set of comparators of one alternative: a hyphen range `A - B` where the whole alternative
 /// is one, else each comparator after node-semver joins operators to what follows them.
-fn parse_alternative(text: &PlacedText) -> Result<ComparatorSet, RangeError> {
+fn parse_alternative(text: &PlacedText) -> Result<ComparatorSet, RangeError>
+    requires rises { specs.AreOrdered usize_bits (specs.placed_text text.now) }
+    ensures { result ≡ specs.read_set (specs.placed_text text.now) }
+{
     if let Some((from, to, start, to_end)) = hyphen_partials(&text.bytes) {
         let comparators = hyphen_range(&from, &to).map_err(|kind| text.error(kind, start, to_end))?;
         return Ok(ComparatorSet::from_comparators(comparators));
     }
     let joined = join_after_markers(&join_comparator_operators(text));
+    Ok(ComparatorSet::from_comparators(comparators_in(&joined)?))
+}
+
+/// The comparators that each word of `text`, the bytes between its spaces, stands for.
+fn comparators_in(text: &PlacedText) -> Result<Vec<Comparator>, RangeError>
+    requires rises { specs.AreOrdered usize_bits (specs.placed_text text.now) }
+    ensures { result ≡ specs.comparators_in (specs.placed_text text.now) }
+{
     let mut comparators = Vec::new();
     let mut index = 0;
-    while index < joined.bytes.len() {
-        if joined.bytes[index] == b' ' {
+    while index < text.bytes.len() {
+        if text.bytes[index] == b' ' {
             index += 1;
             continue;
         }
         let start = index;
-        while index < joined.bytes.len() && joined.bytes[index] != b' ' {
-            index += 1;
-        }
-        let desugared = comparators_of(&joined.bytes[start..index]).map_err(|kind| joined.error(kind, start, index))?;
+        index = run_end(&text.bytes, start, is_no_space);
+        let desugared = comparators_of(&text.bytes[start..index]).map_err(|kind| text.error(kind, start, index))?;
         comparators.extend(desugared);
     }
-    Ok(ComparatorSet::from_comparators(comparators))
+    Ok(comparators)
 }
 
 /// The two ends of an alternative that is a hyphen range, node-semver's HYPHENRANGE: two partial
@@ -186,19 +234,19 @@ fn parse_alternative(text: &PlacedText) -> Result<ComparatorSet, RangeError> {
 /// then writes the prefix of each end after its operator, and COMPARATORTRIM drops one more space
 /// there, so one space before each prefix is skipped too. A further space joins the prefix of the
 /// end, which `hyphen_range` judges.
-fn hyphen_partials(bytes: &[u8]) -> Option<(Partial, Partial, usize, usize)> {
+fn hyphen_partials(bytes: &[u8]) -> Option<(Partial, Partial, usize, usize)>
+    ensures { result ≡ specs.hyphen_ends bytes.now }
+{
     let from_start = after_one_space(bytes, after_one_space(bytes, 0));
     let (from, from_end) = parse_partial(bytes, from_start).ok()?;
-    let has_dash = from_end + 3 <= bytes.len()
-        && bytes[from_end] == b' '
-        && bytes[from_end + 1] == b'-'
-        && bytes[from_end + 2] == b' ';
+    let has_dash =
+        holds_at(bytes, from_end, b' ') && holds_at(bytes, from_end + 1, b'-') && holds_at(bytes, from_end + 2, b' ');
     if !has_dash {
         return None;
     }
     let (to, to_end) = parse_partial(bytes, after_one_space(bytes, from_end + 3)).ok()?;
     // HYPHENRANGE takes one space at the end, which removing build metadata can leave.
-    if to_end < bytes.len() && (to_end + 1 < bytes.len() || bytes[to_end] != b' ') {
+    if after_one_space(bytes, to_end) < bytes.len() {
         return None;
     }
     Some((from, to, from_start, to_end))
@@ -206,56 +254,62 @@ fn hyphen_partials(bytes: &[u8]) -> Option<(Partial, Partial, usize, usize)> {
 
 /// node-semver's COMPARATORTRIM: one space between an operator and the version after it goes.
 /// The prefix of that version, `v`, `=`, and spaces, stays as it is.
-fn join_comparator_operators(text: &PlacedText) -> PlacedText {
-    let bytes = text.bytes.as_slice();
-    let prefix_ends = prefix_ends(bytes);
-    let mut joined = PlacedText::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        let operator_start = after_one_space(bytes, index);
-        let operator_end = match form_at_start(&bytes[operator_start..]) {
-            (Form::Compare(_), length) => operator_start + length,
-            _ => operator_start,
-        };
-        let version_start = after_one_space(bytes, operator_end);
-        let number_start = prefix_ends[version_start];
-        if number_start == index || !starts_part(bytes, number_start) {
-            joined.push(bytes[index], text.places[index]);
-            index += 1;
-            continue;
-        }
-        joined.extend_from(text, index, operator_end);
-        joined.extend_from(text, version_start, number_start);
-        index = number_start;
+fn join_comparator_operators(text: &PlacedText) -> PlacedText
+    ensures { specs.placed_text result ≡ specs.without_gaps specs.operator_match (specs.placed_text text.now) }
+{
+    let prefix_ends = prefix_ends(&text.bytes);
+    without_gaps(text, |bytes, index| operator_match(bytes, &prefix_ends, index))
+}
+
+/// The match of COMPARATORTRIM that starts at `index`, with the table `prefix_ends` of `bytes`: an
+/// operator and the prefix of the version after it, which lose the space between them.
+fn operator_match(bytes: &[u8], prefix_ends: &[usize], index: usize) -> Option<Match>
+    ensures { specs.ArePrefixEnds bytes.now prefix_ends.now → result ≡ specs.operator_match bytes.now index }
+{
+    let operator_start = after_one_space(bytes, index);
+    let operator_end = operator_start + operator_length(bytes.get(operator_start..)?);
+    let version_start = after_one_space(bytes, operator_end);
+    let number_start = *prefix_ends.get(version_start)?;
+    if number_start == index || !starts_part(bytes, number_start) {
+        return None;
     }
-    joined
+    Some(Match { first: operator_end, last: version_start, end: number_start })
+}
+
+/// The length of the operator at the start of `text`; a caret and a tilde are none.
+fn operator_length(text: &[u8]) -> usize
+    ensures { result ≡ specs.operator_length (specs.form_at text.now) }
+{
+    match form_at_start(text) {
+        (Form::Compare(_), length) => length,
+        _ => 0,
+    }
 }
 
 /// node-semver's TILDETRIM and CARETTRIM: a caret or a tilde, with the `>` of `~>`, and the one
 /// space after it become its first byte alone.
-fn join_after_markers(text: &PlacedText) -> PlacedText {
-    let mut joined = PlacedText::new();
-    let mut index = 0;
-    while index < text.bytes.len() {
-        let length = match form_at_start(&text.bytes[index..]) {
+fn join_after_markers(text: &PlacedText) -> PlacedText
+    ensures { specs.placed_text result ≡ specs.without_gaps specs.marker_match (specs.placed_text text.now) }
+{
+    without_gaps(text, |bytes, index| {
+        let length = match form_at_start(bytes.get(index..)?) {
             (Form::Caret, length) | (Form::Tilde, length) => length,
-            (Form::Compare(_), _) => 0,
+            (Form::Compare(_), _) => return None,
         };
-        if length > 0 && text.bytes.get(index + length) == Some(&b' ') {
-            joined.push(text.bytes[index], text.places[index]);
-            index += length + 1;
-            continue;
+        let end = index + length;
+        if !holds_at(bytes, end, b' ') {
+            return None;
         }
-        joined.push(text.bytes[index], text.places[index]);
-        index += 1;
-    }
-    joined
+        Some(Match { first: index + 1, last: end + 1, end: end + 1 })
+    })
 }
 
 /// The index after the one space at `index`, or `index` itself; node-semver's steps after it
 /// collapses the whitespace take one space at most in each place.
-fn after_one_space(bytes: &[u8], index: usize) -> usize {
-    if bytes.get(index) == Some(&b' ') {
+fn after_one_space(bytes: &[u8], index: usize) -> usize
+    ensures { result ≡ specs.after_one_space bytes.now index }
+{
+    if holds_at(bytes, index, b' ') {
         return index + 1;
     }
     index
@@ -263,7 +317,9 @@ fn after_one_space(bytes: &[u8], index: usize) -> usize {
 
 /// For each index of `bytes` and the one after them, the index after the prefix that starts
 /// there, read in one pass from the end so that a long run of prefix bytes is read once.
-fn prefix_ends(bytes: &[u8]) -> Vec<usize> {
+fn prefix_ends(bytes: &[u8]) -> Vec<usize>
+    ensures { specs.ArePrefixEnds bytes.now result }
+{
     let mut ends = vec![bytes.len(); bytes.len() + 1];
     let mut index = bytes.len();
     while index > 0 {
@@ -277,25 +333,40 @@ fn prefix_ends(bytes: &[u8]) -> Vec<usize> {
     ends
 }
 
-fn is_prefix_byte(byte: u8) -> bool {
+fn is_prefix_byte(byte: u8) -> bool
+    ensures { result ≡ specs.is_prefix_byte byte }
+{
     matches!(byte, b'v' | b'=' | b' ')
 }
 
-/// The index after the prefix of a version in a range: `v`, `=`, and spaces.
-fn skip_prefix(bytes: &[u8], start: usize) -> usize {
-    let mut index = start;
-    while index < bytes.len() && is_prefix_byte(bytes[index]) {
-        index += 1;
-    }
-    index
+fn is_space(byte: u8) -> bool
+    ensures { result ≡ eqb byte 32 }
+{
+    byte == b' '
 }
 
-fn starts_part(bytes: &[u8], index: usize) -> bool {
-    matches!(bytes.get(index), Some(b'0'..=b'9') | Some(b'x') | Some(b'X') | Some(b'*'))
+fn is_no_space(byte: u8) -> bool
+    ensures { result ≡ not (eqb byte 32) }
+{
+    byte != b' '
+}
+
+fn starts_part(bytes: &[u8], index: usize) -> bool
+    ensures { result ≡ specs.starts_part bytes.now index }
+{
+    index < bytes.len() && (bytes[index].is_ascii_digit() || is_wildcard_byte(bytes[index]))
+}
+
+fn is_wildcard_byte(byte: u8) -> bool
+    ensures { result ≡ specs.is_wildcard_byte byte }
+{
+    matches!(byte, b'x' | b'X' | b'*')
 }
 
 /// The form at the start of `text` and its length in bytes.
-fn form_at_start(text: &[u8]) -> (Form, usize) {
+fn form_at_start(text: &[u8]) -> (Form, usize)
+    ensures { result ≡ specs.form_at text.now }
+{
     match text {
         [b'^', ..] => (Form::Caret, 1),
         [b'~', b'>', ..] => (Form::Tilde, 2),
@@ -310,7 +381,9 @@ fn form_at_start(text: &[u8]) -> (Form, usize) {
 }
 
 /// The comparators that one comparator of the range stands for; none for any version.
-fn comparators_of(word: &[u8]) -> Result<Vec<Comparator>, RangeErrorKind> {
+fn comparators_of(word: &[u8]) -> Result<Vec<Comparator>, RangeErrorKind>
+    ensures { result ≡ specs.comparators_of word.now }
+{
     let (form, start) = form_at_start(word);
     let (partial, end) = parse_partial(word, start).map_err(range_error_kind)?;
     if end < word.len() {
@@ -323,7 +396,9 @@ fn comparators_of(word: &[u8]) -> Result<Vec<Comparator>, RangeErrorKind> {
     }
 }
 
-fn range_error_kind(error: VersionError) -> RangeErrorKind {
+fn range_error_kind(error: VersionError) -> RangeErrorKind
+    ensures { result ≡ specs.fault_kind error }
+{
     match error {
         VersionError::NumberTooLarge { .. } => RangeErrorKind::NumberTooLarge,
         _ => RangeErrorKind::InvalidComparator,
@@ -331,14 +406,17 @@ fn range_error_kind(error: VersionError) -> RangeErrorKind {
 }
 
 /// The partial version at `start` after its prefix, and the index after it.
-fn parse_partial(text: &[u8], start: usize) -> Result<(Partial, usize), VersionError> {
-    let prefix_end = skip_prefix(text, start);
+fn parse_partial(text: &[u8], start: usize) -> Result<(Partial, usize), VersionError>
+    requires fits { start ≤ length text.now }
+    ensures { result ≡ specs.partial_at text.now start }
+{
+    let prefix_end = run_end(text, start, is_prefix_byte);
     let prefix = text[start..prefix_end].to_vec();
     let (major, after_major) = parse_part(text, prefix_end)?;
     let mut parts = [major, Part::Wildcard, Part::Wildcard];
     let mut end = after_major;
     let mut count = 1;
-    while count < 3 && text.get(end) == Some(&b'.') {
+    while count < 3 && holds_at(text, end, b'.') {
         let (part, after_part) = parse_part(text, end + 1)?;
         parts[count] = part;
         end = after_part;
@@ -353,12 +431,12 @@ fn parse_partial(text: &[u8], start: usize) -> Result<(Partial, usize), VersionE
     Ok((Partial { prefix, parts, prerelease }, end))
 }
 
-fn parse_part(text: &[u8], start: usize) -> Result<(Part, usize), VersionError> {
-    match text.get(start) {
-        Some(b'x') | Some(b'X') | Some(b'*') => Ok((Part::Wildcard, start + 1)),
-        _ => {
-            let (number, end) = parse_number(text, start)?;
-            Ok((Part::Number(number), end))
-        }
+fn parse_part(text: &[u8], start: usize) -> Result<(Part, usize), VersionError>
+    ensures { result ≡ specs.part_at text.now start }
+{
+    if start < text.len() && is_wildcard_byte(text[start]) {
+        return Ok((Part::Wildcard, start + 1));
     }
+    let (number, end) = parse_number(text, start)?;
+    Ok((Part::Number(number), end))
 }

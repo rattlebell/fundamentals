@@ -47,6 +47,8 @@ pub enum VersionError {
 }
 
 impl fmt::Display for VersionError {
+    ghost shows = { λ it. Some (specs.exactly (specs.error_text it)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             VersionError::MissingNumber { index } => write!(f, "no number at index {}", index),
@@ -61,7 +63,7 @@ impl fmt::Display for VersionError {
                 write!(f, "empty identifier at index {}", index)
             }
             VersionError::UnexpectedByte { index, byte } => {
-                write!(f, "unexpected byte 0x{:02x} at index {}", byte, index)
+                write!(f, "unexpected byte 0x{:x}{:x} at index {}", byte / 16, byte % 16, index)
             }
         }
     }
@@ -70,7 +72,12 @@ impl fmt::Display for VersionError {
 impl Version {
     /// The version that `text` writes in the grammar of semver.org: no leading `v`, no
     /// whitespace, no leading zero in a number, no empty identifier. The first fault is an `Err`.
-    pub fn parse(text: &str) -> Result<Version, VersionError> {
+    pub fn parse(text: &str) -> Result<Version, VersionError>
+        ensures exact { result ≡ specs.parse_version text.now }
+        ensures grammar {
+            (version : _) → result ≡ Ok version ↔ (specs.IsVersion version × (text.now ≡ specs.version_text version))
+        }
+    {
         let bytes = text.as_bytes();
         let (major, after_major) = parse_number(bytes, 0)?;
         let (minor, after_minor) = parse_number(bytes, expect_dot(bytes, after_major)?)?;
@@ -87,130 +94,165 @@ impl Version {
 }
 
 /// The number written by the digits at `start`, and the index after them.
-pub(crate) fn parse_number(bytes: &[u8], start: usize) -> Result<(u64, usize), VersionError> {
-    let end = digits_end(bytes, start);
+pub(crate) fn parse_number(bytes: &[u8], start: usize) -> Result<(u64, usize), VersionError>
+    ensures { result ≡ specs.number_at bytes.now start }
+{
+    let end = run_end(bytes, start, is_digit);
     if end == start {
         return Err(VersionError::MissingNumber { index: start });
     }
-    let number = number_from_digits(bytes, start, end)?;
+    let number = number_from_digits(ascii(bytes, start, end), start)?;
     Ok((number, end))
 }
 
 /// The identifiers of a prerelease that starts with its `-` at `start`, and the index after
 /// them; no identifiers and `start` itself where no `-` stands there.
-pub(crate) fn parse_prerelease(bytes: &[u8], start: usize) -> Result<(Vec<Identifier>, usize), VersionError> {
+pub(crate) fn parse_prerelease(bytes: &[u8], start: usize) -> Result<(Vec<Identifier>, usize), VersionError>
+    ensures { result ≡ specs.prerelease_at bytes.now start }
+{
     parse_dotted(bytes, start, b'-', identifier_from)
 }
 
-fn parse_build(bytes: &[u8], start: usize) -> Result<(Vec<String>, usize), VersionError> {
+fn parse_build(bytes: &[u8], start: usize) -> Result<(Vec<String>, usize), VersionError>
+    ensures { result ≡ specs.build_at bytes.now start }
+{
     parse_dotted(bytes, start, b'+', build_identifier_from)
 }
 
-/// The dot-separated identifiers after `marker` at `start`, each read by `read`, and the index
-/// after them; none and `start` itself where no `marker` stands there. Every identifier is found
-/// before any is read, so a missing identifier is reported before a fault inside an earlier one.
-fn parse_dotted<T>(
+/// The dot-separated identifiers after `marker` at `start`, each read by `read` from its text and
+/// the index of its first byte, and the index after them; none and `start` itself where no
+/// `marker` stands there. Every identifier is found before any is read, so a missing identifier is
+/// reported before a fault inside an earlier one.
+fn parse_dotted<T, F: Fn(&str, usize) -> Result<T, VersionError>>(
     bytes: &[u8],
     start: usize,
     marker: u8,
-    read: fn(&[u8], usize, usize) -> Result<T, VersionError>,
-) -> Result<(Vec<T>, usize), VersionError> {
-    if start >= bytes.len() || bytes[start] != marker {
+    read: F,
+) -> Result<(Vec<T>, usize), VersionError>
+    ghost reading: { ℕ → List ℕ → Result T types.version-parser-VersionError }
+    requires reads {
+        (word : _) (index : ℕ) (it : _)
+          → word.now ≢ [] → F-Fn.post read (word, index) it → it ≡ reading index word.now
+    }
+    ensures { result ≡ specs.marked_at bytes.now start marker reading }
+{
+    if !holds_at(bytes, start, marker) {
         return Ok((Vec::new(), start));
     }
-    let (spans, end) = identifier_spans(bytes, start + 1)?;
-    let mut identifiers = Vec::with_capacity(spans.len());
-    for (first, last) in spans {
-        identifiers.push(read(bytes, first, last)?);
+    let (words, end) = identifier_words(bytes, start + 1)?;
+    let mut identifiers = Vec::with_capacity(words.len());
+    for (first, word) in words {
+        identifiers.push(read(word, first)?);
     }
     Ok((identifiers, end))
 }
 
-fn expect_dot(bytes: &[u8], index: usize) -> Result<usize, VersionError> {
-    if index < bytes.len() && bytes[index] == b'.' {
+fn expect_dot(bytes: &[u8], index: usize) -> Result<usize, VersionError>
+    ensures { result ≡ specs.dot_at bytes.now index }
+{
+    if holds_at(bytes, index, b'.') {
         return Ok(index + 1);
     }
     Err(VersionError::MissingDot { index })
 }
 
-fn digits_end(bytes: &[u8], start: usize) -> usize {
-    let mut end = start;
-    while end < bytes.len() && bytes[end].is_ascii_digit() {
-        end += 1;
-    }
-    end
-}
-
-fn number_from_digits(bytes: &[u8], start: usize, end: usize) -> Result<u64, VersionError> {
-    if bytes[start] == b'0' && end - start > 1 {
+/// The number that `digits` write, the first of which stands at `start`.
+fn number_from_digits(digits: &str, start: usize) -> Result<u64, VersionError>
+    requires { (digits.now ≢ []) × specs.AreDigits digits.now }
+    ensures { result ≡ specs.number_of start digits.now }
+{
+    if digits.len() > 1 && digits.as_bytes()[0] == b'0' {
         return Err(VersionError::LeadingZero { index: start });
     }
-    let mut number: u64 = 0;
-    let mut index = start;
-    while index < end {
-        let digit = (bytes[index] - b'0') as u64;
-        number = match number.checked_mul(10) {
-            Some(tens) => match tens.checked_add(digit) {
-                Some(sum) => sum,
-                None => return Err(VersionError::NumberTooLarge { index: start }),
-            },
-            None => return Err(VersionError::NumberTooLarge { index: start }),
-        };
-        index += 1;
-    }
-    Ok(number)
+    digits.parse::<u64>().map_err(|_| VersionError::NumberTooLarge { index: start })
 }
 
-/// The spans of the dot-separated identifiers that start at `start`, and the index after the
-/// last of them.
-fn identifier_spans(bytes: &[u8], start: usize) -> Result<(Vec<(usize, usize)>, usize), VersionError> {
-    let mut spans = Vec::new();
+/// The dot-separated identifiers that start at `start`, each with the index of its first byte, and
+/// the index after the last of them.
+fn identifier_words(bytes: &[u8], start: usize) -> Result<(Vec<(usize, &str)>, usize), VersionError>
+    ensures {
+        specs.on_ok result (λ found. Ok (specs.words_of found.0, found.1)) ≡ specs.words_at bytes.now start
+    }
+{
+    let mut words = Vec::new();
     let mut first = start;
     loop {
-        let last = identifier_end(bytes, first);
+        let last = run_end(bytes, first, is_identifier_byte);
         if last == first {
             return Err(empty_identifier_error(bytes, first));
         }
-        spans.push((first, last));
-        if last >= bytes.len() || bytes[last] != b'.' {
-            return Ok((spans, last));
+        words.push((first, ascii(bytes, first, last)));
+        if !holds_at(bytes, last, b'.') {
+            return Ok((words, last));
         }
         first = last + 1;
     }
 }
 
-/// The index after the ASCII letters, digits, and hyphens that start at `start`.
-pub(crate) fn identifier_end(bytes: &[u8], start: usize) -> usize {
+/// The index after the bytes from `start` on that pass the test.
+pub(crate) fn run_end<F: Fn(u8) -> bool>(bytes: &[u8], start: usize, passes: F) -> usize
+    ghost test: { ℕ → Bool }
+    requires tests { (byte : ℕ) (it : Bool) → F-Fn.post passes byte it → it ≡ test byte }
+    ensures { result ≡ specs.run_end test bytes.now start }
+{
     let mut end = start;
-    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-') {
+    while end < bytes.len() && passes(bytes[end]) {
         end += 1;
     }
     end
 }
 
-fn empty_identifier_error(bytes: &[u8], index: usize) -> VersionError {
+/// Whether `byte` stands at `index`; false for an index past the end.
+pub(crate) fn holds_at(bytes: &[u8], index: usize, byte: u8) -> bool
+    ensures { result ≡ specs.holds_at bytes.now index byte }
+{
+    index < bytes.len() && bytes[index] == byte
+}
+
+/// Whether `byte` may stand in an identifier: an ASCII letter, a digit, or a hyphen.
+pub(crate) fn is_identifier_byte(byte: u8) -> bool
+    ensures { result ≡ specs.is_identifier_byte byte }
+{
+    byte.is_ascii_alphanumeric() || byte == b'-'
+}
+
+fn is_digit(byte: u8) -> bool
+    ensures { result ≡ specs.is_ascii_digit byte }
+{
+    byte.is_ascii_digit()
+}
+
+/// The ASCII text `bytes[first..last]`.
+fn ascii(bytes: &[u8], first: usize, last: usize) -> &str
+    requires fits { specs.IsRange bytes.now first last }
+    requires is_ascii { specs.IsAscii (specs.between bytes.now first last) }
+    ensures { result.now ≡ specs.between bytes.now first last }
+{
+    std::str::from_utf8(&bytes[first..last]).unwrap()
+}
+
+fn empty_identifier_error(bytes: &[u8], index: usize) -> VersionError
+    ensures { result ≡ specs.empty_word_error bytes.now index }
+{
     if index < bytes.len() && bytes[index] != b'.' && bytes[index] != b'+' {
         return VersionError::UnexpectedByte { index, byte: bytes[index] };
     }
     VersionError::EmptyIdentifier { index }
 }
 
-fn identifier_from(bytes: &[u8], first: usize, last: usize) -> Result<Identifier, VersionError> {
-    if digits_end(bytes, first) == last {
-        let number = number_from_digits(bytes, first, last)?;
+/// The prerelease identifier `word`, whose first byte stands at `start`.
+fn identifier_from(word: &str, start: usize) -> Result<Identifier, VersionError>
+    ensures { word.now ≢ [] → result ≡ specs.identifier_of start word.now }
+{
+    if !word.is_empty() && run_end(word.as_bytes(), 0, is_digit) == word.len() {
+        let number = number_from_digits(word, start)?;
         return Ok(Identifier::Numeric(number));
     }
-    Ok(Identifier::Text(ascii_text(bytes, first, last)))
+    Ok(Identifier::Text(String::from(word)))
 }
 
-fn build_identifier_from(bytes: &[u8], first: usize, last: usize) -> Result<String, VersionError> {
-    Ok(ascii_text(bytes, first, last))
-}
-
-fn ascii_text(bytes: &[u8], first: usize, last: usize) -> String {
-    let mut text = String::with_capacity(last - first);
-    for index in first..last {
-        text.push(bytes[index] as char);
-    }
-    text
+fn build_identifier_from(word: &str, _start: usize) -> Result<String, VersionError>
+    ensures { result ≡ Ok word.now }
+{
+    Ok(String::from(word))
 }
