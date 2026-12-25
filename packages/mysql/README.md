@@ -5,8 +5,8 @@ The client side of the protocol of MySQL 8 and later and of MariaDB, as a state 
 them: the columns and the rows of a result, the end of a command, or the error of the server. Bad input is an `Err`,
 never a panic, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. Nothing is proved
-about timing either, and the code is not audited.
+Its functions are total, and their contracts say what each returns: [What is proven](#what-is-proven) lists the claims.
+Nothing is proven about timing, and the code is not audited.
 
 ## What the caller brings
 
@@ -179,6 +179,40 @@ The types derive the lawful `Eq`, `Ord`, and `Hash`, but for these:
   the loose `PartialEq`, under which a NaN does not equal itself.
 - `Decimal` keeps its digits, so `1.0` and `1.00` differ. The order of digits is no order of numbers, so it has no
   `Ord`.
+
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- A `Connection` does with each call exactly what `specs/Connecting.antt` states: the event or the error it answers, the
+  command it takes or the reason not to, the bytes it puts into its output, and the state it is left in. The specs write
+  the greeting, the login, the results, and the rows of both protocols from the manual of the protocol, byte by byte.
+- `Date`, `Time`, `DateTime`, and `Decimal` hold only what their constructors take, and a constructor takes exactly the
+  values in range. Each getter returns its part, and `Value::from` the case and the value of what it is given.
+- `Options` holds no NUL byte, and each of its methods changes exactly the option it names.
+- `Display` of the dates, the times, the decimals, and the errors writes exactly its text for a plain `{}`, and fails
+  only when its writer does.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
+`Rattle.rattlebell__mysql.specs.Lemmas.Laws`:
+
+- A payload within the limit is read back from the packets it is written in, however many they are, and exactly their
+  bytes are taken. So is each field, and in the binary protocol each `Value` but `Null` for a column of its type.
+- Where the caller cuts the received bytes changes no event, no error, and no state of the connection.
+- Whatever is called and whatever the server sends, a connection keeps no more bytes of an unfinished payload than the
+  limit, and no more columns of a result than packets within the limit hold. A command beyond the limit is refused, and
+  a refused command sends nothing.
+- Before `tls_established`, a connection that demands TLS sends the same bytes for every user, every password, and every
+  name of a database.
+- The user, the answer to the nonce, and the database stand in the login packet as whole fields, and the server accepts
+  that answer by the check of its own method.
+- An error ends the connection, which answers it to every later call and sends nothing more.
+- The text `Display` writes for a `Date`, a `Time`, or a `DateTime` is read back as the same value.
+
+Not proven: that the specs say what the manual of the protocol and the servers say, which a reader has to compare;
+anything about time, also of the password handling; what `==` answers for two of `Value` or `Event`; the text `Display`
+writes for a hole with options such as `{:>30}`; the text `Debug` writes; and that the memory suffices.
 
 ## License
 
