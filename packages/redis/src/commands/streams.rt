@@ -3,7 +3,7 @@
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use super::{add_pairs, read_parts, read_string_pair, read_unsigned, Wait};
+use super::{add_pairs, read_parts, read_string_pairs, read_unsigned, Wait};
 use crate::command::Command;
 use crate::number::parse_unsigned;
 use crate::reply::{Reply, ReplyError};
@@ -26,21 +26,27 @@ impl StreamId {
 
     /// The id that `text` writes as a server does, two decimal numbers with `-` between them, or
     /// `None` for any other text, such as `5`, `5-*`, or `$`.
-    pub fn parse(text: &[u8]) -> Option<StreamId> {
-        let (milliseconds, sequence) = std::str::from_utf8(text).ok()?.split_once('-')?;
+    pub fn parse(text: &[u8]) -> Option<StreamId>
+        ensures { result ≡ specs.id_of text.now }
+    {
+        let dash = text.iter().position(|byte| *byte == b'-')?;
         Some(StreamId {
-            milliseconds: parse_unsigned(milliseconds.as_bytes())?,
-            sequence: parse_unsigned(sequence.as_bytes())?,
+            milliseconds: parse_unsigned(&text[..dash])?,
+            sequence: parse_unsigned(&text[dash + 1..])?,
         })
     }
 
-    fn add_to(self, command: Command) -> Command {
+    fn add_to(self, command: Command) -> Command
+        ensures { result ≡ command ++ [ specs.shown_id self ] }
+    {
         command.arg(self.to_string().as_bytes())
     }
 }
 
 /// The id as a server writes it, such as `1700000000000-0`.
 impl fmt::Display for StreamId {
+    ghost shows = { λ id. Some (specs.exactly (specs.shown_id id)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}-{}", self.milliseconds, self.sequence)
     }
@@ -57,7 +63,9 @@ pub enum StreamStart {
 }
 
 impl StreamStart {
-    fn add_to(self, command: Command) -> Command {
+    fn add_to(self, command: Command) -> Command
+        ensures { result ≡ command ++ [ specs.stream_start self ] }
+    {
         match self {
             StreamStart::End => command.arg(b"$"),
             StreamStart::After(id) => id.add_to(command),
@@ -76,7 +84,9 @@ pub enum GroupStart {
 }
 
 impl GroupStart {
-    fn add_to(self, command: Command) -> Command {
+    fn add_to(self, command: Command) -> Command
+        ensures { result ≡ command ++ [ specs.group_start self ] }
+    {
         match self {
             GroupStart::New => command.arg(b">"),
             GroupStart::After(id) => id.add_to(command),
@@ -99,7 +109,9 @@ pub enum Trim {
 }
 
 impl Trim {
-    fn add_to(self, command: Command) -> Command {
+    fn add_to(self, command: Command) -> Command
+        ensures { result ≡ command ++ specs.trim self }
+    {
         match self {
             Trim::MaxLength(length) => command.arg(b"MAXLEN").number(length),
             Trim::AboutMaxLength(length) => command.arg(b"MAXLEN").arg(b"~").number(length),
@@ -111,13 +123,19 @@ impl Trim {
 
 /// `XADD`: adds an entry with `fields` at the end of the stream `key`, which it creates if it is
 /// missing, and answers the id the server gave it.
-pub fn xadd(key: &[u8], fields: &[(&[u8], &[u8])]) -> Command {
+pub fn xadd(key: &[u8], fields: &[(&[u8], &[u8])]) -> Command
+    ensures { result ≡ [ specs.bytes "XADD", key.now, specs.bytes "*" ] ++ specs.pair_parts fields.now }
+{
     xadd_with(key, fields, &XaddOptions::default())
 }
 
 /// `XADD` with options. It answers the id of the entry, or null if `XaddOptions::only_existing` held it
 /// back.
-pub fn xadd_with(key: &[u8], fields: &[(&[u8], &[u8])], options: &XaddOptions) -> Command {
+pub fn xadd_with(key: &[u8], fields: &[(&[u8], &[u8])], options: &XaddOptions) -> Command
+    ensures {
+        result ≡ [ specs.bytes "XADD", key.now ] ++ specs.xadd_options options.now ++ specs.pair_parts fields.now
+    }
+{
     let mut command = Command::new("XADD").arg(key);
     if options.only_existing {
         command = command.arg(b"NOMKSTREAM");
@@ -133,73 +151,122 @@ pub fn xadd_with(key: &[u8], fields: &[(&[u8], &[u8])], options: &XaddOptions) -
 }
 
 /// `XLEN`: answers how many entries the stream `key` has, 0 for a missing key.
-pub fn xlen(key: &[u8]) -> Command {
+pub fn xlen(key: &[u8]) -> Command
+    ensures { result ≡ [ specs.bytes "XLEN", key.now ] }
+{
     Command::new("XLEN").arg(key)
 }
 
 /// `XDEL`: deletes the entries `ids` of the stream `key` and answers how many of them existed. They
 /// stay pending in a group that has not acknowledged them.
-pub fn xdel(key: &[u8], ids: &[StreamId]) -> Command {
+pub fn xdel(key: &[u8], ids: &[StreamId]) -> Command
+    ensures { result ≡ [ specs.bytes "XDEL", key.now ] ++ specs.shown_ids ids.now }
+{
     add_ids(Command::new("XDEL").arg(key), ids)
 }
 
 /// `XTRIM`: cuts the stream `key` as `trim` says and answers how many entries it deleted.
-pub fn xtrim(key: &[u8], trim: Trim) -> Command {
+pub fn xtrim(key: &[u8], trim: Trim) -> Command
+    ensures { result ≡ [ specs.bytes "XTRIM", key.now ] ++ specs.trim trim }
+{
     trim.add_to(Command::new("XTRIM").arg(key))
 }
 
 /// `XRANGE`: answers the entries from the id `start` to the id `end`, both included, for
 /// `read_entries`. `COUNT` and a number as further arguments bound how many.
-pub fn xrange(key: &[u8], start: StreamId, end: StreamId) -> Command {
+pub fn xrange(key: &[u8], start: StreamId, end: StreamId) -> Command
+    ensures { result ≡ [ specs.bytes "XRANGE", key.now, specs.shown_id start, specs.shown_id end ] }
+{
     end.add_to(start.add_to(Command::new("XRANGE").arg(key)))
 }
 
 /// `XREAD`: answers the entries of each of `streams`, a key and where to start, for `read_streams`. It
 /// waits for one only with `ReadOptions::with_wait`.
-pub fn xread(streams: &[(&[u8], StreamStart)], options: &ReadOptions) -> Command {
-    add_streams(options.add_to(Command::new("XREAD")), streams, StreamStart::add_to)
+pub fn xread(streams: &[(&[u8], StreamStart)], options: &ReadOptions) -> Command
+    ensures {
+        result ≡ [ specs.bytes "XREAD" ] ++ specs.read_options options.now
+          ++ specs.streams_from specs.stream_start streams.now
+    }
+{
+    let mut command = add_stream_keys(options.add_to(Command::new("XREAD")), streams);
+    for (_, start) in streams {
+        command = start.add_to(command);
+    }
+    command
 }
 
 /// `XGROUP CREATE`: makes the group `group` of the stream `key`, which gets the entries from `start`
 /// on, and answers `OK`. It answers the error `BUSYGROUP` if there is one, and an error if the stream
 /// is missing.
-pub fn xgroup_create(key: &[u8], group: &[u8], start: StreamStart) -> Command {
+pub fn xgroup_create(key: &[u8], group: &[u8], start: StreamStart) -> Command
+    ensures {
+        result ≡ [ specs.bytes "XGROUP", specs.bytes "CREATE", key.now, group.now, specs.stream_start start ]
+    }
+{
     start.add_to(Command::new("XGROUP").arg(b"CREATE").arg(key).arg(group))
 }
 
 /// `XGROUP CREATE` with `MKSTREAM`: as `xgroup_create`, but creates an empty stream if it is missing.
-pub fn xgroup_create_mkstream(key: &[u8], group: &[u8], start: StreamStart) -> Command {
+pub fn xgroup_create_mkstream(key: &[u8], group: &[u8], start: StreamStart) -> Command
+    ensures {
+        result ≡ [
+          specs.bytes "XGROUP", specs.bytes "CREATE", key.now, group.now, specs.stream_start start,
+          specs.bytes "MKSTREAM"
+        ]
+    }
+{
     xgroup_create(key, group, start).arg(b"MKSTREAM")
 }
 
 /// `XGROUP DESTROY`: deletes the group `group` with its pending entries, which stay in the stream, and
 /// answers 1, or 0 if there is no such group.
-pub fn xgroup_destroy(key: &[u8], group: &[u8]) -> Command {
+pub fn xgroup_destroy(key: &[u8], group: &[u8]) -> Command
+    ensures { result ≡ [ specs.bytes "XGROUP", specs.bytes "DESTROY", key.now, group.now ] }
+{
     Command::new("XGROUP").arg(b"DESTROY").arg(key).arg(group)
 }
 
 /// `XREADGROUP`: answers entries of each of `streams`, a key and which entries, to the consumer
 /// `consumer` of `group`, for `read_streams`. A new entry is pending from then on, until `xack`.
-pub fn xreadgroup(group: &[u8], consumer: &[u8], streams: &[(&[u8], GroupStart)], options: &ReadOptions) -> Command {
+pub fn xreadgroup(group: &[u8], consumer: &[u8], streams: &[(&[u8], GroupStart)], options: &ReadOptions) -> Command
+    ensures {
+        result ≡ [ specs.bytes "XREADGROUP", specs.bytes "GROUP", group.now, consumer.now ]
+          ++ specs.read_options options.now ++ specs.streams_from specs.group_start streams.now
+    }
+{
     let command = Command::new("XREADGROUP").arg(b"GROUP").arg(group).arg(consumer);
-    add_streams(options.add_to(command), streams, GroupStart::add_to)
+    let mut command = add_stream_keys(options.add_to(command), streams);
+    for (_, start) in streams {
+        command = start.add_to(command);
+    }
+    command
 }
 
 /// `XACK`: acknowledges the entries `ids`, which are then no longer pending in `group`, and answers how
 /// many of them were.
-pub fn xack(key: &[u8], group: &[u8], ids: &[StreamId]) -> Command {
+pub fn xack(key: &[u8], group: &[u8], ids: &[StreamId]) -> Command
+    ensures { result ≡ [ specs.bytes "XACK", key.now, group.now ] ++ specs.shown_ids ids.now }
+{
     add_ids(Command::new("XACK").arg(key).arg(group), ids)
 }
 
 /// `XPENDING`: answers a summary of the pending entries of `group`: their count, the least and the
 /// greatest id, and the count of each consumer. Without one the last three are null.
-pub fn xpending(key: &[u8], group: &[u8]) -> Command {
+pub fn xpending(key: &[u8], group: &[u8]) -> Command
+    ensures { result ≡ [ specs.bytes "XPENDING", key.now, group.now ] }
+{
     Command::new("XPENDING").arg(key).arg(group)
 }
 
 /// `XPENDING` with a range: answers at most `count` pending entries of `group` from the id `start` to
 /// the id `end`, for `read_pending_entries`. A consumer as a further argument answers only its own.
-pub fn xpending_range(key: &[u8], group: &[u8], start: StreamId, end: StreamId, count: u64) -> Command {
+pub fn xpending_range(key: &[u8], group: &[u8], start: StreamId, end: StreamId, count: u64) -> Command
+    ensures {
+        result ≡ [
+          specs.bytes "XPENDING", key.now, group.now, specs.shown_id start, specs.shown_id end, specs.of_natural count
+        ]
+    }
+{
     end.add_to(start.add_to(xpending(key, group))).number(count)
 }
 
@@ -207,28 +274,32 @@ pub fn xpending_range(key: &[u8], group: &[u8], start: StreamId, end: StreamId, 
 /// that no consumer got for `min_idle_milliseconds`, such as those of a consumer that died.
 /// `read_claimed` reads its answer. It looks at a bounded number of entries, which `COUNT` and a
 /// number as further arguments set, and needs Redis 6.2.
-pub fn xautoclaim(key: &[u8], group: &[u8], consumer: &[u8], min_idle_milliseconds: u64, start: StreamId) -> Command {
+pub fn xautoclaim(key: &[u8], group: &[u8], consumer: &[u8], min_idle_milliseconds: u64, start: StreamId) -> Command
+    ensures {
+        result ≡ [
+          specs.bytes "XAUTOCLAIM", key.now, group.now, consumer.now, specs.of_natural min_idle_milliseconds,
+          specs.shown_id start
+        ]
+    }
+{
     let command = Command::new("XAUTOCLAIM").arg(key).arg(group).arg(consumer);
     start.add_to(command.number(min_idle_milliseconds))
 }
 
-/// `command` with the last option of a read: every key first, then the start of each by `add_start`.
-fn add_streams<S: Copy>(
-    command: Command,
-    streams: &[(&[u8], S)],
-    add_start: impl Fn(S, Command) -> Command,
-) -> Command {
+/// `command` with the last option of a read and every key of it. The start of each follows.
+fn add_stream_keys<S>(command: Command, streams: &[(&[u8], S)]) -> Command
+    ensures { result ≡ command ++ [ specs.bytes "STREAMS" ] ++ specs.stream_keys streams.now }
+{
     let mut command = command.arg(b"STREAMS");
     for (key, _) in streams {
         command = command.arg(key);
     }
-    for (_, start) in streams {
-        command = add_start(*start, command);
-    }
     command
 }
 
-fn add_ids(mut command: Command, ids: &[StreamId]) -> Command {
+fn add_ids(mut command: Command, ids: &[StreamId]) -> Command
+    ensures { result ≡ command ++ specs.shown_ids ids.now }
+{
     for id in ids {
         command = id.add_to(command);
     }
@@ -246,19 +317,25 @@ pub struct XaddOptions {
 impl XaddOptions {
     /// These options with `id` for the entry, in place of one the server gives. The server refuses an
     /// id that is not greater than every id the stream had.
-    pub fn with_id(mut self, id: StreamId) -> XaddOptions {
+    pub fn with_id(mut self, id: StreamId) -> XaddOptions
+        ensures { result ≡ record self { id = Some id } }
+    {
         self.id = Some(id);
         self
     }
 
     /// These options, to cut the stream as `trim` says once the entry is added.
-    pub fn with_trim(mut self, trim: Trim) -> XaddOptions {
+    pub fn with_trim(mut self, trim: Trim) -> XaddOptions
+        ensures { result ≡ record self { trim = Some trim } }
+    {
         self.trim = Some(trim);
         self
     }
 
     /// These options, to add the entry only if the stream exists: `NOMKSTREAM`. It needs Redis 6.2.
-    pub fn only_existing(mut self) -> XaddOptions {
+    pub fn only_existing(mut self) -> XaddOptions
+        ensures { result ≡ record self { only_existing = true } }
+    {
         self.only_existing = true;
         self
     }
@@ -274,18 +351,24 @@ pub struct ReadOptions {
 
 impl ReadOptions {
     /// These options with `count` as the most entries of each stream.
-    pub fn with_count(mut self, count: u64) -> ReadOptions {
+    pub fn with_count(mut self, count: u64) -> ReadOptions
+        ensures { result ≡ record self { count = Some count } }
+    {
         self.count = Some(count);
         self
     }
 
     /// These options, to wait for an entry if there is none: `BLOCK`.
-    pub fn with_wait(mut self, wait: Wait) -> ReadOptions {
+    pub fn with_wait(mut self, wait: Wait) -> ReadOptions
+        ensures { result ≡ record self { wait = Some wait } }
+    {
         self.wait = Some(wait);
         self
     }
 
-    fn add_to(self, mut command: Command) -> Command {
+    fn add_to(self, mut command: Command) -> Command
+        ensures { result ≡ command ++ specs.read_options self }
+    {
         if let Some(count) = self.count {
             command = command.arg(b"COUNT").number(count);
         }
@@ -341,7 +424,9 @@ pub struct PendingEntry {
 }
 
 /// Reads the answer of `xrange`, empty also for the null a server answers to `COUNT 0`.
-pub fn read_entries(reply: Reply) -> Result<Vec<StreamEntry>, ReplyError> {
+pub fn read_entries(reply: Reply) -> Result<Vec<StreamEntry>, ReplyError>
+    ensures { result ≡ specs.unless_null [] reply (specs.entries_in reply) }
+{
     if reply.is_null() {
         return Ok(Vec::new());
     }
@@ -350,7 +435,9 @@ pub fn read_entries(reply: Reply) -> Result<Vec<StreamEntry>, ReplyError> {
 
 /// Reads the answer of `xread` and `xreadgroup`, empty after a timeout and when there is no entry. A
 /// stream without an entry is left out by the server.
-pub fn read_streams(reply: Reply) -> Result<Vec<StreamBatch>, ReplyError> {
+pub fn read_streams(reply: Reply) -> Result<Vec<StreamBatch>, ReplyError>
+    ensures { result ≡ specs.unless_null [] reply (specs.batches_in reply) }
+{
     if reply.is_null() {
         return Ok(Vec::new());
     }
@@ -363,7 +450,9 @@ pub fn read_streams(reply: Reply) -> Result<Vec<StreamBatch>, ReplyError> {
 
 /// Reads the answer of `xautoclaim`. Redis 6.2 answers null in place of an entry that was deleted from
 /// the stream, without its id, so such an entry is left out.
-pub fn read_claimed(reply: Reply) -> Result<Claimed, ReplyError> {
+pub fn read_claimed(reply: Reply) -> Result<Claimed, ReplyError>
+    ensures { result ≡ specs.claimed_in reply }
+{
     let mut parts = reply.into_items()?.into_iter();
     let (Some(next), Some(entries), deleted, None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
         return Err(ReplyError::Unexpected { expected: "an id, entries, and deleted ids" });
@@ -372,18 +461,26 @@ pub fn read_claimed(reply: Reply) -> Result<Claimed, ReplyError> {
     let present = entries.into_items()?.into_iter().filter(|entry| !entry.is_null()).collect();
     let entries = read_each_entry(present)?;
     let deleted = match deleted {
-        Some(ids) => ids.into_items()?.into_iter().map(read_id).collect::<Result<Vec<StreamId>, ReplyError>>()?,
+        Some(ids) => read_ids(ids)?,
         None => Vec::new(),
     };
     Ok(Claimed { next, entries, deleted })
 }
 
 /// Reads the answer of `xpending_range`.
-pub fn read_pending_entries(reply: Reply) -> Result<Vec<PendingEntry>, ReplyError> {
-    reply.into_items()?.into_iter().map(read_pending_entry).collect()
+pub fn read_pending_entries(reply: Reply) -> Result<Vec<PendingEntry>, ReplyError>
+    ensures { result ≡ specs.and_then (specs.items_in reply) (specs.read_each specs.pending_in) }
+{
+    let mut entries = Vec::new();
+    for item in reply.into_items()? {
+        entries.push(read_pending_entry(item)?);
+    }
+    Ok(entries)
 }
 
-fn read_pending_entry(reply: Reply) -> Result<PendingEntry, ReplyError> {
+fn read_pending_entry(reply: Reply) -> Result<PendingEntry, ReplyError>
+    ensures { result ≡ specs.pending_in reply }
+{
     let [id, consumer, idle, deliveries] = read_parts(reply, "a pending entry")?;
     Ok(PendingEntry {
         id: read_id(id)?,
@@ -393,21 +490,40 @@ fn read_pending_entry(reply: Reply) -> Result<PendingEntry, ReplyError> {
     })
 }
 
-fn read_each_entry(entries: Vec<Reply>) -> Result<Vec<StreamEntry>, ReplyError> {
-    entries.into_iter().map(read_entry).collect()
+fn read_each_entry(items: Vec<Reply>) -> Result<Vec<StreamEntry>, ReplyError>
+    ensures { result ≡ specs.read_each specs.entry_in items }
+{
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        entries.push(read_entry(item)?);
+    }
+    Ok(entries)
 }
 
-fn read_entry(reply: Reply) -> Result<StreamEntry, ReplyError> {
+fn read_entry(reply: Reply) -> Result<StreamEntry, ReplyError>
+    ensures { result ≡ specs.entry_in reply }
+{
     let [id, fields] = read_parts(reply, "an entry of a stream")?;
     let id = read_id(id)?;
     if fields.is_null() {
         return Ok(StreamEntry { id, fields: None });
     }
-    let fields = fields.into_pairs()?.into_iter().map(read_string_pair).collect::<Result<_, ReplyError>>()?;
-    Ok(StreamEntry { id, fields: Some(fields) })
+    Ok(StreamEntry { id, fields: Some(read_string_pairs(fields)?) })
 }
 
-fn read_id(reply: Reply) -> Result<StreamId, ReplyError> {
+fn read_ids(reply: Reply) -> Result<Vec<StreamId>, ReplyError>
+    ensures { result ≡ specs.ids_in reply }
+{
+    let mut ids = Vec::new();
+    for item in reply.into_items()? {
+        ids.push(read_id(item)?);
+    }
+    Ok(ids)
+}
+
+fn read_id(reply: Reply) -> Result<StreamId, ReplyError>
+    ensures { result ≡ specs.id_in reply }
+{
     match reply.as_bytes().and_then(StreamId::parse) {
         Some(id) => Ok(id),
         None => Err(reply.unexpected("the id of an entry")),
