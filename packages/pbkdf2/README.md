@@ -12,9 +12,9 @@ every hash function `H`, the third for SHA-224, SHA-256, SHA-384, and SHA-512:
 - Every function is total: none panics and each ends, so a `#[total]` caller can call them.
 - `derive` refuses a count of 0, a key of no byte, and a key longer than 2^32 - 1 times `H::OUTPUT_LEN` bytes, each with
   its error under [API](#api), and leaves the key as it was.
-- For every other input it answers `Ok(())`, and the key holds exactly the bytes section 5.2 of RFC 8018 defines for the
-  password, the salt, the count, and the length of the key. `specs/Rfc8018.antt` writes them from the RFC as `pbkdf2`,
-  over the `hmac` of [`@rattlebell/hmac`](../hmac).
+- For every other input it answers `Ok(())`, and up to the lengths under [Limits](#limits) the key holds exactly the
+  bytes section 5.2 of RFC 8018 defines for the password, the salt, the count, and the length of the key.
+  `specs/Rfc8018.antt` writes them from the RFC as `pbkdf2`, over the `hmac` of [`@rattlebell/hmac`](../hmac).
 - `Display` of `DeriveError` writes exactly its text for a plain `{}`, and fails only when its writer does.
 
 The third holds for another hash function too, once its implementation of `Digest` promises what it computes, its output
