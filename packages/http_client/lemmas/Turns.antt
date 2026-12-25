@@ -1,24 +1,31 @@
 -- What one turn of an exchange does, and how few turns come to an answer.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
 from Rattle.rattlebell__http_client.specs.Exchange use
-    Exchange, Outcome, Turn, after_chunk_line, answers, chunk_end_turn, chunk_line_turn, data_turn, fails, gives_part,
-    gives_until_close, goes, head_outcome, head_turn, left_with, next_event, run, settles, size_turn, starved_outcome,
-    trailers_turn, turn, turn_at, turned
-from Rattle.rattlebell__http_client.specs.Framing use chunk_end_of, chunk_size
+    Exchange, Outcome, Turn, after_chunk_line, answers, body_reading, chunk_end_turn, chunk_line_turn, data_turn, fails,
+    framed, gives, gives_part, gives_until_close, goes, head_outcome, head_turn, left_with, next_event, run, settles,
+    size_turn, starved_outcome, trailers_turn, turn, turn_at, turned
+from Rattle.rattlebell__http_client.specs.Framing use chunk_end_of, chunk_size, frame
+from Rattle.rattlebell__http_client.specs.Headers use no_headers
+from Rattle.rattlebell__http_client.specs.Lemmas.Reading use
+    EndsIn, LeavesFields, LeavesHead, after_the_line, fields_leave, head_leaves, most_fields
 from Rattle.rattlebell__http_client.specs.Responses use
-    Line, Read, broken, line_of, read_fields, read_head, reads, refuses, too_long, unended, waits, whole
+    Line, Read, broken, line_of, new_head_reader, read_fields, read_head, reads, refuses, too_long, unended, waits,
+    whole
 from Rattle.rattlebell__http_client.types use
-    ChunkEnd, ChunkLine, Data, Ended, Failed, Trailers, UntilClose, error-ResponseError, exchange-Event,
-    exchange-Reading, headers-Headers, limits-Limits, response-FieldReader, response-HeadReader, response-ResponseHead
-from RattleGenerated.Prelude use Err, Ok, Result
+    BodyTooLarge, ChunkEnd, ChunkLine, ClosedBeforeResponse, ClosedInsideResponse, Data, Ended, Failed, Interim,
+    InvalidChunk, TooManyInterimResponses, Trailers, UntilClose, error-ResponseError, exchange-Event, exchange-Reading,
+    framing-Framing, head-DeclaredBody, headers-Headers, limits-Limits, response-FieldReader, response-HeadReader,
+    response-ResponseHead
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
 from native.Bool use eqb, ltb
-from native.List use take
-from std.Bool use Bool, false, true
-from std.List use List, [], ◌∷◌
+from native.List use drop, length, lengths, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
 from std.Option use Option, none, some
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ---- The rank of a reading
 
@@ -133,3 +140,347 @@ next_turn it = by_turn (turn it) refl
         ∙ sym (ap (turned next_event) is)
   by_turn (answers event next) is = ap (turned (run 4)) is ∙ sym (ap (turned next_event) is)
   by_turn (fails error) is = ap (turned (run 4)) is ∙ sym (ap (turned next_event) is)
+
+-- What holds of the next event, where it holds of each way one turn ends.
+mod _ (P : Exchange → Outcome → Type 0)
+    (on : (it next : Exchange) (outcome : Outcome) → turn it ≡ goes next → P next outcome → P it outcome)
+    (answer : (it next : Exchange) (event : Option exchange-Event) → turn it ≡ answers event next
+      → P it (Ok (event, next)))
+    (fault : (it : Exchange) (error : error-ResponseError) → turn it ≡ fails error → P it (Err error)) where
+  pub by_turns : (it : Exchange) → P it (next_event it)
+  by_turns it = within 5 it (at_most_five it.reading)
+    where
+    within : (most : ℕ) (it : Exchange) → rank it.reading ≤ most → P it (next_event it)
+    within zero it below = absurd (omega only (below, some_rank it.reading))
+    within (suc most) it below = by_turn (turn it) refl (within most)
+      where
+      by_turn : (made : Turn) → turn it ≡ made
+          → ((next : Exchange) → rank next.reading ≤ most → P next (next_event next))
+          → P it (next_event it)
+      by_turn (goes next) is later =
+          subst (P it) (sym (next_turn it ∙ ap (turned next_event) is))
+            (on it next (next_event next) is
+              (later next (omega only (goes_down it.reading it next is, below))))
+      by_turn (answers event next) is _ =
+          subst (P it) (sym (next_turn it ∙ ap (turned next_event) is)) (answer it next event is)
+      by_turn (fails error) is _ =
+          subst (P it) (sym (next_turn it ∙ ap (turned next_event) is)) (fault it error is)
+
+-- The turn of a body or a chunk that has bytes left.
+pub data_is : (it : Exchange) (left : ℕ) (is_chunk : Bool)
+    → data_turn it (suc left) is_chunk ≡ cond (ltb it.body_bytes_left (suc left)) (fails BodyTooLarge)
+      (gives_part it (suc left) is_chunk (take (suc left) it.inbox.text))
+data_is it left is_chunk =
+    let some_left : eqb (suc left) 0 ≡ false = grind in
+    ap (λ is_empty. cond is_empty (goes (record it { reading = cond is_chunk ChunkEnd (Ended no_headers) }))
+      (cond (ltb it.body_bytes_left (suc left)) (fails BodyTooLarge)
+        (gives_part it (suc left) is_chunk (take (suc left) it.inbox.text)))) some_left
+
+-- ---- What a turn keeps
+
+-- The bytes of the body that an answer gives.
+abbrev pub given : Option exchange-Event → List ℕ
+given (some (exchange-Event.Body content)) = content
+given _ = []
+
+abbrev pub interims : Option exchange-Event → ℕ
+interims (some (Interim _)) = 1
+interims _ = 0
+
+-- What a reading has read of fields, and may still read, is no more than `most`.
+abbrev pub FieldsFit : (most : ℕ) → exchange-Reading → Type 0
+FieldsFit most (exchange-Reading.Head reader) = most_fields reader.fields ≤ most
+FieldsFit most (Trailers reader) = most_fields reader ≤ most
+FieldsFit most (Ended trailers) = length trailers.fields ≤ most
+FieldsFit most _ = ⊤
+
+abbrev pub AnswerFits : (most : ℕ) → Option exchange-Event → Type 0
+AnswerFits most (some (Interim response)) = length response.headers.fields ≤ most
+AnswerFits most (some (exchange-Event.Response response)) = length response.headers.fields ≤ most
+AnswerFits most (some (exchange-Event.End trailers)) = length trailers.fields ≤ most
+AnswerFits most _ = ⊤
+
+-- From `it` to `next` with this answer on the way, or none: the bytes gone are framing, and behind it those given.
+pub record Keeps (it next : Exchange) (event : Option exchange-Event) : Type 0 where
+  pub same_limits : next.limits ≡ it.limits
+  pub same_end : next.is_closed ≡ it.is_closed
+  pub framing : List ℕ
+  pub same_bytes : it.inbox.text ≡ framing ++ (given event ++ next.inbox.text)
+  pub given_counted : next.body_bytes_left + length (given event) ≡ it.body_bytes_left
+  pub interims_counted : next.interim_responses_left + interims event ≡ it.interim_responses_left
+  pub few_fields : FieldsFit it.limits.max_fields it.reading
+    → FieldsFit it.limits.max_fields next.reading × AnswerFits it.limits.max_fields event
+
+-- More bytes are due only while the server has not closed its side, no part of a body is empty, and the end stays.
+abbrev pub Settled : (it next : Exchange) → Option exchange-Event → Type 0
+Settled it next none = it.is_closed ≡ false
+Settled it next (some (exchange-Event.Body content)) = content ≢ []
+Settled it next (some (exchange-Event.End trailers)) = next.reading ≡ Ended trailers
+Settled it next (some _) = ⊤
+
+abbrev TurnKeeps : Exchange → Turn → Type 0
+TurnKeeps it (goes next) = Keeps it next none
+TurnKeeps it (answers event next) = Keeps it next event × Settled it next event
+TurnKeeps it (fails _) = ⊤
+
+moved : (it : Exchange) (reading : exchange-Reading) (rest : List ℕ) → EndsIn rest it.inbox.text
+    → (FieldsFit it.limits.max_fields it.reading → FieldsFit it.limits.max_fields reading)
+    → Keeps it (left_with it reading rest) none
+moved it reading rest (front, is) fits = record {
+  same_limits = refl;
+  same_end = refl;
+  framing = front;
+  same_bytes = is;
+  given_counted = omega;
+  interims_counted = omega;
+  few_fields = λ few. (fits few, tt)
+}
+
+starves : (it next : Exchange) → Keeps it next none → TurnKeeps it (settles (starved_outcome next))
+starves it next keeps = by_end next.is_closed refl
+  where
+  by_end : (closed : Bool) → next.is_closed ≡ closed
+      → TurnKeeps it (settles (cond closed
+        (Err (cond next.inbox.has_received ClosedInsideResponse ClosedBeforeResponse)) (Ok (none, next))))
+  by_end true _ = tt
+  by_end false is = (keeps, sym keeps.same_end ∙ is)
+
+taken : (most : ℕ) (text : List ℕ)
+    → (text ≡ take most text ++ drop (length (take most text)) text) × (length (take most text) ≤ most)
+taken zero text = (refl, omega)
+taken (suc most) [] = (refl, omega)
+taken (suc most) (x ∷ text) = let (parts, short) = taken most text in (grind only parts, grind only (short, lengths))
+
+gives_some : (it : Exchange) (reading : exchange-Reading) (x : ℕ) (content : List ℕ)
+    → it.inbox.text ≡ (x ∷ content) ++ drop (length (x ∷ content)) it.inbox.text
+    → length (x ∷ content) ≤ it.body_bytes_left
+    → ((most : ℕ) → FieldsFit most reading)
+    → TurnKeeps it (gives it reading (x ∷ content))
+gives_some it reading x content parts short fits = (record {
+    same_limits = refl;
+    same_end = refl;
+    framing = [];
+    same_bytes = parts;
+    given_counted = omega only short;
+    interims_counted = omega;
+    few_fields = λ _. (fits it.limits.max_fields, tt)
+  }, λ empty. grind only empty)
+
+body_fits : (most : ℕ) (body : head-DeclaredBody) → FieldsFit most (body_reading body)
+body_fits most head-DeclaredBody.Undeclared = tt
+body_fits most (head-DeclaredBody.Length size) = tt
+body_fits most head-DeclaredBody.Chunked = tt
+
+abbrev with_reading : Exchange → exchange-Reading → Exchange
+with_reading it reading = record it { reading = reading }
+
+pub turn_keeps : (it : Exchange) → TurnKeeps it (turn it)
+turn_keeps it = by_reading it.reading
+  where
+  whole_text : EndsIn it.inbox.text it.inbox.text
+  whole_text = ([], refl)
+
+  by_reading : (reading : exchange-Reading) → TurnKeeps (with_reading it reading) (turn (with_reading it reading))
+  by_reading (exchange-Reading.Head reader) =
+      by_read (read_head reader it.inbox.text)
+        (head_leaves (most_fields reader.fields) reader it.inbox.text omega)
+    where
+    now : Exchange
+    now = with_reading it (exchange-Reading.Head reader)
+
+    by_read : (read : Read response-HeadReader response-ResponseHead)
+        → LeavesHead (most_fields reader.fields) it.inbox.text read → TurnKeeps now (head_turn now read)
+    by_read (refuses error) _ = tt
+    by_read (waits next rest) (ends, fewer) =
+        starves now (left_with now (exchange-Reading.Head next) rest)
+          (moved now (exchange-Reading.Head next) rest ends λ few. omega only (few, fewer))
+    by_read (reads head rest) ((front, is), fewer) = by_frame (frame it.asked head)
+      where
+      -- The rest follows the head, and the answer holds it.
+      after_head : (event : exchange-Event) (next : Exchange)
+          → next.limits ≡ it.limits → next.is_closed ≡ it.is_closed → next.inbox.text ≡ rest
+          → given (some event) ≡ [] → next.body_bytes_left ≡ it.body_bytes_left
+          → next.interim_responses_left + interims (some event) ≡ it.interim_responses_left
+          → FieldsFit it.limits.max_fields next.reading
+          → (length head.response.headers.fields ≤ it.limits.max_fields
+            → AnswerFits it.limits.max_fields (some event))
+          → Keeps now next (some event)
+      after_head event next limits end text none_given left count fits answer = record {
+        same_limits = limits;
+        same_end = end;
+        framing = front;
+        same_bytes = is ∙ sym (ap (λ it. front ++ it) (ap (λ it. it ++ next.inbox.text) none_given ∙ text));
+        given_counted = grind only (none_given, left);
+        interims_counted = count;
+        few_fields = λ few. (fits, answer (omega only (few, fewer)))
+      }
+
+      by_frame : (framing : Result framing-Framing error-ResponseError)
+          → TurnKeeps now (settles (framed (left_with now now.reading rest) head.response framing))
+      by_frame (Err error) = tt
+      by_frame (Ok framing-Framing.Interim) = by_left (eqb it.interim_responses_left 0) refl
+        where
+        by_left : (full : Bool) → eqb it.interim_responses_left 0 ≡ full
+            → TurnKeeps now (settles (cond full (Err TooManyInterimResponses) (Ok (some (Interim head.response),
+              record (left_with now now.reading rest) {
+                reading = exchange-Reading.Head (new_head_reader it.limits);
+                interim_responses_left = it.interim_responses_left - 1
+              }))))
+        by_left true _ = tt
+        by_left false left =
+            (after_head (Interim head.response) _ refl refl refl refl refl (grind only left) (omega) (λ few. few), tt)
+      by_frame (Ok framing-Framing.HandOver) =
+          (after_head (exchange-Event.Response head.response) _ refl refl refl refl refl (omega) tt (λ few. few), tt)
+      by_frame (Ok (framing-Framing.Final body persists)) =
+          (after_head (exchange-Event.Response head.response) _ refl refl refl refl refl (omega) (body_fits _ body)
+            (λ few. few), tt)
+  by_reading (Data zero true) = moved _ ChunkEnd it.inbox.text whole_text (λ _. tt)
+  by_reading (Data zero false) = moved _ (Ended no_headers) it.inbox.text whole_text (λ _. omega)
+  by_reading (Data (suc left) is_chunk) =
+      subst (TurnKeeps now) (sym (data_is now left is_chunk)) (by_limit (ltb it.body_bytes_left (suc left)) refl)
+    where
+    now : Exchange
+    now = with_reading it (Data (suc left) is_chunk)
+
+    by_part : (content : List ℕ) → it.inbox.text ≡ content ++ drop (length content) it.inbox.text
+        → length content ≤ it.body_bytes_left → TurnKeeps now (gives_part now (suc left) is_chunk content)
+    by_part [] _ _ = starves now now (moved now now.reading it.inbox.text whole_text (λ _. tt))
+    by_part (x ∷ content) parts short = gives_some now _ x content parts short (λ _. tt)
+
+    by_limit : (over : Bool) → ltb it.body_bytes_left (suc left) ≡ over
+        → TurnKeeps now (cond over (fails BodyTooLarge)
+          (gives_part now (suc left) is_chunk (take (suc left) it.inbox.text)))
+    by_limit true _ = tt
+    by_limit false fits =
+        let (parts, short) = taken (suc left) it.inbox.text in
+        let room : suc left ≤ it.body_bytes_left = grind only fits in
+        by_part (take (suc left) it.inbox.text) parts (omega only (short, room))
+  by_reading UntilClose =
+      let (parts, short) = taken it.body_bytes_left it.inbox.text in
+      by_part (take it.body_bytes_left it.inbox.text) it.inbox.text refl parts short
+    where
+    now : Exchange
+    now = with_reading it UntilClose
+
+    by_end : (closed : Bool) → it.is_closed ≡ closed
+        → TurnKeeps now (cond closed (goes (record now { reading = Ended no_headers })) (answers none now))
+    by_end true _ = moved now (Ended no_headers) it.inbox.text whole_text (λ _. omega)
+    by_end false is = (moved now UntilClose it.inbox.text whole_text (λ _. tt), is)
+
+    by_part : (content text : List ℕ) → it.inbox.text ≡ text
+        → it.inbox.text ≡ content ++ drop (length content) it.inbox.text → length content ≤ it.body_bytes_left
+        → TurnKeeps now (gives_until_close now content text)
+    by_part (x ∷ content) text _ parts short = gives_some now UntilClose x content parts short (λ _. tt)
+    by_part [] (x ∷ text) _ _ _ = tt
+    by_part [] [] _ _ _ = by_end it.is_closed refl
+  by_reading ChunkLine = by_line (line_of it.limits.max_chunk_line_bytes it.inbox.text) refl
+    where
+    now : Exchange
+    now = with_reading it ChunkLine
+
+    line_fits : (size : ℕ) → FieldsFit it.limits.max_fields (after_chunk_line it.limits size)
+    line_fits zero = omega
+    line_fits (suc size) = tt
+
+    by_size : (size : Result ℕ error-ResponseError) (rest : List ℕ) → EndsIn rest it.inbox.text
+        → TurnKeeps now (size_turn now size rest)
+    by_size (Err error) rest _ = tt
+    by_size (Ok size) rest ends = moved now (after_chunk_line it.limits size) rest ends (λ _. line_fits size)
+
+    by_line : (line : Line) → line_of it.limits.max_chunk_line_bytes it.inbox.text ≡ line
+        → TurnKeeps now (chunk_line_turn now line)
+    by_line unended _ = starves now now (moved now now.reading it.inbox.text whole_text (λ _. tt))
+    by_line too_long _ = tt
+    by_line broken _ = tt
+    by_line (whole line rest) is =
+        by_size (chunk_size line) rest (after_the_line it.limits.max_chunk_line_bytes it.inbox.text line rest is)
+  by_reading ChunkEnd = by_end it.inbox.text refl
+    where
+    now : Exchange
+    now = with_reading it ChunkEnd
+
+    waiting : TurnKeeps now (settles (starved_outcome now))
+    waiting = starves now now (moved now now.reading it.inbox.text whole_text (λ _. tt))
+
+    by_end : (text : List ℕ) → it.inbox.text ≡ text → TurnKeeps now (chunk_end_turn now (chunk_end_of text))
+    by_end [] _ = waiting
+    by_end (x ∷ []) _ = by_return (eqb x 0x0d)
+      where
+      by_return : (is_return : Bool)
+          → TurnKeeps now (chunk_end_turn now (cond is_return (Ok none) (Err InvalidChunk)))
+      by_return true = waiting
+      by_return false = tt
+    by_end (x ∷ y ∷ rest) is = by_both (eqb x 0x0d && eqb y 0x0a)
+      where
+      by_both : (are_both : Bool)
+          → TurnKeeps now (chunk_end_turn now (cond are_both (Ok (some rest)) (Err InvalidChunk)))
+      by_both true = moved now ChunkLine rest ([ x, y ], is) (λ _. tt)
+      by_both false = tt
+  by_reading (Trailers reader) =
+      by_read (read_fields reader it.inbox.text) (fields_leave (most_fields reader) reader it.inbox.text omega)
+    where
+    now : Exchange
+    now = with_reading it (Trailers reader)
+
+    by_read : (read : Read response-FieldReader headers-Headers)
+        → LeavesFields (most_fields reader) it.inbox.text read → TurnKeeps now (trailers_turn now read)
+    by_read (refuses error) _ = tt
+    by_read (waits next rest) (ends, fewer) =
+        starves now (left_with now (Trailers next) rest)
+          (moved now (Trailers next) rest ends λ few. omega only (few, fewer))
+    by_read (reads trailers rest) (ends, fewer) =
+        moved now (Ended trailers) rest ends λ few. omega only (few, fewer)
+  by_reading (Ended trailers) =
+      (record {
+        same_limits = refl;
+        same_end = refl;
+        framing = [];
+        same_bytes = refl;
+        given_counted = omega;
+        interims_counted = omega;
+        few_fields = λ few. (few, few)
+      }, refl)
+  by_reading (Failed error) = tt
+
+-- ---- What the next event keeps
+
+abbrev pub OutcomeKeeps : Exchange → Outcome → Type 0
+OutcomeKeeps it (Ok (event, next)) = Keeps it next event × Settled it next event
+OutcomeKeeps it (Err _) = ⊤
+
+keeps_on : (it middle next : Exchange) (event : Option exchange-Event)
+    → Keeps it middle none → Keeps middle next event → Keeps it next event
+keeps_on it middle next event first then = record {
+  same_limits = then.same_limits ∙ first.same_limits;
+  same_end = then.same_end ∙ first.same_end;
+  framing = first.framing ++ then.framing;
+  same_bytes = first.same_bytes ∙ ap (λ it. first.framing ++ it) then.same_bytes
+    ∙ sym (append_assoc first.framing then.framing (given event ++ next.inbox.text));
+  given_counted = omega only (first.given_counted, then.given_counted);
+  interims_counted = omega only (first.interims_counted, then.interims_counted);
+  few_fields = λ few.
+    let same = ap (λ (it : limits-Limits). it.max_fields) first.same_limits in
+    let (fits, answer) =
+      then.few_fields (subst (λ most. FieldsFit most middle.reading) (sym same) (first.few_fields few).0) in
+    (subst (λ most. FieldsFit most next.reading) same fits, subst (λ most. AnswerFits most event) same answer)
+}
+
+pub next_keeps : (it : Exchange) → OutcomeKeeps it (next_event it)
+next_keeps = by_turns OutcomeKeeps on
+    (λ it next event is. subst (TurnKeeps it) is (turn_keeps it))
+    (λ it error is. tt)
+  where
+  settled_on : (it middle next : Exchange) (event : Option exchange-Event) → middle.is_closed ≡ it.is_closed
+      → Settled middle next event → Settled it next event
+  settled_on it middle next none same is = sym same ∙ is
+  settled_on it middle next (some (Interim _)) same is = tt
+  settled_on it middle next (some (exchange-Event.Response _)) same is = tt
+  settled_on it middle next (some (exchange-Event.Body _)) same is = is
+  settled_on it middle next (some (exchange-Event.End _)) same is = is
+
+  on : (it next : Exchange) (outcome : Outcome) → turn it ≡ goes next → OutcomeKeeps next outcome
+      → OutcomeKeeps it outcome
+  on it next (Err error) is _ = tt
+  on it next (Ok (event, last)) is (keeps, settled) =
+      let first : Keeps it next none = subst (TurnKeeps it) is (turn_keeps it) in
+      (keeps_on it next last event first keeps, settled_on it next last event first.same_end settled)
