@@ -1,0 +1,117 @@
+-- The bytes of a number, the lowest first, and the number they make.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.core.specs.Numbers.Int use signed, unsigned
+from Rattle.rattlebell__mysql.specs.Values use filled_up
+from native.Bool use leb
+from native.List use get_elem?, length, replicate, take
+from native.Nat use pow-add, pow-le-pow_right, pow-suc
+from std.Bool use Bool, cond, not, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub AreBytes : List ℕ → Type 0
+AreBytes bytes = (i byte : ℕ) → get_elem? bytes i ≡ some byte → byte < 2 ^ 8
+
+pub number_back : (count n : ℕ) → n < 256 ^ count → of_little_endian (little_endian count n) ≡ n
+number_back zero n fits = omega only fits
+number_back (suc count) n fits =
+    ap (λ it. n % 256 + 256 * it) (number_back count (n / 256) (omega only (fits, pow-suc 256 count))) ∙ omega only
+
+pub bytes_back : (bytes : List ℕ) → AreBytes bytes → little_endian (length bytes) (of_little_endian bytes) ≡ bytes
+bytes_back [] _ = refl
+bytes_back (byte ∷ rest) small =
+    let low : byte < 256 = small 0 byte refl in
+    let more = of_little_endian rest in
+    let first : (byte + 256 * more) % 256 ≡ byte = omega only low in
+    let others : (byte + 256 * more) / 256 ≡ more = omega only low in
+    (λ i. first i ∷ little_endian (length rest) (others i))
+      ∙ ap (λ it. byte ∷ it) (bytes_back rest λ i. small (suc i))
+
+pub small_front : (count : ℕ) (bytes : List ℕ) → AreBytes bytes → AreBytes (take count bytes)
+small_front zero _ _ _ _ is = absurd (grind only is)
+small_front (suc _) [] _ _ _ is = absurd (grind only is)
+small_front (suc _) (byte ∷ _) small zero it is = small 0 it is
+small_front (suc count) (_ ∷ rest) small (suc i) it is = small_front count rest (λ j. small (suc j)) i it is
+
+pub below : (bytes : List ℕ) → AreBytes bytes → of_little_endian bytes < 256 ^ length bytes
+below [] _ = omega only
+below (byte ∷ rest) small =
+    omega only (small 0 byte refl, below rest (λ i. small (suc i)), pow-suc 256 (length rest))
+
+-- ---- Bytes filled up at the high end
+
+with_zeros : (bytes : List ℕ) (count : ℕ) → of_little_endian (bytes ++ replicate count 0) ≡ of_little_endian bytes
+unfolding replicate
+with_zeros [] zero = grind
+with_zeros [] (suc count) = grind (with_zeros [] count)
+with_zeros (byte ∷ rest) count = grind only (with_zeros rest count)
+
+with_ones : (bytes : List ℕ) (count : ℕ)
+    → of_little_endian (bytes ++ replicate count 255) + 256 ^ length bytes
+      ≡ of_little_endian bytes + 256 ^ (length bytes + count)
+unfolding replicate
+with_ones [] zero = grind
+with_ones [] (suc count) = grind (with_ones [] count, pow-suc 256 count)
+with_ones (byte ∷ rest) count = grind (with_ones rest count, pow-suc 256)
+
+-- The highest byte tells which half of its range a number is in.
+half : (k highest : ℕ) (bytes : List ℕ) → AreBytes bytes → length bytes ≡ suc k → get_elem? bytes k ≡ some highest
+    → leb 128 highest ≡ leb (128 * 256 ^ k) (of_little_endian bytes)
+half _ _ [] _ long _ = absurd (omega only long)
+half zero highest (byte ∷ []) _ _ is = grind only is
+half zero _ (_ ∷ _ ∷ _) _ long _ = absurd (omega only long)
+half (suc k) highest (byte ∷ rest) small long is =
+    grind (half k highest rest (λ i. small (suc i)) (omega only long) is, small 0 byte refl, pow-suc 256 k)
+
+in_bits : (n : ℕ) → 256 ^ n ≡ 2 ^ (8 * n)
+in_bits zero = refl
+in_bits (suc n) =
+    let bits : 8 * suc n ≡ 8 * n + 8 = omega only in
+    rw (pow-suc 256 n, in_bits n, bits, pow-add 2 (8 * n) 8) refl
+
+-- The powers of two in the range of an integer of `k + 1` bytes.
+range : (k : ℕ) → k < 8
+    → (2 ^ (8 * suc k) ≡ 256 * 256 ^ k) × (2 ^ (8 * suc k - 1) ≡ 128 * 256 ^ k) × (256 * 256 ^ k ≤ 2 ^ 64)
+range k few =
+    let bits : 8 * suc k - 1 ≡ 8 * k + 7 = omega only in
+    let most : 256 ^ suc k ≤ 256 ^ 8 = pow-le-pow_right (omega only) {i = suc k} {j = 8} (omega only few) in
+    ( sym (in_bits (suc k)) ∙ pow-suc 256 k ∙ omega only,
+      ap (λ it. 2 ^ it) bits ∙ pow-add 2 (8 * k) 7 ∙ ap (λ it. it * 128) (sym (in_bits k)) ∙ omega only,
+      omega only (most, pow-suc 256 k))
+
+-- A number of `k + 1` bytes keeps its sign in 64 bits if each byte put before it is 0xff.
+same_number : (k n : ℕ) (is_unsigned is_negative : Bool) (filled : ℕ) → k < 8 → n < 256 ^ suc k
+    → is_negative ≡ not is_unsigned && leb (128 * 256 ^ k) n
+    → filled + cond is_negative (256 ^ suc k) 0 ≡ n + cond is_negative (2 ^ 64) 0
+    → filled ≡ cond is_unsigned n (unsigned 64 (signed (8 * suc k) n))
+same_number k n is_unsigned is_negative filled few fits negative is =
+    grind (range k few, pow-suc 256 k, fits, negative, is)
+
+-- An integer of `k + 1` bytes is read back from its bytes in 64 bits.
+pub sign_back : (k n : ℕ) → k < 8 → n < 256 ^ suc k
+    → signed 64 (of_little_endian (little_endian 8 (unsigned 64 (signed (8 * suc k) n)))) ≡ signed (8 * suc k) n
+sign_back k n few fits =
+    let number = signed (8 * suc k) n in
+    let small : unsigned 64 number < 256 ^ 8 = grind (range k few, pow-suc 256 k, fits) in
+    ap (signed 64) (number_back 8 (unsigned 64 number) small) ∙ grind (range k few, pow-suc 256 k, fits)
+
+-- The bytes of an integer filled up by its sign are those of the same number in 64 bits.
+pub sign_kept : (k highest : ℕ) (bytes : List ℕ) (is_unsigned is_negative : Bool) → k < 8
+    → AreBytes bytes → length bytes ≡ suc k → get_elem? bytes k ≡ some highest
+    → is_negative ≡ not is_unsigned && leb 128 highest
+    → let filled = filled_up (cond is_negative 255 0) 8 bytes in
+      let n = of_little_endian bytes in
+      AreBytes filled → length filled ≡ 8
+    → filled ≡ little_endian 8 (cond is_unsigned n (unsigned 64 (signed (8 * suc k) n)))
+sign_kept k highest bytes is_unsigned is_negative few small long is negative small_filled eight =
+    let filled = filled_up (cond is_negative 255 0) 8 bytes in
+    let n = of_little_endian bytes in
+    let fits : n < 256 ^ suc k = grind only (below bytes small, long) in
+    let whole : suc k + (8 - suc k) ≡ 8 = omega only few in
+    let ones = with_ones bytes (8 - suc k) in
+    let number = same_number k n is_unsigned is_negative (of_little_endian filled) few fits
+        (grind only (negative, half k highest bytes small long is))
+        (grind (long, whole, ones, with_zeros bytes (8 - suc k))) in
+    sym (bytes_back filled small_filled) ∙ (λ i. little_endian (eight i) (number i))
