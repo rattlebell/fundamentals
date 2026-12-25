@@ -92,6 +92,7 @@ assert_eq!(parse("http://a b/"), Err(ParseError::InvalidByte { part: Part::Host,
     `form_decode` reads what `QueryComponent` wrote.
   - `Percent.segment_fits` and `component_fits`: a `PathSegment` text fits a path and has no `/`, `?`, or `#`; a
     `QueryComponent` text fits a query and has no `&`, `=`, `+`, or `#`.
+  - `Percent.utf8_bytes`: the bytes of a UTF-8 text are bytes, which the laws of `Percent` ask of a `&str`.
   - `Form.decoded_encoded` and `encoded_fits`: `form_decode` gives back the pairs that `form_encode` wrote, and their
     text fits a query.
   - `Url.shows_its_text` and `same_text`: a parsed `Url` shows the text it was read from, and two `Url` values with one
