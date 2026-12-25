@@ -7,8 +7,11 @@
 //! branch taken by a key or a block. The bit of the byte in row `r` and column `c` of block `n` is at
 //! `16 * r + 4 * c + n` of its plane, so a row is 16 neighboring bits and a step down one row a rotation by 16.
 
+ghost { from Prim.Native.Nat use bit_xor };
+ghost { from Rattle.core.specs.Numbers.Bits use rotate_right };
 ghost { from Rattle.core.specs.Traits.Clone use Equal, always };
 ghost { from Rattle.rattlebell__aead.specs.Internal.Planes use IsVariant, blocks_in, states };
+ghost { from RattleLanguage.Bits use bit_at };
 
 use crate::construction::{BATCH_BLOCKS, BLOCK_LEN};
 use crate::words::{join_words, read_words};
@@ -80,11 +83,13 @@ impl<const KEY_LEN: usize, const ROUND_KEYS: usize> Aes<KEY_LEN, ROUND_KEYS> {
     pub(crate) fn encrypt(&self, blocks: &[u128; BATCH_BLOCKS]) -> [u128; BATCH_BLOCKS]
         ensures { blocks_in result ≡ specs.map (specs.aes.cipher self.now) (blocks_in blocks.now) }
     {
-        let mut planes = add_round_key(to_planes(blocks), &self.round_keys[0]);
+        // The proof that there is a first round key needs the invariant of `self`, which this borrow opens.
+        let round_keys = &self.round_keys;
+        let mut planes = add_round_key(to_planes(blocks), &round_keys[0]);
         for round in 1..ROUND_KEYS - 1 {
-            planes = add_round_key(mix_columns(shift_rows(substitute(planes))), &self.round_keys[round]);
+            planes = add_round_key(mix_columns(shift_rows(substitute(planes))), &round_keys[round]);
         }
-        from_planes(add_round_key(shift_rows(substitute(planes)), &self.round_keys[ROUND_KEYS - 1]))
+        from_planes(add_round_key(shift_rows(substitute(planes)), &round_keys[ROUND_KEYS - 1]))
     }
 }
 
@@ -122,13 +127,21 @@ fn from_planes(planes: Planes) -> [u128; BATCH_BLOCKS]
 }
 
 /// Moves byte `n` of `column` to byte `2 * n`, with zeros between.
-fn spread(column: u32) -> u64 {
+fn spread(column: u32) -> u64
+    ensures {
+        (place : ℕ)
+        → place < 64
+        → bit_at result place ≡ (ltb (place % 16) 8 && bit_at column (place / 16 * 8 + place % 16))
+    }
+{
     let halves = (column as u64 | (column as u64) << 16) & 0x0000_ffff_0000_ffff;
     (halves | halves << 8) & 0x00ff_00ff_00ff_00ff
 }
 
 /// Moves byte `2 * n` of `word` to byte `n` and drops the others, the inverse of `spread`.
-fn gather(word: u64) -> u32 {
+fn gather(word: u64) -> u32
+    ensures { (place : ℕ) → place < 32 → bit_at result place ≡ bit_at word (place / 8 * 16 + place % 8) }
+{
     let bytes = word & 0x00ff_00ff_00ff_00ff;
     let halves = (bytes | bytes >> 8) & 0x0000_ffff_0000_ffff;
     (halves | halves >> 16) as u32
@@ -138,16 +151,36 @@ fn gather(word: u64) -> u32 {
 /// is its own inverse.
 ///
 /// Each step swaps one bit of `i` with that of `j`: the one worth 1, then 2, then 4.
-fn transpose(words: [u64; 8]) -> [u64; 8] {
+fn transpose(words: [u64; 8]) -> [u64; 8]
+    ensures {
+        (index place : ℕ)
+        → index < 8
+        → place < 64
+        → bit_at (specs.at result index) place ≡ bit_at (specs.at words (place % 8)) (place / 8 * 8 + index)
+    }
+{
     let words = swap_across::<1>(words, 0x5555_5555_5555_5555);
     let words = swap_across::<2>(words, 0x3333_3333_3333_3333);
     swap_across::<4>(words, 0x0f0f_0f0f_0f0f_0f0f)
 }
 
 /// Swaps the bits between every two words that stand `DISTANCE` apart, by `swap_bits` over the same distance. It is
-/// a constant of the function, so that the compiler can drop the checks of the index and the shift.
+/// a constant of the function, so that the compiler can drop the checks of the index and the shift. `mask` holds the
+/// places without the bit `DISTANCE`. A bit moves if one of its word and its place has that bit, and then both flip it.
 fn swap_across<const DISTANCE: usize>(mut words: [u64; 8], mask: u64) -> [u64; 8]
-    requires { (DISTANCE ≡ 1) ⊎ (DISTANCE ≡ 2) ⊎ (DISTANCE ≡ 4) }
+    requires {
+        ((DISTANCE ≡ 1) × (mask ≡ 0x5555555555555555))
+        ⊎ ((DISTANCE ≡ 2) × (mask ≡ 0x3333333333333333))
+        ⊎ ((DISTANCE ≡ 4) × (mask ≡ 0x0f0f0f0f0f0f0f0f))
+    }
+    ensures {
+        (index place : ℕ)
+        → index < 8
+        → place < 64
+        → bit_at (specs.at result index) place
+          ≡ cond (eqb (index / DISTANCE % 2) (place / DISTANCE % 2)) (bit_at (specs.at words index) place)
+              (bit_at (specs.at words (bit_xor index DISTANCE)) (bit_xor place DISTANCE))
+    }
 {
     for low in 0..8 {
         if low & DISTANCE == 0 {
@@ -161,6 +194,17 @@ fn swap_across<const DISTANCE: usize>(mut words: [u64; 8], mask: u64) -> [u64; 8
 /// Swaps the bits of `low` above `mask`, `shift` places up, with those of `high` under it.
 fn swap_bits(low: u64, high: u64, shift: u32, mask: u64) -> (u64, u64)
     requires { shift < 64 }
+    ensures low_bits {
+        (place : ℕ)
+        → place < 64
+        → bit_at result.0 place
+          ≡ cond (leb shift place && bit_at mask (place - shift)) (bit_at high (place - shift)) (bit_at low place)
+    }
+    ensures high_bits {
+        (place : ℕ)
+        → place < 64
+        → bit_at result.1 place ≡ cond (bit_at mask place) (bit_at low (shift + place)) (bit_at high place)
+    }
 {
     let difference = (low >> shift ^ high) & mask;
     (low ^ difference << shift, high ^ difference)
@@ -207,7 +251,12 @@ fn mix_columns(planes: Planes) -> Planes
 }
 
 /// The mixed `plane`, given the plane that doubling moves into it, and the sum it hands to the next.
-fn mix_plane(plane: u64, doubled: u64) -> (u64, u64) {
+fn mix_plane(plane: u64, doubled: u64) -> (u64, u64)
+    ensures sum { result.1 ≡ bit_xor plane (rotate_right 64 plane 16) }
+    ensures mixed {
+        result.0 ≡ bit_xor (bit_xor doubled (rotate_right 64 plane 16)) (rotate_right 64 result.1 32)
+    }
+{
     let below = plane.rotate_right(16);
     let sum = plane ^ below;
     (doubled ^ below ^ sum.rotate_right(32), sum)
