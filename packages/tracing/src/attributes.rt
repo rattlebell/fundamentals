@@ -1,5 +1,6 @@
 #![dialect(Rust)]
 
+use std::hash::Hasher;
 use std::lang::rust::native::{Eq, Hash, PartialEq};
 
 use crate::limits::Limits;
@@ -11,7 +12,7 @@ use crate::value::Value;
 ///
 /// A lookup and an insert read the entries in order, so they take time in proportion to their number.
 /// Two collections are equal when they hold the same entries in the same order and dropped as many.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Default)]
 pub struct Attributes {
     entries: Vec<(String, Value)>,
     dropped: u32,
@@ -19,51 +20,76 @@ pub struct Attributes {
 
 impl Attributes {
     /// A collection with no attributes.
-    pub fn new() -> Attributes {
-        Attributes::default()
+    pub fn new() -> Attributes
+        ensures { result ≡ specs.no_attributes }
+    {
+        Attributes { entries: Vec::new(), dropped: 0 }
     }
 
     /// Sets the attribute `key` to `value`. A present key keeps its place and takes the new value. An
     /// empty key, which OpenTelemetry forbids, drops the attribute and counts it.
-    pub fn insert(&mut self, key: impl Into<String>, value: impl Into<Value>) {
+    pub fn insert(&mut self, key: impl Into<String>, value: impl Into<Value>)
+        ensures {
+            specs.PlacesSome (impl-Into-Into.into_gives key) (impl-Into-2-Into.into_gives value) self.old self.new
+        }
+    {
         self.place(key.into(), value.into(), usize::MAX);
     }
 
     /// These attributes with `key` set to `value`, as `insert` sets it.
-    pub fn with(mut self, key: impl Into<String>, value: impl Into<Value>) -> Attributes {
+    pub fn with(mut self, key: impl Into<String>, value: impl Into<Value>) -> Attributes
+        ensures {
+            specs.PlacesSome (impl-Into-Into.into_gives key) (impl-Into-2-Into.into_gives value) self result
+        }
+    {
         self.insert(key, value);
         self
     }
 
     /// The value of the attribute `key`, or `None` if no attribute has it.
-    pub fn get(&self, key: &str) -> Option<&Value> {
-        find_entry(&self.entries, key).map(|index| &self.entries[index].1)
+    pub fn get(&self, key: &str) -> Option<&Value>
+        ensures { specs.seen result ≡ specs.value_at key.now (specs.entries_of self.now) }
+    {
+        match find_entry(&self.entries, key) {
+            Some(index) => Some(&self.entries[index].1),
+            None => None,
+        }
     }
 
     /// The number of attributes.
-    pub fn len(&self) -> usize {
+    pub fn len(&self) -> usize
+        ensures { result ≡ length (specs.entries_of self.now) }
+    {
         self.entries.len()
     }
 
     /// Whether the collection has no attributes.
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length (specs.entries_of self.now)) 0 }
+    {
         self.entries.is_empty()
     }
 
     /// How many attributes were dropped, for an empty key or beyond the limit of a collection. The JSON
     /// line and OTLP write the number, but of a map within a value, for which OTLP has no place.
-    pub fn dropped(&self) -> u32 {
+    pub fn dropped(&self) -> u32
+        ensures { result ≡ specs.dropped_of self.now }
+    {
         self.dropped
     }
 
     /// The attributes in order, each as its key and its value.
-    pub fn iter(&self) -> Entries<'_> {
+    pub fn iter(&self) -> Entries<'_>
+        ensures { specs.GivesAll self.now result }
+    {
         Entries { entries: self.entries.iter() }
     }
 
     /// These attributes held to `limits`: the first `max_items` of them, each value cut to the length
     /// and the depth, and the others dropped and counted.
-    pub fn limited(self, limits: &Limits) -> Attributes {
+    pub fn limited(self, limits: &Limits) -> Attributes
+        ensures { result ≡ specs.limited limits.now self }
+    {
         let mut limited = Attributes { entries: Vec::new(), dropped: self.dropped };
         for (key, value) in self.entries {
             limited.insert_within(key, value, limits);
@@ -73,26 +99,36 @@ impl Attributes {
 
     /// Sets the attribute `key` to `value` cut to `limits`, as `insert` sets it. A new key beyond
     /// `max_items` is dropped and counted.
-    pub(crate) fn insert_within(&mut self, key: String, value: Value, limits: &Limits) {
+    pub(crate) fn insert_within(&mut self, key: String, value: Value, limits: &Limits)
+        ensures { self.new ≡ specs.placed_within limits.now key value self.old }
+    {
         self.place(key, value.limited(limits), limits.max_items());
     }
 
-    /// The same keys, each with what `change` makes of its value.
-    pub(crate) fn map_values(self, change: impl Fn(Value) -> Value) -> Attributes {
-        Attributes {
-            entries: self.entries.into_iter().map(|(key, value)| (key, change(value))).collect(),
-            dropped: self.dropped,
+    /// The same keys, each with its value cut to `limits`, where arrays and maps may nest `levels` deep.
+    pub(crate) fn with_values_limited(self, levels: usize, limits: &Limits) -> Attributes
+        ensures { result ≡ specs.limited_values levels limits.now self }
+    {
+        let mut entries = Vec::with_capacity(self.entries.len());
+        for (key, value) in self.entries {
+            entries.push((key, value.limited_at(levels, limits)));
         }
+        Attributes { entries, dropped: self.dropped }
     }
 
-    /// The values alone, in order.
-    pub(crate) fn into_values(self) -> impl Iterator<Item = Value> {
-        self.entries.into_iter().map(|(_, value)| value)
+    /// The attributes alone, in order.
+    pub(crate) fn into_entries(self) -> Vec<(String, Value)>
+        ensures { result ≡ specs.entries_of self }
+    {
+        self.entries
     }
 
     /// The one way an attribute enters: replaces the value of a present key, adds a new one while there
     /// are fewer than `max_items`, and drops and counts any other.
-    fn place(&mut self, key: String, value: Value, max_items: usize) {
+    fn place(&mut self, key: String, value: Value, max_items: usize)
+        ensures holds { self.new ≡ specs.placed (specs.has_room_in max_items self.old) key value self.old }
+        ensures fits { length (specs.entries_of self.old) < 2 ^ usize_bits - 1 }
+    {
         match find_entry(&self.entries, &key) {
             Some(index) => self.entries[index].1 = value,
             None if !key.is_empty() && self.entries.len() < max_items => self.entries.push((key, value)),
@@ -104,6 +140,8 @@ impl Attributes {
 impl<'a> IntoIterator for &'a Attributes {
     type Item = (&'a str, &'a Value);
     type IntoIter = Entries<'a>;
+
+    ghost into_iter_gives = { λ attributes made. specs.GivesAll attributes.now made };
 
     fn into_iter(self) -> Entries<'a> {
         self.iter()
@@ -118,7 +156,71 @@ pub struct Entries<'a> {
 impl<'a> Iterator for Entries<'a> {
     type Item = (&'a str, &'a Value);
 
+    ghost next_gives = { specs.iter.Lifted specs.GivesEntry };
+    ghost remaining = { specs.entries_left };
+
     fn next(&mut self) -> Option<(&'a str, &'a Value)> {
-        self.entries.next().map(|(key, value)| (key.as_str(), value))
+        match self.entries.next() {
+            Some(entry) => Some((entry.0.as_str(), &entry.1)),
+            None => None,
+        }
+    }
+}
+
+// Derived impls of two types that hold each other state no result. `Clone` is written here alone,
+// which breaks the cycle for the derived one of `Value`; `PartialEq` and `Hash` for both. They walk
+// the entries, as a proof by depth knows the called method to end only for the values inside.
+
+impl Clone for Attributes {
+    ghost is_clone = { specs.clone.Equal };
+    ghost exact = { specs.clone.always };
+
+    fn clone(&self) -> Attributes {
+        let mut entries = Vec::with_capacity(self.entries.len());
+        let mut index = 0;
+        while index < self.entries.len() {
+            let entry = &self.entries[index];
+            entries.push((entry.0.clone(), entry.1.clone()));
+            index += 1;
+        }
+        Attributes { entries, dropped: self.dropped }
+    }
+}
+
+impl PartialEq for Attributes {
+    ghost eq = { specs.same_attributes };
+
+    fn eq(&self, other: &Attributes) -> bool {
+        if self.entries.len() != other.entries.len() || self.dropped != other.dropped {
+            return false;
+        }
+        let mut index = 0;
+        while index < self.entries.len() {
+            let one = &self.entries[index];
+            let two = &other.entries[index];
+            if !one.0.eq(&two.0) || !one.1.eq(&two.1) {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
+}
+
+impl Eq for Attributes {}
+
+impl Hash for Attributes {
+    ghost hash = { specs.hash_attributes };
+
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_usize(self.entries.len());
+        let mut index = 0;
+        while index < self.entries.len() {
+            let entry = &self.entries[index];
+            entry.0.hash(state);
+            entry.1.hash(state);
+            index += 1;
+        }
+        self.dropped.hash(state);
     }
 }

@@ -1,11 +1,12 @@
 #![dialect(Rust)]
 
-use std::collections::BTreeSet;
 use std::fmt;
-use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::lang::rust::native::{BTreeSet, Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use crate::level::Level;
 use crate::list::members;
+
+ghost { from text.TextBytes use bytes };
 
 const DEFAULT_MAX_DIRECTIVES: usize = 128;
 
@@ -20,6 +21,7 @@ pub struct Filter {
     /// Each target with its least level, the longest first and those of one length in order, so the
     /// first that covers a target decides, and the order in the text leaves no trace.
     directives: Vec<(String, Option<Level>)>,
+    ghost is_filter: { specs.IsFilter directives },
 }
 
 /// Why a text is no filter. Every index counts bytes of the text from 0.
@@ -56,7 +58,9 @@ pub enum FilterError {
 
 impl Filter {
     /// The filter that writes a record of `level` or above, whatever its target is.
-    pub fn at(level: Level) -> Filter {
+    pub fn at(level: Level) -> Filter
+        ensures { result ≡ specs.filter_of (Some level) [] }
+    {
         Filter { default: Some(level), directives: Vec::new() }
     }
 
@@ -68,63 +72,71 @@ impl Filter {
     /// target covers itself and every target below it, split at `::` or `.`: `http` covers
     /// `http::server` and not `http_client`. The longest that covers a target decides, whatever the order
     /// of the text. Without a level alone, a target that no directive covers is off.
-    pub fn parse(text: &str) -> Result<Filter, FilterError> {
+    pub fn parse(text: &str) -> Result<Filter, FilterError>
+        ensures { specs.IsReadFrom (specs.read_filter 128 text.now) result }
+    {
         Filter::parse_with(text, DEFAULT_MAX_DIRECTIVES)
     }
 
     /// The filter of a text, as `parse` reads it, of at most `max_directives` directives.
-    pub fn parse_with(text: &str, max_directives: usize) -> Result<Filter, FilterError> {
+    pub fn parse_with(text: &str, max_directives: usize) -> Result<Filter, FilterError>
+        ensures { specs.IsReadFrom (specs.read_filter max_directives text.now) result }
+    {
         let members = members(text, &[' '], max_directives).ok_or(FilterError::TooManyDirectives)?;
         let mut default = None;
         let mut directives = Vec::new();
-        // A level alone stands as `None` among the targets.
-        let mut seen = BTreeSet::new();
+        let mut targets = BTreeSet::new();
         for (index, member) in members {
             if member.is_empty() {
                 return Err(FilterError::EmptyDirective { index });
             }
-            let (target, least) = match member.rsplit_once('=') {
-                None => (None, least_level(member, index)?),
+            let is_new = match member.rsplit_once('=') {
+                None => default.replace(least_level(member, index)?).is_none(),
                 Some((target, level)) => {
                     check_target(target, index)?;
-                    (Some(target), least_level(level, index + target.len() + 1)?)
+                    let least = least_level(level, index + target.len() + 1)?;
+                    directives.push((String::from(target), least));
+                    targets.insert(target)
                 }
             };
-            if !seen.insert(target) {
+            if !is_new {
                 return Err(FilterError::Repeated { index });
-            }
-            match target {
-                None => default = least,
-                Some(target) => directives.push((String::from(target), least)),
             }
         }
         directives.sort_by(|(left, _), (right, _)| {
             right.len().cmp(&left.len()).then_with(|| left.cmp(right))
         });
-        Ok(Filter { default, directives })
+        Ok(Filter { default: default.flatten(), directives })
     }
 
     /// Whether to write a record of `target` at `level`.
-    pub fn enabled(&self, target: &str, level: Level) -> bool {
+    pub fn enabled(&self, target: &str, level: Level) -> bool
+        ensures { result ≡ specs.is_enabled self.now target.now level }
+    {
         let least = self
             .directives
             .iter()
             .find(|(covering, _)| covers(covering, target))
             .map_or(self.default, |(_, least)| *least);
-        least.is_some_and(|least| level >= least)
+        least.is_some_and(|least| level.cmp(&least).is_ge())
     }
 }
 
 /// The least level that `name` lets pass, `None` for `off`. It starts at `index`.
-fn least_level(name: &str, index: usize) -> Result<Option<Level>, FilterError> {
+fn least_level(name: &str, index: usize) -> Result<Option<Level>, FilterError>
+    ensures { result ≡ specs.checked_least name.now index }
+{
     if name.eq_ignore_ascii_case(OFF) {
         return Ok(None);
     }
-    Level::parse(name).map(Some).ok_or(FilterError::UnknownLevel { index })
+    let level = Level::parse(name).ok_or(FilterError::UnknownLevel { index })?;
+    Ok(Some(level))
 }
 
 /// Refuses a `target` no program should have. It starts at `index`.
-fn check_target(target: &str, index: usize) -> Result<(), FilterError> {
+fn check_target(target: &str, index: usize) -> Result<(), FilterError>
+    ensures { result ≡ specs.checked_target target.now index }
+{
     if target.is_empty() {
         return Err(FilterError::EmptyTarget { index });
     }
@@ -135,13 +147,17 @@ fn check_target(target: &str, index: usize) -> Result<(), FilterError> {
 }
 
 /// Whether `target` is `covering` or lies below it.
-fn covers(covering: &str, target: &str) -> bool {
+fn covers(covering: &str, target: &str) -> bool
+    ensures { result ≡ specs.covers covering.now target.now }
+{
     target
         .strip_prefix(covering)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::") || rest.starts_with('.'))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::") || rest.starts_with("."))
 }
 
 impl fmt::Display for FilterError {
+    ghost shows = { λ fault. Some (specs.exactly (specs.shown_filter_fault fault)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FilterError::UnknownLevel { index } => write!(f, "no level at index {}", index),

@@ -3,10 +3,12 @@
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use rattlebell__hex::decode;
+use rattlebell__hex::{decode, encode};
 
 use crate::id::{Id, SpanId, TraceId};
 use crate::trace_state::TraceState;
+
+ghost { from text.TextBytes use bytes };
 
 /// The length of a `traceparent` of version 00, which a higher version starts with.
 const TRACEPARENT_LENGTH: usize = 55;
@@ -56,7 +58,9 @@ pub enum TraceparentError {
 
 impl SpanContext {
     /// The context of a span of this program, with an empty `tracestate`.
-    pub fn new(trace_id: TraceId, span_id: SpanId, is_sampled: bool) -> SpanContext {
+    pub fn new(trace_id: TraceId, span_id: SpanId, is_sampled: bool) -> SpanContext
+        ensures { result ≡ specs.context_of trace_id span_id is_sampled false (specs.state_of []) }
+    {
         SpanContext { trace_id, span_id, is_sampled, is_remote: false, state: TraceState::default() }
     }
 
@@ -66,29 +70,18 @@ impl SpanContext {
     /// Version 00 is read exactly. Of a higher version it reads the fields of version 00 and ignores
     /// what follows them, as the standard says. It looks at no byte after the 56th, so a long text costs
     /// nothing. On an `Err` start a new trace, and do not read the header `tracestate`.
-    pub fn from_traceparent(text: &str) -> Result<SpanContext, TraceparentError> {
+    pub fn from_traceparent(text: &str) -> Result<SpanContext, TraceparentError>
+        ensures { result ≡ specs.read_context text.now }
+    {
         let bytes = text.as_bytes();
         let length = bytes.len();
         if length < TRACEPARENT_LENGTH {
             return Err(TraceparentError::Length { length });
         }
-        for (index, &byte) in bytes.iter().take(TRACEPARENT_LENGTH).enumerate() {
-            let fits = match index + 1 {
-                TRACE_ID_AT | PARENT_ID_AT | FLAGS_AT => byte == b'-',
-                _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
-            };
-            if !fits {
-                return Err(TraceparentError::UnexpectedByte { index, byte });
-            }
+        if let Some((index, byte)) = first_misfit(bytes) {
+            return Err(TraceparentError::UnexpectedByte { index, byte });
         }
-        match (&text[..2], bytes.get(TRACEPARENT_LENGTH)) {
-            ("ff", _) => return Err(TraceparentError::ForbiddenVersion),
-            ("00", Some(_)) => return Err(TraceparentError::Length { length }),
-            (_, Some(&byte)) if byte != b'-' => {
-                return Err(TraceparentError::UnexpectedByte { index: TRACEPARENT_LENGTH, byte });
-            }
-            _ => {}
-        }
+        check_version(text)?;
         let trace_id = id_of_digits(&text[TRACE_ID_AT..PARENT_ID_AT - 1]).ok_or(TraceparentError::ZeroTraceId)?;
         let span_id = id_of_digits(&text[PARENT_ID_AT..FLAGS_AT - 1]).ok_or(TraceparentError::ZeroParentId)?;
         let flags = u8::from_str_radix(&text[FLAGS_AT..TRACEPARENT_LENGTH], 16).unwrap_or(0);
@@ -103,52 +96,70 @@ impl SpanContext {
 
     /// The header `traceparent` for a request this span makes, in version 00. Every flag but the sampled
     /// one is zero, as the standard demands. Send `state` as `tracestate` beside it unless it is empty.
-    pub fn traceparent(&self) -> String {
+    pub fn traceparent(&self) -> String
+        ensures { result ≡ specs.written_context self.now }
+    {
         format!("00-{}-{}-{}", self.trace_id, self.span_id, self.trace_flags_text())
     }
 
     /// The id of the trace.
-    pub fn trace_id(&self) -> TraceId {
+    pub fn trace_id(&self) -> TraceId
+        ensures { result ≡ specs.trace_of self.now }
+    {
         self.trace_id
     }
 
     /// The id of the span.
-    pub fn span_id(&self) -> SpanId {
+    pub fn span_id(&self) -> SpanId
+        ensures { result ≡ specs.span_of self.now }
+    {
         self.span_id
     }
 
     /// Whether the trace is recorded, as far as the span knows.
-    pub fn is_sampled(&self) -> bool {
+    pub fn is_sampled(&self) -> bool
+        ensures { result ≡ specs.is_sampled self.now }
+    {
         self.is_sampled
     }
 
     /// Whether the span is one of another program, read from a `traceparent`.
-    pub fn is_remote(&self) -> bool {
+    pub fn is_remote(&self) -> bool
+        ensures { result ≡ specs.is_remote self.now }
+    {
         self.is_remote
     }
 
     /// The `tracestate`.
-    pub fn state(&self) -> &TraceState {
+    pub fn state(&self) -> &TraceState
+        ensures { result.now ≡ specs.tracestate_of self.now }
+    {
         &self.state
     }
 
     /// This context with the decision to sample replaced by `is_sampled`, such as to decide anew for a
     /// caller whose flag is not to be trusted.
-    pub fn with_sampled(self, is_sampled: bool) -> SpanContext {
+    pub fn with_sampled(self, is_sampled: bool) -> SpanContext
+        ensures { result ≡ specs.with_sampled is_sampled self }
+    {
         let mut context = self;
         context.is_sampled = is_sampled;
         context
     }
 
     /// This context with `state` as its `tracestate`.
-    pub fn with_state(self, state: TraceState) -> SpanContext {
+    pub fn with_state(self, state: TraceState) -> SpanContext
+        ensures { result ≡ specs.with_state state self }
+    {
         let mut context = self;
         context.state = state;
         context
     }
 
     /// The trace flags of W3C Trace Context, level 1, as the number OTLP writes.
-    pub(crate) fn trace_flags(&self) -> u8 {
+    pub(crate) fn trace_flags(&self) -> u8
+        ensures { result ≡ specs.flags_of self.now }
+    {
         if self.is_sampled {
             SAMPLED
         } else {
@@ -157,25 +168,64 @@ impl SpanContext {
     }
 
     /// The trace flags as the two lower-case hexadecimal digits a `traceparent` and the JSON line write.
-    pub(crate) fn trace_flags_text(&self) -> String {
-        format!("{:02x}", self.trace_flags())
+    pub(crate) fn trace_flags_text(&self) -> String
+        ensures { result ≡ specs.flags_text self.now }
+    {
+        encode(&[self.trace_flags()])
+    }
+}
+
+/// The first byte within the length of version 00 that does not fit the format at its place, with its
+/// index.
+fn first_misfit(bytes: &[u8]) -> Option<(usize, u8)>
+    ensures { result ≡ specs.first_misfit bytes.now }
+{
+    for (index, &byte) in bytes.iter().take(TRACEPARENT_LENGTH).enumerate() {
+        let fits = match index + 1 {
+            TRACE_ID_AT | PARENT_ID_AT | FLAGS_AT => byte == b'-',
+            _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+        };
+        if !fits {
+            return Some((index, byte));
+        }
+    }
+    None
+}
+
+/// Refuses the version `ff`, a byte behind the fields of version 00, and one but a `-` behind those of a
+/// higher version.
+fn check_version(text: &str) -> Result<(), TraceparentError>
+    ensures { result ≡ specs.checked_version text.now }
+{
+    if text.starts_with("ff") {
+        return Err(TraceparentError::ForbiddenVersion);
+    }
+    match text.as_bytes().get(TRACEPARENT_LENGTH) {
+        Some(_) if text.starts_with("00") => Err(TraceparentError::Length { length: text.len() }),
+        Some(&byte) if byte != b'-' => Err(TraceparentError::UnexpectedByte { index: TRACEPARENT_LENGTH, byte }),
+        _ => Ok(()),
     }
 }
 
 /// The id of `digits`, two hexadecimal digits for each of its `N` bytes, or `None` when each is zero.
-fn id_of_digits<const N: usize>(digits: &str) -> Option<Id<N>> {
+fn id_of_digits<const N: usize>(digits: &str) -> Option<Id<N>>
+    requires { specs.IsWritten N digits.now }
+    ensures { result ≡ specs.id_in digits.now }
+{
     let bytes = decode(digits).ok()?;
     Id::from_bytes(bytes.try_into().ok()?).ok()
 }
 
 impl fmt::Display for TraceparentError {
+    ghost shows = { λ fault. Some (specs.exactly (specs.shown_context_fault fault)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TraceparentError::Length { length } => {
                 write!(f, "a traceparent of {} bytes in place of {}", length, TRACEPARENT_LENGTH)
             }
             TraceparentError::UnexpectedByte { index, byte } => {
-                write!(f, "byte 0x{:02x} at index {} does not fit a traceparent", byte, index)
+                write!(f, "byte 0x{} at index {} does not fit a traceparent", encode(&[*byte]), index)
             }
             TraceparentError::ForbiddenVersion => write!(f, "the version of the traceparent is ff"),
             TraceparentError::ZeroTraceId => write!(f, "the trace id of the traceparent is zero"),

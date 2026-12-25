@@ -1,0 +1,141 @@
+-- The header `tracestate` of W3C Trace Context, level 1, section 3.3: the grammar of a member, the text of a list, and what
+-- reading a text gives.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.alloc.specs.Lists use joined
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.core.specs.Text.Char use is_ascii_digit, is_ascii_lowercase
+from Rattle.rattlebell__tracing.specs.Entries use AreUnique, holds_key, without_key
+from Rattle.rattlebell__tracing.specs.Members use Piece, comma, cut_first, equals, members
+from Rattle.rattlebell__tracing.types use
+    Key, RepeatedKey, TooLong, TooManyMembers, Value, trace_state-TraceState, trace_state-TraceStateError
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use all
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- A key and its value.
+abbrev pub Member : Type 0
+Member = List ℕ × List ℕ
+
+abbrev pub members_of : trace_state-TraceState → List Member
+members_of state = state.entries
+
+abbrev pub state_of : List Member → trace_state-TraceState
+state_of its_members = record { entries = its_members }
+
+abbrev pub most_members : ℕ
+most_members = 32
+
+-- ---- The grammar
+
+-- One of `a` to `z`, `0` to `9`, `_`, `-`, `*`, and `/`.
+abbrev pub is_key_byte : ℕ → Bool
+is_key_byte byte =
+    is_ascii_lowercase byte || is_ascii_digit byte || eqb byte 0x5f || eqb byte 0x2d || eqb byte 0x2a || eqb byte 0x2f
+
+abbrev pub starts_with : (is : ℕ → Bool) (text : List ℕ) → Bool
+starts_with _ [] = false
+starts_with is (first ∷ _) = is first
+
+abbrev pub is_name : (longest : ℕ) (text : List ℕ) → Bool
+is_name longest text = leb (length text) longest && all is_key_byte text
+
+-- A name of its own, or the name of a tenant, `@`, and the name of its system. Each starts with a letter, and that of a
+-- tenant may start with a digit.
+unfoldable pub is_grammar_key : (text : List ℕ) → Bool
+is_grammar_key text = elim (cut_first 0x40 text) [
+  | none ↦ starts_with is_ascii_lowercase text && is_name 256 text
+  | some (tenant, system) ↦
+      starts_with (λ byte. is_ascii_lowercase byte || is_ascii_digit byte) tenant && is_name 241 tenant
+      && (starts_with is_ascii_lowercase system && is_name 14 system)
+]
+
+-- Printable ASCII but `,` and `=`.
+abbrev pub is_value_byte : ℕ → Bool
+is_value_byte byte = leb 0x20 byte && leb byte 0x7e && not (eqb byte comma || eqb byte equals)
+
+-- The last byte is no space.
+unfoldable pub is_grammar_value : (text : List ℕ) → Bool
+is_grammar_value text =
+    elim (get_elem? text (length text - 1)) [ none ↦ false | some last ↦ not (eqb last 0x20) ]
+    && leb (length text) 256
+    && all is_value_byte text
+
+abbrev pub is_member : Member → Bool
+is_member (key, value) = is_grammar_key key && is_grammar_value value
+
+-- What the members of each state keep to.
+abbrev pub IsState : List Member → Type 0
+IsState its_members = (length its_members ≤ most_members) × AreUnique its_members × (all is_member its_members ≡ true)
+
+-- ---- The text
+
+abbrev pub written_member : Member → List ℕ
+written_member (key, value) = key ++ equals ∷ value
+
+abbrev pub written_state : trace_state-TraceState → List ℕ
+written_state state = joined written_member [ comma ] (members_of state)
+
+-- ---- Reading and changing
+
+-- What is wrong with a key and a value, by the index at which each starts.
+abbrev pub checked_member : (key : List ℕ) (key_at : ℕ) (value : List ℕ) (value_at : ℕ)
+    → Result (Unit {0}) trace_state-TraceStateError
+checked_member key key_at value value_at =
+    cond (is_grammar_key key) (cond (is_grammar_value value) (Ok tt) (Err (Value value_at))) (Err (Key key_at))
+
+-- The members of a text join those read before it, from left to right. An empty one is skipped.
+abbrev pub read_members : (before : List Member) → List Piece → Result (List Member) trace_state-TraceStateError
+read_members before [] = Ok before
+read_members before ((at, text) ∷ rest) =
+    cond (eqb (length text) 0) (read_members before rest) (
+      elim (cut_first equals text) [
+      | none ↦ Err (Key at)
+      | some (key, value) ↦
+          elim (checked_member key at value (at + length key + 1)) [
+          | Err error ↦ Err error
+          | Ok _ ↦ cond (holds_key key before) (Err (RepeatedKey at)) (read_members (before ++ [ (key, value) ]) rest)
+          ]
+      ])
+
+abbrev pub state_read : Result (List Member) trace_state-TraceStateError
+    → Result trace_state-TraceState trace_state-TraceStateError
+state_read (Ok its_members) = Ok (state_of its_members)
+state_read (Err error) = Err error
+
+-- The state of a header of at most `longest` bytes. Spaces and tabs around a member are no part of it.
+unfoldable pub read_state : (longest : ℕ) (text : List ℕ) → Result trace_state-TraceState trace_state-TraceStateError
+read_state longest text =
+    let found = members [ 0x20, 0x09 ] text in
+    cond (ltb longest (length text)) (Err (TooLong (length text)))
+      (cond (ltb most_members (length found)) (Err TooManyMembers) (state_read (read_members [] found)))
+
+abbrev pub state_without : (key : List ℕ) → trace_state-TraceState → trace_state-TraceState
+state_without key state = state_of (without_key key (members_of state))
+
+-- The new member stands first, and a full list loses its last one.
+abbrev pub state_with : (key value : List ℕ) → trace_state-TraceState → trace_state-TraceState
+state_with key value state = state_of ((key, value) ∷ take (most_members - 1) (without_key key (members_of state)))
+
+-- What an insert answers, and the state after it. A fault changes nothing.
+abbrev pub inserted : (key value : List ℕ) → trace_state-TraceState
+    → Result (Unit {0}) trace_state-TraceStateError × trace_state-TraceState
+inserted key value state = elim (checked_member key 0 value 0) [
+  | Ok _ ↦ (Ok tt, state_with key value state)
+  | Err error ↦ (Err error, state)
+]
+
+-- ---- What is shown of a fault
+
+abbrev pub shown_state_fault : trace_state-TraceStateError → List ℕ
+shown_state_fault (TooLong size) = bytes "a tracestate of " ++ of_natural size ++ bytes " bytes is longer than the limit"
+shown_state_fault TooManyMembers = bytes "a tracestate of more than 32 members"
+shown_state_fault (Key at) = bytes "no key of a tracestate at index " ++ of_natural at
+shown_state_fault (Value at) = bytes "no value of a tracestate at index " ++ of_natural at
+shown_state_fault (RepeatedKey at) = bytes "the key at index " ++ of_natural at ++ bytes " stands in the tracestate twice"
