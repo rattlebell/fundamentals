@@ -1,0 +1,203 @@
+-- That what a `Writer` puts in quotes, and the parameters it writes, are read back as they were.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Listing use place_from
+from Rattle.core.specs.Sequences.Array use All
+from Rattle.core.specs.Text.Char use is_ascii_control
+from Rattle.core.specs.Text.Str use between
+from Rattle.rattlebell__multipart.specs.Headers use first_control
+from Rattle.rattlebell__multipart.specs.Lemmas.Quotes use byte_gives, escape_gives, quote_closes
+from Rattle.rattlebell__multipart.specs.Syntax use
+    closed, count_leading, end_of, escaped, gather, goes, in_quotes, is_backslash, is_between_parameters, is_blank,
+    is_quote, is_token, next_name, parameter, parameter_value, quoted, same_name, stops, turn
+from RattleGenerated.Prelude use Ok
+from native.Bool use eqb
+from native.List use drop, drop_left, drop-length, get_elem?, get_or, length, lengths, set, take, take_left
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Quoted strings
+
+abbrev pub Plain : List ℕ → Type 0
+Plain = All (λ byte. is_ascii_control byte ≡ false)
+
+no_control_from : (index : ℕ) (text : List ℕ) → place_from index text is_ascii_control ≡ none → Plain text
+no_control_from index [] _ _ _ found = absurd (grind only found)
+no_control_from index (x ∷ rest) clean zero byte found = grind only (clean, found)
+no_control_from index (x ∷ rest) clean (suc place) byte found =
+    no_control_from (index + 1) rest (grind only clean) place byte found
+
+pub no_control : (text : List ℕ) → first_control text ≡ none → Plain text
+no_control = no_control_from 0
+
+pub plain_append : (one other : List ℕ) → Plain one → Plain other → Plain (one ++ other)
+plain_append [] other _ plain index byte found = plain index byte found
+plain_append (x ∷ one) other first _ zero byte found = first 0 byte found
+plain_append (x ∷ one) other first plain (suc index) byte found =
+    plain_append one other (λ place. first (suc place)) plain index byte found
+
+pub plain_more : (x : ℕ) (rest : List ℕ) → is_ascii_control x ≡ false → Plain rest → Plain (x ∷ rest)
+plain_more x rest control plain zero byte found = grind only (control, found)
+plain_more x rest control plain (suc index) byte found = plain index byte found
+
+escaped_plain : (text : List ℕ) → Plain text → Plain (escaped text)
+escaped_plain [] _ = λ index byte found. absurd (grind only found)
+escaped_plain (x ∷ rest) plain =
+    by_escape (is_quote x || is_backslash x) refl (escaped_plain rest λ index. plain (suc index))
+  where
+    by_escape : (it : Bool) → (is_quote x || is_backslash x) ≡ it → Plain (escaped rest) → Plain (escaped (x ∷ rest))
+    by_escape true is later =
+        let same : escaped (x ∷ rest) ≡ 0x5c ∷ x ∷ escaped rest = grind only is in
+        subst Plain (sym same)
+          (plain_more 0x5c (x ∷ escaped rest) refl (plain_more x (escaped rest) (plain 0 x refl) later))
+    by_escape false is later =
+        let same : escaped (x ∷ rest) ≡ x ∷ escaped rest = grind only is in
+        subst Plain (sym same) (plain_more x (escaped rest) (plain 0 x refl) later)
+
+pub quotes_plain : (text : List ℕ) → Plain text → Plain (in_quotes text)
+quotes_plain text plain =
+    plain_more 0x22 (escaped text ++ [ 0x22 ]) refl
+      (plain_append (escaped text) [ 0x22 ] (escaped_plain text plain) (no_control [ 0x22 ] refl))
+
+quoted_again : (text rest : List ℕ) → Plain text
+    → quoted (escaped text ++ 0x22 ∷ rest) ≡ closed text (length (escaped text) + 1)
+quoted_again [] rest _ = quote_closes 0x22 rest refl
+quoted_again (x ∷ text) rest plain =
+    by_escape (is_quote x || is_backslash x) refl (quoted_again text rest λ index. plain (suc index))
+  where
+    later : List ℕ
+    later = escaped text ++ 0x22 ∷ rest
+    by_escape : (it : Bool) → (is_quote x || is_backslash x) ≡ it
+        → quoted later ≡ closed text (length (escaped text) + 1)
+        → quoted (escaped (x ∷ text) ++ 0x22 ∷ rest) ≡ closed (x ∷ text) (length (escaped (x ∷ text)) + 1)
+    by_escape true is known = grind only (is, escape_gives 0x5c x later refl is, known)
+    by_escape false is known =
+        let control : is_ascii_control x ≡ false = plain 0 x refl in
+        let gives = byte_gives x later (grind only is) (grind only control) (λ y rest _. grind only is) in
+        grind only (is, gives, known)
+
+-- ---- The parameters of a value
+
+-- What stands from the end of `front` on.
+pub first_byte : (front : List ℕ) (x : ℕ) (rest : List ℕ) → get_or (front ++ x ∷ rest) (length front) 256 ≡ x
+first_byte [] x rest = refl
+first_byte (_ ∷ front) x rest = first_byte front x rest
+
+run_from : (test : ℕ → Bool) (front rest : List ℕ)
+    → end_of test (front ++ rest) (length front) ≡ length front + count_leading test rest
+run_from test front rest = ap (λ it. length front + count_leading test it) (drop_left front rest)
+
+middle : (front inner rest : List ℕ)
+    → between (front ++ (inner ++ rest)) (length front) (length front + length inner) ≡ inner
+middle [] inner rest = ap (λ count. take count (inner ++ rest)) omega ∙ take_left inner rest
+middle (x ∷ front) inner rest =
+    let place : suc (length front) + length inner ≡ suc (length front + length inner) = omega in
+    ap (λ end. between (x ∷ (front ++ (inner ++ rest))) (suc (length front)) end) place ∙ middle front inner rest
+
+after_byte : (front : List ℕ) (x : ℕ) (rest : List ℕ) → drop (length front + 1) (front ++ x ∷ rest) ≡ rest
+after_byte [] x rest = refl
+after_byte (y ∷ front) x rest =
+    let place : suc (length front) + 1 ≡ suc (length front + 1) = omega in
+    ap (λ count. drop count (y ∷ (front ++ x ∷ rest))) place ∙ after_byte front x rest
+
+-- A value reads as `value` and takes `size` bytes, wherever it stands.
+abbrev pub ReadsAs : (rest value : List ℕ) (size : ℕ) → Type 0
+ReadsAs rest value size =
+    (front : List ℕ) → parameter_value (front ++ rest) (length front) ≡ Ok (value, length front + size)
+
+pub reads_quoted : (text rest : List ℕ) → Plain text → ReadsAs (in_quotes text ++ rest) text (length (in_quotes text))
+reads_quoted text rest plain front =
+    let inner = escaped text ++ 0x22 ∷ rest in
+    let same : front ++ (in_quotes text ++ rest) ≡ front ++ 0x22 ∷ inner =
+      ap (λ it. front ++ 0x22 ∷ it) (append_assoc (escaped text) [ 0x22 ] rest) in
+    let opens = first_byte front 0x22 inner in
+    let behind = after_byte front 0x22 inner in
+    let size : length (in_quotes text) ≡ length (escaped text) + 2 = grind (lengths) in
+    grind only (same, opens, behind, quoted_again text rest plain, size)
+
+pub reads_token : (text : List ℕ) → 0 < length text → count_leading is_token text ≡ length text
+    → ReadsAs text text (length text)
+reads_token [] some_byte _ _ = absurd (grind only some_byte)
+reads_token (x ∷ rest) _ is_all front =
+    let whole = x ∷ rest in
+    let run = run_from is_token front whole in
+    let no_quote : eqb x 0x22 ≡ false = by_quote (eqb x 0x22) refl in
+    let inner : between (front ++ whole) (length front) (length front + length whole) ≡ whole =
+      grind only (middle front whole [], append-nil whole) in
+    grind only (first_byte front x rest, no_quote, run, is_all, inner)
+  where
+    by_quote : (it : Bool) → eqb x 0x22 ≡ it → eqb x 0x22 ≡ false
+    by_quote true is = absurd (grind only (is, is_all))
+    by_quote false is = is
+
+-- One parameter more, after `before`.
+pub turn_goes : (wanted : List (List ℕ)) (values : List (Option (List ℕ))) (before name rest value : List ℕ)
+    (size index : ℕ) → count_leading is_token (name ++ 0x3d ∷ rest) ≡ length name → 0 < length name
+    → count_leading is_between_parameters (name ++ 0x3d ∷ rest) ≡ 0 → ReadsAs rest value size
+    → place_from 0 wanted (same_name name) ≡ some index → get_elem? values index ≡ some none
+    → turn wanted values (before ++ 0x3b ∷ 0x20 ∷ (name ++ 0x3d ∷ rest)) (length before)
+      ≡ goes (set values index (some value)) (length before + (length name + 3 + size))
+turn_goes wanted values before name rest value size index is_name some_name starts reads is_wanted is_open =
+    grind only (next_is, parameter_is, inside, is_wanted, is_open, places)
+  where
+    text : List ℕ
+    text = before ++ 0x3b ∷ 0x20 ∷ (name ++ 0x3d ∷ rest)
+    start : ℕ
+    start = length before + 2
+    end : ℕ
+    end = start + length name
+    front : List ℕ
+    front = before ++ [ 0x3b, 0x20 ]
+    front_size : length front ≡ start
+    front_size = grind (lengths)
+    from_name : text ≡ front ++ (name ++ 0x3d ∷ rest)
+    from_name = sym (append_assoc before [ 0x3b, 0x20 ] (name ++ 0x3d ∷ rest))
+    from_equals : text ≡ (front ++ name) ++ 0x3d ∷ rest
+    from_equals = from_name ∙ sym (append_assoc front name (0x3d ∷ rest))
+    from_value : text ≡ ((front ++ name) ++ [ 0x3d ]) ++ rest
+    from_value = from_equals ∙ sym (append_assoc (front ++ name) [ 0x3d ] rest)
+    next_is : next_name text (length before) ≡ Ok start
+    next_is =
+        let blanks : end_of is_blank text (length before) ≡ length before =
+          run_from is_blank before (0x3b ∷ 0x20 ∷ (name ++ 0x3d ∷ rest)) ∙ omega in
+        let run = run_from is_between_parameters before (0x3b ∷ 0x20 ∷ (name ++ 0x3d ∷ rest)) in
+        grind only (blanks, first_byte before 0x3b (0x20 ∷ (name ++ 0x3d ∷ rest)), run, starts)
+    inside : eqb start (length text) ≡ false
+    inside = grind (lengths)
+    places : end + 1 + size ≡ length before + (length name + 3 + size)
+    places = omega
+    parameter_is : parameter text start ≡ Ok (name, value, end + 1 + size)
+    parameter_is =
+        let run : end_of is_token text start ≡ end =
+          grind only (from_name, front_size, run_from is_token front (name ++ 0x3d ∷ rest), is_name) in
+        let some_token : eqb end start ≡ false = grind only some_name in
+        let name_size : length (front ++ name) ≡ end = grind (lengths, front_size) in
+        let equals : get_or text end 256
+          ≡ 0x3d = grind only (from_equals, name_size, first_byte (front ++ name) 0x3d rest) in
+        let value_size : length ((front ++ name) ++ [ 0x3d ]) ≡ end + 1 = grind (lengths, name_size) in
+        let value_is : parameter_value text (end + 1) ≡ Ok (value, end + 1 + size) =
+          grind only (from_value, value_size, reads ((front ++ name) ++ [ 0x3d ])) in
+        let name_is : between text start end
+          ≡ name = grind only (from_name, front_size, middle front name (0x3d ∷ rest)) in
+        grind only (run, some_token, equals, value_is, name_is)
+
+turn_stops : (wanted : List (List ℕ)) (values : List (Option (List ℕ))) (text : List ℕ)
+    → turn wanted values text (length text) ≡ stops (Ok values)
+turn_stops wanted values text = grind only (drop-length text)
+
+-- A value whose last parameter ends it.
+pub gather_ends : (fuel : ℕ) (wanted : List (List ℕ)) (before after : List (Option (List ℕ))) (text : List ℕ)
+    (place end : ℕ) → 2 ≤ fuel → turn wanted before text place ≡ goes after end → end ≡ length text
+    → gather fuel wanted before text place ≡ Ok after
+gather_ends zero wanted before after text place end two _ _ = absurd (grind only two)
+gather_ends (suc zero) wanted before after text place end two _ _ = absurd (grind only two)
+gather_ends (suc (suc fuel)) wanted before after text place end _ one at_end =
+    grind only (one, at_end, turn_stops wanted after text)
+
+pub gather_goes : (fuel : ℕ) (wanted : List (List ℕ)) (before next : List (Option (List ℕ))) (text : List ℕ)
+    (place after : ℕ) → 1 ≤ fuel → turn wanted before text place ≡ goes next after
+    → gather fuel wanted before text place ≡ gather (fuel - 1) wanted next text after
+gather_goes zero wanted before next text place after some_fuel _ = absurd (grind only some_fuel)
+gather_goes (suc fuel) wanted before next text place after _ one = grind only one

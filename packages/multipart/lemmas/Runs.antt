@@ -1,0 +1,198 @@
+-- That a body may be read in runs of bytes: what the machine over single bytes gives for one.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.rattlebell__multipart.specs.Delimiters use
+    Search, begins, delimiter, ends_at, matching_end, open_with, search
+from Rattle.rattlebell__multipart.specs.Reading use
+    Answer, after, answer, complete, dashes_before, data_byte, delimiter_line, ending, error_at, part_data, part_ends,
+    preamble, reads
+from Rattle.rattlebell__multipart.types use Boundary, PartTooLarge, limits-Limits
+from RattleGenerated.Prelude use Err, ◌-◌
+from native.Bool use eqb, ltb
+from native.List use drop, drop-append_of_le, drop-drop, length, lengths, take, take-add, take-append_of_le
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, map, map-append, ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- ---- How long the end of a search is
+
+pub begins_within : (start whole : List ℕ) → begins start whole ≡ true → length start ≤ length whole
+begins_within [] whole _ = omega
+begins_within (x ∷ start) [] is = absurd (grind only is)
+begins_within (x ∷ start) (y ∷ whole) is = grind (begins_within start whole, is)
+
+pub matching_within : (whole seen : List ℕ)
+    → (length (matching_end whole seen) ≤ length seen) × (length (matching_end whole seen) ≤ length whole)
+matching_within whole [] = grind only []
+matching_within whole (x ∷ seen) = grind (matching_within whole seen, begins_within (x ∷ seen) whole)
+
+-- What a search says of the lengths.
+abbrev pub Within : (whole end bytes : List ℕ) → Search → Type 0
+Within whole end bytes (ends_at place) =
+    (0 < place) × (place ≤ length bytes) × (length whole ≤ length end + place)
+Within whole end bytes (open_with last) =
+    (length last ≤ length end + length bytes) × (length end < length whole → length last < length whole)
+
+pub search_within : (whole end bytes : List ℕ) → Within whole end bytes (search whole end bytes)
+search_within whole end [] = grind only []
+search_within whole end (x ∷ bytes) =
+    let next = matching_end whole (end ++ [ x ]) in
+    by_rest (matching_within whole (end ++ [ x ])) (search whole next bytes) refl (search_within whole next bytes)
+  where
+    next : List ℕ
+    next = matching_end whole (end ++ [ x ])
+    by_rest : (length next ≤ length (end ++ [ x ])) × (length next ≤ length whole)
+        → (it : Search) → search whole next bytes ≡ it → Within whole next bytes (search whole next bytes)
+        → Within whole end (x ∷ bytes) (search whole end (x ∷ bytes))
+    by_rest size (ends_at place) is known = grind (size, is, known, lengths)
+    by_rest size (open_with last) is known = grind (size, is, known, lengths)
+
+-- ---- What a run of bytes gives
+
+-- After the closing delimiter nothing is read any more.
+pub complete_stays : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts : ℕ) (bytes : List ℕ)
+    → reads limits text is_over place parts complete bytes ≡ answer [] (ending limits is_over 0 complete)
+complete_stays limits text true place parts [] = refl
+complete_stays limits text false place parts [] = refl
+complete_stays limits text is_over place parts (x ∷ bytes) =
+    grind only (complete_stays limits text is_over (suc place) parts bytes)
+
+-- What is read of `bytes ++ more` in the preamble, by how the search over `bytes` ends.
+abbrev pub after_preamble :
+    (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts : ℕ) (bytes more : List ℕ) → Search → Answer
+after_preamble limits text is_over place parts bytes more (ends_at size) =
+    reads limits text is_over (place + size) parts (delimiter_line (dashes_before text (place + size)) Boundary)
+      (drop size bytes ++ more)
+after_preamble limits text is_over place parts bytes more (open_with last) =
+    reads limits text is_over (place + length bytes) parts (preamble last) more
+
+pub preamble_run : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts : ℕ) (end bytes more : List ℕ)
+    → reads limits text is_over place parts (preamble end) (bytes ++ more)
+      ≡ after_preamble limits text is_over place parts bytes more (search (delimiter text) end bytes)
+preamble_run limits text is_over place parts end [] more = grind only []
+preamble_run limits text is_over place parts end (x ∷ bytes) more =
+    by_rest (search (delimiter text) next bytes) refl
+      (preamble_run limits text is_over (suc place) parts next bytes more)
+  where
+    next : List ℕ
+    next = matching_end (delimiter text) (end ++ [ x ])
+    by_rest : (it : Search) → search (delimiter text) next bytes ≡ it
+        → reads limits text is_over (suc place) parts (preamble next) (bytes ++ more)
+          ≡ after_preamble limits text is_over (suc place) parts bytes more (search (delimiter text) next bytes)
+        → reads limits text is_over place parts (preamble end) (x ∷ bytes ++ more)
+          ≡ after_preamble limits text is_over place parts (x ∷ bytes) more (search (delimiter text) end (x ∷ bytes))
+    by_rest (ends_at size) is known = grind (is, known)
+    by_rest (open_with last) is known = grind (is, known)
+
+-- ---- What a run of data gives
+
+-- `ready` of the bytes `seen` are given and then `rest`, or as many as a part may give still and then its error.
+-- `seen` ends before `place`.
+abbrev pub releases : (place left ready : ℕ) (seen : List ℕ) (rest : Answer) → Answer
+releases place left ready seen rest =
+    cond (ltb left ready)
+      (answer (map data_byte (take left seen)) (Err (error_at PartTooLarge (place + left - length seen))))
+      (after (map data_byte (take ready seen)) rest)
+
+pub take_over : (one count : ℕ) (seen tail : List ℕ) → one ≤ length seen
+    → take (one + count) (seen ++ tail) ≡ take one seen ++ take count (drop one seen ++ tail)
+take_over one count seen tail within =
+    grind only (take-add one count (seen ++ tail), take-append_of_le one seen tail within,
+      drop-append_of_le one seen tail within)
+
+releases_twice : (place left one two : ℕ) (seen tail : List ℕ) (rest : Answer) → one ≤ length seen
+    → two ≤ length (drop one seen ++ tail)
+    → releases place left one seen (releases (place + length tail) (left - one) two (drop one seen ++ tail) rest)
+      ≡ releases (place + length tail) left (one + two) (seen ++ tail) rest
+releases_twice place left one two seen tail rest within fits = by_one (ltb left one) refl
+  where
+    by_two : ltb left one ≡ false → (it : Bool) → ltb (left - one) two ≡ it
+        → releases place left one seen (releases (place + length tail) (left - one) two (drop one seen ++ tail) rest)
+          ≡ releases (place + length tail) left (one + two) (seen ++ tail) rest
+    by_two more true less =
+        let cut : take left (seen ++ tail) ≡ take one seen ++ take (left - one) (drop one seen ++ tail) =
+          grind (take_over one (left - one) seen tail within, more) in
+        let sizes : place + length tail + (left - one) - length (drop one seen ++ tail)
+            ≡ place + length tail + left - length (seen ++ tail) = grind (lengths, within, more) in
+        grind (more, less, cut, sizes, map-append)
+    by_two more false less = grind (more, less, take_over one two seen tail within, map-append, append_assoc)
+    by_one : (it : Bool) → ltb left one ≡ it
+        → releases place left one seen (releases (place + length tail) (left - one) two (drop one seen ++ tail) rest)
+          ≡ releases (place + length tail) left (one + two) (seen ++ tail) rest
+    by_one true less =
+        let cut : take left (seen ++ tail) ≡ take left seen = take-append_of_le left seen tail (grind (less, within)) in
+        let sizes : place + left - length seen ≡ place + length tail + left - length (seen ++ tail) = grind (lengths) in
+        grind (less, cut, sizes)
+    by_one false less = by_two less (ltb (left - one) two) refl
+
+-- What is read of `bytes ++ more` in the data of a part, by how the search over `bytes` ends.
+abbrev pub after_data : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts left : ℕ)
+    (held bytes more : List ℕ) → Search → Answer
+after_data limits text is_over place parts left held bytes more (ends_at size) =
+    releases (place + size) left (length held + size - length (delimiter text)) (held ++ take size bytes)
+      (after [ part_ends ] (reads limits text is_over (place + size) parts
+        (delimiter_line (dashes_before text (place + size)) Boundary) (drop size bytes ++ more)))
+after_data limits text is_over place parts left held bytes more (open_with last) =
+    let seen = held ++ bytes in
+    let ready = length seen - length last in
+    releases (place + length bytes) left ready seen
+      (reads limits text is_over (place + length bytes) parts (part_data (left - ready) last (drop ready seen)) more)
+
+pub data_run : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts left : ℕ)
+    (end held bytes more : List ℕ) → length held ≤ length end → length end < length (delimiter text)
+    → reads limits text is_over place parts (part_data left end held) (bytes ++ more)
+      ≡ after_data limits text is_over place parts left held bytes more (search (delimiter text) end bytes)
+data_run limits text is_over place parts left end held [] more shorter inside =
+    let none_ready : length (held ++ []) - length end ≡ 0 = grind (lengths, shorter) in
+    grind only (none_ready, append-nil held)
+data_run limits text is_over place parts left end held (x ∷ bytes) more shorter inside =
+    by_whole (eqb (length next) (length whole)) refl λ is.
+      data_run limits text is_over (suc place) parts (left - one) next (drop one seen) bytes more
+        (grind (lengths, size_next)) (grind (size_next, is))
+  where
+    whole : List ℕ
+    whole = delimiter text
+    next : List ℕ
+    next = matching_end whole (end ++ [ x ])
+    seen : List ℕ
+    seen = held ++ [ x ]
+    one : ℕ
+    one = length seen - length next
+    size_next : (length next ≤ length end + 1) × (length next ≤ length whole)
+    size_next = grind (matching_within whole (end ++ [ x ]), lengths)
+    Goal : Type 0
+    Goal = reads limits text is_over place parts (part_data left end held) (x ∷ bytes ++ more)
+      ≡ after_data limits text is_over place parts left held (x ∷ bytes) more (search whole end (x ∷ bytes))
+    After : Search → Type 0
+    After it = reads limits text is_over (suc place) parts (part_data (left - one) next (drop one seen)) (bytes ++ more)
+      ≡ after_data limits text is_over (suc place) parts (left - one) (drop one seen) bytes more it
+    by_rest : eqb (length next) (length whole) ≡ false → (it : Search) → search whole next bytes ≡ it
+        → Within whole next bytes it → After it → Goal
+    by_rest open_still (ends_at size) is within known =
+        let tail = take size bytes in
+        let tail_size : length tail ≡ size = grind (lengths, within) in
+        let two = length (drop one seen) + size - length whole in
+        let joined = releases_twice (suc place) left one two seen tail
+          (after [ part_ends ] (reads limits text is_over (suc place + size) parts
+            (delimiter_line (dashes_before text (suc place + size)) Boundary) (drop size bytes ++ more)))
+          (grind (lengths)) (grind (lengths, tail_size)) in
+        let count : one + two ≡ length held + suc size - length whole = grind (lengths, within, size_next) in
+        let same : seen ++ tail ≡ held ++ take (suc size) (x ∷ bytes) = append_assoc held [ x ] tail in
+        grind (open_still, is, known, joined, tail_size, count, same)
+    by_rest open_still (open_with last) is within known =
+        let two = length (drop one seen ++ bytes) - length last in
+        let rest = reads limits text is_over (suc place + length bytes) parts
+          (part_data (left - one - two) last (drop two (drop one seen ++ bytes))) more in
+        let joined = releases_twice (suc place) left one two seen bytes rest (grind (lengths)) (grind (lengths)) in
+        let count : one + two ≡ length (held ++ x ∷ bytes) - length last = grind (lengths, within, size_next) in
+        let same : seen ++ bytes ≡ held ++ x ∷ bytes = append_assoc held [ x ] bytes in
+        let kept : drop two (drop one seen ++ bytes) ≡ drop (one + two) (seen ++ bytes) =
+          grind only (drop-append_of_le one seen bytes (grind (lengths)), drop-drop two one (seen ++ bytes)) in
+        grind (open_still, is, known, joined, count, same, kept)
+    by_whole : (it : Bool) → eqb (length next) (length whole) ≡ it
+        → (eqb (length next) (length whole) ≡ false → After (search whole next bytes)) → Goal
+    by_whole true is _ =
+        let none_ready : length held + 1 - length whole ≡ 0 = grind (shorter, inside) in
+        grind (is, none_ready)
+    by_whole false is known =
+        by_rest is (search whole next bytes) refl (search_within whole next bytes) (known is)

@@ -1,0 +1,391 @@
+-- That the machine over bytes takes what a `Writer` writes as it was meant.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Text.Char use is_ascii_control
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.rattlebell__multipart.specs.Boundaries use checked, is_boundary_byte
+from Rattle.rattlebell__multipart.specs.Lemmas.Delimiters use boundary_bytes, search_byte
+from Rattle.rattlebell__multipart.specs.Delimiters use begins, delimiter, ends_at, later, open_with, search
+from Rattle.rattlebell__multipart.specs.Headers use
+    content_type_fault, content_type_line, described, file_name_field, first_control, headers_of, line_end, no_headers,
+    with_line
+from Rattle.rattlebell__multipart.specs.Lemmas.Lines use
+    as_read, disposition_again, disposition_line, disposition_plain, type_again, type_line
+from Rattle.rattlebell__multipart.specs.Lemmas.Runs use Within, data_run, preamble_run, search_within
+from Rattle.rattlebell__multipart.specs.Lemmas.Searches use begins_take, open_begins, search_append
+from Rattle.rattlebell__multipart.specs.Lemmas.Values use
+    Plain, first_byte, no_control, plain_append, plain_more, quotes_plain
+from Rattle.rattlebell__multipart.specs.Reading use
+    Answer, Phase, Step, after, answer, dashes_before, data_byte, delimiter_line, end_of_line, ends_in_return, goes,
+    header_lines, most_header_bytes, most_part_bytes, most_parts, part_data, part_ends, part_starts, preamble, reads,
+    step, stops
+from Rattle.rattlebell__multipart.specs.Syntax use in_quotes
+from Rattle.rattlebell__multipart.types use Boundary, error-WriteError, limits-Limits, part-Headers, part-Part
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from native.Bool use eqb, ltb
+from native.List use
+    drop, drop-eq-get_or-cons, get_elem?, get_elem?-eq-get_or, get_or, length, lengths, take, take_left,
+    take_of_length-le, drop_of_length-le
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- What the reading does after a step.
+abbrev pub on : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place : ℕ) (more : List ℕ) → Step → Answer
+on limits text is_over place more (goes signals parts next) =
+    after signals (reads limits text is_over place parts next more)
+on limits text is_over place more (stops signals error) = answer signals (Err error)
+
+on_step : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts : ℕ) (phase : Phase) (x : ℕ)
+    (more : List ℕ)
+    → reads limits text is_over place parts phase (x ∷ more)
+      ≡ on limits text is_over (suc place) more (step limits text place parts phase x)
+on_step limits text is_over place parts phase x more = by_step (step limits text place parts phase x) refl
+  where
+    by_step : (it : Step) → step limits text place parts phase x ≡ it
+        → reads limits text is_over place parts phase (x ∷ more) ≡ on limits text is_over (suc place) more it
+    by_step (goes signals next_parts next) is = grind only is
+    by_step (stops signals error) is = grind only is
+
+-- ---- A header line
+
+last_plain : (line : List ℕ) → Plain line → ends_in_return line ≡ false
+last_plain [] _ = refl
+last_plain (x ∷ []) plain = grind (plain 0 x refl)
+last_plain (x ∷ y ∷ rest) plain =
+    let place : length (x ∷ y ∷ rest) - 1 ≡ suc (length (y ∷ rest) - 1) = grind (lengths) in
+    grind only (place, last_plain (y ∷ rest) (λ index. plain (suc index)))
+
+-- One byte of a line that is no control character.
+line_byte : (limits : limits-Limits) (text : List ℕ) (place parts : ℕ) (headers : part-Headers) (left : ℕ)
+    (seen : List ℕ) (x : ℕ) → Plain seen → is_ascii_control x ≡ false → 0 < left
+    → step limits text place parts (header_lines headers left seen) x
+      ≡ goes [] parts (header_lines headers (left - 1) (seen ++ [ x ]))
+line_byte limits text place parts headers left seen x plain control some_left =
+    let no_end : eqb x 0x0a ≡ false = grind (control) in
+    grind only (last_plain seen plain, control, no_end, some_left)
+
+-- The bytes of a line, up to its line end.
+line_run : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts : ℕ) (headers : part-Headers)
+    (left : ℕ) (seen line more : List ℕ) → Plain seen → Plain line → length line ≤ left
+    → reads limits text is_over place parts (header_lines headers left seen) (line ++ more)
+      ≡ reads limits text is_over (place + length line) parts (header_lines headers (left - length line) (seen ++ line))
+        more
+line_run limits text is_over place parts headers left seen [] more _ _ _ =
+    let at : place + 0 ≡ place = omega in
+    let kept : left - 0 ≡ left = omega in
+    grind only (at, kept, append-nil seen)
+line_run limits text is_over place parts headers left seen (x ∷ line) more clean plain fits =
+    let control : is_ascii_control x ≡ false = plain 0 x refl in
+    let one = line_byte limits text place parts headers left seen x clean control (grind only fits) in
+    let later = line_run limits text is_over (suc place) parts headers (left - 1) (seen ++ [ x ]) line more
+      (plain_append seen [ x ] clean (plain_more x [] control (no_control [] refl))) (λ index. plain (suc index))
+      (grind only fits) in
+    let at : suc place + length line ≡ place + length (x ∷ line) = omega in
+    let kept : left - 1 - length line ≡ left - length (x ∷ line) = omega in
+    grind only (one, later, at, kept, append_assoc seen [ x ] line)
+
+-- A whole line with its line end.
+whole_line : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts : ℕ) (headers : part-Headers)
+    (left : ℕ) (line more : List ℕ) → Plain line → length line + 2 ≤ left
+    → reads limits text is_over place parts (header_lines headers left []) (line ++ 0x0d ∷ 0x0a ∷ more)
+      ≡ on limits text is_over (place + (length line + 2)) more
+        (end_of_line limits (place + (length line + 1)) parts headers (left - (length line + 2)) line)
+whole_line limits text is_over place parts headers left line more plain fits =
+    let run = line_run limits text is_over place parts headers left [] line (0x0d ∷ 0x0a ∷ more)
+      (λ _ _ found. absurd (grind only found)) plain (grind only fits) in
+    let at = place + length line in
+    let kept = left - length line in
+    let one : step limits text at parts (header_lines headers kept line) 0x0d
+        ≡ goes [] parts (header_lines headers (kept - 1) (line ++ [ 0x0d ])) =
+      grind only (last_plain line plain, fits) in
+    let ends : ends_in_return (line ++ [ 0x0d ]) ≡ true = grind (lengths, first_byte line 0x0d []) in
+    let cut : take (length (line ++ [ 0x0d ]) - 1) (line ++ [ 0x0d ]) ≡ line =
+      grind (lengths, take_left line [ 0x0d ]) in
+    let two : step limits text (suc at) parts (header_lines headers (kept - 1) (line ++ [ 0x0d ])) 0x0a
+        ≡ end_of_line limits (suc at) parts headers (kept - 2) line =
+      grind only (ends, cut, fits) in
+    let places : suc (suc at) ≡ place + (length line + 2) = omega in
+    let lf : suc at ≡ place + (length line + 1) = omega in
+    let spent : kept - 2 ≡ left - (length line + 2) = omega in
+    run
+      ∙ (on_step limits text is_over at parts (header_lines headers kept line) 0x0d (0x0a ∷ more)
+      ∙ (ap (on limits text is_over (suc at) (0x0a ∷ more)) one
+      ∙ (on_step limits text is_over (suc at) parts (header_lines headers (kept - 1) (line ++ [ 0x0d ])) 0x0a more
+      ∙ (ap (on limits text is_over (suc (suc at)) more) two
+      ∙ (ap (λ it. on limits text is_over it more (end_of_line limits (suc at) parts headers (kept - 2) line)) places
+      ∙ (ap (λ it. on limits text is_over (place + (length line + 2)) more
+        (end_of_line limits it parts headers (kept - 2) line)) lf
+      ∙ ap (λ it. on limits text is_over (place + (length line + 2)) more
+          (end_of_line limits (place + (length line + 1)) parts headers it line)) spent))))))
+
+header_on : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts : ℕ) (headers next : part-Headers)
+    (left x : ℕ) (line more : List ℕ) → Plain (x ∷ line) → length (x ∷ line) + 2 ≤ left
+    → with_line headers (x ∷ line) ≡ Ok next
+    → reads limits text is_over place parts (header_lines headers left []) ((x ∷ line) ++ 0x0d ∷ 0x0a ∷ more)
+      ≡ reads limits text is_over (place + (length (x ∷ line) + 2)) parts
+        (header_lines next (left - (length (x ∷ line) + 2)) []) more
+header_on limits text is_over place parts headers next left x line more plain fits is =
+    whole_line limits text is_over place parts headers left (x ∷ line) more plain fits ∙ grind only is
+
+last_on : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts : ℕ) (headers : part-Headers)
+    (left : ℕ) (part : part-Part) (more : List ℕ) → 2 ≤ left → described headers ≡ some part
+    → reads limits text is_over place parts (header_lines headers left []) (0x0d ∷ 0x0a ∷ more)
+      ≡ after [ part_starts part ]
+        (reads limits text is_over (place + 2) parts (part_data (most_part_bytes limits) line_end []) more)
+last_on limits text is_over place parts headers left part more fits is =
+    let at : place + (0 + 2) ≡ place + 2 = omega in
+    whole_line limits text is_over place parts headers left [] more (no_control [] refl) (grind only fits)
+      ∙ grind only (is, at)
+
+-- ---- The headers of a part
+
+file_plain : (file_name : Option (List ℕ)) (file : List ℕ) → file_name_field file_name ≡ Ok file → Plain file
+file_plain none file is =
+    let same : [] ≡ file = grind only is in
+    subst Plain same (no_control [] refl)
+file_plain (some text) file is = by_control (first_control text) refl
+  where
+    by_control : (it : Option ℕ) → first_control text ≡ it → Plain file
+    by_control (some index) fault = absurd (grind only (is, fault))
+    by_control none clean =
+        let same : bytes "; filename=" ++ in_quotes text ≡ file = grind only (is, clean) in
+        subst Plain same (plain_append (bytes "; filename=") (in_quotes text) (no_control (bytes "; filename=") refl)
+          (quotes_plain text (no_control text clean)))
+
+-- What the written headers are made of.
+taken_apart : (part : part-Part) (headers : List ℕ) → headers_of part ≡ Ok headers
+    → (file line : List ℕ) × (first_control part.name ≡ none) × (file_name_field part.file_name ≡ Ok file)
+      × (content_type_line part.content_type ≡ Ok line)
+      × (headers ≡ disposition_line part.name file ++ (line ++ [ 0x0d, 0x0a, 0x0d, 0x0a ]))
+taken_apart part headers is = by_name (first_control part.name) refl
+  where
+    Goal : Type 0
+    Goal = (file line : List ℕ) × (first_control part.name ≡ none) × (file_name_field part.file_name ≡ Ok file)
+      × (content_type_line part.content_type ≡ Ok line)
+      × (headers ≡ disposition_line part.name file ++ (line ++ [ 0x0d, 0x0a, 0x0d, 0x0a ]))
+    by_line : first_control part.name ≡ none → (file : List ℕ) → file_name_field part.file_name ≡ Ok file
+        → (it : Result (List ℕ) error-WriteError) → content_type_line part.content_type ≡ it → Goal
+    by_line clean file is_file (Err error) is_line = absurd (grind only (is, clean, is_file, is_line))
+    by_line clean file is_file (Ok line) is_line =
+        let start = bytes "Content-Disposition: form-data; name=" in
+        let name = in_quotes part.name in
+        let first = disposition_line part.name file in
+        let written : start ++ name ++ file ++ line ++ line_end ++ line_end ≡ headers =
+          grind only (is, clean, is_file, is_line) in
+        (file, line, clean, is_file, is_line,
+          sym written ∙ (ap (λ it. it ++ line ++ line_end ++ line_end) (append_assoc start name file)
+            ∙ (append_assoc (first ++ line) line_end line_end ∙ append_assoc first line (line_end ++ line_end))))
+    by_file : first_control part.name ≡ none → (it : Result (List ℕ) error-WriteError)
+        → file_name_field part.file_name ≡ it → Goal
+    by_file clean (Err error) is_file = absurd (grind only (is, clean, is_file))
+    by_file clean (Ok file) is_file = by_line clean file is_file (content_type_line part.content_type) refl
+    by_name : (it : Option ℕ) → first_control part.name ≡ it → Goal
+    by_name (some index) fault = absurd (grind only (is, fault))
+    by_name none clean = by_file clean (file_name_field part.file_name) refl
+
+-- That the fields of a part are text, as the ones of a `Part` always are.
+abbrev pub AreTexts : part-Part → Type 0
+AreTexts part =
+    (is_utf8 part.name ≡ true) × (elim part.file_name [ none ↦ ⊤ | some name ↦ is_utf8 name ≡ true ])
+
+pub headers_run : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts : ℕ) (part : part-Part)
+    (headers more : List ℕ) → headers_of part ≡ Ok headers → AreTexts part → length headers ≤ most_header_bytes limits
+    → reads limits text is_over place parts (header_lines no_headers (most_header_bytes limits) []) (headers ++ more)
+      ≡ after [ part_starts part ] (reads limits text is_over (place + length headers) parts
+        (part_data (most_part_bytes limits) line_end []) more)
+headers_run limits text is_over place parts part headers more is (is_name, is_file_name) fits =
+    let (file, line, clean, is_file, is_line, whole) = taken_apart part headers is in
+    by_type part.content_type refl file line clean is_file is_line whole
+  where
+    most : ℕ
+    most = most_header_bytes limits
+    after_all : Answer
+    after_all = after [ part_starts part ] (reads limits text is_over (place + length headers) parts
+      (part_data (most_part_bytes limits) line_end []) more)
+    described_as : (type : Option (List ℕ)) → part.content_type ≡ type
+        → described
+            (record { part = some (as_read part.name part.file_name); content_type = type; has_encoding = false })
+          ≡ some part
+    described_as type is_type = ap (λ it. some (record part { content_type = it })) (sym is_type)
+    by_type : (type : Option (List ℕ)) → part.content_type ≡ type → (file line : List ℕ)
+        → first_control part.name ≡ none
+        → file_name_field part.file_name ≡ Ok file → content_type_line part.content_type ≡ Ok line
+        → headers ≡ disposition_line part.name file ++ (line ++ [ 0x0d, 0x0a, 0x0d, 0x0a ])
+        → reads limits text is_over place parts (header_lines no_headers most []) (headers ++ more) ≡ after_all
+    by_type none is_type file line clean is_file is_line whole =
+        let first = disposition_line part.name file in
+        let nothing : line ≡ [] = grind only (is_type, is_line) in
+        let bytes_are : headers ++ more ≡ first ++ 0x0d ∷ 0x0a ∷ 0x0d ∷ 0x0a ∷ more =
+          grind only (whole, nothing, append_assoc first [ 0x0d, 0x0a, 0x0d, 0x0a ] more) in
+        let size : length headers ≡ length first + 2 + 2 = grind (whole, nothing, lengths) in
+        let one = header_on limits text is_over place parts no_headers
+          (record no_headers { part = some (as_read part.name part.file_name) }) most 0x43 (drop 1 first)
+          (0x0d ∷ 0x0a ∷ more)
+          (disposition_plain part.name file (no_control part.name clean) (file_plain part.file_name file is_file))
+          (grind only (size, fits))
+          (disposition_again part.name file part.file_name is_name clean is_file_name is_file) in
+        let two = last_on limits text is_over (place + (length first + 2)) parts
+          (record no_headers { part = some (as_read part.name part.file_name) }) (most - (length first + 2)) part more
+          (grind only (size, fits)) (described_as none is_type) in
+        let at : place + (length first + 2) + 2 ≡ place + length headers = grind only size in
+        ap (reads limits text is_over place parts (header_lines no_headers most [])) bytes_are
+          ∙ (one ∙ grind only (two, at))
+    by_type (some type) is_type file line clean is_file is_line whole =
+        by_fault (content_type_fault type) refl
+      where
+        first : List ℕ
+        first = disposition_line part.name file
+        second : List ℕ
+        second = type_line type
+        by_fault : (it : Option ℕ) → content_type_fault type ≡ it
+            → reads limits text is_over place parts (header_lines no_headers most []) (headers ++ more) ≡ after_all
+        by_fault (some index) fault = absurd (grind only (is_type, is_line, fault))
+        by_fault none printable =
+            let line_is : line ≡ 0x0d ∷ 0x0a ∷ second = grind only (is_type, is_line, printable) in
+            let end = [ 0x0d, 0x0a, 0x0d, 0x0a ] in
+            let bytes_are : headers ++ more
+                ≡ first ++ 0x0d ∷ 0x0a ∷ (second ++ 0x0d ∷ 0x0a ∷ 0x0d ∷ 0x0a ∷ more) =
+              grind only (whole, line_is, append_assoc first (0x0d ∷ 0x0a ∷ (second ++ end)) more,
+                append_assoc second end more) in
+            let size : length headers ≡ length first + 2 + (length second + 2) + 2 = grind (whole, line_is, lengths) in
+            let one_part = record no_headers { part = some (as_read part.name part.file_name) } in
+            let both = record one_part { content_type = some type } in
+            let (type_is, type_plain) = type_again one_part type refl printable in
+            let one = header_on limits text is_over place parts no_headers one_part most 0x43 (drop 1 first)
+              (second ++ 0x0d ∷ 0x0a ∷ 0x0d ∷ 0x0a ∷ more)
+              (disposition_plain part.name file (no_control part.name clean) (file_plain part.file_name file is_file))
+              (grind only (size, fits))
+              (disposition_again part.name file part.file_name is_name clean is_file_name is_file) in
+            let two = header_on limits text is_over (place + (length first + 2)) parts one_part both
+              (most - (length first + 2)) 0x43 (drop 1 second) (0x0d ∷ 0x0a ∷ more) type_plain
+              (grind only (size, fits)) type_is in
+            let three = last_on limits text is_over (place + (length first + 2) + (length second + 2)) parts both
+              (most - (length first + 2) - (length second + 2)) part more
+              (grind only (size, fits)) (described_as (some type) is_type) in
+            let at : place + (length first + 2) + (length second + 2) + 2 ≡ place + length headers = grind only size in
+            ap (reads limits text is_over place parts (header_lines no_headers most [])) bytes_are
+              ∙ (one ∙ (two ∙ grind only (three, at)))
+
+-- ---- The delimiter, wherever it is written
+
+-- The delimiter has a CR at its start alone.
+one_return : (text : List ℕ) → checked text ≡ Ok text → (place byte : ℕ)
+    → get_elem? (delimiter text) (suc place) ≡ some byte → eqb byte 0x0d ≡ false
+one_return text valid zero _ found = grind only found
+one_return text valid (suc zero) _ found = grind only found
+one_return text valid (suc (suc zero)) _ found = grind only found
+one_return text valid (suc (suc (suc index))) byte found =
+    let is_bound = boundary_bytes text valid index byte found in
+    by_return (eqb byte 0x0d) refl is_bound
+  where
+    by_return : (it : Bool) → eqb byte 0x0d ≡ it → is_boundary_byte byte ≡ true → eqb byte 0x0d ≡ false
+    by_return true is is_bound = absurd (grind only (is, is_bound))
+    by_return false is _ = is
+
+-- One byte more of a delimiter that has begun.
+goes_further : (text : List ℕ) → checked text ≡ Ok text → (count : ℕ) → count < length (delimiter text)
+    → let whole = delimiter text in
+      search whole (take count whole) (drop count whole)
+      ≡ cond (eqb (suc count) (length whole)) (ends_at 1)
+        (later 1 (search whole (take (suc count) whole) (drop (suc count) whole)))
+goes_further text valid count inside =
+    let whole = delimiter text in
+    let next = get_or whole count 0 in
+    let rest = drop (suc count) whole in
+    let split : drop count whole ≡ next ∷ rest = drop-eq-get_or-cons whole count 0 inside in
+    grind only (split, search_byte text valid count next rest (get_elem?-eq-get_or whole 0 inside))
+
+-- The rest of it ends it.
+runs_out : (text : List ℕ) → checked text ≡ Ok text → (count size : ℕ) → count + suc size ≡ length (delimiter text)
+    → search (delimiter text) (take count (delimiter text)) (drop count (delimiter text)) ≡ ends_at (suc size)
+runs_out text valid count zero is =
+    let last : suc count ≡ length (delimiter text) = omega only is in
+    grind only (goes_further text valid count (grind only is), last)
+runs_out text valid count (suc size) is =
+    let more : eqb (suc count) (length (delimiter text)) ≡ false = grind only is in
+    let place : 1 + suc size ≡ suc (suc size) = omega in
+    grind only (goes_further text valid count (grind only is), more,
+      runs_out text valid (suc count) size (omega only is), place)
+
+-- A delimiter that comes after some bytes is found as a whole, whatever they may have begun.
+starts_over : (text : List ℕ) → checked text ≡ Ok text → (end : List ℕ) → begins end (delimiter text) ≡ true
+    → length end < length (delimiter text)
+    → search (delimiter text) end (delimiter text) ≡ ends_at (length (delimiter text))
+starts_over text valid end begun inside =
+    ap (λ it. search whole it whole) (begins_take end whole begun) ∙ by_count (length end) inside
+  where
+    whole : List ℕ
+    whole = delimiter text
+    from_one : search whole (take 1 whole) (drop 1 whole) ≡ ends_at (suc (length text + 2))
+    from_one = runs_out text valid 1 (length text + 2) omega
+    size : 1 + suc (length text + 2) ≡ length whole
+    size = omega
+    by_count : (count : ℕ) → count < length whole → search whole (take count whole) whole ≡ ends_at (length whole)
+    by_count zero _ = grind only (search_byte text valid 0 0x0d (drop 1 whole) refl, from_one, size)
+    by_count (suc count) inside =
+        let found = get_elem?-eq-get_or whole 0 inside in
+        let no_return : eqb 0x0d (get_or whole (suc count) 0) ≡ false =
+          grind only (one_return text valid count (get_or whole (suc count) 0) found) in
+        grind only (search_byte text valid (suc count) 0x0d (drop 1 whole) found, no_return, from_one, size)
+
+-- ---- The runs of a written form
+
+-- The first delimiter, which stands without its line end.
+pub first_delimiter : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (more : List ℕ) → checked text ≡ Ok text
+    → (place dashes : ℕ)
+      × (reads limits text is_over 0 0 (preamble line_end) (drop 2 (delimiter text) ++ more)
+        ≡ reads limits text is_over place 0 (delimiter_line dashes Boundary) more)
+first_delimiter limits text is_over more valid =
+    let start = drop 2 (delimiter text) in
+    let size = suc (length text + 1) in
+    let found = runs_out text valid 2 (length text + 1) omega in
+    let nothing : drop size start ≡ [] = drop_of_length-le start {i = size} omega in
+    (0 + size, dashes_before text (0 + size),
+      preamble_run limits text is_over 0 0 line_end start more ∙ grind only (found, nothing))
+
+-- The data of a part and the delimiter after it.
+pub data_on : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts left : ℕ)
+    → (data_bytes end more : List ℕ)
+    → checked text ≡ Ok text → search (delimiter text) line_end data_bytes ≡ open_with end → length data_bytes ≤ left
+    → (after_it dashes : ℕ)
+      × (reads limits text is_over place parts (part_data left line_end []) (data_bytes ++ (delimiter text ++ more))
+        ≡ after (map data_byte data_bytes)
+          (after [ part_ends ] (reads limits text is_over after_it parts (delimiter_line dashes Boundary) more)))
+data_on limits text is_over place parts left data_bytes end more valid is_open fits =
+    let whole = delimiter text in
+    let all = data_bytes ++ whole in
+    let size = length data_bytes + length whole in
+    let begun = open_begins whole line_end data_bytes end refl is_open in
+    let inside : length end < length whole =
+      let within : Within whole line_end data_bytes (open_with end) =
+        subst (Within whole line_end data_bytes) is_open (search_within whole line_end data_bytes) in
+      within.1 omega in
+    let found : search whole line_end all ≡ ends_at size =
+      grind only (search_append whole line_end data_bytes whole, is_open, starts_over text valid end begun inside) in
+    let size_is : size ≡ length all = grind (lengths) in
+    let taken : take size all ≡ all = take_of_length-le all (grind only size_is) in
+    let nothing : drop size all ≡ [] = drop_of_length-le all (grind only size_is) in
+    let ready : 0 + size - length whole ≡ length data_bytes = omega in
+    let given : take (length data_bytes) all ≡ data_bytes = take_left data_bytes whole in
+    let free : ltb left (length data_bytes) ≡ false = grind only fits in
+    (place + size, dashes_before text (place + size),
+      ap (reads limits text is_over place parts (part_data left line_end [])) (sym (append_assoc data_bytes whole more))
+        ∙ (data_run limits text is_over place parts left line_end [] all more omega omega
+        ∙ grind only (found, taken, nothing, ready, given, free)))
+
+-- The line end after a boundary, which starts a part.
+pub part_begins : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts dashes : ℕ) (more : List ℕ)
+    → parts < most_parts limits
+    → reads limits text is_over place parts (delimiter_line dashes Boundary) (0x0d ∷ 0x0a ∷ more)
+      ≡ reads limits text is_over (suc (suc place)) (suc parts)
+        (header_lines no_headers (most_header_bytes limits) []) more
+part_begins limits text is_over place parts dashes more room = grind only room
+
+-- The end of a form.
+pub form_ends : (limits : limits-Limits) (text : List ℕ) (place parts dashes : ℕ)
+    → reads limits text false place parts (delimiter_line dashes Boundary) [ 0x2d, 0x2d, 0x0d, 0x0a ]
+      ≡ answer [] (Ok tt)
+form_ends limits text place parts dashes = refl

@@ -5,6 +5,14 @@
 //! Every decision rests on the bytes up to the one it is taken at, each looked at once and in order,
 //! and never on where a piece ended. So no cut of the body changes an answer.
 
+ghost {
+    from Rattle.rattlebell__multipart.types use
+        Complete, DelimiterLine, Failed, Found, Headers, MissingDisposition, Part, PartTooLarge, Preamble, TooManyParts
+};
+ghost { from Rattle.core.specs.Text.Str use between };
+ghost { from native.Bool use eqb };
+ghost { from native.List use drop, get_or, take };
+
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::mem;
 
@@ -49,6 +57,14 @@ pub struct Reader {
     start: usize,
     /// The first byte of `buffer` not yet looked at.
     scanned: usize,
+    ghost placed: { (start ≤ scanned) × (scanned ≤ length buffer) × (base + length buffer ≤ received) },
+    ghost bounded: {
+        (received ≤ specs.most_body_bytes limits) × (part_count ≤ specs.most_parts limits)
+            × (has_overflowed ≡ true → received ≡ specs.most_body_bytes limits)
+    },
+    ghost fits: {
+        specs.Fits state (specs.text_in delimiter) (scanned - start) (base + scanned) (base + length buffer) received
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -102,12 +118,18 @@ enum Progress {
 
 impl Reader {
     /// A reader of one form under `boundary` with the default `Limits`.
-    pub fn new(boundary: &Boundary) -> Reader {
+    pub fn new(boundary: &Boundary) -> Reader
+        ensures {
+            (body : List ℕ) → specs.rest result body ≡ specs.read specs.default_limits (specs.text_of boundary.now) body
+        }
+    {
         Reader::with_limits(boundary, Limits::default())
     }
 
     /// A reader of one form under `boundary` with the given `limits`.
-    pub fn with_limits(boundary: &Boundary, limits: Limits) -> Reader {
+    pub fn with_limits(boundary: &Boundary, limits: Limits) -> Reader
+        ensures { (body : List ℕ) → specs.rest result body ≡ specs.read limits (specs.text_of boundary.now) body }
+    {
         Reader {
             delimiter: Delimiter::new(boundary),
             limits,
@@ -126,13 +148,15 @@ impl Reader {
     ///
     /// It copies the piece, so take every event of one piece before you push the next. A fault in the
     /// piece is the `Err` of a later `next_event`.
-    pub fn push(&mut self, bytes: &[u8]) {
+    pub fn push(&mut self, bytes: &[u8])
+        ensures { (more : List ℕ) → specs.rest self.new more ≡ specs.rest self.old (bytes.now ++ more) }
+    {
+        self.drop_read_bytes();
         // `received` never passes `max_body_bytes`, and what is free then fits the length of `bytes`.
         let free = self.limits.max_body_bytes() - self.received;
         let taken = if bytes.len() as u64 > free { free as usize } else { bytes.len() };
         self.has_overflowed = self.has_overflowed || taken < bytes.len();
         self.received += taken as u64;
-        self.drop_read_bytes();
         if !matches!(self.state, State::Complete | State::Failed(_)) {
             self.buffer.extend_from_slice(&bytes[..taken]);
         }
@@ -144,7 +168,33 @@ impl Reader {
     /// The bytes up to a limit are given before the `Err` that names it, but for the last ones before
     /// `max_body_bytes` when they may start a delimiter: what they are only the bytes after them would say.
     /// After an `Err` every later call answers the same one.
-    pub fn next_event(&mut self) -> Result<Option<Event<'_>>, ReadError> {
+    pub fn next_event(&mut self) -> Result<Option<Event<'_>>, ReadError>
+        ensures {
+            (more : List ℕ) → elim result [
+                | Ok (Some event) ↦
+                    specs.rest self.old more ≡ specs.after (specs.signals_of event) (specs.rest self.new more)
+                | Ok None ↦ specs.rest self.old more ≡ specs.rest self.new more
+                | Err error ↦
+                    (specs.rest self.old more ≡ specs.fails_with error)
+                        × (specs.rest self.new more ≡ specs.fails_with error)
+            ]
+        }
+        ensures gives_all {
+            elim result [
+                | Ok (Some event) ↦ ¬ (specs.signals_of event ≡ [])
+                | Ok None ↦ (specs.rest self.old []).signals ≡ []
+                | Err _ ↦ ⊤
+            ]
+        }
+        ensures hides_no_error {
+            elim result [
+                | Ok None ↦
+                    (error : types.error-ReadError)
+                      → ¬ ((more : List ℕ) → (specs.rest self.old more).ending ≡ Err error)
+                | _ ↦ ⊤
+            ]
+        }
+    {
         Ok(match self.advance()? {
             Some(Found::Part(part)) => Some(Event::Part(part)),
             Some(Found::Data { from, to }) => Some(Event::Data(&self.buffer[from..to])),
@@ -157,9 +207,17 @@ impl Reader {
     /// closing delimiter has not come.
     ///
     /// Take the events first: this reads on over those still waiting and drops them.
-    pub fn finish(&mut self) -> Result<(), ReadError> {
+    pub fn finish(&mut self) -> Result<(), ReadError>
+        ensures { result ≡ (specs.rest self.old []).ending }
+        ensures after {
+            (more : List ℕ) → specs.rest self.new more ≡ elim result [
+                | Ok _ ↦ specs.answer [] (specs.rest self.old more).ending
+                | Err error ↦ specs.fails_with error
+            ]
+        }
+    {
         while self.advance()?.is_some() {}
-        if self.state == State::Complete {
+        if matches!(self.state, State::Complete) {
             return Ok(());
         }
         let error = ReadError { kind: ReadErrorKind::UnexpectedEnd, offset: self.received };
@@ -167,7 +225,16 @@ impl Reader {
         Err(error)
     }
 
-    fn drop_read_bytes(&mut self) {
+    fn drop_read_bytes(&mut self)
+        ensures {
+            self.new ≡ record self.old {
+                buffer = drop self.old.start self.old.buffer;
+                base = self.old.base + self.old.start;
+                scanned = self.old.scanned - self.old.start;
+                start = 0;
+            }
+        }
+    {
         self.buffer.drain(..self.start);
         self.base += self.start as u64;
         self.scanned -= self.start;
@@ -175,7 +242,15 @@ impl Reader {
     }
 
     /// Runs the state machine to what it finds next, or to `None` once every byte there is has been read.
-    fn advance(&mut self) -> Result<Option<Found>, ReadError> {
+    fn advance(&mut self) -> Result<Option<Found>, ReadError>
+        ensures {
+            elim result [
+                | Ok (Some found) ↦ specs.Gives self.old found self.new
+                | Ok None ↦ specs.Waits self.old self.new
+                | Err error ↦ specs.Stops self.old error self.new
+            ]
+        }
+    {
         loop {
             let state = mem::replace(&mut self.state, State::Complete);
             let (next, progress) = match self.step(state) {
@@ -199,7 +274,15 @@ impl Reader {
         }
     }
 
-    fn step(&mut self, state: State) -> Result<(State, Progress), ReadError> {
+    fn step(&mut self, state: State) -> Result<(State, Progress), ReadError>
+        requires { specs.Ready state self.old }
+        ensures {
+            elim result [
+                | Ok (next, progress) ↦ specs.Moves state self.old next progress self.new
+                | Err error ↦ specs.Fails state self.old error
+            ]
+        }
+    {
         match state {
             State::Preamble { matched } => Ok(self.skip_preamble(matched)),
             State::DelimiterLine { dashes, place } => self.read_delimiter_line(dashes, place),
@@ -217,22 +300,37 @@ impl Reader {
         }
     }
 
-    fn error_at(&self, kind: ReadErrorKind, index: usize) -> ReadError {
+    fn error_at(&self, kind: ReadErrorKind, index: usize) -> ReadError
+        requires { index ≤ length self.now.buffer }
+        ensures { result ≡ specs.error_at kind (self.now.base + index) }
+    {
         ReadError { kind, offset: self.offset_of(index) }
     }
 
-    fn offset_of(&self, index: usize) -> u64 {
+    fn offset_of(&self, index: usize) -> u64
+        requires { index ≤ length self.now.buffer }
+        ensures { result ≡ self.now.base + index }
+    {
         self.base + index as u64
     }
 
     /// Where the `--` of the delimiter that ends at `scanned` stands in the body.
-    fn offset_of_dashes(&self) -> u64 {
+    fn offset_of_dashes(&self) -> u64
+        requires { 2 + length (specs.text_in self.now.delimiter) ≤ self.now.base + self.now.scanned }
+        ensures {
+            result ≡ specs.dashes_before (specs.text_in self.now.delimiter) (self.now.base + self.now.scanned)
+        }
+    {
         self.offset_of(self.scanned) - self.delimiter.without_line_end().len() as u64
     }
 
     /// Moves `scanned` past the next delimiter and answers `true`, or to the end of the buffer when no
     /// delimiter ends in it.
-    fn scan_to_delimiter(&mut self, matched: &mut Match) -> bool {
+    fn scan_to_delimiter(&mut self, matched: &mut Match) -> bool
+        requires idle { self.old.state ≡ Complete }
+        requires { specs.matched matched.old < length (specs.delimiter (specs.text_in self.old.delimiter)) }
+        ensures { specs.Scans self.old matched.old result self.new matched.new }
+    {
         match self.delimiter.find_end(matched, &self.buffer[self.scanned..]) {
             Some(length) => {
                 self.scanned += length;
@@ -245,7 +343,10 @@ impl Reader {
         }
     }
 
-    fn skip_preamble(&mut self, matched: Match) -> (State, Progress) {
+    fn skip_preamble(&mut self, matched: Match) -> (State, Progress)
+        requires { specs.Ready (Preamble matched) self.old }
+        ensures { specs.Moves (Preamble matched) self.old result.0 result.1 self.new }
+    {
         let mut matched = matched;
         let is_found = self.scan_to_delimiter(&mut matched);
         self.start = self.scanned;
@@ -256,7 +357,15 @@ impl Reader {
     }
 
     /// Reads what follows a boundary: `--` ends the form, and spaces, tabs, and a line end start a part.
-    fn read_delimiter_line(&mut self, dashes: u64, place: LinePlace) -> Result<(State, Progress), ReadError> {
+    fn read_delimiter_line(&mut self, dashes: u64, place: LinePlace) -> Result<(State, Progress), ReadError>
+        requires { specs.Ready (DelimiterLine dashes place) self.old }
+        ensures {
+            elim result [
+                | Ok (next, progress) ↦ specs.Moves (DelimiterLine dashes place) self.old next progress self.new
+                | Err error ↦ specs.Fails (DelimiterLine dashes place) self.old error
+            ]
+        }
+    {
         let mut place = place;
         while self.scanned < self.buffer.len() {
             let byte = self.buffer[self.scanned];
@@ -278,7 +387,19 @@ impl Reader {
         Ok((State::DelimiterLine { dashes, place }, Progress::Starved))
     }
 
-    fn begin_part(&mut self, dashes: u64) -> Result<State, ReadError> {
+    fn begin_part(&mut self, dashes: u64) -> Result<State, ReadError>
+        ensures {
+            elim result [
+                | Ok next ↦
+                    (self.old.part_count < specs.most_parts self.old.limits)
+                        × (self.new ≡ record self.old { part_count = self.old.part_count + 1 })
+                        × (next ≡ specs.first_headers self.old.limits)
+                | Err error ↦
+                    (self.old.part_count ≡ specs.most_parts self.old.limits)
+                        × (error ≡ specs.error_at TooManyParts dashes)
+            ]
+        }
+    {
         if self.part_count == self.limits.max_parts() {
             return Err(ReadError { kind: ReadErrorKind::TooManyParts, offset: dashes });
         }
@@ -287,7 +408,15 @@ impl Reader {
     }
 
     /// Reads header lines up to the empty one. The line in progress stands at `start` of the buffer.
-    fn read_headers(&mut self, headers: Headers, left: usize) -> Result<(State, Progress), ReadError> {
+    fn read_headers(&mut self, headers: Headers, left: usize) -> Result<(State, Progress), ReadError>
+        requires { specs.Ready (Headers headers left) self.old }
+        ensures {
+            elim result [
+                | Ok (next, progress) ↦ specs.Moves (Headers headers left) self.old next progress self.new
+                | Err error ↦ specs.Fails (Headers headers left) self.old error
+            ]
+        }
+    {
         let mut headers = headers;
         let mut left = left;
         while self.scanned < self.buffer.len() {
@@ -315,7 +444,17 @@ impl Reader {
 
     /// Refuses the byte at `scanned` when it is a control character other than the tab and the CRLF of a
     /// line end, or when it leaves a CR before it alone.
-    fn check_header_byte(&self) -> Result<(), ReadError> {
+    fn check_header_byte(&self) -> Result<(), ReadError>
+        requires { self.now.scanned < length self.now.buffer }
+        ensures {
+            let line = between self.now.buffer self.now.start self.now.scanned in
+            let byte = get_or self.now.buffer self.now.scanned 256 in
+            result ≡ elim (specs.header_fault (self.now.base + self.now.scanned) line byte) [
+                | Some error ↦ Err error
+                | None ↦ Ok tt
+            ]
+        }
+    {
         let byte = self.buffer[self.scanned];
         let follows_return = self.scanned > self.start && self.buffer[self.scanned - 1] == b'\r';
         if follows_return && byte != b'\n' {
@@ -328,7 +467,17 @@ impl Reader {
     }
 
     /// Gives the part once the empty line at `start` is read.
-    fn end_headers(&mut self, headers: Headers) -> Result<(State, Progress), ReadError> {
+    fn end_headers(&mut self, headers: Headers) -> Result<(State, Progress), ReadError>
+        requires idle { self.old.state ≡ Complete }
+        ensures {
+            elim (specs.described headers) [
+                | Some part ↦
+                    (result ≡ Ok (specs.first_data self.old.limits, Found (Part part)))
+                        × (self.new ≡ record self.old { start = self.old.scanned })
+                | None ↦ result ≡ Err (specs.error_at MissingDisposition (self.old.base + self.old.start))
+            ]
+        }
+    {
         match headers.into_part() {
             Some(part) => {
                 self.start = self.scanned;
@@ -340,7 +489,15 @@ impl Reader {
     }
 
     /// Reads data up to the next delimiter, and holds back the bytes at the end that may start one.
-    fn read_data(&mut self, left: u64, matched: Match) -> Result<(State, Progress), ReadError> {
+    fn read_data(&mut self, left: u64, matched: Match) -> Result<(State, Progress), ReadError>
+        requires { specs.Ready (specs.in_data left matched) self.old }
+        ensures {
+            elim result [
+                | Ok (next, progress) ↦ specs.Moves (specs.in_data left matched) self.old next progress self.new
+                | Err error ↦ specs.Fails (specs.in_data left matched) self.old error
+            ]
+        }
+    {
         let mut matched = matched;
         let is_found = self.scan_to_delimiter(&mut matched);
         let held = if is_found { self.delimiter.len() } else { matched.count() };
@@ -370,7 +527,13 @@ impl Reader {
     }
 
     /// Gives the data `buffer[from..to]` up to the limit of a part, and fails at `to` after it.
-    fn end_at_part_limit(&self, from: usize, to: usize) -> Result<(State, Progress), ReadError> {
+    fn end_at_part_limit(&self, from: usize, to: usize) -> Result<(State, Progress), ReadError>
+        requires { to ≤ length self.now.buffer }
+        ensures {
+            let error = specs.error_at PartTooLarge (self.now.base + to) in
+            result ≡ cond (eqb to from) (Err error) (Ok (Failed error, Found (specs.data_found from to)))
+        }
+    {
         let error = self.error_at(ReadErrorKind::PartTooLarge, to);
         if to == from {
             return Err(error);

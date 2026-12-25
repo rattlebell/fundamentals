@@ -1,0 +1,171 @@
+-- The grammar `value; name=token; name="quoted"` that `Content-Type` and `Content-Disposition` share. A place is an
+-- index into the whole text, and the length of the text is the place after its last byte.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.core.specs.Lemmas.Traits.Listing use place_from
+from Rattle.core.specs.Text.Char use is_ascii_alphanumeric, is_ascii_control
+from Rattle.core.specs.Text.Str use between, in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use any
+from native.Bool use eqb
+from native.List use drop, get_elem?, get_or, length, replicate, set
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+-- ---- Classes of bytes
+
+-- A token character of RFC 9110, section 5.6.2.
+abbrev pub is_token : ℕ → Bool
+is_token byte = is_ascii_alphanumeric byte || any (eqb byte) (bytes "!#$%&'*+-.^_`|~")
+
+abbrev pub is_blank : ℕ → Bool
+is_blank byte = eqb byte 0x20 || eqb byte 0x09
+
+abbrev pub is_before_semicolon : ℕ → Bool
+is_before_semicolon byte = not (eqb byte 0x3b)
+
+abbrev pub is_between_parameters : ℕ → Bool
+is_between_parameters byte = is_blank byte || eqb byte 0x3b
+
+abbrev pub is_quote : ℕ → Bool
+is_quote byte = eqb byte 0x22
+
+abbrev pub is_backslash : ℕ → Bool
+is_backslash byte = eqb byte 0x5c
+
+-- ---- Runs of a class
+
+abbrev pub count_leading : (test : ℕ → Bool) → List ℕ → ℕ
+count_leading test [] = 0
+count_leading test (x ∷ rest) = cond (test x) (suc (count_leading test rest)) 0
+
+-- The first place from `start` on whose byte fails the test, or the end of the text.
+abbrev pub end_of : (test : ℕ → Bool) (text : List ℕ) (start : ℕ) → ℕ
+end_of test text start = start + count_leading test (drop start text)
+
+abbrev pub without_blank_end : List ℕ → List ℕ
+without_blank_end [] = []
+without_blank_end (x ∷ rest) =
+    elim (without_blank_end rest) [ [] ↦ cond (is_blank x) [] [ x ] | y ∷ kept ↦ x ∷ y ∷ kept ]
+
+-- Whether the byte at `place` is `byte`. No byte is 256, which stands for the end of the text.
+abbrev pub has_byte : (text : List ℕ) (place byte : ℕ) → Bool
+has_byte text place byte = eqb (get_or text place 256) byte
+
+-- ---- A value and its parameters
+
+-- What stands before the first `;`, blanks around it aside, and the place where the parameters start.
+abbrev pub first_value : (text : List ℕ) (start : ℕ) → List ℕ
+first_value text start =
+    let from = end_of is_blank text start in
+    without_blank_end (between text from (end_of is_before_semicolon text from))
+
+abbrev pub first_parameter : (text : List ℕ) (start : ℕ) → ℕ
+first_parameter text start = end_of is_before_semicolon text (end_of is_blank text start)
+
+-- The place of the next name, which is the end of the text when there is none, or that of a byte that is no `;`.
+abbrev pub next_name : (text : List ℕ) (place : ℕ) → Result ℕ ℕ
+next_name text place =
+    let semicolon = end_of is_blank text place in
+    cond (eqb semicolon (length text) || has_byte text semicolon 0x3b)
+      (Ok (end_of is_between_parameters text semicolon)) (Err semicolon)
+
+-- The place after a token, or that of the byte where one should start.
+abbrev pub token_end : (text : List ℕ) (start : ℕ) → Result ℕ ℕ
+token_end text start = let end = end_of is_token text start in cond (eqb end start) (Err start) (Ok end)
+
+-- What a text says from after an opening quote on. A backslash escapes a quote and a backslash, and nothing else.
+pub data Quoted : Type 0 where
+  -- The value, and how many bytes it takes with its closing quote.
+  closed : (value : List ℕ) (size : ℕ) → Quoted
+  -- How many bytes stand before a control character other than the tab.
+  broken : (size : ℕ) → Quoted
+  endless : Quoted
+
+abbrev pub with_more : (value : List ℕ) (size : ℕ) → Quoted → Quoted
+with_more value size (closed rest more) = closed (value ++ rest) (size + more)
+with_more value size (broken more) = broken (size + more)
+with_more value size endless = endless
+
+abbrev pub quoted : List ℕ → Quoted
+quoted [] = endless
+quoted (x ∷ []) =
+    cond (is_quote x) (closed [] 1) (cond (is_ascii_control x && not (eqb x 0x09)) (broken 0) endless)
+quoted (x ∷ y ∷ rest) =
+    cond (is_quote x) (closed [] 1) (
+      cond (is_ascii_control x && not (eqb x 0x09)) (broken 0) (
+        cond (is_backslash x && (is_quote y || is_backslash y))
+          (with_more [ y ] 2 (quoted rest)) (with_more [ x ] 1 (quoted (y ∷ rest)))))
+
+-- `text` as a quoted string.
+abbrev pub escaped : List ℕ → List ℕ
+escaped [] = []
+escaped (x ∷ rest) = cond (is_quote x || is_backslash x) (0x5c ∷ x ∷ escaped rest) (x ∷ escaped rest)
+
+abbrev pub in_quotes : List ℕ → List ℕ
+in_quotes text = 0x22 ∷ escaped text ++ [ 0x22 ]
+
+-- The value of a parameter, a token or a quoted string without its quotes, and the place after it.
+abbrev pub parameter_value : (text : List ℕ) (start : ℕ) → Result (List ℕ × ℕ) ℕ
+parameter_value text start =
+    cond (has_byte text start 0x22)
+      (elim (quoted (drop (start + 1) text)) [
+        | closed value size ↦ Ok (value, start + 1 + size)
+        | broken size ↦ Err (start + 1 + size)
+        | endless ↦ Err start
+      ])
+      (elim (token_end text start) [ Ok end ↦ Ok (between text start end, end) | Err place ↦ Err place ])
+
+-- The name, the value, and the place after `name=value`.
+abbrev pub parameter : (text : List ℕ) (start : ℕ) → Result (List ℕ × List ℕ × ℕ) ℕ
+parameter text start = elim (token_end text start) [
+  | Err place ↦ Err place
+  | Ok end ↦ cond (has_byte text end 0x3d)
+      (elim (parameter_value text (end + 1)) [
+        | Ok (value, after) ↦ Ok (between text start end, value, after)
+        | Err place ↦ Err place
+      ])
+      (Err end)
+]
+
+-- ---- The values of the wanted parameters
+
+abbrev pub same_name : (one other : List ℕ) → Bool
+same_name one other = text_eq (in_lowercase one) (in_lowercase other)
+
+-- What reading one parameter leaves.
+pub data Turn : Type 0 where
+  stops : Result (List (Option (List ℕ))) ℕ → Turn
+  goes : (values : List (Option (List ℕ))) (place : ℕ) → Turn
+
+-- A name counts for the first wanted name it matches. A second value for one is the fault at its name.
+abbrev pub turn : (wanted : List (List ℕ)) (values : List (Option (List ℕ))) (text : List ℕ) (place : ℕ) → Turn
+turn wanted values text place = elim (next_name text place) [
+  | Err fault ↦ stops (Err fault)
+  | Ok start ↦ cond (eqb start (length text)) (stops (Ok values)) (elim (parameter text start) [
+    | Err fault ↦ stops (Err fault)
+    | Ok (name, value, after) ↦ elim (place_from 0 wanted (same_name name)) [
+      | none ↦ goes values after
+      | some index ↦ elim (get_elem? values index) [
+        | some none ↦ goes (set values index (some value)) after
+        | _ ↦ stops (Err start)
+      ]
+    ]
+  ])
+]
+
+-- Each turn goes on by a byte at least, so a `fuel` of the bytes left reads every parameter.
+abbrev pub gather : (fuel : ℕ) (wanted : List (List ℕ)) (values : List (Option (List ℕ))) (text : List ℕ)
+    (place : ℕ) → Result (List (Option (List ℕ))) ℕ
+gather zero wanted values text place = Ok values
+gather (suc fuel) wanted values text place = elim (turn wanted values text place) [
+  | stops result ↦ result
+  | goes values after ↦ gather fuel wanted values text after
+]
+
+-- The value of each wanted name, at the place of the name, from the parameters that stand from `place` on.
+abbrev pub parameters : (wanted : List (List ℕ)) (text : List ℕ) (place : ℕ) → Result (List (Option (List ℕ))) ℕ
+parameters wanted text place = gather (length text) wanted (replicate (length wanted) none) text place

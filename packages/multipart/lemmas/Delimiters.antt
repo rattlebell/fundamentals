@@ -1,0 +1,102 @@
+-- That a search for the delimiter never looks back. A boundary holds no CR, so the delimiter has one at its start
+-- alone, and a match that fails can start over only at the byte that it failed at.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.core.specs.Sequences.Array use All
+from Rattle.rattlebell__multipart.specs.Boundaries use checked, first_fault, is_boundary_byte
+from Rattle.rattlebell__multipart.specs.Delimiters use
+    Search, begins, delimiter, ends_at, later, matching_end, open_with, search
+from RattleGenerated.Prelude use Ok
+from native.Bool use eqb
+from native.List use get_elem?, get_elem?-eq-none, length, lengths, take
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+abbrev NoReturn : List ℕ → Type 0
+NoReturn = All (λ byte. eqb byte 0x0d ≡ false)
+
+abbrev pub AreBoundaryBytes : List ℕ → Type 0
+AreBoundaryBytes = All (λ byte. is_boundary_byte byte ≡ true)
+
+no_fault : (index : ℕ) (text : List ℕ) → first_fault index text ≡ none → AreBoundaryBytes text
+no_fault index [] _ _ _ found = grind only found
+no_fault index (x ∷ rest) none_at zero byte found = grind only (none_at, found)
+no_fault index (x ∷ rest) none_at (suc place) byte found =
+    no_fault (suc index) rest (grind only none_at) place byte found
+
+pub boundary_bytes : (text : List ℕ) → checked text ≡ Ok text → AreBoundaryBytes text
+boundary_bytes text valid = no_fault 0 text (by_fault (first_fault 0 text) refl)
+  where
+    by_fault : (it : Option (ℕ × ℕ)) → first_fault 0 text ≡ it → first_fault 0 text ≡ none
+    by_fault none is = is
+    by_fault (some (index, byte)) is = absurd (grind only (valid, is))
+
+without_return : (text : List ℕ) → checked text ≡ Ok text → NoReturn text
+without_return text valid index byte found = grind only (boundary_bytes text valid index byte found)
+
+-- Nothing in a text without a CR begins the delimiter, but maybe the byte after it.
+no_start : (tail seen : List ℕ) (byte : ℕ) → NoReturn seen
+    → matching_end (0x0d ∷ tail) (seen ++ [ byte ]) ≡ cond (eqb byte 0x0d) [ byte ] []
+no_start tail [] byte _ = grind only []
+no_start tail (x ∷ seen) byte clean =
+    grind only (clean 0 x refl, no_start tail seen byte λ index. clean (suc index))
+
+begins_longer : (whole : List ℕ) (count byte : ℕ) {next : ℕ} → get_elem? whole count ≡ some next
+    → begins (take count whole ++ [ byte ]) whole ≡ eqb byte next
+begins_longer [] count byte found = absurd (grind only found)
+begins_longer (x ∷ whole) zero byte found = grind only found
+begins_longer (x ∷ whole) (suc count) byte found = grind only (begins_longer whole count byte found)
+
+take_longer : (whole : List ℕ) (count : ℕ) {next : ℕ} → get_elem? whole count ≡ some next
+    → take (suc count) whole ≡ take count whole ++ [ next ]
+take_longer [] count found = absurd (grind only found)
+take_longer (x ∷ whole) zero found = grind only found
+take_longer (x ∷ whole) (suc count) found = grind only (take_longer whole count found)
+
+clean_start : (count : ℕ) (text : List ℕ) → NoReturn text → NoReturn (take count text)
+clean_start zero text _ _ _ found = absurd (grind only found)
+clean_start (suc count) [] _ _ _ found = absurd (grind only found)
+clean_start (suc count) (x ∷ rest) clean zero byte found = clean 0 byte found
+clean_start (suc count) (x ∷ rest) clean (suc index) byte found =
+    clean_start count rest (λ place. clean (suc place)) index byte found
+
+-- One byte after the first `count` of the delimiter: it goes on, or starts over at a CR, or fits nowhere.
+one_more : (text : List ℕ) → checked text ≡ Ok text → (count byte : ℕ) {next : ℕ}
+    → get_elem? (delimiter text) count ≡ some next
+    → matching_end (delimiter text) (take count (delimiter text) ++ [ byte ])
+      ≡ cond (eqb byte next) (take (suc count) (delimiter text)) (cond (eqb byte 0x0d) [ 0x0d ] [])
+one_more text valid zero byte found = grind only found
+one_more text valid (suc count) byte {next = next} found =
+    let tail = 0x0a ∷ 0x2d ∷ 0x2d ∷ text in
+    let clean : NoReturn tail = λ index it at. tail_clean index it at in
+    let goes = begins_longer (delimiter text) (suc count) byte found in
+    let longer = take_longer (delimiter text) (suc count) found in
+    let over = no_start tail (take count tail) byte (clean_start count tail clean) in
+    grind only (goes, longer, over)
+  where
+    tail_clean : NoReturn (0x0a ∷ 0x2d ∷ 0x2d ∷ text)
+    tail_clean zero _ found = grind only found
+    tail_clean (suc zero) _ found = grind only found
+    tail_clean (suc (suc zero)) _ found = grind only found
+    tail_clean (suc (suc (suc index))) byte found = without_return text valid index byte found
+
+pub later_twice : (one other : ℕ) (it : Search) → later one (later other it) ≡ later (one + other) it
+later_twice one other (ends_at place) = ap (λ it. ends_at it) omega
+later_twice one other (open_with end) = refl
+
+-- The search over one byte more, when the count of bytes matched stands for them.
+pub search_byte : (text : List ℕ) → checked text ≡ Ok text → (count byte : ℕ) (rest : List ℕ) {next : ℕ}
+    → get_elem? (delimiter text) count ≡ some next
+    → let whole = delimiter text in
+      search whole (take count whole) (byte ∷ rest)
+      ≡ cond (eqb byte next)
+        (cond (eqb (suc count) (length whole)) (ends_at 1) (later 1 (search whole (take (suc count) whole) rest)))
+        (later 1 (search whole (take (cond (eqb byte 0x0d) 1 0) whole) rest))
+search_byte text valid count byte rest found =
+    let whole = delimiter text in
+    let more = one_more text valid count byte found in
+    let inside : count < length whole = grind only (get_elem?-eq-none whole, found) in
+    let size : length (take (suc count) whole) ≡ suc count = grind (lengths, inside) in
+    grind only (more, size)

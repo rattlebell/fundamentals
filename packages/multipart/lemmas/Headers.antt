@@ -1,0 +1,120 @@
+-- Where bytes stop being UTF-8, where the value of a header starts, and that each fault lies in its line.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Str use after_ascii, test_in, test_out
+from Rattle.core.specs.Text.Str use IsBoundary, is_utf8
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.core.specs.Text.Utf8Error use IsLongestValid
+from Rattle.rattlebell__multipart.specs.Headers use disposition, valid_length, with_header, with_line
+from Rattle.rattlebell__multipart.specs.Lemmas.Gathering use gather_fault
+from Rattle.rattlebell__multipart.specs.Lemmas.Places use blank_ascii, byte_inside, cut_after_run, end_within
+from Rattle.rattlebell__multipart.specs.Syntax use
+    end_of, first_parameter, first_value, has_byte, is_before_semicolon, is_blank, is_token, parameters, same_name
+from Rattle.rattlebell__multipart.types use part-Headers, part-LineFault, part-Part
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb
+from native.List use get_elem?, length, replicate, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, ◌≡◌
+from text.TextBytes use bytes
+
+valid_longest : (most len : ℕ) (text : List ℕ) → len ≤ most → IsUtf8 (take len text)
+    → ((longer : ℕ) → len < longer → longer ≤ most → ¬ (IsUtf8 (take longer text)))
+    → valid_length most text ≡ len
+valid_longest zero len text within _ _ = omega
+valid_longest (suc most) len text within valid longest =
+    by_test (is_utf8 (take (suc most) text)) refl λ below.
+      valid_longest most len text (omega only below) valid λ longer more inside. longest longer more (omega only inside)
+  where
+    which : (len < suc most) ⊎ (len ≡ suc most)
+    which = grind only within
+
+    by_test : (is_valid : Bool) → is_utf8 (take (suc most) text) ≡ is_valid
+        → (len < suc most → valid_length most text ≡ len) → valid_length (suc most) text ≡ len
+    by_test true is_valid _ = elim which [
+      | inl below ↦ absurd (longest (suc most) below omega (test_out (take (suc most) text) is_valid))
+      | inr same ↦ grind only (is_valid, same)
+    ]
+    by_test false not_valid shorter = elim which [
+      | inl below ↦ grind only (not_valid, shorter below)
+      | inr same ↦ absurd (grind only (not_valid, test_in (subst (λ it. IsUtf8 (take it text)) same valid)))
+    ]
+
+pub valid_up_to : (text : List ℕ) (len : ℕ) → IsLongestValid text len → valid_length (length text) text ≡ len
+valid_up_to text len (within, valid, longest) = valid_longest (length text) len text within valid longest
+
+-- After the colon and the blanks behind it, a line may be cut.
+pub value_placed : (line : List ℕ) (colon : ℕ) → is_utf8 line ≡ true → get_elem? line colon ≡ some 0x3a
+    → IsBoundary line (end_of is_blank line (colon + 1))
+value_placed line colon is_text found =
+    cut_after_run is_blank line (colon + 1) is_text blank_ascii
+      (subst (IsBoundary line) omega (after_ascii line colon 0x3a is_text found omega))
+
+valid_within : (most : ℕ) (text : List ℕ) → valid_length most text ≤ most
+valid_within zero text = omega
+valid_within (suc most) text = grind only (valid_within most text)
+
+disposition_fault : (line : List ℕ) (start : ℕ) (error : part-LineFault) → start ≤ length line
+    → disposition line start ≡ Err error → error.index ≤ length line
+disposition_fault line start error within same = by_kind (same_name (first_value line start) (bytes "form-data")) refl
+  where
+    wanted : List (List ℕ)
+    wanted = [ bytes "name", bytes "filename" ]
+    first : ℕ
+    first = first_parameter line start
+    first_within : first ≤ length line
+    first_within =
+        let (_, blanks) = end_within is_blank line start within in
+        (end_within is_before_semicolon line (end_of is_blank line start) blanks).1
+    by_values : same_name (first_value line start) (bytes "form-data") ≡ true
+        → (found : Result (List (Option (List ℕ))) ℕ) → parameters wanted line first ≡ found → error.index ≤ length line
+    by_values is_form (Err index) is_found =
+        let inside =
+          gather_fault (length line) wanted (replicate (length wanted) none) line first index first_within is_found in
+        grind only (is_form, is_found, same, inside)
+    by_values is_form (Ok []) is_found = grind only (is_form, is_found, same)
+    by_values is_form (Ok (none ∷ _)) is_found = grind only (is_form, is_found, same)
+    by_values is_form (Ok (some name ∷ [])) is_found = grind only (is_form, is_found, same)
+    by_values is_form (Ok (some name ∷ file_name ∷ _)) is_found = absurd (grind only (is_form, is_found, same))
+    by_kind : (is_form : Bool) → same_name (first_value line start) (bytes "form-data") ≡ is_form
+        → error.index ≤ length line
+    by_kind true is_form = by_values is_form (parameters wanted line first) refl
+    by_kind false is_form = grind only (is_form, same, within)
+
+-- A fault of a header line lies in the line, or right behind it.
+pub fault_within : (headers : part-Headers) (line : List ℕ) (error : part-LineFault)
+    → with_line headers line ≡ Err error → error.index ≤ length line
+fault_within headers line error same = by_text (is_utf8 line) refl
+  where
+    colon : ℕ
+    colon = end_of is_token line 0
+    colon_within : colon ≤ length line
+    colon_within = (end_within is_token line 0 omega).1
+    start : ℕ
+    start = end_of is_blank line (colon + 1)
+
+    by_header : start ≤ length line → (found : Result part-Part part-LineFault) → disposition line start ≡ found
+        → with_header headers line colon start ≡ Err error → error.index ≤ length line
+    by_header inside (Ok part) is_found same = grind only (is_found, same, inside)
+    by_header inside (Err other) is_found same =
+        grind only (is_found, same, inside, disposition_fault line start other inside is_found)
+
+    by_colon : is_utf8 line ≡ true → (is_there : Bool) → has_byte line colon 0x3a ≡ is_there → error.index ≤ length line
+    by_colon is_text true is_there =
+        let past = byte_inside line colon 0x3a is_there grind in
+        let inside = (end_within is_blank line (colon + 1) (omega only past)).1 in
+        by_empty (eqb colon 0) refl λ some_name.
+          by_header inside (disposition line start) refl (grind only (is_text, is_there, some_name, same))
+      where
+        by_empty : (is_empty : Bool) → eqb colon 0 ≡ is_empty
+            → (eqb colon 0 ≡ false → error.index ≤ length line) → error.index ≤ length line
+        by_empty true is_empty _ = grind only (is_text, is_empty, same, colon_within)
+        by_empty false is_empty later = later is_empty
+    by_colon is_text false is_there = grind only (is_text, is_there, same, colon_within)
+
+    by_text : (is_text : Bool) → is_utf8 line ≡ is_text → error.index ≤ length line
+    by_text true is_text = by_colon is_text (has_byte line colon 0x3a) refl
+    by_text false not_text = grind only (not_text, same, valid_within (length line) line)

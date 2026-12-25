@@ -3,11 +3,14 @@
 //! The grammar `value; name=token; name="quoted"` that `Content-Type` and `Content-Disposition`
 //! share: the parameters of RFC 9110, section 5.6.6, and the quoted string as forms write it.
 
-/// The space and the tab, which may stand around a value and around `;`.
-const BLANKS: [char; 2] = [' ', '\t'];
+ghost { from Rattle.core.specs.Text.Str use IsBoundary, between, is_utf8 };
+ghost { from native.Bool use ltb };
+ghost { from std.List use map };
 
 /// Whether `byte` is a token character of RFC 9110, section 5.6.2.
-pub(crate) fn is_token_byte(byte: u8) -> bool {
+pub(crate) fn is_token_byte(byte: u8) -> bool
+    ensures { result ≡ specs.is_token byte }
+{
     byte.is_ascii_alphanumeric()
         || matches!(
             byte,
@@ -15,14 +18,22 @@ pub(crate) fn is_token_byte(byte: u8) -> bool {
         )
 }
 
-/// Whether `byte` is one of `BLANKS`.
-pub(crate) fn is_blank(byte: u8) -> bool {
-    BLANKS.contains(&char::from(byte))
+/// Whether `byte` is a blank, a space or a tab, which may stand around a value and around `;`.
+pub(crate) fn is_blank(byte: u8) -> bool
+    ensures { result ≡ specs.is_blank byte }
+{
+    matches!(byte, b' ' | b'\t')
 }
 
 /// The position of the first byte of `text` from `start` on that is outside the class `is_inside`, or
 /// the length of `text`.
-pub(crate) fn end_of(text: &str, start: usize, is_inside: fn(u8) -> bool) -> usize {
+pub(crate) fn end_of<F: Fn(u8) -> bool>(text: &str, start: usize, is_inside: F) -> usize
+    ensures is_utf8 { is_utf8 text.now ≡ true }
+    ensures ends {
+        (test : ℕ → Bool) → ((byte : ℕ) (answer : Bool) → F-Fn.post is_inside byte answer → answer ≡ test byte)
+        → result ≡ specs.end_of test text.now start
+    }
+{
     let bytes = text.as_bytes();
     let mut index = start;
     while index < bytes.len() && is_inside(bytes[index]) {
@@ -31,55 +42,68 @@ pub(crate) fn end_of(text: &str, start: usize, is_inside: fn(u8) -> bool) -> usi
     index
 }
 
-/// `text` without the `BLANKS` at its end. `trim_end` would drop other white space too.
-pub(crate) fn trim_blank_end(text: &str) -> &str {
-    text.trim_end_matches(BLANKS)
+/// `text` without the blanks at its end. `trim_end` would drop other white space too.
+pub(crate) fn trim_blank_end(text: &str) -> &str
+    ensures { result.now ≡ specs.without_blank_end text.now }
+{
+    text.trim_end_matches([' ', '\t'])
 }
 
 /// The parameters of a header value, which stand in `text` from `index` on.
 pub(crate) struct Parameters<'a> {
     text: &'a str,
     index: usize,
+    ghost placed: { IsBoundary text.now index },
 }
 
 /// Splits the header value that stands in `text` from `start` on, blanks before it aside, into what
 /// stands before its first `;` and its parameters. `start` is at most the length of `text` and on the
 /// border of a character.
-pub(crate) fn split_value(text: &str, start: usize) -> (&str, Parameters<'_>) {
+pub(crate) fn split_value(text: &str, start: usize) -> (&str, Parameters<'_>)
+    requires { IsBoundary text.now start }
+    ensures value { result.0.now ≡ specs.first_value text.now start }
+    ensures parameters {
+        result.1.text.now ≡ text.now × (result.1.index ≡ specs.first_parameter text.now start)
+    }
+{
     let start = end_of(text, start, is_blank);
     let end = end_of(text, start, |byte| byte != b';');
     (trim_blank_end(&text[start..end]), Parameters { text, index: end })
 }
 
 impl<'a> Parameters<'a> {
-    /// Reads every parameter to the end of the text, and puts the value of each one that `wanted` names,
-    /// in any ASCII case, into the slot beside the name.
-    ///
-    /// The `Err` is a position in the text: of the first byte that breaks the grammar, of the opening
-    /// quote of a string with no end, or of the second parameter of a wanted name.
-    pub(crate) fn read_into(mut self, wanted: &mut [(&str, &mut Option<String>)]) -> Result<(), usize> {
+    /// The value of each parameter that `names` lists, in any ASCII case, at the place of its name.
+    pub(crate) fn read<const N: usize>(mut self, names: [&str; N]) -> Result<[Option<String>; N], usize>
+        ensures { result ≡ specs.parameters (map (λ name. name.now) names) self.text.now self.index }
+    {
+        let mut values = [const { None }; N];
         while self.skip_to_name()? {
             let start = self.index;
             let name = self.read_token()?;
             self.expect(b'=')?;
             let value = self.read_value()?;
-            for (wanted_name, slot) in wanted.iter_mut() {
-                if !name.eq_ignore_ascii_case(wanted_name) {
-                    continue;
-                }
-                if slot.is_some() {
+            if let Some(place) = names.iter().position(|wanted| name.eq_ignore_ascii_case(wanted)) {
+                if values[place].is_some() {
                     return Err(start);
                 }
-                **slot = Some(value);
-                break;
+                values[place] = Some(value);
             }
         }
-        Ok(())
+        Ok(values)
     }
 
     /// Skips to the name of the next parameter, and answers whether there is one. A `;` with nothing
     /// after it is skipped, as RFC 9110 allows.
-    fn skip_to_name(&mut self) -> Result<bool, usize> {
+    fn skip_to_name(&mut self) -> Result<bool, usize>
+        ensures place {
+            specs.next_name self.old.text.now self.old.index
+            ≡ elim result [ Ok _ ↦ Ok self.new.index | Err place ↦ Err place ]
+        }
+        ensures found {
+            elim result [ Ok found ↦ found ≡ ltb self.new.index (length self.old.text.now) | Err _ ↦ ⊤ ]
+        }
+        ensures text { self.new.text ≡ self.old.text }
+    {
         loop {
             self.index = end_of(self.text, self.index, is_blank);
             if self.index == self.text.len() {
@@ -93,7 +117,14 @@ impl<'a> Parameters<'a> {
         }
     }
 
-    fn expect(&mut self, byte: u8) -> Result<(), usize> {
+    fn expect(&mut self, byte: u8) -> Result<(), usize>
+        requires { byte < 0x80 }
+        ensures value {
+            result ≡ cond (specs.has_byte self.old.text.now self.old.index byte) (Ok tt) (Err self.old.index)
+        }
+        ensures place { result ≡ Ok tt → self.new.index ≡ self.old.index + 1 }
+        ensures text { self.new.text ≡ self.old.text }
+    {
         if self.index == self.text.len() || self.text.as_bytes()[self.index] != byte {
             return Err(self.index);
         }
@@ -101,7 +132,16 @@ impl<'a> Parameters<'a> {
         Ok(())
     }
 
-    fn read_token(&mut self) -> Result<&'a str, usize> {
+    fn read_token(&mut self) -> Result<&'a str, usize>
+        ensures place {
+            specs.token_end self.old.text.now self.old.index
+            ≡ elim result [ Ok _ ↦ Ok self.new.index | Err place ↦ Err place ]
+        }
+        ensures token {
+            elim result [ Ok token ↦ token.now ≡ between self.old.text.now self.old.index self.new.index | Err _ ↦ ⊤ ]
+        }
+        ensures text { self.new.text ≡ self.old.text }
+    {
         let text = self.text;
         let start = self.index;
         self.index = end_of(text, start, is_token_byte);
@@ -112,7 +152,13 @@ impl<'a> Parameters<'a> {
     }
 
     /// Reads a token or a quoted string, and gives it without the quotes.
-    fn read_value(&mut self) -> Result<String, usize> {
+    fn read_value(&mut self) -> Result<String, usize>
+        ensures value {
+            specs.parameter_value self.old.text.now self.old.index
+            ≡ elim result [ Ok value ↦ Ok (value, self.new.index) | Err place ↦ Err place ]
+        }
+        ensures text { self.new.text ≡ self.old.text }
+    {
         if self.index < self.text.len() && self.text.as_bytes()[self.index] == b'"' {
             return self.read_quoted();
         }
@@ -121,7 +167,14 @@ impl<'a> Parameters<'a> {
 
     /// Reads the quoted string whose opening quote stands at `index`. A backslash escapes a quote and
     /// a backslash alone; before any other character it stays, since browsers write one as it is.
-    fn read_quoted(&mut self) -> Result<String, usize> {
+    fn read_quoted(&mut self) -> Result<String, usize>
+        requires { specs.has_byte self.old.text.now self.old.index 0x22 ≡ true }
+        ensures value {
+            specs.parameter_value self.old.text.now self.old.index
+            ≡ elim result [ Ok value ↦ Ok (value, self.new.index) | Err place ↦ Err place ]
+        }
+        ensures text { self.new.text ≡ self.old.text }
+    {
         let text = self.text;
         let bytes = text.as_bytes();
         let open = self.index;
@@ -152,7 +205,9 @@ impl<'a> Parameters<'a> {
 
 /// Appends `text` as a quoted string, which `Parameters` reads back to `text` when it holds no control
 /// character.
-pub(crate) fn push_quoted(out: &mut String, text: &str) {
+pub(crate) fn push_quoted(out: &mut String, text: &str)
+    ensures { out.new ≡ out.old ++ specs.in_quotes text.now }
+{
     out.push('"');
     for character in text.chars() {
         if character == '"' || character == '\\' {

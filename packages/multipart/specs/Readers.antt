@@ -1,0 +1,170 @@
+-- What a `Reader` still answers, and what its private functions say of its fields.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Text.Str use between
+from Rattle.rattlebell__multipart.specs.Delimiters use delimiter, ends_at, matched, open_with, search, text_in
+from Rattle.rattlebell__multipart.specs.Headers use no_headers
+from Rattle.rattlebell__multipart.specs.Reading use
+    Answer, Phase, Signal, after, complete, data_byte, delimiter_line, fails_with, header_lines, most_body_bytes,
+    most_header_bytes, most_part_bytes, part_data, part_ends, part_starts, preamble, reads
+from Rattle.rattlebell__multipart.types use
+    Boundary, Complete, Data, DataEnd, DelimiterLine, Failed, Found, Headers, Moved, Part, PartEnd, Preamble, Starved,
+    delimiter-Match, error-ReadError, limits-Limits, reader-Event, reader-Found, reader-Progress, reader-Reader,
+    reader-State
+from RattleGenerated.Prelude use ⊤, ◌-◌
+from native.Bool use ltb
+from native.List use drop, length, take
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- The answer from `phase` on, when `more` is all of the body still to be pushed.
+abbrev pub from_phase : Phase → reader-Reader → (more : List ℕ) → Answer
+from_phase phase reader more =
+    let free = most_body_bytes reader.limits - reader.received in
+    reads reader.limits (text_in reader.delimiter) (reader.has_overflowed || ltb free (length more))
+      (reader.base + reader.scanned) reader.part_count phase (drop reader.scanned reader.buffer ++ take free more)
+
+-- What `reader` still answers from `state` on.
+abbrev pub rest_from : reader-State → reader-Reader → (more : List ℕ) → Answer
+rest_from (Preamble it) reader more =
+    from_phase (preamble (take (matched it) (delimiter (text_in reader.delimiter)))) reader more
+rest_from (DelimiterLine dashes place) reader more = from_phase (delimiter_line dashes place) reader more
+rest_from (Headers headers left) reader more =
+    from_phase (header_lines headers left (between reader.buffer reader.start reader.scanned)) reader more
+rest_from (Data left it) reader more =
+    from_phase
+      (part_data left (take (matched it) (delimiter (text_in reader.delimiter)))
+        (between reader.buffer reader.start reader.scanned))
+      reader more
+rest_from (DataEnd dashes) reader more = after [ part_ends ] (from_phase (delimiter_line dashes Boundary) reader more)
+rest_from Complete reader more = from_phase complete reader more
+rest_from (Failed error) reader more = fails_with error
+
+-- All that `reader` gives from now on and how the form ends, when `more` is all of the body still to be pushed.
+abbrev pub rest : reader-Reader → (more : List ℕ) → Answer
+rest reader more = rest_from reader.state reader more
+
+-- The signals that `event` stands for.
+abbrev pub signals_of : reader-Event → List Signal
+signals_of (Part part) = [ part_starts part ]
+signals_of (Data bytes) = map data_byte bytes.now
+signals_of PartEnd = [ part_ends ]
+
+abbrev pub data_found : (from to : ℕ) → reader-Found
+data_found from to = Data from to
+
+abbrev pub signals_in : reader-Found → (buffer : List ℕ) → List Signal
+signals_in (Part part) buffer = [ part_starts part ]
+signals_in (Data from to) buffer = map data_byte (between buffer from to)
+signals_in PartEnd buffer = [ part_ends ]
+
+abbrev pub given : reader-Progress → (buffer : List ℕ) → List Signal
+given (Found found) buffer = signals_in found buffer
+given Moved buffer = []
+given Starved buffer = []
+
+-- The state at the start of the headers of a part.
+abbrev pub first_headers : limits-Limits → reader-State
+first_headers limits = Headers no_headers (most_header_bytes limits)
+
+abbrev pub in_data : (left : ℕ) (it : delimiter-Match) → reader-State
+in_data left it = Data left it
+
+-- The state at the start of the data of a part.
+abbrev pub first_data : limits-Limits → reader-State
+first_data limits = in_data (most_part_bytes limits) (record { count = 2 })
+
+-- ---- What the private functions of a `Reader` rest on
+
+-- A match that is no whole delimiter, and at most the line end before the body longer than the bytes before `place`.
+abbrev pub Searching : (text : List ℕ) (count place : ℕ) → Type 0
+Searching text count place = (count < length (delimiter text)) × (count ≤ place + 2)
+
+-- What a state asks of the fields beside it: of `held` bytes from `start` to `scanned`, of the place of `scanned` in
+-- the body, and of the place where the buffer ends in it.
+abbrev pub Fits : reader-State → (text : List ℕ) (held place end received : ℕ) → Type 0
+Fits (Preamble it) text held place end received = Searching text (matched it) place × (end ≡ received)
+Fits (DelimiterLine _ _) text held place end received = end ≡ received
+Fits (Headers _ _) text held place end received = end ≡ received
+Fits (Data _ it) text held place end received =
+    Searching text (matched it) place × (held ≤ matched it) × (end ≡ received)
+Fits (DataEnd _) text held place end received = end ≡ received
+Fits Complete text held place end received = ⊤
+Fits (Failed _) text held place end received = ⊤
+
+abbrev pub FitsIn : reader-State → reader-Reader → Type 0
+FitsIn state reader =
+    Fits state (text_in reader.delimiter) (reader.scanned - reader.start) (reader.base + reader.scanned)
+      (reader.base + length reader.buffer) reader.received
+
+-- What a scan up to the next delimiter does to a reader and its match: it stands after the delimiter then, or at the
+-- end of its buffer.
+abbrev pub Scans :
+    (old : reader-Reader) (before : delimiter-Match) (is_found : Bool) (new : reader-Reader) (after : delimiter-Match)
+    → Type 0
+Scans old before is_found new after =
+    let whole = delimiter (text_in old.delimiter) in
+    elim (search whole (take (matched before) whole) (drop old.scanned old.buffer)) [
+      | ends_at size ↦ (is_found ≡ true) × (new ≡ record old { scanned = old.scanned + size })
+      | open_with end ↦
+          (is_found ≡ false) × (new ≡ record old { scanned = length old.buffer })
+          × (end ≡ take (matched after) whole) × (matched after < length whole)
+    ]
+
+-- What a step from `state` asks of the reader, which has given its own state away for it.
+abbrev pub Ready : reader-State → reader-Reader → Type 0
+Ready state reader = (reader.state ≡ Complete) × FitsIn state reader
+
+-- What is left to do from `state` on. Each step that is not out of bytes takes some of it.
+abbrev pub work : reader-State → reader-Reader → ℕ
+work state reader = 3 * (length reader.buffer - reader.scanned) + rank state
+  where
+    rank : reader-State → ℕ
+    rank (DataEnd _) = 2
+    rank Complete = 0
+    rank (Failed _) = 0
+    rank _ = 1
+
+-- That data found is a range of the buffer, and not empty.
+abbrev pub Lies : reader-Found → (buffer : List ℕ) → Type 0
+Lies (Data from to) buffer = (from < to) × (to ≤ length buffer)
+Lies _ buffer = ⊤
+
+-- That a reader in this state gives nothing without more bytes.
+abbrev pub IsWaiting : reader-State → Type 0
+IsWaiting (DataEnd _) = ⊥
+IsWaiting (Failed _) = ⊥
+IsWaiting _ = ⊤
+
+abbrev pub Advances : (progress : reader-Progress) (reader : reader-Reader) (next : reader-State) (before : ℕ) → Type 0
+Advances (Found found) reader next before = Lies found reader.buffer × (work next reader < before)
+Advances Moved reader next before = work next reader < before
+Advances Starved reader next before = (reader.scanned ≡ length reader.buffer) × IsWaiting next
+
+-- A step from `state` that gives `progress` and leaves the reader `new` in the state `next`.
+pub record Moves (state : reader-State) (old : reader-Reader) (next : reader-State) (progress : reader-Progress)
+    (new : reader-Reader) : Type 0 where
+  pub answers : (more : List ℕ) → rest_from state old more ≡ after (given progress new.buffer) (rest_from next new more)
+  pub fits : FitsIn next new
+  pub advances : Advances progress new next (work state old)
+
+-- A step from `state` that is at fault.
+abbrev pub Fails : (state : reader-State) (old : reader-Reader) (error : error-ReadError) → Type 0
+Fails state old error = (more : List ℕ) → rest_from state old more ≡ fails_with error
+
+-- What an outcome of `advance` says of the reader before and after it.
+pub record Gives (old : reader-Reader) (found : reader-Found) (new : reader-Reader) : Type 0 where
+  pub answers : (more : List ℕ) → rest old more ≡ after (signals_in found new.buffer) (rest new more)
+  pub lies : Lies found new.buffer
+  pub less : work new.state new < work old.state old
+
+pub record Waits (old new : reader-Reader) : Type 0 where
+  pub answers : (more : List ℕ) → rest old more ≡ rest new more
+  pub is_read : new.scanned ≡ length new.buffer
+  pub is_within : new.has_overflowed ≡ false
+  pub is_waiting : IsWaiting new.state
+
+pub record Stops (old : reader-Reader) (error : error-ReadError) (new : reader-Reader) : Type 0 where
+  pub answers : (more : List ℕ) → rest old more ≡ fails_with error
+  pub is_failed : new.state ≡ Failed error

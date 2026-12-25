@@ -1,0 +1,235 @@
+-- What a caller may rely on when it writes a form, and when it reads back what it wrote.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.rattlebell__multipart.specs.Boundaries use checked, content_type_of, form_data, named
+from Rattle.rattlebell__multipart.specs.Delimiters use Search, delimiter, ends_at, later, open_with, search
+from Rattle.rattlebell__multipart.specs.Headers use headers_of, line_end
+from Rattle.rattlebell__multipart.specs.Lemmas.Delimiters use boundary_bytes
+from Rattle.rattlebell__multipart.specs.Lemmas.Forms use
+    AreTexts, data_on, first_delimiter, form_ends, headers_run, part_begins
+from Rattle.rattlebell__multipart.specs.Lemmas.Searches use StandsIn, search_append, search_finds, search_misses
+from Rattle.rattlebell__multipart.specs.Lemmas.Values use
+    Plain, ReadsAs, gather_ends, reads_quoted, reads_token, turn_goes
+from Rattle.rattlebell__multipart.specs.Reading use
+    Signal, after, answer, data_byte, delimiter_line, most_body_bytes, most_header_bytes, most_part_bytes, most_parts,
+    part_ends, part_starts, read, reads
+from Rattle.rattlebell__multipart.specs.Syntax use
+    end_of, first_parameter, first_value, in_quotes, is_token, parameters, same_name
+from Rattle.rattlebell__multipart.specs.Writing use end_after, form_end, next_delimiter, part_start
+from Rattle.rattlebell__multipart.types use Boundary, BoundaryInBody, error-WriteError, limits-Limits, part-Part
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from native.Bool use eqb, ltb
+from native.List use length, lengths, take, take_of_length-le
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- However the data is cut
+
+abbrev pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (bytes ∷ more) = bytes ++ joined more
+
+-- The open end once `write` has taken each of the pieces, or why it refuses one.
+abbrev pub end_after_all : (text end : List ℕ) (pieces : List (List ℕ)) → Result (List ℕ) error-WriteError
+end_after_all text end [] = Ok end
+end_after_all text end (bytes ∷ more) = elim (end_after text (some end) bytes) [
+  | Ok next ↦ end_after_all text next more
+  | Err error ↦ Err error
+]
+
+-- The pieces are taken or refused as their bytes in one piece are.
+pub same_in_one : (text end : List ℕ) (pieces : List (List ℕ))
+    → end_after_all text end pieces ≡ end_after text (some end) (joined pieces)
+same_in_one text end [] = refl
+same_in_one text end (bytes ∷ more) =
+    by_end (search (delimiter text) end bytes) refl λ next. same_in_one text next more
+  where
+    refusal : Search → Result (List ℕ) error-WriteError
+    refusal (open_with next) = Ok next
+    refusal (ends_at _) = Err BoundaryInBody
+    opens : (it : Search) → refusal (later (length bytes) it) ≡ refusal it
+    opens (ends_at _) = refl
+    opens (open_with _) = refl
+    by_end : (it : Search) → search (delimiter text) end bytes ≡ it
+        → ((next : List ℕ) → end_after_all text next more ≡ end_after text (some next) (joined more))
+        → end_after_all text end (bytes ∷ more) ≡ end_after text (some end) (bytes ++ joined more)
+    by_end (ends_at place) is _ = grind only (is, search_append (delimiter text) end bytes (joined more))
+    by_end (open_with next) is known =
+        grind only (is, known next, search_append (delimiter text) end bytes (joined more),
+          opens (search (delimiter text) next (joined more)))
+
+-- The data of a part is refused exactly when the delimiter stands in it, a line end before it assumed.
+pub refused : (text : List ℕ) (pieces : List (List ℕ)) → end_after_all text line_end pieces ≡ Err BoundaryInBody
+    → StandsIn (delimiter text) (line_end ++ joined pieces)
+refused text pieces is = by_end (search (delimiter text) line_end (joined pieces)) refl
+  where
+    by_end : (it : Search) → search (delimiter text) line_end (joined pieces) ≡ it
+        → StandsIn (delimiter text) (line_end ++ joined pieces)
+    by_end (ends_at place) ends = search_finds (delimiter text) line_end (joined pieces) place ends
+    by_end (open_with end) ends = absurd (grind only (is, same_in_one text line_end pieces, ends))
+
+pub taken : (text : List ℕ) (pieces : List (List ℕ)) (end : List ℕ) → end_after_all text line_end pieces ≡ Ok end
+    → ¬ StandsIn (delimiter text) (line_end ++ joined pieces)
+taken text pieces end is = by_end (search (delimiter text) line_end (joined pieces)) refl
+  where
+    by_end : (it : Search) → search (delimiter text) line_end (joined pieces) ≡ it
+        → ¬ StandsIn (delimiter text) (line_end ++ joined pieces)
+    by_end (ends_at place) ends = absurd (grind only (is, same_in_one text line_end pieces, ends))
+    by_end (open_with last) ends = search_misses (delimiter text) line_end (joined pieces) last omega ends
+
+-- ---- The boundary in the header of the message
+
+named_by : (header text : List ℕ) (place : ℕ) → same_name (first_value header 0) form_data ≡ true
+    → first_parameter header 0 ≡ place → parameters [ bytes "boundary" ] header place ≡ Ok [ some text ]
+    → named header ≡ checked text
+named_by header text place is_form starts values = grind only (is_form, starts, values)
+
+-- What `from_content_type` reads in the value that `content_type` gives is the boundary itself.
+pub named_again : (text : List ℕ) → checked text ≡ Ok text → named (content_type_of text) ≡ Ok text
+unfolding native.List.replicate
+named_again text valid = by_token (eqb (end_of is_token text 0) (length text)) refl
+  where
+    header : List ℕ → List ℕ
+    header value = form_data ++ 0x3b ∷ 0x20 ∷ (bytes "boundary" ++ 0x3d ∷ value)
+    size_of : (value : List ℕ)
+        → length form_data + (length (bytes "boundary") + 3 + length value) ≡ length (header value)
+    size_of value = grind (lengths)
+    values_are : (value : List ℕ) → ReadsAs value text (length value)
+        → parameters [ bytes "boundary" ] (header value) (length form_data) ≡ Ok [ some text ]
+    values_are value reads =
+        let wanted = [ bytes "boundary" ] in
+        gather_ends (length (header value)) wanted [ none ] [ some text ] (header value) (length form_data)
+          (length form_data + (length (bytes "boundary") + 3 + length value)) (grind only (size_of value))
+          (turn_goes wanted [ none ] form_data (bytes "boundary") value text (length value) 0 refl omega refl
+            reads refl refl)
+          (size_of value)
+    is_named : (value : List ℕ) → ReadsAs value text (length value) → named (header value) ≡ Ok text
+    is_named value reads =
+        named_by (header value) text (length form_data) refl refl (values_are value reads) ∙ valid
+    by_size : (it : ℕ) → length text ≡ it → 0 < length text
+    by_size zero is = absurd (grind only (valid, is))
+    by_size (suc size) is = grind only is
+    by_token : (it : Bool) → eqb (end_of is_token text 0) (length text) ≡ it → named (content_type_of text) ≡ Ok text
+    by_token true is =
+        let some_byte : 0 < length text = by_size (length text) refl in
+        let reads = reads_token text some_byte (grind only is) in
+        let written : content_type_of text ≡ header text = grind only is in
+        ap named written ∙ is_named text reads
+    by_token false is =
+        let plain : Plain text = λ index byte found. grind (boundary_bytes text valid index byte found) in
+        let reads : ReadsAs (in_quotes text) text (length (in_quotes text)) =
+          subst (λ it. ReadsAs it text (length (in_quotes text))) (append-nil (in_quotes text))
+            (reads_quoted text [] plain) in
+        let written : content_type_of text ≡ header (in_quotes text) = grind only is in
+        ap named written ∙ is_named (in_quotes text) reads
+
+-- ---- A form, read back
+
+-- What `start_part`, `write` for each piece of its data, and `finish` append for these parts, or the first refusal.
+-- `end` is the open end of the `Writer`, `none` for a new one.
+abbrev pub written : (text : List ℕ) (end : Option (List ℕ)) (form : List (part-Part × List (List ℕ)))
+    → Result (List ℕ) error-WriteError
+written text end [] = Ok (form_end text end)
+written text end ((part, pieces) ∷ more) = elim (part_start text end part) [
+  | Err error ↦ Err error
+  | Ok start ↦ elim (end_after_all text line_end pieces) [
+    | Err error ↦ Err error
+    | Ok next ↦ elim (written text (some next) more) [
+      | Err error ↦ Err error
+      | Ok rest ↦ Ok (start ++ (joined pieces ++ rest))
+    ]
+  ]
+]
+
+-- What a `Reader` should give for them.
+abbrev pub said_by : (form : List (part-Part × List (List ℕ))) → List Signal
+said_by [] = []
+said_by ((part, pieces) ∷ more) = part_starts part ∷ (map data_byte (joined pieces) ++ part_ends ∷ said_by more)
+
+-- That the parts are text and within the limits on one part.
+abbrev pub AreFit : (limits : limits-Limits) (form : List (part-Part × List (List ℕ))) → Type 0
+AreFit limits [] = ⊤
+AreFit limits ((part, pieces) ∷ more) =
+    AreTexts part × ((headers : List ℕ) → headers_of part ≡ Ok headers → length headers ≤ most_header_bytes limits)
+    × (length (joined pieces) ≤ most_part_bytes limits) × AreFit limits more
+
+-- What stands after the first delimiter of a form says the form.
+form_run : (limits : limits-Limits) (text : List ℕ) → checked text ≡ Ok text
+    → (end : Option (List ℕ)) (form : List (part-Part × List (List ℕ))) (body : List ℕ)
+    → written text end form ≡ Ok body
+    → AreFit limits form → (parts : ℕ) → parts + length form ≤ most_parts limits
+    → (rest : List ℕ) × (body ≡ next_delimiter text end ++ rest)
+      × ((place dashes : ℕ)
+        → reads limits text false place parts (delimiter_line dashes Boundary) rest ≡ answer (said_by form) (Ok tt))
+form_run limits text valid end [] body is _ parts _ =
+    ([ 0x2d, 0x2d, 0x0d, 0x0a ], grind only (is, append_assoc),
+        λ place dashes. form_ends limits text place parts dashes)
+form_run limits text valid end ((part, pieces) ∷ more) body is (texts, short, small, others) parts room =
+    by_headers (headers_of part) refl λ next bytes later.
+      form_run limits text valid (some next) more bytes later others (suc parts) (grind only room)
+  where
+    data_bytes : List ℕ
+    data_bytes = joined pieces
+    still_open : (next : List ℕ) → end_after_all text line_end pieces ≡ Ok next
+        → search (delimiter text) line_end data_bytes ≡ open_with next
+    still_open next taken_all =
+        by_search (search (delimiter text) line_end data_bytes) refl
+          (sym (same_in_one text line_end pieces) ∙ taken_all)
+      where
+        by_search : (it : Search) → search (delimiter text) line_end data_bytes ≡ it
+            → end_after text (some line_end) data_bytes ≡ Ok next
+            → search (delimiter text) line_end data_bytes ≡ open_with next
+        by_search (ends_at _) found taken_all = absurd (grind only (found, taken_all))
+        by_search (open_with _) found taken_all = grind only (found, taken_all)
+    Runs : (parts : ℕ) (end : Option (List ℕ)) (body : List ℕ) (signals : List Signal) → Type 0
+    Runs parts end body signals = (rest : List ℕ) × (body ≡ next_delimiter text end ++ rest)
+      × ((place dashes : ℕ)
+        → reads limits text false place parts (delimiter_line dashes Boundary) rest ≡ answer signals (Ok tt))
+    Known : Type 0
+    Known = (next bytes : List ℕ) → written text (some next) more ≡ Ok bytes
+        → Runs (suc parts) (some next) bytes (said_by more)
+    Goal : Type 0
+    Goal = Runs parts end body (said_by ((part, pieces) ∷ more))
+    by_rest : Known → (headers : List ℕ) → headers_of part ≡ Ok headers → (next : List ℕ)
+        → end_after_all text line_end pieces ≡ Ok next
+        → (it : Result (List ℕ) error-WriteError) → written text (some next) more ≡ it → Goal
+    by_rest known headers are next taken_all (Err error) fault = absurd (grind only (is, are, taken_all, fault))
+    by_rest known headers are next taken_all (Ok bytes) later =
+        let (rest, bytes_are, reads_on) = known next bytes later in
+        let after_headers = data_bytes ++ (delimiter text ++ rest) in
+        let whole : (next_delimiter text end ++ line_end ++ headers) ++ (data_bytes ++ bytes) ≡ body =
+          grind only (is, are, taken_all, later) in
+        (0x0d ∷ 0x0a ∷ (headers ++ after_headers), grind only (whole, bytes_are, append_assoc), λ place dashes.
+          let (after_it, dashes_after, data_said) =
+            data_on limits text false (suc (suc place) + length headers) (suc parts) (most_part_bytes limits)
+              data_bytes next rest valid (still_open next taken_all) small in
+          let headers_said =
+            headers_run limits text false (suc (suc place)) (suc parts) part headers after_headers are texts
+              (short headers are) in
+          let begun =
+            part_begins limits text false place parts dashes (headers ++ after_headers) (grind only room) in
+          begun ∙ (headers_said ∙ ap (after [ part_starts part ]) (data_said
+            ∙ ap (λ it. after (map data_byte data_bytes) (after [ part_ends ] it)) (reads_on after_it dashes_after))))
+    by_data : Known → (headers : List ℕ) → headers_of part ≡ Ok headers
+        → (it : Result (List ℕ) error-WriteError) → end_after_all text line_end pieces ≡ it → Goal
+    by_data known headers are (Err error) fault = absurd (grind only (is, are, fault))
+    by_data known headers are (Ok next) taken_all =
+        by_rest known headers are next taken_all (written text (some next) more) refl
+    by_headers : (it : Result (List ℕ) error-WriteError) → headers_of part ≡ it → Known → Goal
+    by_headers (Err error) fault _ = absurd (grind only (is, fault))
+    by_headers (Ok headers) are known = by_data known headers are (end_after_all text line_end pieces) refl
+
+-- A form that a `Writer` takes reads back to the same parts and the same data, and is complete, under limits it fits.
+pub read_again : (limits : limits-Limits) (text : List ℕ) → checked text ≡ Ok text
+    → (form : List (part-Part × List (List ℕ))) (body : List ℕ) → written text none form ≡ Ok body
+    → AreFit limits form → length form ≤ most_parts limits → length body ≤ most_body_bytes limits
+    → read limits text body ≡ answer (said_by form) (Ok tt)
+read_again limits text valid form body is fits few small =
+    let (rest, body_is, reads_on) = form_run limits text valid none form body is fits 0 (grind only few) in
+    let (place, dashes, starts) = first_delimiter limits text false rest valid in
+    let whole : take (most_body_bytes limits) body ≡ body = take_of_length-le body small in
+    let within : ltb (most_body_bytes limits) (length body) ≡ false = grind only small in
+    grind only (whole, within, body_is, starts, reads_on place dashes)
