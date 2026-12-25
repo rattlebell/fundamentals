@@ -19,7 +19,7 @@ definition of Argon2 written from the RFC, `Phc.antt` one of the PHC string.
 - `hash` returns its algorithm, its parameters, the salt, and exactly the tag of 32 bytes that the RFC defines for them.
 - `verify` compares the stored tag with exactly the one that the RFC defines for the password: `Ok(())` says that they
   are equal, `Mismatch` that they differ. So it never answers `Mismatch` to what `hash` made with the same password and
-  the same secret.
+  the same secret, also where the hash was made under another algorithm or other parameters.
 - `needs_rehash` returns true exactly for another algorithm, less memory, fewer passes, or a tag of less than 32 bytes.
 - `to_phc_string` writes exactly the string of the hash, 198 bytes at most, and no two hashes have the same string.
 - `parse` and `parse_with` take exactly the strings that `to_phc_string` writes, up to the limits, and read back the hash
