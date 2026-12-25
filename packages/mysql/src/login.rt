@@ -12,9 +12,6 @@ use crate::wire::{lossy_text, write_length_encoded, write_nul_terminated, Reader
 /// The version of the protocol a greeting starts with.
 const PROTOCOL_VERSION: u8 = 10;
 
-/// What MariaDB before 11 puts before its version, a mark for old replicas and no part of it.
-const REPLICA_MARK: &[u8] = b"5.5.5-";
-
 // The bits of the capabilities.
 /// Tells MariaDB that the client is one of MySQL; a login without it is that of a client of MariaDB.
 const WITH_LONG_PASSWORD: u32 = 0x0001;
@@ -62,11 +59,14 @@ const FIRST_NONCE_BYTES: usize = 8;
 /// The first byte of the packet by which the server asks for another method.
 const SWITCH_HEADER: u8 = 0xfe;
 
+/// The first byte of the packet by which a method of authentication says one byte of its own.
+const METHOD_HEADER: u8 = 0x01;
+
 /// What `caching_sha2_password` says where its cache holds the password: an OK follows.
-const FAST_PATH: [u8; 2] = [0x01, 0x03];
+const FAST_PATH: u8 = 0x03;
 
 /// What `caching_sha2_password` says where it needs the password itself.
-const FULL_PATH: [u8; 2] = [0x01, 0x04];
+const FULL_PATH: u8 = 0x04;
 
 /// A login that has not ended. It holds the password, so it has no `Debug`, no comparison, and no
 /// `Hash`.
@@ -113,13 +113,17 @@ pub enum Step {
 }
 
 impl Login {
-    pub fn new(options: &Options) -> Login {
+    pub fn new(options: &Options) -> Login
+        ensures { result ≡ specs.new_login options.now }
+    {
         Login { options: options.clone(), state: State::Ungreeted }
     }
 
     /// Takes the next payload of the server.
-    pub fn take(&mut self, payload: &[u8]) -> Result<Step, ConnectionError> {
-        if payload.first() == Some(&ERROR_HEADER) {
+    pub fn take(&mut self, payload: &[u8]) -> Result<Step, ConnectionError>
+        ensures { specs.outcome result self.new ≡ specs.login_step payload.now self.old }
+    {
+        if matches!(payload.first(), Some(&ERROR_HEADER)) {
             return Err(closed_by_server(payload));
         }
         let (greeting, due) = match &mut self.state {
@@ -128,7 +132,7 @@ impl Login {
         };
         match (*due, payload) {
             (Due::Verdict { .. } | Due::Acceptance, [OK_HEADER, ..]) => {
-                let (_, transaction) = read_ok(payload).map_err(ConnectionError::Protocol)?;
+                let (_, transaction) = read_ok(payload).map_err(|error| ConnectionError::Protocol(error))?;
                 Ok(Step::Accepted { greeting: greeting.clone(), transaction })
             }
             (Due::Verdict { may_switch: true, .. }, [SWITCH_HEADER, ..]) => {
@@ -136,11 +140,11 @@ impl Login {
                 *due = Due::Verdict { method, may_switch: false };
                 Ok(Step::Send(method.answer(&self.options.password, &nonce)))
             }
-            (Due::Verdict { method: Method::CachingSha2Password, .. }, _) if payload == FAST_PATH => {
+            (Due::Verdict { method: Method::CachingSha2Password, .. }, [METHOD_HEADER, FAST_PATH]) => {
                 *due = Due::Acceptance;
                 Ok(Step::Wait)
             }
-            (Due::Verdict { method: Method::CachingSha2Password, .. }, _) if payload == FULL_PATH => {
+            (Due::Verdict { method: Method::CachingSha2Password, .. }, [METHOD_HEADER, FULL_PATH]) => {
                 // The options that demand TLS never get here without it.
                 if !self.options.demands_tls {
                     return Err(ConnectionError::PasswordNeedsTls);
@@ -155,12 +159,16 @@ impl Login {
     }
 
     /// Whether the login waits for the caller to start TLS.
-    pub fn awaits_tls(&self) -> bool {
+    pub fn awaits_tls(&self) -> bool
+        ensures { result ≡ specs.awaits_tls self.now }
+    {
         matches!(self.state, State::Greeted { due: Due::Tls, .. })
     }
 
     /// Goes on over TLS with the login packet it answers, or `None` where the login does not wait for it.
-    pub fn tls_established(&mut self) -> Option<Vec<u8>> {
+    pub fn tls_established(&mut self) -> Option<Vec<u8>>
+        ensures { (result, self.new) ≡ specs.login_over_tls self.old }
+    {
         match &mut self.state {
             State::Greeted { greeting, due } if matches!(due, Due::Tls) => {
                 let (packet, verdict) = login_packet(&self.options, &greeting.nonce);
@@ -171,8 +179,10 @@ impl Login {
         }
     }
 
-    fn take_greeting(&mut self, payload: &[u8]) -> Result<Step, ConnectionError> {
-        let (greeting, capabilities) = read_greeting(payload).map_err(ConnectionError::Protocol)?;
+    fn take_greeting(&mut self, payload: &[u8]) -> Result<Step, ConnectionError>
+        ensures { specs.outcome result self.new ≡ specs.take_greeting payload.now self.old }
+    {
+        let (greeting, capabilities) = read_greeting(payload).map_err(|error| ConnectionError::Protocol(error))?;
         if self.options.demands_tls {
             if capabilities & WITH_TLS == 0 {
                 return Err(ConnectionError::TlsUnavailable);
@@ -187,22 +197,25 @@ impl Login {
 }
 
 /// Reads the greeting, and the capabilities of the server, among which are all `REQUIRED` ones.
-fn read_greeting(payload: &[u8]) -> Result<(Greeting, u32), ProtocolError> {
+fn read_greeting(payload: &[u8]) -> Result<(Greeting, u32), ProtocolError>
+    ensures { result ≡ specs.read_greeting payload.now }
+{
     let mut reader = Reader::new(payload, "greeting");
     let version = reader.u8()?;
     if version != PROTOCOL_VERSION {
         return Err(ProtocolError::UnsupportedVersion { version });
     }
-    let marked_version = reader.nul_terminated()?;
-    let server_version = lossy_text(marked_version.strip_prefix(REPLICA_MARK).unwrap_or(marked_version));
+    let server_version = lossy_text(without_replica_mark(reader.nul_terminated()?));
     let connection_id = reader.u32()?;
     let nonce_start = reader.bytes(FIRST_NONCE_BYTES)?;
     reader.u8()?;
     let low_capabilities = reader.u16()?;
     // The collation of the server and its status, which the first OK tells again.
     reader.bytes(3)?;
-    let capabilities = u32::from(low_capabilities) | u32::from(reader.u16()?) << 16;
-    if capabilities & REQUIRED != REQUIRED {
+    let high_capabilities = reader.u16()?;
+    let capabilities = u32::from(low_capabilities) | u32::from(high_capabilities) << 16;
+    prove! { capabilities ≡ low_capabilities + 2 ^ 16 * high_capabilities };
+    if !has_required(capabilities) {
         return Err(ProtocolError::MissingCapabilities);
     }
     reader.expect(ANNOUNCED_NONCE_BYTES)?;
@@ -218,29 +231,52 @@ fn read_greeting(payload: &[u8]) -> Result<(Greeting, u32), ProtocolError> {
     Ok((Greeting { server_version, connection_id, nonce }, capabilities))
 }
 
+fn has_required(capabilities: u32) -> bool
+    ensures { result ≡ specs.has_required capabilities }
+{
+    capabilities & REQUIRED == REQUIRED
+}
+
+/// The version of a server without the `5.5.5-` that MariaDB before 11 puts before it, a mark for old
+/// replicas and no part of it.
+fn without_replica_mark(version: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.without_replica_mark version.now }
+{
+    match version {
+        [b'5', b'.', b'5', b'.', b'5', b'-', version @ ..] => version,
+        _ => version,
+    }
+}
+
 /// Reads the request for another method, with the nonce that method has to answer.
-fn read_switch(payload: &[u8]) -> Result<(Method, [u8; NONCE_BYTES]), ConnectionError> {
+fn read_switch(payload: &[u8]) -> Result<(Method, [u8; NONCE_BYTES]), ConnectionError>
+    ensures { result ≡ specs.read_switch payload.now }
+{
     if payload.len() == 1 {
         // Servers from before 4.1 name no method, since they had one alone.
         return Err(unsupported("mysql_old_password"));
     }
     let mut reader = Reader::new(payload, "switch of the authentication method");
-    reader.u8().map_err(ConnectionError::Protocol)?;
-    let name = reader.nul_terminated().map_err(ConnectionError::Protocol)?;
+    reader.u8().map_err(|error| ConnectionError::Protocol(error))?;
+    let name = reader.nul_terminated().map_err(|error| ConnectionError::Protocol(error))?;
     // The nonce of an unknown method may have any form, so the name is judged first.
     let method = Method::named(name).ok_or_else(|| unsupported(&lossy_text(name)))?;
-    let nonce = read_switch_nonce(&mut reader).map_err(ConnectionError::Protocol)?;
+    let nonce = read_switch_nonce(&mut reader).map_err(|error| ConnectionError::Protocol(error))?;
     Ok((method, nonce))
 }
 
-fn read_switch_nonce(reader: &mut Reader<'_>) -> Result<[u8; NONCE_BYTES], ProtocolError> {
+fn read_switch_nonce(reader: &mut Reader<'_>) -> Result<[u8; NONCE_BYTES], ProtocolError>
+    ensures { result ≡ specs.whole reader.old.part.now specs.switch_nonce reader.old.rest.now }
+{
     let nonce = reader.array()?;
     reader.expect(0)?;
     reader.finish()?;
     Ok(nonce)
 }
 
-fn unsupported(method: &str) -> ConnectionError {
+fn unsupported(method: &str) -> ConnectionError
+    ensures { result ≡ types.UnsupportedAuthentication method.now }
+{
     ConnectionError::UnsupportedAuthentication { method: String::from(method) }
 }
 
@@ -248,7 +284,9 @@ fn unsupported(method: &str) -> ConnectionError {
 ///
 /// It always answers by `caching_sha2_password`: a server whose account has another method asks for that
 /// one then, whatever its greeting named.
-fn login_packet(options: &Options, nonce: &[u8; NONCE_BYTES]) -> (Vec<u8>, Due) {
+fn login_packet(options: &Options, nonce: &[u8; NONCE_BYTES]) -> (Vec<u8>, Due)
+    ensures { result ≡ (specs.login_packet options.now nonce.now, specs.first_verdict) }
+{
     let method = Method::CachingSha2Password;
     let mut packet = login_start(options);
     write_nul_terminated(&mut packet, &options.user);
@@ -261,7 +299,9 @@ fn login_packet(options: &Options, nonce: &[u8; NONCE_BYTES]) -> (Vec<u8>, Due) 
 }
 
 /// The start of the login packet, which alone is the request for TLS.
-fn login_start(options: &Options) -> Vec<u8> {
+fn login_start(options: &Options) -> Vec<u8>
+    ensures { result ≡ specs.login_start options.now }
+{
     let mut capabilities = ALWAYS_SENT;
     if options.database.is_some() {
         capabilities |= WITH_DATABASE;
