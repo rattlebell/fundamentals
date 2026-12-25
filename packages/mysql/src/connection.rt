@@ -2,6 +2,8 @@
 
 //! The connection: its phases, and the hand-over of each packet to the login or to the command.
 
+use std::lang::rust::native::PartialEq;
+
 use crate::authentication::NONCE_BYTES;
 use crate::binary::write_parameters;
 use crate::error::{ConnectionError, ProtocolError, SendError};
@@ -53,7 +55,9 @@ enum Phase {
 
 impl Connection {
     /// A connection at its start, which logs in as `options` say.
-    pub fn new(options: &Options) -> Connection {
+    pub fn new(options: &Options) -> Connection
+        ensures { result ≡ specs.new_connection options.now }
+    {
         Connection {
             phase: Phase::LoggingIn(Login::new(options)),
             packets: PacketStream::new(options.limits),
@@ -66,14 +70,19 @@ impl Connection {
     /// The bytes to write to the socket, each answered once. Call it after `next_event` answered
     /// `Event::StartTls` or `None`, and after each call that sends something. A connection that failed has
     /// none.
-    pub fn take_output(&mut self) -> Vec<u8> {
+    pub fn take_output(&mut self) -> Vec<u8>
+        ensures { result ≡ self.old.packets.output }
+        ensures empties { self.new ≡ record self.old { packets = record self.old.packets { output = [] } } }
+    {
         self.packets.take_output()
     }
 
     /// Takes `bytes` as the next part of what the socket received, or of what TLS made of it. They are
     /// only stored; `next_event` reads them, so call it until it answers `None` before you take more from
     /// the socket.
-    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), ConnectionError> {
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), ConnectionError>
+        ensures { (result, self.new) ≡ specs.receive bytes.now self.old }
+    {
         self.check_open()?;
         self.packets.receive(bytes);
         Ok(())
@@ -81,7 +90,9 @@ impl Connection {
 
     /// The next event of the bytes received, or `None` until more of them arrive. Call `take_output`
     /// after the `None`, since the login may have more to send then.
-    pub fn next_event(&mut self) -> Result<Option<Event>, ConnectionError> {
+    pub fn next_event(&mut self) -> Result<Option<Event>, ConnectionError>
+        ensures { (result, self.new) ≡ specs.next_event self.old }
+    {
         self.check_open()?;
         let read = self.read_event();
         if let Err(error) = &read {
@@ -94,13 +105,18 @@ impl Connection {
     /// bytes of `take_output` go through TLS, and those of `receive` come from it.
     ///
     /// Check the certificate of the server first: the password is sent on the word of this call.
-    pub fn tls_established(&mut self) -> Result<(), SendError> {
-        self.check_open().map_err(SendError::Failed)?;
-        let sent = self.go_on_over_tls();
-        if let Err(SendError::Failed(error)) = &sent {
+    pub fn tls_established(&mut self) -> Result<(), SendError>
+        ensures { (result, self.new) ≡ specs.tls_established self.old }
+    {
+        self.check_open().map_err(|error| SendError::Failed(error))?;
+        let Phase::LoggingIn(login) = &mut self.phase else { return Err(SendError::TlsNotRequested) };
+        let Some(packet) = login.tls_established() else { return Err(SendError::TlsNotRequested) };
+        if let Err(error) = self.check_nothing_before_tls() {
             self.fail(error.clone());
+            return Err(SendError::Failed(error));
         }
-        sent
+        self.packets.write(&packet);
+        Ok(())
     }
 
     /// Runs `statement` as it stands, whose rows come in the text protocol.
@@ -109,21 +125,27 @@ impl Connection {
     /// `Event::Row`s, or `Event::Failed` ends them all. It holds one statement, since the connection never
     /// allows the server to take several. Never write a value into it: a value belongs into the
     /// parameters of a prepared statement, where it cannot change what the statement does.
-    pub fn query(&mut self, statement: &str) -> Result<(), SendError> {
+    pub fn query(&mut self, statement: &str) -> Result<(), SendError>
+        ensures { (result, self.new) ≡ specs.query statement.now self.old }
+    {
         self.check_idle()?;
         self.start(Command::Query, statement.as_bytes())
     }
 
     /// Has the server prepare `statement`, where a `?` stands for each parameter. `Event::Prepared`
     /// answers it, or `Event::Failed`.
-    pub fn prepare(&mut self, statement: &str) -> Result<(), SendError> {
+    pub fn prepare(&mut self, statement: &str) -> Result<(), SendError>
+        ensures { (result, self.new) ≡ specs.prepare statement.now self.old }
+    {
         self.check_idle()?;
         self.start(Command::Prepare, statement.as_bytes())
     }
 
     /// Runs the prepared `statement` with `parameters`, one for each `?` in their order. The events are
     /// those of `query`, whose rows come in the binary protocol.
-    pub fn execute(&mut self, statement: &Statement, parameters: &[Value]) -> Result<(), SendError> {
+    pub fn execute(&mut self, statement: &Statement, parameters: &[Value]) -> Result<(), SendError>
+        ensures { (result, self.new) ≡ specs.execute statement.now parameters.now self.old }
+    {
         self.check_idle()?;
         self.check_own(statement)?;
         let (expected, given) = (statement.parameter_count(), parameters.len());
@@ -138,7 +160,9 @@ impl Connection {
 
     /// Has the server forget `statement`, which no `execute` may name after it. The server does not
     /// answer, so no event comes and the connection stays idle.
-    pub fn close_statement(&mut self, statement: &Statement) -> Result<(), SendError> {
+    pub fn close_statement(&mut self, statement: &Statement) -> Result<(), SendError>
+        ensures { (result, self.new) ≡ specs.close_statement statement.now self.old }
+    {
         self.check_idle()?;
         self.check_own(statement)?;
         self.send(CLOSE_STATEMENT, &statement.id.to_le_bytes())
@@ -146,14 +170,18 @@ impl Connection {
 
     /// Asks the server whether it is there, which `Event::Completed` answers. It also tells the state of
     /// the transaction again after an `Event::Failed`.
-    pub fn ping(&mut self) -> Result<(), SendError> {
+    pub fn ping(&mut self) -> Result<(), SendError>
+        ensures { (result, self.new) ≡ specs.ping self.old }
+    {
         self.check_idle()?;
         self.start(Command::Ping, &[])
     }
 
     /// Ends the connection, and answers the last bytes to write before the socket is closed: the output
     /// not taken yet and, where the connection is idle, the word to the server that it ends.
-    pub fn quit(self) -> Vec<u8> {
+    pub fn quit(self) -> Vec<u8>
+        ensures { result ≡ specs.quit self }
+    {
         let mut packets = self.packets;
         if matches!(self.phase, Phase::Idle) {
             packets.start_command();
@@ -163,25 +191,33 @@ impl Connection {
     }
 
     /// Whether the connection takes a command: the login and every command have ended.
-    pub fn is_idle(&self) -> bool {
+    pub fn is_idle(&self) -> bool
+        ensures { result ≡ specs.is_idle self.now }
+    {
         matches!(self.phase, Phase::Idle)
     }
 
     /// The state of the transaction, by the last thing the server said about it. Before the end of the
     /// login it is `TransactionState::None`.
-    pub fn transaction(&self) -> TransactionState {
+    pub fn transaction(&self) -> TransactionState
+        ensures { result ≡ self.now.transaction }
+    {
         self.transaction
     }
 
-    fn check_open(&self) -> Result<(), ConnectionError> {
+    fn check_open(&self) -> Result<(), ConnectionError>
+        ensures { result ≡ specs.check_open self.now }
+    {
         match &self.phase {
             Phase::LoggingIn(_) | Phase::Idle | Phase::Exchanging(_) => Ok(()),
             Phase::Failed(error) => Err(error.clone()),
         }
     }
 
-    fn check_idle(&self) -> Result<(), SendError> {
-        self.check_open().map_err(SendError::Failed)?;
+    fn check_idle(&self) -> Result<(), SendError>
+        ensures { result ≡ specs.check_idle self.now }
+    {
+        self.check_open().map_err(|error| SendError::Failed(error))?;
         if self.is_idle() {
             Ok(())
         } else {
@@ -190,8 +226,10 @@ impl Connection {
     }
 
     /// Refuses a statement another connection prepared.
-    fn check_own(&self, statement: &Statement) -> Result<(), SendError> {
-        if statement.nonce == self.nonce {
+    fn check_own(&self, statement: &Statement) -> Result<(), SendError>
+        ensures { result ≡ specs.check_own statement.now self.now }
+    {
+        if PartialEq::eq(&statement.nonce, &self.nonce) {
             Ok(())
         } else {
             Err(SendError::ForeignStatement)
@@ -199,14 +237,18 @@ impl Connection {
     }
 
     /// Sends `command` with `body` behind its first byte, and waits for its answer.
-    fn start(&mut self, command: Command, body: &[u8]) -> Result<(), SendError> {
+    fn start(&mut self, command: Command, body: &[u8]) -> Result<(), SendError>
+        ensures { (result, self.new) ≡ specs.start command body.now self.old }
+    {
         self.send(command.code(), body)?;
         self.phase = Phase::Exchanging(Exchange::new(command, self.nonce, self.limits));
         Ok(())
     }
 
     /// Puts the command of the first byte `code` into the output, unless it is beyond the limit.
-    fn send(&mut self, code: u8, body: &[u8]) -> Result<(), SendError> {
+    fn send(&mut self, code: u8, body: &[u8]) -> Result<(), SendError>
+        ensures { (result, self.new) ≡ specs.send code body.now self.old }
+    {
         let limit = self.limits.max_packet_bytes();
         // The code takes one byte more.
         if body.len() >= limit {
@@ -219,13 +261,17 @@ impl Connection {
 
     /// Ends the connection, which answers `error` to every later call, and drops every byte of both
     /// directions.
-    fn fail(&mut self, error: ConnectionError) {
+    fn fail(&mut self, error: ConnectionError)
+        ensures { self.new ≡ specs.failed error self.old }
+    {
         self.phase = Phase::Failed(error);
         self.packets = PacketStream::new(self.limits);
     }
 
-    /// Reads packets until one of them is an event.
-    fn read_event(&mut self) -> Result<Option<Event>, ConnectionError> {
+    /// Reads packets until one of them is an event. The caller ends the connection on an error.
+    fn read_event(&mut self) -> Result<Option<Event>, ConnectionError>
+        ensures { (result, specs.ended result self.new) ≡ specs.read_event self.old }
+    {
         loop {
             if matches!(&self.phase, Phase::LoggingIn(login) if login.awaits_tls()) {
                 self.check_nothing_before_tls()?;
@@ -239,7 +285,9 @@ impl Connection {
         }
     }
 
-    fn next_payload(&mut self) -> Result<Option<Vec<u8>>, ConnectionError> {
+    fn next_payload(&mut self) -> Result<Option<Vec<u8>>, ConnectionError>
+        ensures { (result, self.new) ≡ specs.take_next self.old }
+    {
         match self.packets.next_payload() {
             // While idle no number is due, so none is out of order.
             Err(ConnectionError::Protocol(ProtocolError::OutOfOrder { .. })) if self.is_idle() => Err(unexpected()),
@@ -248,16 +296,19 @@ impl Connection {
     }
 
     /// Gives `payload` to whatever waits for one.
-    fn take_payload(&mut self, payload: &[u8]) -> Result<Option<Event>, ConnectionError> {
+    fn take_payload(&mut self, payload: &[u8]) -> Result<Option<Event>, ConnectionError>
+        ensures { (result, specs.ended result self.new) ≡ specs.take_payload payload.now self.old }
+    {
         match &mut self.phase {
             Phase::LoggingIn(login) => {
                 let step = login.take(payload)?;
                 Ok(self.follow_login(step))
             }
-            Phase::Idle if payload.first() == Some(&ERROR_HEADER) => Err(closed_by_server(payload)),
+            Phase::Idle if matches!(payload.first(), Some(&ERROR_HEADER)) => Err(closed_by_server(payload)),
             Phase::Idle => Err(unexpected()),
             Phase::Exchanging(exchange) => {
-                let Some(step) = exchange.take(payload).map_err(ConnectionError::Protocol)? else { return Ok(None) };
+                let step = exchange.take(payload).map_err(|error| ConnectionError::Protocol(error))?;
+                let Some(step) = step else { return Ok(None) };
                 if let Some(transaction) = step.transaction {
                     self.transaction = transaction;
                 }
@@ -270,7 +321,9 @@ impl Connection {
         }
     }
 
-    fn follow_login(&mut self, step: login::Step) -> Option<Event> {
+    fn follow_login(&mut self, step: login::Step) -> Option<Event>
+        ensures { (result, self.new) ≡ specs.follow_login step self.old }
+    {
         match step {
             login::Step::Wait => None,
             login::Step::Send(payload) => {
@@ -291,17 +344,11 @@ impl Connection {
         }
     }
 
-    fn go_on_over_tls(&mut self) -> Result<(), SendError> {
-        let Phase::LoggingIn(login) = &mut self.phase else { return Err(SendError::TlsNotRequested) };
-        let Some(packet) = login.tls_established() else { return Err(SendError::TlsNotRequested) };
-        self.check_nothing_before_tls().map_err(SendError::Failed)?;
-        self.packets.write(&packet);
-        Ok(())
-    }
-
     /// Refuses bytes that came after the greeting and before TLS, which must not be read as if they had
     /// come through it.
-    fn check_nothing_before_tls(&self) -> Result<(), ConnectionError> {
+    fn check_nothing_before_tls(&self) -> Result<(), ConnectionError>
+        ensures { result ≡ specs.check_nothing_before_tls self.now }
+    {
         if self.packets.has_unread() {
             return Err(ConnectionError::Protocol(ProtocolError::PlainBytesBeforeTls));
         }
@@ -310,7 +357,9 @@ impl Connection {
 }
 
 /// Whether the server says no more to a command after `event`.
-fn ends_command(event: &Event) -> bool {
+fn ends_command(event: &Event) -> bool
+    ensures { result ≡ specs.ends_command event.now }
+{
     match event {
         Event::Completed(completion) => !completion.has_more_results,
         Event::Prepared(_) | Event::Failed(_) => true,
@@ -318,6 +367,8 @@ fn ends_command(event: &Event) -> bool {
     }
 }
 
-fn unexpected() -> ConnectionError {
+fn unexpected() -> ConnectionError
+    ensures { result ≡ specs.unexpected }
+{
     ConnectionError::Protocol(ProtocolError::UnexpectedPacket)
 }
