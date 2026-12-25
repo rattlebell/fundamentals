@@ -6,7 +6,51 @@ connection can serve another one. A redirect policy, the retry rules, `Retry-Aft
 helpers for JSON, forms, and basic and bearer authentication come with it. Bad input is an `Err`, never a panic, and no
 function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- A builder of `Request`, `Tunnel`, `Authorization`, and `Method` returns exactly the value or the error that
+  `specs/Requests.antt` says, and each accessor exactly the part it names. `Headers` gives the fields of a name, in any
+  case, and all of them in order.
+- `Exchange::start` and `connect` answer exactly the bytes of the head, and of a whole body behind it. `send_body` and
+  `finish_body` answer exactly the bytes of each part and of the end, or the error that fits.
+- `next_event` answers exactly the event, the `None`, or the error that the state machine of `specs/Exchange.antt` gives
+  for the bytes received: the head read by `specs/Responses.antt`, the length of the body by `specs/Framing.antt`.
+  `finish` returns exactly what the connection is good for.
+- `RedirectPolicy::next_request`, `may_retry`, and `retry_after` return exactly what `specs/Redirects.antt`,
+  `specs/Retries.antt`, and `specs/Dates.antt` say.
+- `Display` of `Endpoint` and of each error writes exactly its text for a plain `{}`. `Debug` of `Body`, of
+  `Connection`, and of an `Event::Body` writes for a plain `{:?}` the count of the bytes and none of them.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
+`Rattle.rattlebell__http_client.specs.Lemmas.Laws`:
+
+- **Any cut.** Where the bytes of a response are cut, and when `next_event` runs between them, changes no event and no
+  error, the body taken byte by byte (`cut_anywhere`).
+- **One message.** A response that a server writes by the grammar of `specs/Messages.antt`, within the limits and with a
+  framing that the rules below accept, is read whole: its interim responses, its body, and its trailers. The bytes
+  behind it stay unread, and a connection that is handed over holds exactly them (`one_message`, `one_switch`).
+- **No byte is lost.** Until an error, the bytes received are those gone and those not read yet, in order, and each byte
+  of a body is one of those gone (`no_byte_lost`). A body of a declared length has that length (`declared_length`).
+- **Limits.** The bytes of a body, the interim responses, and the fields of a head and of the trailers stay within
+  `Limits`, whatever a server sends (`stays_within`).
+- **Error and end stay.** Each later call answers them again, and `None` never comes after `receive_end`
+  (`error_stays`, `end_stays`, `waits_open`).
+- **What goes out.** The chunks of a body read back as its parts joined, under limits they fit (`chunks_read_back`), and
+  a body of a declared length is sent with that length or not finished (`length_is_sent`). No value of a caller splits a
+  head, and `host`, `content-length`, and `transfer-encoding` come from the package alone (`request_unsplit`,
+  `tunnel_unsplit`).
+- **Redirects.** A chain that is counted by one ends within `max_redirects`. Another endpoint gets no credential, https
+  leads to http only where the policy allows it, and a turn to `GET` leaves no body (`ends_within_limit`,
+  `no_credential_elsewhere`, `no_silent_downgrade`, `no_content_after_turn`).
+- **Retries.** A request of a method that is not idempotent goes again only when it was never sent (`only_unsent`).
+
+Not proven: that `specs/` says what the RFCs ask, which a reader has to compare; that the work is linear in the received
+bytes, and how much memory it takes; the text that `Debug` writes for a `Headers` and for each type that holds one, so
+that it hides a credential there is tested; and any text for a hole with options such as `{:>60}`. After an error the
+contract of `next_event` says which one it is, and nothing about the received bytes, which no call answers any more.
 
 ## What the caller brings
 
