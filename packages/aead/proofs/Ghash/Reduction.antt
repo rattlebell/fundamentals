@@ -1,0 +1,155 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `reduce` of `src/ghash.rt`. It takes 2 ^ 127 * y to y, and a step of `times_x` undoes one doubling before it. Both
+-- are equations between additive functions, so they hold once they hold for the powers of two, which is computed.
+mod Reduction where
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.rattlebell__aead.crate.proofs.Ghash.Carryless use last_apart
+from Rattle.rattlebell__aead.crate.proofs.Polynomials use IsAdditive, exchanged, product_congr
+from Rattle.rattlebell__aead.specs.Gcm use times, times_x
+from Rattle.rattlebell__aead.specs.Internal.Products use carryless
+from Rattle.rattlebell__aead.specs.Polynomials use product
+from native.Bits use
+    bit_xor-div-two-pow, bit_xor-mod-two-pow, bit_xor-mul-two-pow, bit_xor_comm, bit_xor_self, digit_laws,
+    eq_of_test_bit-eq, mul-two-pow-bit_or, mul-two-pow-lt-two-pow, test_bit, two-pow-pos
+from native.Bool use eqb
+from native.Nat use mod-eq_of_lt, mod-lt, mul_assoc, pow-suc
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {f : ℕ → ℕ} (is_additive : IsAdditive f) where
+  at_zero : f 0 ≡ 0
+  at_zero = is_additive 0 0 ∙ bit_xor_self (f 0)
+
+  at_choice : (it : Bool) (y : ℕ) → f (cond it y 0) ≡ cond it (f y) 0
+  at_choice true _ = refl
+  at_choice false _ = at_zero
+
+  added : {g : ℕ → ℕ} → IsAdditive g → IsAdditive λ w. bit_xor (f w) (g w)
+  added other a b = ap₂ bit_xor (is_additive a b) (other a b) ∙ exchanged _ _ _ _
+
+  after : {g : ℕ → ℕ} → IsAdditive g → IsAdditive λ w. g (f w)
+  after {g} other a b = ap g (is_additive a b) ∙ other _ _
+
+abbrev agrees : (f g : ℕ → ℕ) (count : ℕ) → Bool
+agrees _ _ zero = true
+agrees f g (suc count) = eqb (f (2 ^ count)) (g (2 ^ count)) && agrees f g count
+
+parted : (w place : ℕ)
+    → w < 2 ^ suc place
+    → w ≡ bit_xor (w % 2 ^ place) (cond (test_bit w place) (2 ^ place) 0)
+parted w place below = rw (← mod-eq_of_lt below) (eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf)
+
+-- Additive functions agree on all numbers of `count` bits if they do on the powers of two.
+same : {f g : ℕ → ℕ} → IsAdditive f → IsAdditive g → (count : ℕ) → agrees f g count ≡ true
+    → (w : ℕ) → w < 2 ^ count → f w ≡ g w
+same {f} {g} one two zero _ w below =
+    let none : w ≡ 0 = omega only below in ap f none ∙ at_zero one ∙ sym (at_zero two) ∙ ap g (sym none)
+same {f} {g} one two (suc count) agree w below =
+    let rest = w % 2 ^ count in
+    let bit = test_bit w count in
+    let split = parted w count below in
+    let highest : f (2 ^ count) ≡ g (2 ^ count) = grind_qf only agree in
+    ap f split
+    ∙ one _ _
+    ∙ ap₂ bit_xor (same one two count (grind_qf only agree) rest (mod-lt w (two-pow-pos count)))
+        (at_choice one bit _ ∙ ap (λ it. cond bit it 0) highest ∙ sym (at_choice two bit _))
+    ∙ sym (two _ _)
+    ∙ ap g (sym split)
+
+-- The formula of the code, for the halves of a product that has moved up by one place.
+unfoldable pub folded : ℕ → ℕ
+folded low =
+    bit_xor (bit_xor (bit_xor low (low * 2 ^ 127 % 2 ^ 128)) (low * 2 ^ 126 % 2 ^ 128)) (low * 2 ^ 121 % 2 ^ 128)
+
+unfoldable pub mixed : (high folded : ℕ) → ℕ
+mixed high it = bit_xor (bit_xor (bit_xor (bit_xor high it) (it / 2 ^ 1)) (it / 2 ^ 2)) (it / 2 ^ 7)
+
+unfoldable pub reduced : ℕ → ℕ
+reduced w = mixed (w / 2 ^ 127 % 2 ^ 128) (folded (w * 2 ^ 1 % 2 ^ 128))
+
+shifted_up : (place : ℕ) → IsAdditive λ w. w * 2 ^ place % 2 ^ 128
+shifted_up place = after (bit_xor-mul-two-pow place) (bit_xor-mod-two-pow 128)
+
+folded-xor : IsAdditive folded
+unfolding folded
+folded-xor =
+    added {f = λ low. bit_xor (bit_xor low (low * 2 ^ 127 % 2 ^ 128)) (low * 2 ^ 126 % 2 ^ 128)}
+      (added {f = λ low. bit_xor low (low * 2 ^ 127 % 2 ^ 128)} (added {f = λ low. low} (λ _ _. refl) (shifted_up 127))
+        (shifted_up 126))
+      (shifted_up 121)
+
+reduced-xor : IsAdditive reduced
+unfolding reduced mixed
+reduced-xor =
+    let it : ℕ → ℕ = λ w. folded (w * 2 ^ 1 % 2 ^ 128) in
+    let high : ℕ → ℕ = λ w. w / 2 ^ 127 % 2 ^ 128 in
+    let is_it : IsAdditive it = after (shifted_up 1) folded-xor in
+    let down = λ (place : ℕ). after {f = it} is_it {g = λ w. w / 2 ^ place} (bit_xor-div-two-pow place) in
+    let is_high : IsAdditive high = after (bit_xor-div-two-pow 127) (bit_xor-mod-two-pow 128) in
+    added (added (added (added {f = high} is_high is_it) (down 1)) (down 2)) (down 7)
+
+times_x-xor : IsAdditive times_x
+unfolding times_x
+times_x-xor a b = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+highest : (y : ℕ) → y < 2 ^ 128 → reduced (y * 2 ^ 127) ≡ y
+unfolding reduced mixed folded test_bit
+highest =
+    same {g = λ y. y} (after {f = λ y. y * 2 ^ 127} (bit_xor-mul-two-pow 127) reduced-xor) (λ _ _. refl) 128 refl
+
+undoubled : (w : ℕ) → w < 2 ^ 254 → reduced w ≡ times_x (reduced (w * 2 ^ 1))
+unfolding reduced mixed folded times_x test_bit
+undoubled =
+    same reduced-xor (after (after {f = λ w. w * 2 ^ 1} (bit_xor-mul-two-pow 1) reduced-xor) times_x-xor) 254 refl
+
+-- One coefficient more: the last one of `carryless` is the first one of `times`.
+stepped : (has : ℕ → Bool) (y count : ℕ)
+    → reduced (product (λ n. 2 * n) count has y)
+      ≡ product times_x count (λ place. has (count - suc place)) (times_x (reduced (y * 2 ^ count)))
+    → reduced (product (λ n. 2 * n) (suc count) has y)
+      ≡ product times_x (suc count) (λ place. has (suc count - suc place)) (reduced (y * 2 ^ count))
+unfolding product
+stepped has y count before =
+    ap reduced (last_apart has y count)
+    ∙ reduced-xor _ _
+    ∙ ap₂ bit_xor before (at_choice reduced-xor (has count) _)
+    ∙ bit_xor_comm _ _
+    ∙ ap₂ bit_xor (ap (λ place. cond (has place) (reduced (y * 2 ^ count)) 0) {y = suc count - 1} (omega only))
+        (product_congr times_x count _ λ place _. ap has (omega only))
+
+reversed : (has : ℕ → Bool) (y count : ℕ)
+    → y < 2 ^ 128
+    → count < 128
+    → reduced (product (λ n. 2 * n) count has y)
+      ≡ product times_x count (λ place. has (count - suc place)) (times_x (reduced (y * 2 ^ count)))
+unfolding product reduced mixed folded
+reversed _ _ zero _ _ = refl
+reversed has y (suc count) below few =
+    let small : y * 2 ^ count < 2 ^ 254 = mul-two-pow-lt-two-pow 128 count 254 y below (omega only few) in
+    let next : y * 2 ^ suc count ≡ y * 2 ^ count * 2 ^ 1 =
+          ap (λ it. y * it) (pow-suc 2 count) ∙ sym (mul_assoc y (2 ^ count) 2) in
+    stepped has y count (reversed has y count below (omega only few))
+    ∙ ap (product times_x (suc count) λ place. has (suc count - suc place))
+        (undoubled _ small ∙ ap (λ it. times_x (reduced it)) (sym next))
+
+pub reduced-product : (x y : ℕ) → y < 2 ^ 128 → reduced (carryless 128 x y) ≡ times x y
+reduced-product x y below =
+    stepped (test_bit x) y 127 (reversed (test_bit x) y 127 below omega)
+    ∙ ap (product times_x 128 λ place. test_bit x (128 - suc place)) (highest y below)
+    ∙ product_congr times_x 128 y λ place _. ap (test_bit x) (omega only)
+
+-- The code moves the two halves of the product up on their own.
+pub by_halves : (high low : ℕ)
+    → low < 2 ^ 128
+    → mixed (bit_or (high * 2 ^ 1 % 2 ^ 128) (low / 2 ^ 127)) (folded (low * 2 ^ 1 % 2 ^ 128))
+      ≡ reduced (high * 2 ^ 128 + low)
+unfolding reduced
+by_halves high low below =
+    let top : low / 2 ^ 127 < 2 ^ 1 = omega only below in
+    let sum : bit_or (high * 2 ^ 1 % 2 ^ 128) (low / 2 ^ 127) ≡ high * 2 ^ 1 % 2 ^ 128 + low / 2 ^ 127 =
+          ap (λ it. bit_or it (low / 2 ^ 127)) {y = high % 2 ^ 127 * 2 ^ 1} (omega only)
+          ∙ mul-two-pow-bit_or 1 (high % 2 ^ 127) _ top
+          ∙ omega only in
+    ap₂ (λ high low. mixed high (folded low)) (sum ∙ omega only below) (omega only)
