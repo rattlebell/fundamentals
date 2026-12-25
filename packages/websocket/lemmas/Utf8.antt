@@ -1,1 +1,240 @@
 -- The start of a text, which more bytes can make UTF-8.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Str use past_one, test_append, test_in, test_out
+from Rattle.core.specs.Lemmas.Text.Utf8 use encode_length
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Text.Str use following, is_utf8, lowest_after, passes
+from Rattle.core.specs.Text.Utf8 use IsScalar, IsUtf8, encode, encode_all
+from Rattle.core.specs.Text.Utf8Error use BeginsCharacter, IsError, IsLongestValid
+from Rattle.rattlebell__websocket.specs.Receiving use begins, begins_utf8
+from native.Bool use eqb, leb, ltb
+from native.List use
+    drop, drop_left, length, lengths, take, take-add, take-append-drop, take-append_of_le, take-length, take_left
+from std.Bool use cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The bytes that the character still needs after `byte`, before which it needed `count`.
+abbrev left_after : (count byte : ℕ) → ℕ
+left_after count byte = cond (eqb count 0) (following byte) (count - 1)
+
+-- Where a character starts, the byte before it does not matter.
+afresh : (bytes : List ℕ) (previous : ℕ) → begins bytes 0 previous ≡ begins_utf8 bytes
+afresh [] _ = refl
+afresh (_ ∷ _) _ = refl
+
+-- ---- What begins a text.
+
+passes_begins : (bytes : List ℕ) (count previous : ℕ)
+    → passes bytes count previous ≡ true → begins bytes count previous ≡ true
+passes_begins [] _ _ _ = refl
+passes_begins (byte ∷ rest) count previous whole =
+    grind only (whole, passes_begins rest (left_after count byte) byte (grind only whole))
+
+-- Every text begins one.
+pub whole_begins : (text : List ℕ) → is_utf8 text ≡ true → begins_utf8 text ≡ true
+whole_begins text = passes_begins text 0 0
+
+front_from : (front back : List ℕ) (count previous : ℕ)
+    → begins (front ++ back) count previous ≡ true → begins front count previous ≡ true
+front_from [] _ _ _ _ = refl
+front_from (byte ∷ front) back count previous both =
+    grind only (both, front_from front back (left_after count byte) byte (grind only both))
+
+-- The front of a start is a start.
+pub front_begins : (front back : List ℕ) → begins_utf8 (front ++ back) ≡ true → begins_utf8 front ≡ true
+front_begins front back = front_from front back 0 0
+
+after_from : (front back : List ℕ) (count previous : ℕ)
+    → passes front count previous ≡ true → begins (front ++ back) count previous ≡ begins_utf8 back
+after_from [] back count previous whole = grind only (whole, afresh back previous)
+after_from (byte ∷ front) back count previous whole =
+    grind only (whole, after_from front back (left_after count byte) byte (grind only whole))
+
+-- After a whole text, only what follows it matters.
+pub begins_after : (front back : List ℕ) → is_utf8 front ≡ true → begins_utf8 (front ++ back) ≡ begins_utf8 back
+begins_after front back = after_from front back 0 0
+
+passes_from : (front back : List ℕ) (count previous : ℕ)
+    → passes front count previous ≡ true → passes (front ++ back) count previous ≡ is_utf8 back
+passes_from [] [] count previous whole = grind only whole
+passes_from [] (_ ∷ _) count previous whole = grind only whole
+passes_from (byte ∷ front) back count previous whole =
+    grind only (whole, passes_from front back (left_after count byte) byte (grind only whole))
+
+pub whole_after : (front back : List ℕ) → is_utf8 front ≡ true → is_utf8 (front ++ back) ≡ is_utf8 back
+whole_after front back = passes_from front back 0 0
+
+-- ---- A start can be completed.
+
+-- The least bytes that end a character which still needs `count` bytes after `previous`.
+abbrev least_end : (count previous : ℕ) → List ℕ
+least_end zero _ = []
+least_end (suc count) previous = lowest_after previous ∷ least_end count (lowest_after previous)
+
+end_passes : (count previous : ℕ) → passes (least_end count previous) count previous ≡ true
+end_passes zero _ = refl
+end_passes (suc count) previous = grind only (end_passes count (lowest_after previous))
+
+completed_from : (bytes : List ℕ) (count previous : ℕ) → begins bytes count previous ≡ true
+    → (rest : List ℕ) × (passes (bytes ++ rest) count previous ≡ true)
+completed_from [] count previous _ = (least_end count previous, end_passes count previous)
+completed_from (byte ∷ bytes) count previous start =
+    let (rest, whole) = completed_from bytes (left_after count byte) byte (grind only start) in
+    (rest, grind only (start, whole))
+
+-- Some bytes more make a text of every start.
+pub completed : (text : List ℕ) → begins_utf8 text ≡ true → (rest : List ℕ) × (is_utf8 (text ++ rest) ≡ true)
+completed text = completed_from text 0 0
+
+-- ---- What `from_utf8` says of an error.
+
+character_begins : (bytes : List ℕ) → BeginsCharacter bytes → begins_utf8 bytes ≡ true
+character_begins bytes (c, missing, is_scalar, is) =
+    let whole : is_utf8 (encode c) ≡ true =
+      ap is_utf8 (sym (append-nil (encode c))) ∙ past_one c [] is_scalar in
+    front_begins bytes missing (whole_begins (bytes ++ missing) (ap is_utf8 (sym is) ∙ whole))
+
+-- An error without a length: the bytes end inside a character.
+pub cut_begins : (bytes : List ℕ) (valid_up_to : ℕ) → IsError bytes valid_up_to none → begins_utf8 bytes ≡ true
+cut_begins bytes valid_up_to (_, longest, inside) =
+    ap begins_utf8 (sym (take-append-drop valid_up_to bytes))
+    ∙ begins_after (take valid_up_to bytes) (drop valid_up_to bytes) (test_in longest.1)
+    ∙ character_begins (drop valid_up_to bytes) inside
+
+-- Two lists with the same bytes at their start: the shorter is the front of the longer.
+front_of : (one other more others : List ℕ) → one ++ more ≡ other ++ others → length one ≤ length other
+    → (missing : List ℕ) × (other ≡ one ++ missing)
+front_of [] other _ _ _ _ = (other, refl)
+front_of (_ ∷ _) [] _ _ _ longer = absurd (grind only longer)
+front_of (x ∷ one) (y ∷ other) more others same fits =
+    let (missing, is) = front_of one other more others (cc only same) (grind only fits) in
+    (missing, cc only (same, is))
+
+-- What begins a text and is not empty begins with a character, or a part of one.
+data FirstOf (bytes : List ℕ) : Type 0 where
+  has_one : (c : ℕ) (rest : List ℕ) → IsScalar c → bytes ≡ encode c ++ rest → FirstOf bytes
+  has_part : BeginsCharacter bytes → FirstOf bytes
+
+first_of : (bytes : List ℕ) → 0 < length bytes → begins_utf8 bytes ≡ true → FirstOf bytes
+first_of bytes some_byte start =
+    let (more, whole) = completed bytes start in by_characters more (test_out (bytes ++ more) whole)
+  where
+    by_characters : (more : List ℕ) → IsUtf8 (bytes ++ more) → FirstOf bytes
+    by_characters more ([], _, is) = absurd (grind only (ap length is, lengths, some_byte))
+    by_characters more (c ∷ later, are_scalars, is) =
+        by_bool (leb (length bytes) (length (encode c)))
+          (λ short.
+            let (missing, whole) = front_of bytes (encode c) more (encode_all later) is (grind only short) in
+            has_part (c, missing, are_scalars.0, whole))
+          (λ long.
+            let (rest, whole) = front_of (encode c) bytes (encode_all later) more (sym is) (grind only long) in
+            has_one c rest are_scalars.0 whole)
+
+-- An error with a length: no more bytes mend it.
+pub fault_ends : (bytes : List ℕ) (valid_up_to len : ℕ) → IsError bytes valid_up_to (some len)
+    → begins_utf8 bytes ≡ false
+fault_ends bytes valid_up_to len (inside, longest, (some_fault, _, _, no_start)) =
+    by_bool (begins_utf8 bytes) (λ start. absurd (refuted start)) (λ is. is)
+  where
+    valid : List ℕ
+    valid = take valid_up_to bytes
+    rest : List ℕ
+    rest = drop valid_up_to bytes
+    by_first : FirstOf rest → ⊥
+    by_first (has_part (c, missing, is_scalar, is)) =
+        no_start (c, drop (len + 1) rest ++ missing, is_scalar,
+          is ∙ ap (λ it. it ++ missing) (sym (take-append-drop (len + 1) rest))
+          ∙ append_assoc (take (len + 1) rest) (drop (len + 1) rest) missing)
+    by_first (has_one c others is_scalar is) =
+        let size = length (encode c) in
+        let longer : take (valid_up_to + size) bytes ≡ valid ++ encode c =
+          take-add valid_up_to size bytes
+          ∙ ap (λ it. valid ++ it) (ap (take size) is ∙ take_left (encode c) others) in
+        let whole : is_utf8 (valid ++ encode c) ≡ true =
+          test_append valid (encode c) (test_in longest.1)
+            (ap is_utf8 (sym (append-nil (encode c))) ∙ past_one c [] is_scalar) in
+        longest.2 (valid_up_to + size) (grind only (encode_length c))
+          (grind only (ap length is, lengths, inside))
+          (subst IsUtf8 (sym longer) (test_out (valid ++ encode c) whole))
+    refuted : begins_utf8 bytes ≡ true → ⊥
+    refuted start =
+        by_first (first_of rest (grind only (lengths, inside))
+          (sym (begins_after valid rest (test_in longest.1)) ∙ ap begins_utf8 (take-append-drop valid_up_to bytes)
+            ∙ start))
+
+-- ---- The longest whole start of a text.
+
+-- That of what follows a whole text ends as far behind it.
+pub longest_after : (front back : List ℕ) (size : ℕ) → is_utf8 front ≡ true → IsLongestValid back size
+    → IsLongestValid (front ++ back) (length front + size)
+longest_after front back size whole (fits, valid, longest) =
+    (grind only (lengths, fits),
+      test_out (take (length front + size) (front ++ back))
+        (ap is_utf8 (at size) ∙ test_append front (take size back) whole (test_in valid)),
+      λ longer behind inside is_whole.
+        let more = longer - length front in
+        let split : longer ≡ length front + more = grind only behind in
+        longest more (grind only behind) (grind only (lengths, inside, behind))
+          (test_out (take more back)
+            (sym (whole_after front (take more back) whole) ∙ ap is_utf8 (sym (at more))
+              ∙ ap (λ it. is_utf8 (take it (front ++ back))) (sym split) ∙ test_in is_whole)))
+  where
+    at : (count : ℕ) → take (length front + count) (front ++ back) ≡ front ++ take count back
+    at count =
+        take-add (length front) count (front ++ back)
+        ∙ ap (λ it. it ++ take count (drop (length front) (front ++ back))) (take_left front back)
+        ∙ ap (λ it. front ++ take count it) (drop_left front back)
+
+pub whole_longest : (text : List ℕ) → is_utf8 text ≡ true → IsLongestValid text (length text)
+whole_longest text whole =
+    (omega, subst IsUtf8 (sym (take-length text)) (test_out text whole),
+      λ longer behind inside. absurd (omega only (behind, inside)))
+
+-- What the bytes behind the longest whole start of a text say of it once `bytes` more are there: that they are whole,
+-- or the error of `from_utf8`.
+mod _ (text bytes : List ℕ) (checked : ℕ) (longest : IsLongestValid text checked) where
+  whole : is_utf8 (take checked (text ++ bytes)) ≡ true
+  whole = ap is_utf8 (take-append_of_le checked text bytes longest.0) ∙ test_in longest.1
+
+  split : take checked (text ++ bytes) ++ drop checked (text ++ bytes) ≡ text ++ bytes
+  split = take-append-drop checked (text ++ bytes)
+
+  begins_as_rest : begins_utf8 (text ++ bytes) ≡ begins_utf8 (drop checked (text ++ bytes))
+  begins_as_rest =
+      ap begins_utf8 (sym split) ∙ begins_after (take checked (text ++ bytes)) (drop checked (text ++ bytes)) whole
+
+  pub rest_whole : IsUtf8 (drop checked (text ++ bytes))
+      → IsLongestValid (text ++ bytes) (length (text ++ bytes)) × (begins_utf8 (text ++ bytes) ≡ true)
+  rest_whole rest =
+      let all : is_utf8 (text ++ bytes) ≡ true =
+        ap is_utf8 (sym split) ∙ whole_after (take checked (text ++ bytes)) (drop checked (text ++ bytes)) whole
+          ∙ test_in rest in
+      (whole_longest (text ++ bytes) all, whole_begins (text ++ bytes) all)
+
+  pub rest_error : (valid_up_to : ℕ) (error_len : Option ℕ)
+      → IsError (drop checked (text ++ bytes)) valid_up_to error_len
+      → IsLongestValid (text ++ bytes) (checked + valid_up_to)
+        × (begins_utf8 (text ++ bytes) ≡ elim error_len [ some _ ↦ false | none ↦ true ])
+  rest_error valid_up_to error_len error =
+      let front = take checked (text ++ bytes) in
+      let rest = drop checked (text ++ bytes) in
+      let size : length front ≡ checked = grind only (lengths, longest.0) in
+      (subst (λ it. IsLongestValid it (checked + valid_up_to)) split
+          (subst (λ it. IsLongestValid (front ++ rest) (it + valid_up_to)) size
+            (longest_after front rest valid_up_to whole error.1)),
+        begins_as_rest ∙ by_len error_len error)
+    where
+      by_len : (it : Option ℕ) → IsError (drop checked (text ++ bytes)) valid_up_to it
+          → begins_utf8 (drop checked (text ++ bytes)) ≡ elim it [ some _ ↦ false | none ↦ true ]
+      by_len none error = cut_begins (drop checked (text ++ bytes)) valid_up_to error
+      by_len (some len) error = fault_ends (drop checked (text ++ bytes)) valid_up_to len error
+
+-- There is only one.
+pub longest_once : (text : List ℕ) (one other : ℕ) → IsLongestValid text one → IsLongestValid text other
+    → one ≡ other
+longest_once text one other (fits, valid, longest) (fits', valid', longest') =
+    by_bool (ltb one other) (λ less. absurd (longest other (grind only less) fits' valid'))
+      λ not_less. by_bool (ltb other one) (λ more. absurd (longest' one (grind only more) fits valid))
+        λ not_more. grind only (not_less, not_more)

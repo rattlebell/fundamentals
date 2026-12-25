@@ -1,8 +1,10 @@
 -- What the bytes of a peer say, as a machine over the fields of a reader that takes one byte after the other. It knows
 -- nothing of how the bytes are cut.
-from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Text.Str use following, highest_after, is_utf8, lowest_after
-from Rattle.rattlebell__websocket.specs.Frames use and_then, close_of, header_of, is_control, masked
+from Rattle.core.specs.Text.Utf8Error use IsLongestValid
+from Rattle.rattlebell__websocket.specs.Frames use
+    and_then, close_of, header_of, header_size, is_control, masked
 from Rattle.rattlebell__websocket.types use
     FrameTooLong, InvalidUtf8, MessageTooLong, UnexpectedContinuation, frame-Expected, frame-Header,
     frame-MessageKind, limits-Limits, message-Message, reader-PartialFrame, reader-PartialMessage, reader-Reader,
@@ -108,7 +110,8 @@ begun reader header = elim header.kind [
         λ frame. Ok (frame, reader)
   | none ↦ elim reader.fragmented [
     | some message ↦
-        and_then (frame_of_message reader.limits header message) λ frame. Ok (frame, record reader { fragmented = none })
+        and_then (frame_of_message reader.limits header message)
+          λ frame. Ok (frame, record reader { fragmented = none })
     | none ↦ Err UnexpectedContinuation
   ]
 ]
@@ -125,7 +128,7 @@ after_header reader header = elim (begun reader header) [
 
 abbrev pub answer_of : (is_masked : Bool) → reader-Reader → Answer
 answer_of is_masked reader = elim reader.frame [
-  | some frame ↦ in_frame (record reader { frame = none }) frame
+  | some frame ↦ in_frame (record reader { header = []; frame = none }) frame
   | none ↦ elim (header_of (expected_by is_masked reader) reader.header) [
     | Err error ↦ fails error
     | Ok none ↦ waits reader
@@ -164,18 +167,25 @@ next is_masked reader (byte ∷ rest) = elim (answer_of is_masked reader) [
 abbrev pub most_bytes : limits-Limits → frame-MessageKind → ℕ
 most_bytes limits kind = cond (is_control kind) 125 limits.max_message_bytes
 
--- The first `checked` bytes of a text are whole characters.
+-- The first `checked` bytes of a text are UTF-8, and no longer start of it is.
 abbrev pub IsChecked : frame-MessageKind → (payload : List ℕ) (checked : ℕ) → Type 0
-IsChecked kind payload checked =
-    is_text kind ≡ true → checked ≤ length payload × (is_utf8 (take checked payload) ≡ true)
+IsChecked kind payload checked = is_text kind ≡ true → IsLongestValid payload checked
 
--- A frame that is held lacks payload, and will not make its message longer than it may be.
+-- Bytes of a header are held only while no frame is, and never a whole one.
+abbrev pub IsHeaderHeld : Option reader-PartialFrame → (header : List ℕ) → Type 0
+IsHeaderHeld none header = length header < header_size header
+IsHeaderHeld (some _) header = header ≡ []
+
+-- What a frame still lacks will not make its message longer than it may be.
+abbrev pub WillFit : limits-Limits → reader-PartialFrame → Type 0
+WillFit limits frame =
+    length frame.message.payload + (frame.header.payload_length - frame.received)
+    ≤ most_bytes limits frame.message.kind
+
+-- A frame that is held lacks payload.
 abbrev pub IsFrameBounded : limits-Limits → Option reader-PartialFrame → Type 0
 IsFrameBounded limits none = ⊤
-IsFrameBounded limits (some frame) =
-    frame.received < frame.header.payload_length
-    × (length frame.message.payload + (frame.header.payload_length - frame.received)
-      ≤ most_bytes limits frame.message.kind)
+IsFrameBounded limits (some frame) = frame.received < frame.header.payload_length × WillFit limits frame
 
 -- No control message is in fragments.
 abbrev pub IsFragmentBounded : limits-Limits → Option reader-PartialMessage → Type 0
@@ -195,3 +205,51 @@ Reads is_masked before input (Ok (some message)) after left =
     next is_masked before input ≡ (gives message after, left)
 Reads is_masked before input (Err error) after _ =
     ((next is_masked before input).0 ≡ fails error) × (after.limits ≡ before.limits)
+
+-- ---- What the private functions of a reader do, which take the bytes in blocks.
+
+-- What every header that is read keeps to.
+abbrev pub IsRead : frame-Header → Type 0
+IsRead header =
+    header.payload_length < 2 ^ 63
+    × ((kind : frame-MessageKind) → header.kind ≡ some kind → is_control kind ≡ true
+      → (header.is_final ≡ true) × header.payload_length ≤ 125)
+
+-- What `Reader::read_header` does with `input`. A whole header takes at least one byte of it.
+abbrev pub ReadsHeader : (is_masked : Bool) (before : reader-Reader) (input : List ℕ)
+    → Result (Option frame-Header) receive_error-ReceiveError → (after : reader-Reader) (left : List ℕ) → Type 0
+ReadsHeader is_masked before input (Ok none) after left =
+    (header_of (expected_by is_masked before) (before.header ++ input) ≡ Ok none)
+    × (after ≡ record before { header = before.header ++ input }) × (left ≡ [])
+ReadsHeader is_masked before input (Ok (some header)) after left =
+    (size : ℕ) × (header_of (expected_by is_masked before) (before.header ++ input) ≡ Ok (some (header, size)))
+    × length before.header < size × size ≤ length before.header + length input
+    × (after ≡ record before { header = [] }) × (left ≡ drop (size - length before.header) input) × IsRead header
+ReadsHeader is_masked before input (Err error) after _ =
+    (header_of (expected_by is_masked before) (before.header ++ input) ≡ Err error) × (after.limits ≡ before.limits)
+
+-- What `Reader::begin_frame` does with `header`.
+abbrev pub Begins : (before : reader-Reader) → frame-Header
+    → Result reader-PartialFrame receive_error-ReceiveError → (after : reader-Reader) → Type 0
+Begins before header (Ok frame) after = (begun before header ≡ Ok (frame, after)) × WillFit before.limits frame
+Begins before header (Err error) after = (begun before header ≡ Err error) × (after.limits ≡ before.limits)
+
+-- What `PartialMessage::append` does with `bytes`, once they are unmasked. The invariant decides what is `checked` of a
+-- text.
+abbrev pub Appends : (before : reader-PartialMessage) (bytes : List ℕ) → Result ⊤ receive_error-ReceiveError
+    → (after : reader-PartialMessage) → Type 0
+Appends before bytes result after =
+    (result ≡ cond (is_broken after) (Err InvalidUtf8) (Ok tt))
+    × (after.kind ≡ before.kind) × (after.payload ≡ before.payload ++ bytes)
+    × (is_text before.kind ≡ false → after.checked ≡ before.checked)
+
+-- What `PartialFrame::take_payload` does with `input`.
+abbrev pub TakesPayload : (before : reader-PartialFrame) (input : List ℕ) → Result ⊤ receive_error-ReceiveError
+    → (after : reader-PartialFrame) (left : List ℕ) → Type 0
+TakesPayload before input result after left =
+    let missing = before.header.payload_length - before.received in
+    let part = take missing input in
+    Appends before.message (masked before.header.masking_key before.received part) result after.message
+    × (result ≡ Ok tt
+      → (after ≡ record { header = before.header; received = before.received + length part; message = after.message })
+        × (left ≡ drop missing input))
