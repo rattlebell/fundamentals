@@ -84,6 +84,9 @@ pub(crate) struct Curve {
     field: Modulus<Field, 4>,
     d: Residue<Field, 4>,
     twice_d: Residue<Field, 4>,
+    ghost is_field: { specs.modulus_value field ≡ specs.prime },
+    ghost is_d: { specs.IsResidueOf field specs.d d },
+    ghost is_twice_d: { specs.IsResidueOf field (specs.d + specs.d) twice_d },
 }
 
 impl Curve {
@@ -95,7 +98,14 @@ impl Curve {
     }
 
     /// The point whose encoding is `encoding`, by the steps of RFC 8032, 5.1.3.
-    pub(crate) fn decode(&self, encoding: &[u8; 32]) -> Result<Coordinates, KeyError> {
+    pub(crate) fn decode(&self, encoding: &[u8; 32]) -> Result<Coordinates, KeyError>
+        ensures {
+            elim result [
+              | Ok coordinates ↦ specs.IsEncodingOf encoding.now (specs.affine coordinates)
+              | Err error ↦ specs.IsRefused encoding.now error
+            ]
+        }
+    {
         let field = &self.field;
         let mut y_bytes = reversed(*encoding);
         let is_odd = y_bytes[0] & SIGN_BIT != 0;
@@ -118,7 +128,13 @@ impl Curve {
     }
 
     /// A square root of `u / v`, or `None` where that is no square.
-    fn root_of_fraction(&self, u: &Residue<Field, 4>, v: &Residue<Field, 4>) -> Option<Residue<Field, 4>> {
+    fn root_of_fraction(&self, u: &Residue<Field, 4>, v: &Residue<Field, 4>) -> Option<Residue<Field, 4>>
+        ensures {
+            specs.IsReduced self.now.field u.now
+            → specs.IsReduced self.now.field v.now
+            → specs.IsRootOf self.now.field u.now v.now result
+        }
+    {
         let field = &self.field;
         let v_cubed = field.multiply(&field.square(v), v);
         let v_to_the_7 = field.multiply(&field.square(&v_cubed), v);
@@ -135,7 +151,13 @@ impl Curve {
     }
 
     /// The encoding of `point` by RFC 8032, 5.1.2.
-    pub(crate) fn encode(&self, point: &Point) -> [u8; 32] {
+    pub(crate) fn encode(&self, point: &Point) -> [u8; 32]
+        ensures {
+            (a : specs.Point)
+            → specs.Represents self.now.field point.now a
+            → specs.IsEncodingOf result a
+        }
+    {
         let field = &self.field;
         let inverse = field.inverse_modulo_prime(&point.z);
         let mut bytes = self.to_bytes(&field.multiply(&point.y, &inverse));
@@ -145,19 +167,36 @@ impl Curve {
         reversed(bytes)
     }
 
-    pub(crate) fn point(&self, coordinates: &Coordinates) -> Point {
+    pub(crate) fn point(&self, coordinates: &Coordinates) -> Point
+        ensures {
+            specs.IsOnCurve (specs.affine coordinates.now)
+            → specs.Represents self.now.field result (specs.affine coordinates.now)
+        }
+    {
         let x = self.field.reduce(&coordinates.x);
         let y = self.field.reduce(&coordinates.y);
         Point { x, y, z: self.field.one(), t: self.field.multiply(&x, &y) }
     }
 
-    pub(crate) fn negate(&self, point: &Point) -> Point {
+    pub(crate) fn negate(&self, point: &Point) -> Point
+        ensures {
+            (a : specs.Point)
+            → specs.Represents self.now.field point.now a
+            → specs.Represents self.now.field result (specs.negated a)
+        }
+    {
         let zero = self.field.zero();
         Point { x: self.field.subtract(&zero, &point.x), t: self.field.subtract(&zero, &point.t), ..*point }
     }
 
     /// The sum of each point times its public big-endian number.
-    pub(crate) fn sum_of_multiples(&self, terms: &[(Point, &[u8])]) -> Point {
+    pub(crate) fn sum_of_multiples(&self, terms: &[(Point, &[u8])]) -> Point
+        ensures {
+            (points : List specs.Point)
+            → specs.AllRepresent self.now.field terms.now points
+            → specs.Represents self.now.field result (specs.combined points (specs.times_of terms.now))
+        }
+    {
         let (zero, one) = (self.field.zero(), self.field.one());
         let identity = Point { x: zero, y: one, z: one, t: zero };
         sum_of_multiples(identity, terms, |left, right| self.add(left, right))
@@ -165,7 +204,14 @@ impl Curve {
 
     /// `left + right` by the formulas of RFC 8032, 5.1.4, which hold for every two points of the curve, two
     /// equal ones among them.
-    fn add(&self, left: &Point, right: &Point) -> Point {
+    fn add(&self, left: &Point, right: &Point) -> Point
+        ensures {
+            (a b : specs.Point)
+            → specs.Represents self.now.field left.now a
+            → specs.Represents self.now.field right.now b
+            → specs.Represents self.now.field result (specs.plus a b)
+        }
+    {
         let field = &self.field;
         let a = field.multiply(&field.subtract(&left.y, &left.x), &field.subtract(&right.y, &right.x));
         let b = field.multiply(&field.add(&left.y, &left.x), &field.add(&right.y, &right.x));
@@ -185,11 +231,15 @@ impl Curve {
     }
 
     /// Whether the number of `residue` is odd, which RFC 8032 calls negative.
-    fn is_odd(&self, residue: &Residue<Field, 4>) -> bool {
+    fn is_odd(&self, residue: &Residue<Field, 4>) -> bool
+        ensures { (result ≡ true) ↔ (specs.number self.now.field residue.now % 2 ≡ 1) }
+    {
         self.to_bytes(residue)[31] & 1 == 1
     }
 
-    fn to_bytes(&self, residue: &Residue<Field, 4>) -> [u8; 32] {
+    fn to_bytes(&self, residue: &Residue<Field, 4>) -> [u8; 32]
+        ensures { result ≡ specs.big_endian 32 (specs.number self.now.field residue.now) }
+    {
         let mut bytes = [0; 32];
         bytes.copy_from_slice(&self.field.to_be_bytes(residue));
         bytes
@@ -197,6 +247,8 @@ impl Curve {
 }
 
 impl fmt::Display for KeyError {
+    ghost shows = { λ error. Some (specs.exactly (specs.shown error)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             KeyError::YNotReduced => write!(f, "the coordinate y of the key is not below 2^255 - 19"),

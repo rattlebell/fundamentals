@@ -3,8 +3,6 @@
 The check of Ed25519 signatures of RFC 8032, over the SHA-512 of [`@rattlebell/sha2`](../sha2). It has
 no signing and no key generation. No input aborts, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
-
 ## Example
 
 ```rust
@@ -40,6 +38,30 @@ assert_eq!(PublicKey::from_bytes(&[0xff; 32]), Err(KeyError::YNotReduced));
 - `KeyError`: `YNotReduced` for a `y` at or above 2^255 - 19, `NotOnCurve` for a `y` that no point has,
   or `NegativeZero` for an `x` of 0 with the sign bit set; `InvalidSignature`: a unit struct that names
   no reason. Both have `Display` and the lawful `Eq`, `Ord`, and `Hash`.
+
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/Rfc8032.antt`, a definition
+of the curve, its addition, the encoding of a point, and the challenge written from the RFC:
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- `from_bytes` returns `Ok` exactly for the 32 bytes that encode a point, and the key holds those bytes and that point.
+  Any other bytes give the one `KeyError` that "API" above names for them.
+- `as_bytes` returns the bytes `from_bytes` took.
+- `verify` returns `Ok(())` exactly when the signature is 64 bytes, its `S` is below the order L, its first half encodes
+  a point R, and `[S]B = R + [k mod L]A` holds for the point A of the key and the SHA-512 k of R, the key, and the
+  message.
+- `Display` of both errors writes exactly their text for a plain `{}`, and fails only when its writer does. A later
+  version may word a text anew.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
+`Rattle.rattlebell__ed25519.specs.Lemmas.Laws`: a point and its encoding determine each other, 32 bytes have one result,
+a `y` that is not reduced and a negative zero are refused, and k may stand unreduced where `[L]A` is the neutral point.
+
+Not proven: that the specs say what the RFC says, which a reader has to compare; that L is the order of the base point;
+that `[k]A` and `[k mod L]A` are one for a key with a part of small order, which they need not be; that a signature is
+hard to forge; anything about timing; the text `Display` writes for a hole with options such as `{:>60}`, and the text
+`Debug` writes; and that the memory suffices.
 
 ## Limits
 
