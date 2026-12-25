@@ -1,0 +1,147 @@
+-- Each read that finds something takes at least an octet, which is what the reading of a list rests on.
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.rattlebell__der.specs use
+    Read, context_tag, finish, identifier_of, left, object_identifier_tag, past, read_constructed, read_element,
+    read_value, sequence_tag
+from Rattle.rattlebell__der.specs.Elements use Fault, element_of, expected_of
+from Rattle.rattlebell__der.specs.Lemmas.Laws use element_fits
+from Rattle.rattlebell__der.specs.Reading use if_here, is_next
+from Rattle.rattlebell__der.types use
+    error-DerError, error-DerErrorKind, reader-Element, reader-Reader, tag-Tag
+from Rattle.rattlebell__x509.specs.Addresses use address_of
+from Rattle.rattlebell__x509.specs.Constraints use form, general_name, subject_name
+from Rattle.rattlebell__x509.specs.DistinguishedNames use distinguished_name
+from Rattle.rattlebell__x509.specs.Extensions use extension, flag
+from Rattle.rattlebell__x509.specs.HostNames use host_pattern
+from Rattle.rattlebell__x509.specs.Lemmas.AndThen use certified, through
+from Rattle.rattlebell__x509.specs.Reads use
+    Parsed, Progresses, and_then, field_of, in_certificate, in_field, parsed, required
+from Rattle.rattlebell__x509.types use
+    InvalidExtension, certificate_error-CertificateError, certificate_error-KnownExtension,
+    distinguished_name-DistinguishedName, general_name-GeneralName
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.List use length, lengths
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- ---- The reads of `der`
+
+abbrev pub Shrinks : (before after : reader-Reader) → Type 0
+Shrinks before after = length (left after) < length (left before)
+
+past_shrinks : (reader : reader-Reader) (element : reader-Element)
+    → element_of (left reader) ≡ Ok element
+    → Shrinks reader (past reader element)
+past_shrinks reader element is = grind (element_fits (left reader) element is, lengths)
+
+expected_shrinks : (tag : tag-Tag) (reader : reader-Reader) (element : reader-Element)
+    → expected_of tag (left reader) ≡ Ok element
+    → Shrinks reader (past reader element)
+expected_shrinks tag reader element is = past_shrinks reader element grind_qf
+
+pub element_shrinks : Progresses (λ at. parsed (read_element at))
+element_shrinks reader after value is = go (element_of (left reader)) refl where
+  go : (found : Result reader-Element Fault) → element_of (left reader) ≡ found → Shrinks reader after
+  go (Err fault) is_found = absurd grind_qf
+  go (Ok element) is_found =
+      let is_past : after ≡ past reader element = grind_qf in rw is_past (past_shrinks reader element is_found)
+
+mod _ (tag : tag-Tag) where
+  pub value_shrinks : {T : Type 0} (value_of : List ℕ → Result T error-DerErrorKind)
+      → Progresses (λ at. parsed (read_value tag value_of at))
+  value_shrinks value_of reader after value is = go (expected_of tag (left reader)) refl where
+    go : (found : Result reader-Element Fault) → expected_of tag (left reader) ≡ found → Shrinks reader after
+    go (Err fault) is_found = absurd grind_qf
+    go (Ok element) is_found =
+        let is_past : after ≡ past reader element = grind_qf in
+        rw is_past (expected_shrinks tag reader element is_found)
+
+  pub constructed_shrinks : Progresses (λ at. parsed (read_constructed tag at))
+  constructed_shrinks reader after value is = go (expected_of tag (left reader)) refl where
+    go : (found : Result reader-Element Fault) → expected_of tag (left reader) ≡ found → Shrinks reader after
+    go (Err fault) is_found = absurd grind_qf
+    go (Ok element) is_found =
+        let is_past : after ≡ past reader element = grind_qf in
+        rw is_past (expected_shrinks tag reader element is_found)
+
+-- A field that is there takes octets, and one that is not leaves the reader where it is.
+abbrev pub Passes : {T : Type 0} (before after : reader-Reader) → Option T → Type 0
+Passes before after none = after ≡ before
+Passes before after (some _) = Shrinks before after
+
+field_passes : {T E : Type 0} (of_der : (error-DerError → E)) (number : ℕ) (read : reader-Reader → Parsed T E)
+      (reader after : reader-Reader) (found : Option T)
+    → field_of of_der number read reader ≡ Ok (found, after)
+    → Passes reader after found
+field_passes {T} {E} of_der number read reader after found is =
+    go (is_next (context_tag true number) reader) (read_constructed (context_tag true number) reader)
+      (constructed_shrinks (context_tag true number) reader) is
+  where
+  into : (field behind : reader-Reader) (answer : Parsed T E)
+      → Shrinks reader behind
+      → and_then {U = Option T × reader-Reader} answer
+          (λ (value, rest). elim (finish rest) [ Err error ↦ Err (of_der error) | Ok _ ↦ Ok (some value, behind) ])
+        ≡ Ok (found, after)
+      → Passes reader after found
+  into field behind (Err error) shrinks is = absurd grind_qf
+  into field behind (Ok (value, rest)) shrinks is = grind_qf
+
+  go : (is_here : Result Bool error-DerError) (answer : Read reader-Reader)
+      → ((behind field : reader-Reader) → parsed answer ≡ Ok (field, behind) → Shrinks reader behind)
+      → in_field of_der read (if_here reader answer is_here) ≡ Ok (found, after)
+      → Passes reader after found
+  go (Err error) answer shrinks is = absurd grind_qf
+  go (Ok false) answer shrinks is = grind_qf
+  go (Ok true) (Err error, behind) shrinks is = absurd grind_qf
+  go (Ok true) (Ok field, behind) shrinks is = into field behind (read field) (shrinks behind field refl) is
+
+-- ---- The reads of the lists
+
+pub identifier_progresses : Progresses (λ at. parsed (read_value object_identifier_tag identifier_of at))
+identifier_progresses = value_shrinks object_identifier_tag identifier_of
+
+pub extension_progresses : Progresses extension
+extension_progresses list after value is =
+    through (in_certificate (parsed (read_constructed sequence_tag list))) _ is λ (fields, behind) is_fields is.
+    through (in_certificate (parsed (read_value object_identifier_tag identifier_of fields))) _ is
+      λ (identifier, behind_identifier) _ is.
+    through (flag behind_identifier) _ is λ (is_critical, behind_flag) _ is.
+    let is_behind : after ≡ behind = grind_qf only (is) in
+    rw is_behind (constructed_shrinks sequence_tag list behind fields (certified _ _ is_fields))
+
+pub distinguished_name_progresses : Progresses distinguished_name
+distinguished_name_progresses reader after value is =
+    grind (constructed_shrinks sequence_tag reader)
+
+pub general_name_progresses : {D A : Type 0} (extension : certificate_error-KnownExtension)
+    (dns : List ℕ → Option D) (address : List ℕ → Option A)
+    → Progresses (general_name extension dns address)
+general_name_progresses {D} {A} extension dns address reader after value is =
+    through (in_certificate (field_of (λ error. error) 4 distinguished_name reader)) _ is
+      λ (directory, behind) is_field is.
+    go directory behind
+      (field_passes (λ error. error) 4 distinguished_name reader behind directory (certified _ _ is_field)) is
+  where
+  go : (directory : Option distinguished_name-DistinguishedName) (behind : reader-Reader)
+      → Passes reader behind directory
+      → ◌≡◌ {A = Parsed (general_name-GeneralName D A) certificate_error-CertificateError}
+          (elim directory [
+            | some name ↦ Ok (general_name-GeneralName.Directory name, behind)
+            | none ↦
+                and_then (in_certificate (parsed (read_element reader))) λ (element, behind).
+                and_then (required (InvalidExtension extension) (form dns address element)) λ name. Ok (name, behind)
+          ]) (Ok (value, after))
+      → Shrinks reader after
+  go (some name) behind passes is = grind_qf
+  go none behind passes is =
+      through (in_certificate (parsed (read_element reader))) _ is λ (element, behind_it) is_element is.
+      through (required (InvalidExtension extension) (form dns address element)) _ is λ name _ is.
+      let is_behind : after ≡ behind_it = grind_qf only (is) in
+      rw is_behind (element_shrinks reader behind_it element (certified _ _ is_element))
+
+pub subject_name_progresses : Progresses subject_name
+subject_name_progresses =
+    general_name_progresses certificate_error-KnownExtension.SubjectAltName (λ text. some (host_pattern text))
+      address_of
