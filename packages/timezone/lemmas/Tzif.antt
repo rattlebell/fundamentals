@@ -1,0 +1,89 @@
+-- The bytes of a TZif file read as one zone, or as one error.
+
+from Prim.Native.Nat use ℕ
+from Rattle.rattlebell__datetime.specs.Checks use checked
+from Rattle.rattlebell__timezone.specs.Lemmas.TzStrings use comes_to_one
+from Rattle.rattlebell__timezone.specs.Lemmas.Zones use follows_once
+from Rattle.rattlebell__timezone.specs.Steps use then
+from Rattle.rattlebell__timezone.specs.TimeZone use Follows, IsZone, Zone, last_transition
+from Rattle.rattlebell__timezone.specs.Tzif use
+    Contents, IsZoneOf, ReadsTzif, Settles, always_after, contents, fault, left_open
+from Rattle.rattlebell__timezone.types use
+    local_type-LocalTimeType as LocalTimeType, rule-Rule as Rule, tzif-Block as Block, tzif-Footer as Footer,
+    tzif-TzifError as TzifError, tzif-TzifErrorKind as TzifErrorKind, zone-Transition as Transition
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use leb
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What the type of the code has of a zone in a result.
+abbrev pub HoldsZone : Result Zone TzifError → Type 0
+HoldsZone (Ok zone) = IsZone zone
+HoldsZone (Err _) = Unit
+
+settles_once : (described a b : Option Footer) → Settles described a → Settles described b → a ≡ b
+settles_once none _ _ is is' = is ∙ sym is'
+settles_once (some footer) _ _ (rule, comes, is) (rule', comes', is') =
+    is ∙ ap (λ it. some (record { rule = it; at = footer.at; })) (comes_to_one footer.rule rule rule' comes comes')
+      ∙ sym is'
+
+-- Two zones of one block and footer end in one result where `end` takes them to one.
+mod _ (end : Zone → Result Zone TzifError) (a b : Result Zone TzifError)
+    (one_end : (first : LocalTimeType) (transitions : List Transition) (rule : Rule) (zone zone' : Zone)
+      → a ≡ Ok zone → b ≡ Ok zone' → Follows first transitions rule zone → Follows first transitions rule zone'
+      → end zone ≡ end zone') where
+  follow_once : (first : LocalTimeType) (transitions : List Transition) (rule : Rule)
+      → (zone : Zone) × Follows first transitions rule zone × (a ≡ Ok zone)
+      → (zone : Zone) × Follows first transitions rule zone × (b ≡ Ok zone) → then a end ≡ then b end
+  follow_once first transitions rule (zone, follows, is) (zone', follows', is') =
+      rw (is, is') (one_end first transitions rule zone zone' is is' follows follows')
+
+  zone_once : (block : Block) (footer : Option Footer) → IsZoneOf block footer a → IsZoneOf block footer b
+      → then a end ≡ then b end
+  zone_once block none of_a of_b =
+      follow_once block.first (left_open block.transitions) (Rule.Fixed (always_after block)) of_a of_b
+  zone_once block (some footer) of_a of_b = by_last (last_transition block.transitions) refl where
+    by_last : (last : Option Transition) → last_transition block.transitions ≡ last → then a end ≡ then b end
+    by_last none is = follow_once block.first [] footer.rule (rw is at of_a) (rw is at of_b)
+    by_last (some _) is =
+        elim (rw is at of_a) [
+        | inl (observes, zone, follows, read) ↦ elim (rw is at of_b) [
+            | inl (_, zone', follows', read') ↦
+                follow_once block.first block.transitions footer.rule (zone, follows, read) (zone', follows', read')
+            | inr (never, _) ↦ absurd (never observes) ]
+        | inr (never, error) ↦ elim (rw is at of_b) [
+            | inl (observes, _, _, _) ↦ absurd (never observes)
+            | inr (_, error') ↦ rw (error, error') refl ] ]
+
+-- Bytes behind the footer refuse the file whatever its zone is.
+ends_once : (fits : Bool) (error : TzifError) (block : Block) (footer : Option Footer) (a b : Result Zone TzifError)
+    (zone zone' : Result Zone TzifError) → HoldsZone a → HoldsZone b
+    → IsZoneOf block footer zone → IsZoneOf block footer zone'
+    → a ≡ then zone (λ value. checked [ (fits, error) ] value)
+    → b ≡ then zone' (λ value. checked [ (fits, error) ] value) → a ≡ b
+ends_once false error block footer _ _ zone zone' _ _ of_block of_block' is is' =
+    is ∙ zone_once (λ _. Err error) zone zone' (λ _ _ _ _ _ _ _ _ _. refl) block footer of_block of_block' ∙ sym is'
+ends_once true _ block footer a b zone zone' is_a is_b of_block of_block' is is' =
+    is ∙ zone_once (λ value. Ok value) zone zone'
+        (λ first transitions rule it it' read read' follows follows'.
+          let is_it : IsZone it = rw (rw read at is) at is_a in
+          let is_it' : IsZone it' = rw (rw read' at is') at is_b in
+          ap (λ it. Ok it) (follows_once first transitions rule it it' is_it is_it' follows follows'))
+        block footer of_block of_block'
+      ∙ sym is'
+
+pub reads_once : (most : ℕ) (file : List ℕ) (a b : Result Zone TzifError) → HoldsZone a → HoldsZone b
+    → ReadsTzif most file a → ReadsTzif most file b → a ≡ b
+reads_once most file a b is_a is_b reads reads' = by_contents (contents most file) refl where
+  by_contents : (it : Result Contents TzifError) → contents most file ≡ it → a ≡ b
+  by_contents (Err _) is = (rw is at reads) ∙ sym (rw is at reads')
+  by_contents (Ok it) is =
+      let (footer, settles, zone, of_block, ends) = rw is at reads in
+      let (footer', settles', zone', of_block', ends') = rw is at reads' in
+      let same = settles_once it.footer footer footer' settles settles' in
+      ends_once (leb (length file) it.next) (fault TzifErrorKind.TrailingBytes it.next) it.block footer a b zone zone'
+        is_a is_b of_block (rw same of_block') ends ends'
