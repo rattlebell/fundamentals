@@ -5,7 +5,34 @@ bytes a server sent, and answers the bytes to write and the events that came of 
 prepared statements with bound parameters, pipelines, errors, and notifications. `Value` reads and writes the common
 types in their text and their binary form. Bad input is an `Err`, never a panic, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- Every public function is total, so it neither panics nor runs for ever and a `#[total]` caller can call it, but for
+  `receive`, `next_event`, and `bind` of `Connection`, and the `Display` of `ConnectionError`, `ProtocolError`, and
+  `SendError`.
+- `Value::decode` returns exactly the value that the bytes hold in their type and form, or the error that fits, and
+  `encode` writes exactly the one text or the one binary form that `specs/Values.antt` gives the value.
+- What makes, reads, or takes apart an `Array`, a `Date`, a `Timestamptz`, a `Numeric`, or a `DataType` returns exactly
+  the result that `specs/` names, and the error that fits where there is none.
+- `Display` of `Date`, `Timestamptz`, `Numeric`, `DecodeError`, `ArrayError`, `DateError`, and `NumericError` writes
+  exactly its text for a plain `{}`, and fails only when its writer does.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
+`Rattle.rattlebell__postgres.specs.Lemmas.Laws`:
+
+- The text form of a type reads back as what was written, and so does the binary form. The laws leave out an array, the
+  binary form of a float, and a float whose shortest digits do not read as that float: the library promises that they
+  do and does not state it.
+- Two texts of a finite `Numeric` give the same one exactly if they write one number with one count of digits after the
+  point.
+- `Date::new` and `year_month_day` undo each other, and so do `array` and `element` of a `DataType`.
+
+Not proven: what a `Connection`, its `Options`, and the login do, about which no contract says anything yet; that the
+specs say what the documentation of PostgreSQL says, which a reader has to compare; what `==` answers for a `Value` or
+an `Array`, whose floats have a comparison without a contract; the text `Debug` writes; any text for a hole with options
+such as `{:>60}`; and that the memory and the stack suffice.
 
 ## What the caller brings
 
