@@ -5,6 +5,9 @@ use rattlebell__sha2::Digest;
 use crate::compare::tags_equal;
 use crate::tag_mismatch::TagMismatch;
 
+ghost { from Prim.Native.Nat use bit_xor };
+ghost { from std.List use map };
+
 /// The byte RFC 2104 calls ipad, which keys the inner hash.
 const INNER_PAD: u8 = 0x36;
 
@@ -17,8 +20,8 @@ const OUTER_PAD: u8 = 0x5c;
 /// `new` keys it, `update` takes the next part of the message, and `finalize` answers the tag
 /// of every part taken, in order. How the message is split changes nothing. `Clone` copies a
 /// state in progress, so one keyed prefix can be continued in two ways. RFC 2104 needs a hash
-/// function whose output is no longer than its block, `H::OUTPUT_LEN <= H::BLOCK_LEN`; that rule
-/// is part of the contract of `Digest` in `rattlebell__sha2`, which every implementation promises.
+/// function whose output is no longer than its block, `H::OUTPUT_LEN <= H::BLOCK_LEN`; `Digest` of
+/// `rattlebell__sha2` asks that of every implementation, and no contract proves it.
 ///
 /// The state is derived from the key, so it has no `Debug`, no comparison, and no `Hash`: none
 /// could show, compare, or hash it without telling something of the key. Check a received tag
@@ -34,7 +37,13 @@ impl<H: Digest> Hmac<H> {
     ///
     /// A key longer than the block of `H` is hashed first and its digest is the key, as RFC 2104
     /// says; a shorter key is padded with zero bytes to the block.
-    pub fn new(key: &[u8]) -> Self {
+    pub fn new(key: &[u8]) -> Self
+        ensures {
+            (hash : List ℕ → List ℕ)
+            → specs.Computes H-Digest hash
+            → specs.Took H-Digest hash key.now [] result
+        }
+    {
         let block = key_block::<H>(key);
         let mut inner = H::new();
         inner.update(&xor_each(&block, INNER_PAD));
@@ -44,12 +53,26 @@ impl<H: Digest> Hmac<H> {
     }
 
     /// Takes `data` as the next part of the message. Any part may be empty.
-    pub fn update(&mut self, data: &[u8]) {
+    pub fn update(&mut self, data: &[u8])
+        ensures {
+            (hash : List ℕ → List ℕ) (key message : List ℕ)
+            → specs.Took H-Digest hash key message self.old
+            → specs.Took H-Digest hash key (message ++ data.now) self.new
+        }
+    {
         self.inner.update(data);
     }
 
     /// The tag of the whole message taken, `H::OUTPUT_LEN` bytes, which ends the state.
-    pub fn finalize(self) -> H::Output {
+    pub fn finalize(self) -> H::Output
+        ensures {
+            (hash : List ℕ → List ℕ) (key message tag : List ℕ)
+            → specs.Computes H-Digest hash
+            → specs.Took H-Digest hash key message self
+            → H-Output-AsSlice.as_ref_gives result tag
+            → tag ≡ specs.hmac hash H-Digest.BLOCK_LEN key message
+        }
+    {
         let inner_digest = self.inner.finalize();
         let inner_bytes: &[u8] = inner_digest.as_ref();
         let mut outer = self.outer;
@@ -63,7 +86,17 @@ impl<H: Digest> Hmac<H> {
     /// A tag of another length than `H::OUTPUT_LEN` is refused, so a truncated tag is too. For a
     /// tag of the right length it reads every byte and decides once at the end, whatever the
     /// bytes are.
-    pub fn verify(self, tag: &[u8]) -> Result<(), TagMismatch> {
+    pub fn verify(self, tag: &[u8]) -> Result<(), TagMismatch>
+        ensures {
+            (hash : List ℕ → List ℕ) (key message : List ℕ)
+            → specs.Computes H-Digest hash
+            → specs.Took H-Digest hash key message self
+            → elim result [
+              | Ok _ ↦ tag.now ≡ specs.hmac hash H-Digest.BLOCK_LEN key message
+              | Err _ ↦ tag.now ≢ specs.hmac hash H-Digest.BLOCK_LEN key message
+              ]
+        }
+    {
         let expected = self.finalize();
         let expected_bytes: &[u8] = expected.as_ref();
         if tags_equal(expected_bytes, tag) {
@@ -74,7 +107,14 @@ impl<H: Digest> Hmac<H> {
     }
 
     /// The tag of `data` as the whole message under `key`, in one call.
-    pub fn mac(key: &[u8], data: &[u8]) -> H::Output {
+    pub fn mac(key: &[u8], data: &[u8]) -> H::Output
+        ensures {
+            (hash : List ℕ → List ℕ) (tag : List ℕ)
+            → specs.Computes H-Digest hash
+            → H-Output-AsSlice.as_ref_gives result tag
+            → tag ≡ specs.hmac hash H-Digest.BLOCK_LEN key.now data.now
+        }
+    {
         let mut state = Self::new(key);
         state.update(data);
         state.finalize()
@@ -83,7 +123,13 @@ impl<H: Digest> Hmac<H> {
 
 /// The key of RFC 2104 as one block of `H`: the key itself, or its digest when it is longer than
 /// the block, then zero bytes up to the block length.
-fn key_block<H: Digest>(key: &[u8]) -> Vec<u8> {
+fn key_block<H: Digest>(key: &[u8]) -> Vec<u8>
+    ensures {
+        (hash : List ℕ → List ℕ)
+        → specs.Computes H-Digest hash
+        → result ≡ specs.key_block hash H-Digest.BLOCK_LEN key.now
+    }
+{
     let mut block = if key.len() > H::BLOCK_LEN {
         let digest = H::digest(key);
         let digest_bytes: &[u8] = digest.as_ref();
@@ -91,13 +137,15 @@ fn key_block<H: Digest>(key: &[u8]) -> Vec<u8> {
     } else {
         key.to_vec()
     };
-    // The contract of `Digest` holds `OUTPUT_LEN <= BLOCK_LEN`, so this only pads and never cuts.
+    // `Digest` asks for `OUTPUT_LEN <= BLOCK_LEN`, so this only pads and never cuts.
     block.resize(H::BLOCK_LEN, 0);
     block
 }
 
 /// Each byte of `block` XOR `pad`.
-fn xor_each(block: &[u8], pad: u8) -> Vec<u8> {
+fn xor_each(block: &[u8], pad: u8) -> Vec<u8>
+    ensures { result ≡ map (λ byte. bit_xor byte pad) block.now }
+{
     let mut padded = Vec::with_capacity(block.len());
     for &byte in block {
         padded.push(byte ^ pad);

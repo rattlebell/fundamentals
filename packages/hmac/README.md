@@ -6,7 +6,43 @@ generic `Hmac<H>` takes a message in parts or in one call, and `verify` checks a
 other hash function that implements the `Digest` of `@rattlebell/sha2` works too, such as `Sha1` of
 [`@rattlebell/sha1`](../sha1) for an old protocol. No input aborts, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. They
+hold for HMAC-SHA-224, HMAC-SHA-256, HMAC-SHA-384, and HMAC-SHA-512, with every key and every
+message:
+
+- Every function is total: none aborts and each ends, so a `#[total]` caller can call them.
+- `finalize` and `mac` return exactly the tag section 2 of RFC 2104 defines for the key and the
+  message, which `specs/Rfc2104.antt` writes from the RFC as `hmac`. The message is every part
+  taken, joined in order, so it does not matter how it is split, and a clone goes on from the same
+  key and message as its original.
+- `verify` returns `Ok(())` exactly when the tag is that one, and `Err(TagMismatch)` for every
+  other.
+- `Display` of `TagMismatch` writes exactly its text for a plain `{}`, and fails only when its
+  writer does.
+
+Of another hash function, this holds as far as its implementation of `Digest` promises what it
+computes. `Sha1` promises nothing so far, so nothing is proven of `Hmac<Sha1>`.
+
+Not proven: that `specs/Rfc2104.antt` says what the RFC says, which a reader has to compare;
+anything about timing; the text `Display` writes for a hole with options such as `{:>60}`, and the
+text `Debug` writes; and that the memory suffices.
+
+### For the proofs of a caller
+
+- `Rattle.rattlebell__hmac.specs` holds the words of the contracts. `hmac hash size key message` is
+  the tag over the hash function `hash` with blocks of `size` bytes.
+  `Took H-Digest hash key message state` says that `state` is keyed with `key` and has taken
+  `message`, and `Computes H-Digest hash` that `hash` gives the bytes of each digest of `H`.
+- Every contract but that of `update` asks for `Computes`. `computes` of
+  `Rattle.rattlebell__hmac.specs.Lemmas.Laws` proves it for the functions of `@rattlebell/sha2`, so
+  a caller of `Hmac::<Sha256>::mac` learns `result ≡ hmac sha256 64 key data`.
+- A function generic over `H: Digest` passes the premise on: it promises its result for every `hash`
+  with `Computes H-Digest hash`. `Digest` promises nothing of the clone of a state, so one that
+  clones an `Hmac<H>` asks for `core::clone::ExactClone` beside `Digest`.
+- `Laws` also holds that a tag is as long as a digest, `length-hmac`, and that zeros behind a key
+  change nothing while it fits in a block, `hmac-zeros`.
 
 ## Example
 
@@ -51,8 +87,9 @@ assert_eq!(check(b"massage", &tag), Err(TagMismatch));
   channel.
 - No key is refused: the empty key and a key of any length give a tag, as RFC 2104 allows. RFC 2104
   advises a key of at least `H::OUTPUT_LEN` bytes.
-- RFC 2104 needs a hash function whose output is no longer than its block, which every implementation
-  of `Digest` promises.
+- RFC 2104 needs a hash function whose output is no longer than its block. `Digest` asks that of
+  every implementation, and no contract proves it. For a longer digest of a long key, the code and
+  `specs/Rfc2104.antt` cut the digest to the block, which no RFC defines.
 - The key and the keyed states are not erased from memory when a state ends.
 
 ## License
