@@ -5,6 +5,10 @@ use rattlebell__sha2::Digest;
 
 use crate::output_too_long::OutputTooLong;
 
+ghost { from Rattle.core.specs.Traits.Clone use IsEquality };
+ghost { from Rattle.rattlebell__hmac.specs use Computes, hmac };
+ghost { from native.List use length as count };
+
 /// The most blocks one output has, since RFC 5869 numbers them with one byte from 1 on.
 const MAX_BLOCKS: usize = 255;
 
@@ -25,20 +29,48 @@ impl<H: Digest> Hkdf<H> {
     ///
     /// `salt` need not be secret and may be empty, which RFC 5869 defines as `H::OUTPUT_LEN` zero bytes;
     /// a random one makes the derivation stronger.
-    pub fn extract(salt: &[u8], input_key_material: &[u8]) -> Hkdf<H> {
+    pub fn extract(salt: &[u8], input_key_material: &[u8]) -> Hkdf<H>
+        ensures {
+            (hash : List ℕ → List ℕ)
+            → Computes H-Digest hash
+            → IsEquality H-Clone.is_clone
+            → specs.HoldsKey H-Digest hash
+              (specs.extract hash H-Digest.BLOCK_LEN salt.now input_key_material.now) result
+        }
+    {
         // HMAC pads a short key with zeros, so the empty salt is the salt of zeros already.
         Hkdf::from_pseudorandom_key(&Hmac::<H>::mac(salt, input_key_material))
     }
 
     /// The state of a pseudorandom key the caller already has, such as one of `derive_key` or uniform
     /// random bytes. It skips HKDF-Extract, so give it no key material of another kind.
-    pub fn from_pseudorandom_key(key: &H::Output) -> Hkdf<H> {
+    pub fn from_pseudorandom_key(key: &H::Output) -> Hkdf<H>
+        ensures {
+            (hash : List ℕ → List ℕ)
+            → Computes H-Digest hash
+            → IsEquality H-Clone.is_clone
+            → (bytes : List ℕ) × H-Output-AsSlice.as_ref_gives key.now bytes × specs.HoldsKey H-Digest hash bytes result
+        }
+    {
         Hkdf { keyed: Hmac::new(key.as_ref()) }
     }
 
     /// The step HKDF-Expand: `length` bytes for the use that `info` names, or `OutputTooLong` for more
     /// than 255 times `H::OUTPUT_LEN`.
-    pub fn expand(&self, info: &[u8], length: usize) -> Result<Vec<u8>, OutputTooLong> {
+    pub fn expand(&self, info: &[u8], length: usize) -> Result<Vec<u8>, OutputTooLong>
+        ensures long { elim result [ Ok output ↦ count output ≡ length | Err _ ↦ ⊤ ] }
+        ensures value {
+            (hash : List ℕ → List ℕ) (key : List ℕ)
+            → specs.HoldsKey H-Digest hash key self.now
+            → ((message : List ℕ) → count (hash message) ≡ H-Digest.OUTPUT_LEN)
+            → elim result [
+              | Ok output ↦
+                  specs.IsLength H-Digest.OUTPUT_LEN length
+                  × (output ≡ specs.expand hash H-Digest.BLOCK_LEN H-Digest.OUTPUT_LEN key info.now length)
+              | Err _ ↦ ¬ specs.IsLength H-Digest.OUTPUT_LEN length
+              ]
+        }
+    {
         if length > MAX_BLOCKS.saturating_mul(H::OUTPUT_LEN) {
             return Err(OutputTooLong);
         }
@@ -61,12 +93,30 @@ impl<H: Digest> Hkdf<H> {
 
     /// The first `H::OUTPUT_LEN` bytes of `expand` with `info`, which are never too long: a key as long
     /// as the output of the hash, such as the pseudorandom key of a next step.
-    pub fn derive_key(&self, info: &[u8]) -> H::Output {
+    pub fn derive_key(&self, info: &[u8]) -> H::Output
+        ensures {
+            (hash : List ℕ → List ℕ) (key bytes : List ℕ)
+            → specs.HoldsKey H-Digest hash key self.now
+            → H-Output-AsSlice.as_ref_gives result bytes
+            → bytes ≡ specs.block hash H-Digest.BLOCK_LEN key info.now 1
+        }
+    {
         self.block(None, info, 1)
     }
 
     /// The block T(`number`) of RFC 5869, section 2.3, after the block `previous`.
-    fn block(&self, previous: Option<&H::Output>, info: &[u8], number: u8) -> H::Output {
+    fn block(&self, previous: Option<&H::Output>, info: &[u8], number: u8) -> H::Output
+        ensures {
+            (hash : List ℕ → List ℕ) (key before bytes : List ℕ)
+            → specs.HoldsKey H-Digest hash key self.now
+            → elim previous [
+              | Some output ↦ (read : List ℕ) → H-Output-AsSlice.as_ref_gives output.now read → read ≡ before
+              | None ↦ before ≡ []
+              ]
+            → H-Output-AsSlice.as_ref_gives result bytes
+            → bytes ≡ hmac hash H-Digest.BLOCK_LEN key (before ++ info.now ++ [ number ])
+        }
+    {
         let mut state = self.keyed.clone();
         if let Some(previous) = previous {
             state.update(previous.as_ref());

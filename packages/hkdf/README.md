@@ -6,7 +6,44 @@ pseudorandom key and derives a key for each use from it. Any other hash function
 `Digest` of `@rattlebell/sha2` works too, such as `Sha1` of [`@rattlebell/sha1`](../sha1) for an old
 protocol. No input aborts, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. They hold for HKDF over
+SHA-224, SHA-256, SHA-384, and SHA-512, with every salt, key, info, and input key material up to the lengths under
+[Limits](#limits):
+
+- Every function is total: none aborts and each ends, so a `#[total]` caller can call them.
+- The state `extract` returns holds exactly the pseudorandom key section 2.2 of RFC 5869 defines for the salt and the
+  input key material, and that of `from_pseudorandom_key` exactly the key it is given.
+- `expand` returns `Ok` for each length of at most 255 digests, with exactly the output section 2.3 defines for the key,
+  the info, and the length, and `Err(OutputTooLong)` for every other. `specs/Rfc5869.antt` writes both sections from
+  the RFC.
+- `derive_key` returns exactly the first block of that output, which is the output as long as a digest.
+- `Display` of `OutputTooLong` writes exactly its text for a plain `{}`, and fails only when its writer does.
+
+Over any other hash function, every function is total too, and an `Ok` of `expand` has exactly the length asked for. The
+rest holds as far as its implementation of `Digest` promises what it computes, its digests have `OUTPUT_LEN` bytes, and
+the clones of its states equal their originals.
+
+Not proven: that `specs/Rfc5869.antt` says what the RFC says, which a reader has to compare; anything about timing; that
+the keys are hard to guess, which rests on the hash function; the text `Display` writes for a hole with options such as
+`{:>60}`, and the text `Debug` writes; and that the memory suffices.
+
+### For the proofs of a caller
+
+- `Rattle.rattlebell__hkdf.specs` holds the words of the contracts: `extract`, `block`, `blocks`, and `expand` over a
+  hash function `hash` with blocks of `size` bytes, and `IsLength`, the lengths an output may have.
+  `HoldsKey H-Digest hash key state` says that `state` holds the pseudorandom key `key`.
+- `extract` and `from_pseudorandom_key` ask for two facts of the hash function, which `HoldsKey` then carries to every
+  later call: `Computes H-Digest hash`, which `computes` of `Rattle.rattlebell__hmac.specs.Lemmas.Laws` proves for the
+  functions of `@rattlebell/sha2`, and `IsEquality H-Clone.is_clone` of `Rattle.core.specs.Traits.Clone`, which the
+  member `exact` of a derived `Clone` gives. `expand` asks beside them for the length of a digest, such as
+  `length-sha256` of `Rattle.rattlebell__sha2.specs.Lemmas.Digests`.
+- A function generic over `H: Digest` passes the premises on: it promises its result for every `hash` and `key` with
+  `HoldsKey H-Digest hash key state`, and needs no bound beside `Digest`.
+- `Rattle.rattlebell__hkdf.specs.Lemmas.Laws` holds what follows: `expand-one_digest`, that the result of `derive_key`
+  is an output of `expand`; `expand-start`, that a shorter output is the start of a longer one; `length-expand`, that an
+  output is as long as asked for; and `extract-no_salt`, that the empty salt gives the key of a salt of zeros.
 
 ## Example
 
@@ -57,6 +94,8 @@ assert_eq!(hkdf.expand(b"", 255 * 32 + 1), Err(OutputTooLong));
 - The input key material has to hold enough entropy. A password does not: use a slow password hash,
   such as Argon2, for one.
 - An output has at most 255 times `H::OUTPUT_LEN` bytes, as RFC 5869 says: 8160 with SHA-256.
+- The salt is the key of an HMAC, and the input key material and the info are part of its messages, so the lengths under
+  "Limits" of [`@rattlebell/hmac`](../hmac) hold for them. Past those, the specs follow the code instead of the RFC.
 - Rattle proves nothing about timing, and no build can promise what the compiled code does about it.
   The steps depend on the lengths of the inputs and not on their bytes, which is no proof against a
   timing side channel. The code was not audited.
