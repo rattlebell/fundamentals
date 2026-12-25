@@ -1,0 +1,346 @@
+-- The footer of a TZif file, and the zone it makes of the data block before it.
+from RattleGenerated.Prelude use ThisTarget
+mod Footer {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use equals_itself, text_total
+from Rattle.core.specs.Lemmas.Traits.Hash use same_text
+from Rattle.core.specs.Sequences.Slice use HasAt, set
+from Rattle.core.specs.Text.Char use is_ascii_alphabetic, is_ascii_digit
+from Rattle.core.specs.Traits.Iterator.Drained use while_passing
+use Rattle.rattlebell__timezone.crate.needs {𝓁} as needs
+from Rattle.rattlebell__timezone.specs.Lemmas.RuleChanges use period_observes, rule_observes_once
+from Rattle.rattlebell__timezone.specs.Offset use is_designation, is_designation_byte, unspecified
+from Rattle.rattlebell__timezone.specs.Rule use RuleObserves
+from Rattle.rattlebell__timezone.specs.Steps use run_at, then
+from Rattle.rattlebell__timezone.specs.TimeZone use AreInRange, Follows, GoesOn, NeverFall, Zone, last_transition
+from Rattle.rattlebell__timezone.specs.TzString use
+    clock_time, date_at, daylight_offset_at, described, designation_at, is_next, is_over, named, number, offset_at,
+    signed_time, symbol, yearly_time_at
+from Rattle.rattlebell__timezone.specs.Tzif use IsZoneOf, always_after, left_open
+from Rattle.rattlebell__timezone.types use
+    rule-Rule as Rule, tz_string-TzStringError as TzStringError, tzif-Block as Block, tzif-Footer as Footer,
+    zone-Transition as Transition
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use ℤ
+from native.Bool use eqb
+from native.List use drop, get_elem?-eq-none, length, length-drop
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+-- ---- A fault of a TZ string lies within its text or at its end
+
+-- What a step gives: a place within the text, or a fault there.
+abbrev Within : {A : Type 0} (place : A → ℕ) (text : List ℕ) → Result A TzStringError → Type 0
+Within place text (Ok value) = place value ≤ length text
+Within _ text (Err error) = error.index ≤ length text
+
+abbrev second : {A : Type 0} → A × ℕ → ℕ
+second it = it.1
+
+goes_on : {A B : Type 0} {place : A → ℕ} {later : B → ℕ} {text : List ℕ} (step : Result A TzStringError)
+    {next : A → Result B TzStringError}
+    → Within place text step → ((value : A) → place value ≤ length text → Within later text (next value))
+    → Within later text (then step next)
+goes_on (Ok value) inside each = each value inside
+goes_on (Err _) inside _ = inside
+
+either : {A : Type 0} {place : A → ℕ} {text : List ℕ} (test : Bool) {yes no : Result A TzStringError}
+    → (test ≡ true → Within place text yes) → (test ≡ false → Within place text no)
+    → Within place text (cond test yes no)
+either true holds _ = holds refl
+either false _ fails = fails refl
+
+next_inside : (byte : ℕ) (text : List ℕ) (index : ℕ) → is_next byte text index ≡ true → index + 1 ≤ length text
+next_inside byte text index is = grind (get_elem?-eq-none text {n = index}, is)
+
+run_is_short : (test : ℕ → Bool) (bytes : List ℕ) → length (while_passing test bytes) ≤ length bytes
+run_is_short _ [] = omega
+run_is_short test (_ ∷ rest) = grind (run_is_short test rest)
+
+run_inside : (test : ℕ → Bool) (text : List ℕ) (index : ℕ) → index ≤ length text
+    → index + length (run_at test text index) ≤ length text
+run_inside test text index inside =
+    omega only (inside, run_is_short test (drop index text), length-drop index text)
+
+mod _ (text : List ℕ) where
+  symbol_within : (byte index : ℕ) → index ≤ length text → Within (λ it. it) text (symbol byte text index)
+  symbol_within byte index inside =
+      either (is_next byte text index) (next_inside byte text index) (λ _. inside)
+
+  number_within : (least most index : ℕ) → index ≤ length text → Within second text (number least most text index)
+  number_within least most index inside = grind (run_inside is_ascii_digit text index inside)
+
+  clock_within : (most index : ℕ) → index ≤ length text → Within second text (clock_time most text index)
+  clock_within most index inside =
+      goes_on (number 0 most text index) (number_within 0 most index inside) λ (_, colon) after_hours.
+      either (is_next 0x3a text colon)
+        (λ is.
+          goes_on (number 0 59 text (colon + 1)) (number_within 0 59 (colon + 1) (next_inside 0x3a text colon is))
+          λ (_, colon) after_minutes.
+          either (is_next 0x3a text colon)
+            (λ is.
+              goes_on (number 0 59 text (colon + 1))
+                (number_within 0 59 (colon + 1) (next_inside 0x3a text colon is)) λ _ after. after)
+            (λ _. after_minutes))
+        (λ _. after_hours)
+
+  signed_within : (most index : ℕ) → index ≤ length text → Within second text (signed_time most text index)
+  signed_within most index inside =
+      let past_sign : index + cond (is_next 0x2d text index || is_next 0x2b text index) 1 0 ≤ length text =
+        grind (next_inside 0x2d text index, next_inside 0x2b text index, inside) in
+      goes_on (clock_time most text (index + cond (is_next 0x2d text index || is_next 0x2b text index) 1 0))
+        (clock_within most _ past_sign) λ _ after. after
+
+  offset_within : (index : ℕ) → index ≤ length text → Within second text (offset_at text index)
+  offset_within index inside = goes_on (signed_time 24 text index) (signed_within 24 index inside) λ _ after. after
+
+  named_within : (name : List ℕ) (index next : ℕ) → index ≤ length text → next ≤ length text
+      → Within second text (named name index next)
+  named_within name index next inside after = either (is_designation name) (λ _. after) (λ _. inside)
+
+  designation_within : (index : ℕ) → index ≤ length text → Within second text (designation_at text index)
+  designation_within index inside =
+      let quoted = run_at is_designation_byte text (index + 1) in
+      let letters = run_at is_ascii_alphabetic text index in
+      either (is_next 0x3c text index)
+        (λ is.
+          let opened = next_inside 0x3c text index is in
+          goes_on (symbol 0x3e text (index + 1 + length quoted))
+            (symbol_within 0x3e _ (run_inside is_designation_byte text (index + 1) opened))
+            λ next after. named_within quoted (index + 1) next opened after)
+        (λ _. either (eqb (length letters) 0) (λ _. inside)
+          λ _. named_within letters index _ inside (run_inside is_ascii_alphabetic text index inside))
+
+  date_within : (index : ℕ) → index ≤ length text → Within second text (date_at text index)
+  date_within index inside =
+      either (is_next 0x4a text index)
+        (λ is. goes_on (number 1 365 text (index + 1)) (number_within 1 365 _ (next_inside 0x4a text index is))
+          λ _ after. after)
+        λ _. either (is_next 0x4d text index)
+          (λ is.
+            goes_on (number 1 12 text (index + 1)) (number_within 1 12 _ (next_inside 0x4d text index is))
+              λ (_, dot) after.
+            goes_on (symbol 0x2e text dot) (symbol_within 0x2e dot after) λ week after.
+            goes_on (number 1 5 text week) (number_within 1 5 week after) λ (_, dot) after.
+            goes_on (symbol 0x2e text dot) (symbol_within 0x2e dot after) λ weekday after.
+            goes_on (number 0 6 text weekday) (number_within 0 6 weekday after) λ _ after. after)
+          λ _. goes_on (number 0 365 text index) (number_within 0 365 index inside) λ _ after. after
+
+  time_within : (index : ℕ) → index ≤ length text → Within second text (yearly_time_at text index)
+  time_within index inside =
+      goes_on (date_at text index) (date_within index inside) λ (_, slash) after_date.
+      either (is_next 0x2f text slash)
+        (λ is. goes_on (signed_time 167 text (slash + 1)) (signed_within 167 _ (next_inside 0x2f text slash is))
+          λ _ after. after)
+        (λ _. after_date)
+
+  daylight_within : (standard : ℤ) (index : ℕ) → index ≤ length text
+      → Within second text (daylight_offset_at standard text index)
+  daylight_within standard index inside =
+      either (is_over text index || is_next 0x2c text index) (λ _. inside) λ _. offset_within index inside
+
+  fault_within : Within (λ _. 0) text (described text)
+  fault_within =
+      goes_on (designation_at text 0) (designation_within 0 omega) λ (_, offset) after.
+      goes_on (offset_at text offset) (offset_within offset after) λ (standard, name) after.
+      either (is_over text name) (λ _. omega) λ _.
+      goes_on (designation_at text name) (designation_within name after) λ (_, offset) after.
+      goes_on (daylight_offset_at standard text offset) (daylight_within standard offset after) λ (_, comma) after.
+      either (is_over text comma) (λ _. after) λ _.
+      goes_on (symbol 0x2c text comma) (symbol_within 0x2c comma after) λ start after.
+      goes_on (yearly_time_at text start) (time_within start after) λ (_, comma) after.
+      goes_on (symbol 0x2c text comma) (symbol_within 0x2c comma after) λ end after.
+      goes_on (yearly_time_at text end) (time_within end after) λ (_, over) after.
+      either (is_over text over) (λ _. omega) (λ _. after)
+
+pub tzif-impl-Reader-a-footer-add-allowed : needs.tzif-impl-Reader-a-footer-add-allowed-goal
+tzif-impl-Reader-a-footer-add-allowed known = grind (fault_within known.take_while-text.result.now)
+
+-- ---- The zone of a data block and the footer after it
+
+abbrev opened : Transition → Transition
+opened transition = record { at = transition.at; local_type = unspecified; }
+
+at_the_end : (list : List Transition) (last : Transition) → 0 < length list → HasAt list (length list - 1) last
+    → (last_transition list ≡ some last) × (set list (length list - 1) (opened last) ≡ left_open list)
+at_the_end [] _ some_left _ = absurd (omega only some_left)
+at_the_end (only ∷ []) _ _ found = grind only found
+at_the_end (first ∷ next ∷ rest) last _ found =
+    let place : length (first ∷ next ∷ rest) - 1 ≡ suc (length (next ∷ rest) - 1) = omega in
+    rw place (grind only (at_the_end (next ∷ rest) last omega (rw place at found)))
+
+set_same : (list : List Transition) (i : ℕ) (it : Transition) → HasAt list i it → set list i it ≡ list
+set_same [] _ _ _ = refl
+set_same (_ ∷ _) zero _ found = grind only found
+set_same (_ ∷ rest) (suc i) it found = grind only (set_same rest i it found)
+
+none_at_all : (list : List Transition) → (0 < length list → ⊥) → list ≡ []
+none_at_all [] _ = refl
+none_at_all (_ ∷ _) none_left = absurd (none_left omega)
+
+-- What is left open is a transition of the list, or the last of them with its local time unspecified.
+is_left_open : (list : List Transition) (i : ℕ) (it : Transition) → HasAt (left_open list) i it
+    → (whole : Transition) × HasAt list i whole × ((it ≡ whole) ⊎ (it ≡ opened whole))
+is_left_open [] _ _ found = absurd (grind only found)
+is_left_open (only ∷ []) zero _ found = (only, refl, inr (grind only found))
+is_left_open (_ ∷ []) (suc _) _ found = absurd (grind only found)
+is_left_open (first ∷ _ ∷ _) zero _ found = (first, refl, inl (grind only found))
+is_left_open (_ ∷ next ∷ rest) (suc i) it found = is_left_open (next ∷ rest) i it found
+
+last_left_open : (list : List Transition) (last : Transition) → last_transition list ≡ some last
+    → last_transition (left_open list) ≡ some (opened last)
+last_left_open [] _ is = absurd (grind only is)
+last_left_open (_ ∷ []) _ is = grind only is
+last_left_open (_ ∷ only ∷ []) _ is = grind only is
+last_left_open (_ ∷ next ∷ third ∷ rest) last is = last_left_open (next ∷ third ∷ rest) last is
+
+-- What the rule and the transitions come to before the zone is made of them.
+abbrev IsSettled : Block → Option Footer → List Transition → Rule → Type 0
+IsSettled block (some footer) transitions rule =
+    (transitions ≡ block.transitions) × (rule ≡ footer.rule) × GoesOn block.transitions footer.rule
+IsSettled block none transitions rule =
+    (transitions ≡ left_open block.transitions) × (rule ≡ Rule.Fixed (always_after block))
+
+unended : (list : List Transition) → last_transition list ≡ none → list ≡ []
+unended [] _ = refl
+unended (_ ∷ []) is = absurd (grind only is)
+unended (_ ∷ next ∷ rest) is = absurd (grind only (unended (next ∷ rest) is))
+
+mod _ (block : Block) where
+  settled_in_range : (footer : Option Footer) (transitions : List Transition) (rule : Rule)
+      → IsSettled block footer transitions rule → AreInRange block.transitions → AreInRange transitions
+  settled_in_range (some _) _ _ (is, _, _) in_range = subst AreInRange (sym is) in_range
+  settled_in_range none _ _ (is, _) in_range =
+      subst AreInRange (sym is) λ i it found.
+        let (whole, at, same) = is_left_open block.transitions i it found in
+        elim same [ inl same ↦ grind (same, in_range i whole at) | inr same ↦ grind same ]
+
+  settled_in_order : (footer : Option Footer) (transitions : List Transition) (rule : Rule)
+      → IsSettled block footer transitions rule → NeverFall block.transitions → NeverFall transitions
+  settled_in_order (some _) _ _ (is, _, _) in_order = subst NeverFall (sym is) in_order
+  settled_in_order none _ _ (is, _) in_order =
+      subst NeverFall (sym is) λ i j x y before found_x found_y.
+        let (one, at_x, same_x) = is_left_open block.transitions i x found_x in
+        let (other, at_y, same_y) = is_left_open block.transitions j y found_y in
+        let is_one : x.at ≡ one.at = grind only same_x in
+        let is_other : y.at ≡ other.at = grind only same_y in
+        rw (is_one, is_other) (in_order i j one other before at_x at_y)
+
+  settled_goes_on : (footer : Option Footer) (transitions : List Transition) (rule : Rule)
+      → IsSettled block footer transitions rule → GoesOn transitions rule
+  settled_goes_on (some _) _ _ (is, is_rule, goes_on) = rw (is, is_rule) goes_on
+  settled_goes_on none _ _ (is, is_rule) = rw (is, is_rule) (by_last (last_transition block.transitions) refl)
+    where
+      by_last : (last : Option Transition) → last_transition block.transitions ≡ last
+          → GoesOn (left_open block.transitions) (Rule.Fixed (always_after block))
+      by_last (some last) at_end = grind only (at_end, last_left_open block.transitions last at_end)
+      by_last none at_end = grind only (at_end, unended block.transitions at_end)
+
+  settled_is_zone : (footer : Option Footer) (transitions : List Transition) (rule : Rule) (zone : Zone)
+      → IsSettled block footer transitions rule → Follows block.first transitions rule zone
+      → IsZoneOf block footer (Ok zone)
+  settled_is_zone none _ _ zone (is, is_rule) follows =
+      (zone, subst (λ it. Follows block.first it (Rule.Fixed (always_after block)) zone) is
+        (subst (λ it. Follows block.first _ it zone) is_rule follows), refl)
+  settled_is_zone (some footer) _ _ zone (is, is_rule, goes_on) follows =
+      let whole : Follows block.first block.transitions footer.rule zone =
+        subst (λ it. Follows block.first it footer.rule zone) is
+          (subst (λ it. Follows block.first _ it zone) is_rule follows) in
+      by_last (last_transition block.transitions) refl whole goes_on
+    where
+      by_last : (last : Option Transition) → last_transition block.transitions ≡ last
+          → Follows block.first block.transitions footer.rule zone → GoesOn block.transitions footer.rule
+          → IsZoneOf block (some footer) (Ok zone)
+      by_last (some last) at_end whole goes_on =
+          rw at_end (inl (rw at_end at goes_on, zone, whole, refl))
+      by_last none at_end whole _ =
+          rw at_end (zone, subst (λ it. Follows block.first it footer.rule zone) (unended _ at_end) whole, refl)
+
+pub tzif-impl-Block-zone-returns-then-not-eq : needs.tzif-impl-Block-zone-returns-then-not-eq-goal
+tzif-impl-Block-zone-returns-then-not-eq known =
+    let block = known.args.self in
+    let footer = known.in-Some.field-0 in
+    let last = known.in-Some-2.field-0.old in
+    let (some_left, (found, _)) = rw known.in-Some-2.is at known.last_mut.ensures.value in
+    let at_end : last_transition block.transitions ≡ some last =
+      (at_the_end block.transitions last (grind (some_left, known.deref_mut.ensures.before))
+        (grind (found, known.deref_mut.ensures.before))).0 in
+    let observed = period_observes footer.rule last.at known.period_at.result known.period_at.ensures.value in
+    let differs : ¬ RuleObserves footer.rule last.at last.local_type = λ same.
+      grind only (known.eq.ensures.value, known.if-not-eq.is, equals_itself text_total last.local_type.designation,
+        rule_observes_once footer.rule last.at _ _ observed same) in
+    rw known.in-Some.is (rw at_end (inr (differs, ap Err known.fault.ensures.value)))
+
+-- What the two matches of the function leave.
+settled : (known : needs.tzif-impl-Block-zone-at-from_transitions-requires-clause-in_range)
+    → IsSettled known.args.self known.args.footer known.borrow-deref_mut.new known.match.rule
+settled known =
+    let block = known.args.self in
+    let list = block.transitions in
+    let before = known.deref_mut.ensures.before in
+    let after = known.deref_mut.ensures.after in
+    elim known.match.branch [
+      | inl way ↦
+          let footer = way.in-Some.field-0 in
+          let is_rule = way.rule-is in
+          elim way.match-in-Some.branch [
+            | inl way' ↦
+                let last = way'.in-Some-2.field-0.old in
+                let (some_left, (found, ends)) = rw way'.in-Some-2.is at known.last_mut.ensures.value in
+                let found : HasAt list (length list - 1) last = grind (found, before) in
+                let same : way'.period_at.result.local_type.now ≡ last.local_type =
+                  grind only (way'.eq.ensures.value, way'.if-not-eq.is,
+                    same_text way'.period_at.result.local_type.now.designation last.local_type.designation) in
+                let observed : RuleObserves footer.rule last.at last.local_type =
+                  subst (RuleObserves footer.rule last.at) same
+                    (period_observes footer.rule last.at way'.period_at.result way'.period_at.ensures.value) in
+                rw way.in-Some.is
+                  (grind (ends, before, after, way'.end-last, set_same list (length list - 1) last found), is_rule,
+                    rw (at_the_end list last (grind (some_left, before)) found).0 observed)
+            | inr way' ↦
+                let (none_left, kept) = rw way'.in-None.is at known.last_mut.ensures.value in
+                let empty : list ≡ [] = none_at_all list (grind (none_left, before)) in
+                rw way.in-Some.is (grind (kept, before, after), is_rule, rw empty tt)
+          ]
+      | inr way ↦
+          elim way.match-in-None.branch [
+            | inl way' ↦
+                let (none_left, kept) = rw way'.in-None-3.is at known.last_mut.ensures.value in
+                let empty : list ≡ [] = none_at_all list (grind (none_left, before)) in
+                rw way.in-None-2.is
+                  (grind (kept, before, after, empty),
+                    grind (way.rule-is, way'.rule-is, way'.clone.ensures.value, empty))
+            | inr way' ↦
+                let last = way'.in-Some-3.field-0.old in
+                let (some_left, (found, ends)) = rw way'.in-Some-3.is at known.last_mut.ensures.value in
+                let (at_end, opens) =
+                  at_the_end list last (grind (some_left, before)) (grind (found, before)) in
+                rw way.in-None-2.is
+                  (grind (ends, before, after, way'.end-last, way'.unspecified-local_type.ensures.value, opens),
+                    grind (way.rule-is, way'.rule-is, way'.unspecified.ensures.value, at_end))
+          ]
+    ]
+
+pub tzif-impl-Block-zone-from_transitions-requires-clause-in_range :
+    needs.tzif-impl-Block-zone-from_transitions-requires-clause-in_range-goal
+tzif-impl-Block-zone-from_transitions-requires-clause-in_range known =
+    settled_in_range known.args.self known.args.footer _ _ (settled known) known.requires.in_range
+
+pub tzif-impl-Block-zone-from_transitions-requires-clause-in_order :
+    needs.tzif-impl-Block-zone-from_transitions-requires-clause-in_order-goal
+tzif-impl-Block-zone-from_transitions-requires-clause-in_order known =
+    settled_in_order known.args.self known.args.footer _ _ (settled known) known.requires.in_order
+
+pub tzif-impl-Block-zone-from_transitions-requires-clause-goes_on :
+    needs.tzif-impl-Block-zone-from_transitions-requires-clause-goes_on-goal
+tzif-impl-Block-zone-from_transitions-requires-clause-goes_on known =
+    settled_goes_on known.args.self known.args.footer _ _ (settled known)
+
+pub tzif-impl-Block-zone-returns : needs.tzif-impl-Block-zone-returns-goal
+tzif-impl-Block-zone-returns known =
+    settled_is_zone known.args.self known.args.footer _ _ known.from_transitions.result
+      (settled known.at-from_transitions-requires-clause-is_rule) known.from_transitions.ensures.value
