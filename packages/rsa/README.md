@@ -4,7 +4,47 @@ The check of RSA signatures of RFC 8017, PKCS#1 v1.5 and PSS, over the SHA-2 has
 [`@rattlebell/sha2`](../sha2). It has no signing, no encryption, and no key generation. No input
 aborts, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- Every function is total: none aborts and each ends, so a `#[total]` caller can call them.
+- `SizeLimits::new` and `PublicKey::new` accept exactly the values the [API](#api) names, and answer
+  the first rule a refused one breaks. A key holds the number of the modulus and of the exponent it was
+  made from, and `is_within` answers whether the modulus is within the limits.
+- `verify_pkcs1_v15` returns `Ok(())` exactly when the signature is as long as the modulus, is a number
+  below it, and opens to the encoding EMSA-PKCS1-v1_5 of the message, and `Err(InvalidSignature)` for
+  every other. This holds for `Sha256`, `Sha384`, and `Sha512`, with the DER encoding of the DigestInfo
+  that names each.
+- `verify_pss` returns `Ok(())` exactly when the signature is as long as the modulus, is a number below
+  it, and opens to an encoding EMSA-PSS of the message with some salt of `salt_length` bytes, and
+  `Err(InvalidSignature)` for every other. This holds for `Sha224`, `Sha256`, `Sha384`, and `Sha512`.
+- A signature opens to its power modulo the modulus, RSAVP1 of RFC 8017, on the numbers themselves.
+- `Display` of each error writes exactly its text for a plain `{}`, and fails only when its writer does.
+
+Of another hash function, the two checks hold as far as its implementation of `Digest` promises what it
+computes, and `verify_pss` only for one whose digests have `OUTPUT_LEN` bytes. Of one that promises
+nothing, only the first claim is proven.
+
+Not proven: that `specs/` says what the RFC says, which a reader has to compare; anything about how hard
+it is to forge a signature; anything about timing; the text `Display` writes for a hole with options
+such as `{:>60}`, and the text `Debug` writes; and that the memory suffices.
+
+### For the proofs of a caller
+
+- `Rattle.rattlebell__rsa.specs` holds the words of the contracts.
+  `SignsPkcs1V15 hash key message signature prefix` and
+  `SignsPss hash key message signature digest_size salt_size` say that `signature` is one of `message`
+  under `key`, over the hash function `hash`, and `pkcs1_v15` and `pss` are the encodings.
+- The contracts of both checks ask for `Computes D-Digest hash`: `hash` gives the bytes of each digest
+  of `D`. `computes` of `Rattle.rattlebell__rsa.specs.Lemmas.Laws` proves it for the functions of
+  `@rattlebell/sha2`. `verify_pss` also asks that each digest has `OUTPUT_LEN` bytes, which
+  `length-sha256` and its siblings in `Rattle.rattlebell__sha2.specs.Lemmas.Digests` prove.
+- `sha256-digest_info`, `sha384-digest_info`, and `sha512-digest_info` of `Laws` say that
+  `DIGEST_INFO_PREFIX` before a digest is the DER encoding of its DigestInfo, and `length-pkcs1_v15`
+  that an encoding has the length asked for.
+- A function generic over `D: Digest` passes the premises on: it promises its result for every `hash`
+  with `Computes D-Digest hash`.
 
 ## Example
 
@@ -67,6 +107,9 @@ assert_eq!(check(&key, b"message", &[0; 256]), Err(InvalidSignature));
 - The keys, the messages, and the signatures are public, so the code branches on them, and its time
   tells what they are. Rattle proves nothing about timing. The package takes no secret and keeps none,
   so there is none to erase from memory.
+- A message has at most 2^61 - 1 bytes for SHA-224 and SHA-256, and 2^125 - 1 for SHA-384 and SHA-512,
+  as FIPS 180-4 asks. Past that the length field of the hash wraps instead of aborting, and the specs of
+  `@rattlebell/sha2` follow the code instead of the standard.
 - `PublicKey::new` cannot tell whether a modulus is the product of two primes, or whether anyone knows
   its factors.
 - A modulus below 2048 bits is too weak for a new key; admit one only for old data.
