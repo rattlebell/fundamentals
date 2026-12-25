@@ -55,13 +55,18 @@ impl Value {
     ///
     /// The type and the format come from a `Column` or from what the caller asked for in
     /// `Connection::bind`. A NULL is `Value::Null` for each type, also for one the package does not read.
-    pub fn decode(data_type: DataType, format: Format, bytes: Option<&[u8]>) -> Result<Value, DecodeError> {
+    pub fn decode(data_type: DataType, format: Format, bytes: Option<&[u8]>) -> Result<Value, DecodeError>
+        ensures { result ≡ specs.decoded data_type format (specs.lent bytes) }
+    {
         let value = match (data_type.element(), bytes) {
             (None, _) | (_, None) => Value::read_scalar(data_type, format, bytes),
-            (Some(element_type), Some(bytes)) => match format {
-                Format::Text => Array::from_text(element_type, bytes).map(Value::Array),
-                Format::Binary => Array::from_binary(element_type, bytes).map(Value::Array),
-            },
+            (Some(element_type), Some(bytes)) => {
+                let array = match format {
+                    Format::Text => Array::from_text(element_type, bytes),
+                    Format::Binary => Array::from_binary(element_type, bytes),
+                };
+                array.map(|array| Value::Array(array))
+            }
         };
         value.map_err(|kind| DecodeError { data_type, format, kind })
     }
@@ -71,7 +76,9 @@ impl Value {
         data_type: DataType,
         format: Format,
         bytes: Option<&[u8]>,
-    ) -> Result<Value, DecodeErrorKind> {
+    ) -> Result<Value, DecodeErrorKind>
+        ensures { result ≡ specs.read_scalar data_type format (specs.lent bytes) }
+    {
         let Some(bytes) = bytes else { return Ok(Value::Null) };
         let value = match (data_type.read_as(), format) {
             (DataType::BOOL, Format::Text) => Value::Bool(read_bool_text(bytes)?),
@@ -110,16 +117,20 @@ impl Value {
     /// Give `data_type` to `Connection::parse` for the parameter, or make sure that the server infers it.
     /// It reads binary bytes as the type it holds the parameter for, and an `Int4` for an `int8` is an
     /// error then. In text it takes each form its type can read.
-    pub fn encode(&self, format: Format) -> Parameter {
+    pub fn encode(&self, format: Format) -> Parameter
+        ensures { result ≡ specs.encoded format self.now }
+    {
         let bytes = match format {
-            Format::Text => self.to_text().map(String::into_bytes),
+            Format::Text => self.to_text().map(|text| text.into_bytes()),
             Format::Binary => self.to_binary(),
         };
         Parameter { format, bytes }
     }
 
     /// The type of the value: `UNSPECIFIED` for NULL, which fits each type, and `TEXT` for a `Text`.
-    pub fn data_type(&self) -> DataType {
+    pub fn data_type(&self) -> DataType
+        ensures { result ≡ specs.value_type self.now }
+    {
         match self {
             Value::Null => DataType::UNSPECIFIED,
             Value::Bool(_) => DataType::BOOL,
@@ -142,7 +153,9 @@ impl Value {
     }
 
     /// The text form, or `None` for NULL.
-    pub(crate) fn to_text(&self) -> Option<String> {
+    pub(crate) fn to_text(&self) -> Option<String>
+        ensures { result ≡ specs.value_text self.now }
+    {
         let text = match self {
             Value::Null => return None,
             Value::Bool(value) => String::from(if *value { "t" } else { "f" }),
@@ -163,7 +176,9 @@ impl Value {
     }
 
     /// The binary form, or `None` for NULL.
-    pub(crate) fn to_binary(&self) -> Option<Vec<u8>> {
+    pub(crate) fn to_binary(&self) -> Option<Vec<u8>>
+        ensures { result ≡ specs.value_binary self.now }
+    {
         let bytes = match self {
             Value::Null => return None,
             Value::Bool(value) => vec![*value as u8],
@@ -186,11 +201,13 @@ impl Value {
 }
 
 /// The values a type of the language or of this package stands for without a question. JSON has none,
-/// since a `String` is a `text`.
+/// since a `String` is a `text`. Behind each stands what a clause calls the value, and how it holds it.
 macro_rules! from_plain {
-    ($($plain:ty => $variant:ident),* $(,)?) => {
+    ($($plain:ty => $variant:ident ($scalar:path, $held:path)),* $(,)?) => {
         $(
             impl From<$plain> for Value {
+                ghost from_gives = { λ given value. value ≡ specs.value_of ($scalar ($held given)) };
+
                 fn from(value: $plain) -> Value {
                     Value::$variant(value.into())
                 }
@@ -200,26 +217,42 @@ macro_rules! from_plain {
 }
 
 from_plain! {
-    bool => Bool,
-    i16 => Int2,
-    i32 => Int4,
-    i64 => Int8,
-    f32 => Float4,
-    f64 => Float8,
-    &str => Text,
-    String => Text,
-    &[u8] => Bytea,
-    Vec<u8> => Bytea,
-    DateTime => Timestamptz,
-    Timestamptz => Timestamptz,
-    Date => Date,
-    Numeric => Numeric,
-    Array => Array,
+    bool => Bool(specs::Values::Boolean, specs::itself),
+    i16 => Int2(specs::Values::Int2, specs::itself),
+    i32 => Int4(specs::Values::Int4, specs::itself),
+    i64 => Int8(specs::Values::Int8, specs::itself),
+    f32 => Float4(specs::Values::Float4, specs::itself),
+    f64 => Float8(specs::Values::Float8, specs::itself),
+    &str => Text(specs::Values::Characters, specs::lent_value),
+    String => Text(specs::Values::Characters, specs::itself),
+    &[u8] => Bytea(specs::Values::Bytea, specs::lent_value),
+    Vec<u8> => Bytea(specs::Values::Bytea, specs::itself),
+    DateTime => Timestamptz(specs::Values::Timestamptz, specs::instant_of_date_time),
+    Timestamptz => Timestamptz(specs::Values::Timestamptz, specs::itself),
+    Date => Date(specs::Values::Date, specs::itself),
+    Numeric => Numeric(specs::Values::Numeric, specs::itself),
+}
+
+impl From<Array> for Value {
+    ghost from_gives = { λ array value. value ≡ specs.array_value array };
+
+    fn from(array: Array) -> Value {
+        Value::Array(array)
+    }
 }
 
 /// `None` is NULL.
 impl<T: Into<Value>> From<Option<T>> for Value {
+    ghost from_gives = {
+        λ given value. elim given [
+          | Some it ↦ T-Into.into_gives it value
+          | None ↦ value ≡ specs.value_of specs.Scalar.Null ]
+    };
+
     fn from(value: Option<T>) -> Value {
-        value.map_or(Value::Null, Into::into)
+        match value {
+            Some(value) => value.into(),
+            None => Value::Null,
+        }
     }
 }
