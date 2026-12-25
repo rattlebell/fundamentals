@@ -5,6 +5,8 @@
 //!
 //! No branch and no index depends on a byte of the password or of a key.
 
+use std::cell::Seen;
+use std::marker::Model;
 use std::ops::RangeInclusive;
 
 use rattlebell__base64 as base64;
@@ -13,6 +15,7 @@ use rattlebell__pbkdf2::derive;
 use rattlebell__sha2::{Digest, Sha256};
 
 use crate::error::AuthenticationError;
+use crate::scalar::is_digits;
 
 /// The longest message of the server that is read. The server takes no longer one from the client, whose
 /// answer repeats the nonce in it.
@@ -28,6 +31,24 @@ pub(crate) struct ClientFirst {
     channel_binding: Option<Vec<u8>>,
     /// The message without the header of GS2.
     bare: String,
+    ghost fits: {
+        specs.FitsMessages (record {
+          password = password;
+          nonce = nonce;
+          channel_binding = channel_binding;
+          bare = bare;
+        })
+    },
+}
+
+/// A clause sees the fields.
+impl Model for ClientFirst {
+    ghost Value = { specs.Client };
+    ghost ClientFirst = {
+        λ password nonce channel_binding bare.
+          record { password = password; nonce = nonce; channel_binding = channel_binding; bare = bare }
+    };
+    ghost facts = { specs.FitsMessages };
 }
 
 /// The last step: the client gave its proof and expects the one of the server.
@@ -36,6 +57,16 @@ pub(crate) struct ClientFirst {
 pub(crate) struct ExpectedSignature {
     /// The state whose tag is the signature.
     state: Hmac<Sha256>,
+    /// The key and the message of the state, which only the clauses see: they take no space.
+    key: Seen<[u8; Sha256::OUTPUT_LEN]>,
+    message: Seen<String>,
+    ghost keyed: { specs.Signs {0} key.1 message.1 state },
+}
+
+/// A clause sees the signature.
+impl Model for ExpectedSignature {
+    ghost Value = { List ℕ };
+    ghost ExpectedSignature = { λ state key message. specs.sha256_mac key.1 message.1 };
 }
 
 impl ClientFirst {
@@ -45,16 +76,20 @@ impl ClientFirst {
         password: Vec<u8>,
         nonce: [u8; 15],
         channel_binding: Option<Vec<u8>>,
-    ) -> ClientFirst {
+    ) -> ClientFirst
+        requires { length user.now ≤ specs.most_at_startup }
+        requires { specs.is_short channel_binding ≡ true }
+        ensures { result ≡ specs.new_client user.now password nonce channel_binding }
+    {
         let nonce = base64::encode(&nonce);
-        // A comma and an equals sign have a meaning in the message.
-        let user = user.replace('=', "=3D").replace(',', "=2C");
-        let bare = format!("n={},r={}", user, nonce);
+        let bare = format!("n={},r={}", escaped(user), nonce);
         ClientFirst { password, nonce, channel_binding, bare }
     }
 
     /// The name of the mechanism, which says whether the exchange is bound.
-    pub(crate) fn mechanism(&self) -> &'static str {
+    pub(crate) fn mechanism(&self) -> &'static str
+        ensures { result.now ≡ specs.mechanism self.now.channel_binding }
+    {
         match self.channel_binding {
             None => "SCRAM-SHA-256",
             Some(_) => "SCRAM-SHA-256-PLUS",
@@ -62,13 +97,17 @@ impl ClientFirst {
     }
 
     /// The client-first message.
-    pub(crate) fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String
+        ensures { result ≡ specs.client_first self.now }
+    {
         format!("{}{}", self.header(), self.bare)
     }
 
     /// The header of GS2: `n` for an exchange that is not bound, and `p` with the kind of the data for one
     /// that is.
-    fn header(&self) -> &'static str {
+    fn header(&self) -> &'static str
+        ensures { result.now ≡ specs.gs2_header self.now.channel_binding }
+    {
         match self.channel_binding {
             None => "n,,",
             Some(_) => "p=tls-server-end-point,,",
@@ -81,15 +120,17 @@ impl ClientFirst {
         self,
         server_first: &[u8],
         iterations: RangeInclusive<u32>,
-    ) -> Result<(String, ExpectedSignature), AuthenticationError> {
+    ) -> Result<(String, ExpectedSignature), AuthenticationError>
+        ensures { result ≡ specs.answer_to self iterations server_first.now }
+    {
         let server_first = read_message(server_first)?;
         let ServerFirst { nonce, salt, count } =
             read_server_first(server_first).ok_or(AuthenticationError::MalformedMessage)?;
-        if !nonce.strip_prefix(self.nonce.as_str()).is_some_and(|added| !added.is_empty()) {
+        if !nonce.starts_with(self.nonce.as_str()) || nonce.len() <= self.nonce.len() {
             return Err(AuthenticationError::WrongNonce);
         }
         let out_of_bounds = AuthenticationError::Iterations { count };
-        if !iterations.contains(&count) {
+        if count < *iterations.start() || count > *iterations.end() {
             return Err(out_of_bounds);
         }
 
@@ -113,13 +154,16 @@ impl ClientFirst {
         let mut state = Hmac::<Sha256>::new(server_key.as_ref());
         state.update(exchange.as_bytes());
         let message = format!("{},p={}", without_proof, base64::encode(&proof));
-        Ok((message, ExpectedSignature { state }))
+        let expected = ExpectedSignature { state, key: Seen::of(&server_key), message: Seen::of(&exchange) };
+        Ok((message, expected))
     }
 }
 
 impl ExpectedSignature {
     /// Checks the server-final message.
-    pub(crate) fn check(self, server_final: &[u8]) -> Result<(), AuthenticationError> {
+    pub(crate) fn check(self, server_final: &[u8]) -> Result<(), AuthenticationError>
+        ensures { result ≡ specs.check_final self server_final.now }
+    {
         let server_final = read_message(server_final)?;
         if server_final.starts_with("e=") {
             return Err(AuthenticationError::RefusedProof);
@@ -135,8 +179,25 @@ impl ExpectedSignature {
     }
 }
 
+/// `user` as the message holds it, where a comma and an equals sign have a meaning.
+fn escaped(user: &str) -> String
+    ensures { result ≡ specs.escaped user.now }
+{
+    let mut text = String::with_capacity(user.len());
+    for character in user.chars() {
+        match character {
+            '=' => text.push_str("=3D"),
+            ',' => text.push_str("=2C"),
+            _ => text.push(character),
+        }
+    }
+    text
+}
+
 /// The text of a message of the server that is not too long.
-fn read_message(message: &[u8]) -> Result<&str, AuthenticationError> {
+fn read_message(message: &[u8]) -> Result<&str, AuthenticationError>
+    ensures { specs.lent_ok result ≡ specs.server_text message.now }
+{
     match std::str::from_utf8(message) {
         Ok(text) if message.len() <= MAX_MESSAGE_LENGTH => Ok(text),
         _ => Err(AuthenticationError::MalformedMessage),
@@ -151,11 +212,16 @@ struct ServerFirst<'a> {
 
 /// Reads `r=<nonce>,s=<salt>,i=<count>` and passes over extensions behind it. An extension the client
 /// must know, `m=`, stands first, where only the nonce is taken.
-fn read_server_first(message: &str) -> Option<ServerFirst<'_>> {
+fn read_server_first(message: &str) -> Option<ServerFirst<'_>>
+    ensures { specs.fields_of result ≡ specs.read_server_first message.now }
+{
     let mut fields = message.split(',');
     let nonce = fields.next()?.strip_prefix("r=")?;
     let salt = base64::decode(fields.next()?.strip_prefix("s=")?).ok()?;
+    let count = fields.next()?.strip_prefix("i=")?;
     // `parse` takes a plus sign, which the grammar does not.
-    let count = fields.next()?.strip_prefix("i=").filter(|count| !count.starts_with('+'))?;
+    if !is_digits(count) {
+        return None;
+    }
     Some(ServerFirst { nonce, salt, count: count.parse().ok()? })
 }

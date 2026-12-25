@@ -1,0 +1,262 @@
+-- The messages of the client: each is a tag, its length, and its fields, or the first fault among them.
+from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌, ◌≤◌
+from Rattle.alloc.specs.Lists use concat
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.core.specs.Sequences.Array use All
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.types use ops-range-RangeInclusive
+from Rattle.rattlebell__datetime.specs.Checks use checked
+from Rattle.rattlebell__postgres.specs.Bytes use capped, framed, nullable
+from Rattle.rattlebell__postgres.specs.Texts use and_then, starts_with
+from Rattle.rattlebell__postgres.specs.Types use code_of
+from Rattle.rattlebell__postgres.types use
+    Accepted, ChannelBinding, ChannelBindingWithoutPassword, EmptyParameterName, ExtraBytes, Message, Portal,
+    Refused, ReservedParameter, ServerError, Statement, TooManyValues, UnknownAnswer, ZeroByte, data_type-DataType,
+    data_type-Format, data_type-Parameter, frontend-MessageError, frontend-MessageError.TooLong, frontend-Target,
+    options-Options, options-OptionsError, options-OptionsError.Iterations, tls-TlsAnswer, tls-TlsAnswerError
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use any, is_some
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from package.text.TextBytes use bytes
+
+-- ---- The fields of a message
+
+pub data Field : Type 0 where
+  -- A text and the zero byte that ends it.
+  text : List ℕ → Field
+  -- How many values there are, in two bytes, and the bytes of each.
+  counted : List (List ℕ) → Field
+  -- Bytes that stand as they are.
+  plain : List ℕ → Field
+
+-- A text that holds a zero byte would end early.
+abbrev pub has_zero : List ℕ → Bool
+has_zero = any (λ byte. eqb byte 0)
+
+abbrev pub all_of : List (List ℕ) → List ℕ
+all_of = concat (λ value. value)
+
+abbrev pub written_count : (count : ℕ) → Result (List ℕ) frontend-MessageError
+written_count count = cond (leb count 65535) (Ok (big_endian 2 count)) (Err TooManyValues)
+
+abbrev pub written_field : Field → Result (List ℕ) frontend-MessageError
+written_field (text it) = cond (has_zero it) (Err ZeroByte) (Ok (it ++ [ 0 ]))
+written_field (counted values) = and_then (written_count (length values)) λ count. Ok (count ++ all_of values)
+written_field (plain it) = Ok it
+
+-- The error is that of the first field that has one.
+abbrev pub written_fields : List Field → Result (List ℕ) frontend-MessageError
+written_fields [] = Ok []
+written_fields (field ∷ rest) =
+    and_then (written_field field) λ first. and_then (written_fields rest) λ others. Ok (first ++ others)
+
+-- The same, with `body` as what stands before them.
+abbrev pub written_after : (body : List ℕ) → List Field → Result (List ℕ) frontend-MessageError
+written_after body fields = and_then (written_fields fields) λ others. Ok (body ++ others)
+
+-- `most` is the most bytes that may stand behind the length.
+abbrev pub within_length : (start : List ℕ) (most : ℕ) (body : List ℕ) → Result (List ℕ) frontend-MessageError
+within_length start most body =
+    cond (leb (length body) most) (Ok (framed start body)) (Err frontend-MessageError.TooLong)
+
+abbrev pub message : (start : List ℕ) (most : ℕ) → List Field → Result (List ℕ) frontend-MessageError
+message start most fields = and_then (written_fields fields) (within_length start most)
+
+-- A length is a signed number of 32 bits and counts its own four bytes.
+abbrev pub most_behind_length : ℕ
+most_behind_length = 2 ^ 31 - 5
+
+abbrev pub request : (tag : ℕ) → List Field → Result (List ℕ) frontend-MessageError
+request tag = message [ tag ] most_behind_length
+
+-- What a writer that adds to `old` does with a field, or with the fault of it.
+abbrev pub Adds : Result (List ℕ) frontend-MessageError → (old : List ℕ)
+    → (answer : Result Unit frontend-MessageError) → (new : List ℕ) → Type 0
+Adds (Ok written) old answer new = (answer ≡ Ok tt) × (new ≡ old ++ written)
+Adds (Err error) _ answer _ = answer ≡ Err error
+
+-- ---- The messages, "Message Formats" of the manual
+
+abbrev pub Setting : Type 0
+Setting = List ℕ × List ℕ
+
+abbrev pub lent_settings : List (RefValue (List ℕ) × RefValue (List ℕ)) → List Setting
+lent_settings = map (λ it. (it.0.now, it.1.now))
+
+abbrev pub setting_fields : List Setting → List Field
+setting_fields [] = [ text [] ]
+setting_fields ((name, value) ∷ rest) = text name ∷ text value ∷ setting_fields rest
+
+-- Protocol 3.0, each setting, and an empty name that ends them.
+abbrev pub startup_fields : List Setting → List Field
+startup_fields settings = plain [ 0, 3, 0, 0 ] ∷ setting_fields settings
+
+-- The server takes no more behind the length.
+abbrev pub most_at_startup : ℕ
+most_at_startup = 10000
+
+abbrev pub startup_message : List Setting → Result (List ℕ) frontend-MessageError
+startup_message settings = message [] most_at_startup (startup_fields settings)
+
+abbrev pub password_message : (password : List ℕ) → Result (List ℕ) frontend-MessageError
+password_message password = request 112 [ text password ]
+
+abbrev pub query_message : (sql : List ℕ) → Result (List ℕ) frontend-MessageError
+query_message sql = request 81 [ text sql ]
+
+abbrev pub oid_bytes : data_type-DataType → List ℕ
+oid_bytes it = big_endian 4 it.oid
+
+abbrev pub format_bytes : data_type-Format → List ℕ
+format_bytes format = big_endian 2 (code_of format)
+
+abbrev pub parse_message :
+    (statement sql : List ℕ) → List data_type-DataType → Result (List ℕ) frontend-MessageError
+parse_message statement sql types = request 80 [ text statement, text sql, counted (map oid_bytes types) ]
+
+abbrev pub bind_message : (portal statement : List ℕ) → List data_type-Parameter → List data_type-Format
+    → Result (List ℕ) frontend-MessageError
+bind_message portal statement parameters result_formats = request 66 [
+    text portal,
+    text statement,
+    counted (map (λ parameter. format_bytes parameter.format) parameters),
+    counted (map (λ parameter. nullable parameter.bytes) parameters),
+    counted (map format_bytes result_formats)
+]
+
+abbrev pub target_byte : frontend-Target → ℕ
+target_byte Statement = 83
+target_byte Portal = 80
+
+abbrev pub describe_message : frontend-Target → (name : List ℕ) → Result (List ℕ) frontend-MessageError
+describe_message target name = request 68 [ plain [ target_byte target ], text name ]
+
+abbrev pub close_message : frontend-Target → (name : List ℕ) → Result (List ℕ) frontend-MessageError
+close_message target name = request 67 [ plain [ target_byte target ], text name ]
+
+abbrev pub execute_message : (portal : List ℕ) (max_rows : ℕ) → Result (List ℕ) frontend-MessageError
+execute_message portal max_rows = request 69 [ text portal, plain (big_endian 4 (capped max_rows)) ]
+
+abbrev pub flush_message : List ℕ
+flush_message = framed [ 72 ] []
+
+abbrev pub sync_message : List ℕ
+sync_message = framed [ 83 ] []
+
+abbrev pub terminate_message : List ℕ
+terminate_message = framed [ 88 ] []
+
+abbrev pub sasl_initial_message : (mechanism response : List ℕ) → List ℕ
+sasl_initial_message mechanism response = framed [ 112 ] (mechanism ++ 0 ∷ nullable (some response))
+
+abbrev pub sasl_message : (response : List ℕ) → List ℕ
+sasl_message response = framed [ 112 ] response
+
+abbrev pub cancel_message : (key : List ℕ) → List ℕ
+cancel_message key = framed [] (big_endian 4 80877102 ++ key)
+
+abbrev pub shown_message_error : frontend-MessageError → List ℕ
+shown_message_error ZeroByte = bytes "text with a zero byte"
+shown_message_error TooLong = bytes "message too long"
+shown_message_error TooManyValues = bytes "more than 65535 values"
+
+-- ---- What a connection starts with
+
+-- The package sets these itself, or a method of `Options` does.
+abbrev pub reserved_names : List (List ℕ)
+reserved_names = [ bytes "user", bytes "database", bytes "replication", bytes "client_encoding", bytes "datestyle" ]
+
+-- A name that starts with `_pq_.` asks for an option of the protocol.
+abbrev pub is_reserved : (name : List ℕ) → Bool
+is_reserved name =
+    any (text_eq (in_lowercase name)) reserved_names || starts_with (bytes "_pq_.") (in_lowercase name)
+
+abbrev pub name_checks : (name : List ℕ) → List (Bool × options-OptionsError)
+name_checks name =
+    [ (not (eqb (length name) 0), EmptyParameterName), (not (is_reserved name), ReservedParameter name) ]
+
+abbrev pub checked_name : (name : List ℕ) → Result Unit options-OptionsError
+checked_name name = checked (name_checks name) tt
+
+abbrev pub parameter_checks : List Setting → List (Bool × options-OptionsError)
+parameter_checks [] = []
+parameter_checks ((name, _) ∷ rest) = name_checks name ++ parameter_checks rest
+
+-- The hash of a certificate has a byte at least and 64 at most, as SHA-512 has.
+abbrev pub is_hash_or_none : Option (List ℕ) → Bool
+is_hash_or_none none = true
+is_hash_or_none (some hash) = not (eqb (length hash) 0) && leb (length hash) 64
+
+abbrev pub connection_checks : options-Options → List (Bool × options-OptionsError)
+connection_checks options = [
+    (is_hash_or_none options.channel_binding, ChannelBinding),
+    (not (is_some options.channel_binding) || is_some options.password, ChannelBindingWithoutPassword),
+    (leb options.min_iterations options.max_iterations && not (eqb options.max_iterations 0),
+      options-OptionsError.Iterations)
+]
+
+abbrev pub options_checks : options-Options → List (Bool × options-OptionsError)
+options_checks options = parameter_checks options.parameters ++ connection_checks options
+
+abbrev pub database_setting : Option (List ℕ) → List Setting
+database_setting none = []
+database_setting (some database) = [ (bytes "database", database) ]
+
+abbrev pub settings_of : options-Options → List Setting
+settings_of options =
+    (bytes "user", options.user) ∷ database_setting options.database
+      ++ [ (bytes "client_encoding", bytes "UTF8"), (bytes "DateStyle", bytes "ISO") ] ++ options.parameters
+
+abbrev pub as_options_error : {A : Type 0} → Result A frontend-MessageError → Result A options-OptionsError
+as_options_error (Ok value) = Ok value
+as_options_error (Err error) = Err (Message error)
+
+-- The message, or the first fault: that of a parameter, of the channel binding, of the iterations, of a text.
+abbrev pub startup : options-Options → Result (List ℕ) options-OptionsError
+startup options =
+    and_then (checked (options_checks options) tt) λ _. as_options_error (startup_message (settings_of options))
+
+-- What `startup` leaves of the options it takes.
+pub record IsBounded (options : options-Options) : Type 0 where
+  pub settings :
+    All (λ setting. length setting.0 ≤ most_at_startup × length setting.1 ≤ most_at_startup) (settings_of options)
+  pub user : length options.user ≤ most_at_startup
+  pub channel_binding : (hash : List ℕ) → options.channel_binding ≡ some hash → length hash ≤ 64
+
+-- The counts of iterations a server may ask for.
+abbrev pub iterations_of : options-Options → ops-range-RangeInclusive ℕ
+iterations_of options =
+    record { start = options.min_iterations; end = options.max_iterations; is_exhausted = false }
+
+abbrev pub shown_options_error : options-OptionsError → List ℕ
+shown_options_error (ReservedParameter name) = bytes "parameter " ++ name ++ bytes " is reserved"
+shown_options_error EmptyParameterName = bytes "parameter without a name"
+shown_options_error ChannelBinding = bytes "channel binding data is no hash of a certificate"
+shown_options_error ChannelBindingWithoutPassword = bytes "channel binding without a password"
+shown_options_error options-OptionsError.Iterations = bytes "bounds of the iterations take no count"
+shown_options_error (Message error) = shown_message_error error
+
+-- ---- The answer to a request for TLS
+
+abbrev pub tls_answer : (received : List ℕ) → Result (Option tls-TlsAnswer) tls-TlsAnswerError
+tls_answer [] = Ok none
+tls_answer (first ∷ rest) =
+    cond (eqb first 83) (alone rest Accepted) (
+      cond (eqb first 78) (alone rest Refused) (cond (eqb first 69) (Err ServerError) (Err UnknownAnswer)))
+  where
+  -- What follows the byte came before the handshake.
+  alone : List ℕ → tls-TlsAnswer → Result (Option tls-TlsAnswer) tls-TlsAnswerError
+  alone [] answer = Ok (some answer)
+  alone (_ ∷ _) _ = Err ExtraBytes
+
+abbrev pub shown_tls_error : tls-TlsAnswerError → List ℕ
+shown_tls_error ServerError = bytes "server answered the request for TLS by an error"
+shown_tls_error UnknownAnswer = bytes "no answer to the request for TLS"
+shown_tls_error ExtraBytes = bytes "bytes after the answer to the request for TLS"

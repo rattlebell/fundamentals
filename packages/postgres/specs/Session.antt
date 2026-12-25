@@ -1,0 +1,294 @@
+-- What a connection does with the requests of its caller and the bytes of its server.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.core.specs.Text.Char use is_ascii_alphanumeric
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.specs.Traits.Iterator.Drained use kept
+from Rattle.rattlebell__postgres.specs.Diagnostics use shown_connection_error
+from Rattle.rattlebell__postgres.specs.Login use Client, Held, LoginStep, first_state, login_step
+from Rattle.rattlebell__postgres.specs.Messages use Answer, Event, Message, Received, next_message
+from Rattle.rattlebell__postgres.specs.Requests use cancel_message, shown_message_error, startup, terminate_message
+from Rattle.rattlebell__postgres.specs.Texts use and_then
+from Rattle.rattlebell__postgres.types use
+    Authenticating, Bind, BindComplete, ClientEncoding, Close, CloseComplete, Closed, Columns, Complete,
+    DescribePortal, DescribeStatement, EmptyQuery, Execute, Fatal, NoData, NotReady, Panic, ParameterStatus,
+    ParameterTypes, Parse, ParseComplete, PortalSuspended, Query, Ready, Skipped, Starting, Sync, Unexpected,
+    authentication-Step, backend-BackendMessage, backend-CancelKey, connection-Connection, connection-Phase,
+    connection-SendError, diagnostic-Severity, error-ConnectionError, error-ProtocolErrorKind, event-Column,
+    event-Event, frontend-MessageError, options-Options, options-OptionsError, pipeline-Pipeline, pipeline-Request
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+-- ---- The requests without a closing event
+
+-- The oldest request stands first.
+abbrev pub Pipeline : Type 0
+Pipeline = pipeline-Pipeline
+
+abbrev pub Request : Type 0
+Request = pipeline-Request
+
+abbrev pub no_requests : Pipeline
+no_requests = record { requests = []; is_skipping = false }
+
+-- After an error the server passes over each request up to the next `Sync`, without an answer.
+abbrev pub take_skipped : Pipeline → Option Event × Pipeline
+take_skipped it = elim it.requests [
+  | [] ↦ (none, it)
+  | Sync ∷ _ ↦ (none, record it { is_skipping = false })
+  | _ ∷ rest ↦ cond it.is_skipping (some Skipped, record it { requests = rest }) (none, it)
+]
+
+-- `bind` chooses the format of a column later than the server describes it.
+abbrev pub without_format : event-Column → event-Column
+without_format column = record column { format = none }
+
+-- What an answer means for the oldest request: the event as the caller sees it, and the request if it still waits.
+-- `none` if the request can't get it.
+abbrev pub answered : (oldest : Request) → (answer : Event) → Option (Event × Option Request)
+answered Parse ParseComplete = some (ParseComplete, none)
+answered Bind BindComplete = some (BindComplete, none)
+answered Close CloseComplete = some (CloseComplete, none)
+answered DescribePortal (Columns columns) = some (Columns columns, none)
+answered DescribePortal NoData = some (NoData, none)
+answered (DescribeStatement false) (ParameterTypes types) = some (ParameterTypes types, some (DescribeStatement true))
+answered (DescribeStatement true) (Columns columns) = some (Columns (map without_format columns), none)
+answered (DescribeStatement true) NoData = some (NoData, none)
+answered Execute (event-Event.Row row) = some (event-Event.Row row, some Execute)
+answered Execute (Complete tag) = some (Complete tag, none)
+answered Execute EmptyQuery = some (EmptyQuery, none)
+answered Execute PortalSuspended = some (PortalSuspended, none)
+answered (Query _) (Columns columns) = some (Columns columns, some (Query true))
+answered (Query true) (event-Event.Row row) = some (event-Event.Row row, some (Query true))
+answered (Query _) (Complete tag) = some (Complete tag, some (Query false))
+answered (Query has_columns) EmptyQuery = some (EmptyQuery, some (Query has_columns))
+answered (Query _) (Ready status) = some (Ready status, none)
+answered Sync (Ready status) = some (Ready status, none)
+answered _ _ = none
+
+-- The two that `Ready` closes go on behind an error by themselves.
+abbrev pub is_closed_by_ready : Request → Bool
+is_closed_by_ready (Query _) = true
+is_closed_by_ready Sync = true
+is_closed_by_ready _ = false
+
+abbrev pub still_waits : Option Request → List Request
+still_waits none = []
+still_waits (some request) = [ request ]
+
+abbrev pub take_answer : Pipeline → (answer : Event) → Option Event × Pipeline
+take_answer it answer = elim it.requests [ [] ↦ (none, it) | oldest ∷ rest ↦ by_oldest oldest rest answer ]
+  where
+  by_oldest : Request → List Request → Event → Option Event × Pipeline
+  by_oldest oldest rest (event-Event.Error error) =
+      cond (is_closed_by_ready oldest) (some (event-Event.Error error), it)
+        (some (event-Event.Error error), record { requests = rest; is_skipping = true })
+  by_oldest oldest rest answer = elim (answered oldest answer) [
+    | none ↦ (none, it)
+    | some (event, left) ↦ (some event, record it { requests = still_waits left ++ rest })
+  ]
+
+-- ---- What the caller asks for
+
+abbrev pub Phase : Type 0
+Phase = connection-Phase Held Client (List ℕ)
+
+abbrev pub Connection : Type 0
+Connection = connection-Connection Held Received Client (List ℕ)
+
+abbrev pub shown_send_error : connection-SendError → List ℕ
+shown_send_error NotReady = bytes "session is not ready yet"
+shown_send_error (connection-SendError.Ended error) =
+    bytes "connection ended before: " ++ shown_connection_error error
+shown_send_error (connection-SendError.Message error) = shown_message_error error
+
+abbrev pub new_connection : options-Options → (nonce : List ℕ) → Result Connection options-OptionsError
+new_connection options nonce =
+    and_then (startup options) λ output.
+    and_then (first_state options nonce) λ state.
+    Ok (record {
+      phase = Authenticating state;
+      inbox = record { unread = []; most = options.max_message_length };
+      output = output;
+      cancel_key = none;
+    })
+
+-- A connection that ended holds nothing but the reason.
+abbrev pub ended : error-ConnectionError → Connection → Connection
+ended error it = record {
+  phase = connection-Phase.Ended error;
+  inbox = record { unread = []; most = it.inbox.most };
+  output = [];
+  cancel_key = none;
+}
+
+abbrev pub with_unread : (unread : List ℕ) → Connection → Connection
+with_unread unread it = record it { inbox = record { unread = unread; most = it.inbox.most } }
+
+abbrev pub received : (more : List ℕ) → Connection → Result Unit error-ConnectionError × Connection
+received more it = elim it.phase [
+  | connection-Phase.Ended error ↦ (Err error, it)
+  | _ ↦ (Ok tt, with_unread (it.inbox.unread ++ more) it)
+]
+
+abbrev pub Sent : Type 0
+Sent = Result Unit connection-SendError × Connection
+
+-- The requests a connection takes one behind, or why it takes none.
+abbrev pub open_pipeline : Phase → Result Pipeline connection-SendError
+open_pipeline (connection-Phase.Open pipeline) = Ok pipeline
+open_pipeline (connection-Phase.Ended error) = Err (connection-SendError.Ended error)
+open_pipeline _ = Err NotReady
+
+-- A request that is refused leaves the connection as it was. The bytes of one that is taken go behind the output, and
+-- `waits` behind the requests that wait.
+abbrev pub requested : (message : Result (List ℕ) frontend-MessageError) → (waits : List Request) → Connection → Sent
+requested message waits it = elim (open_pipeline it.phase) [
+  | Err error ↦ (Err error, it)
+  | Ok pipeline ↦ elim message [
+      | Err error ↦ (Err (connection-SendError.Message error), it)
+      | Ok written ↦ (Ok tt, record it {
+          phase = connection-Phase.Open (record pipeline { requests = pipeline.requests ++ waits });
+          output = it.output ++ written;
+        })
+    ]
+]
+
+abbrev pub terminated : Connection → Sent
+terminated it = elim (open_pipeline it.phase) [
+  | Err error ↦ (Err error, it)
+  | Ok _ ↦ (Ok tt, record (ended Closed it) { output = it.output ++ terminate_message })
+]
+
+abbrev pub pending : Phase → ℕ
+pending (connection-Phase.Open pipeline) = length pipeline.requests
+pending _ = 0
+
+abbrev pub cancel_bytes : Option backend-CancelKey → Option (List ℕ)
+cancel_bytes none = none
+cancel_bytes (some key) = some (cancel_message key.field-0)
+
+-- ---- What the messages of the server lead to
+
+abbrev pub Outcome : Type 0
+Outcome = Result (Option Event) error-ConnectionError
+
+pub data Turn : Type 0 where
+  -- The caller gets this.
+  answers : Outcome → Connection → Turn
+  -- The message was one of the login, and the next one is read.
+  goes_on : Connection → Turn
+
+abbrev pub gives : Event → Connection → Turn
+gives event it = answers (Ok (some event)) it
+
+abbrev pub fails : error-ConnectionError → Connection → Turn
+fails error it = answers (Err error) (ended error it)
+
+abbrev pub breaks : (tag : ℕ) → error-ProtocolErrorKind → Connection → Turn
+breaks tag kind = fails (error-ConnectionError.Protocol (record { tag = tag; kind = kind }))
+
+-- The server takes a name in any case and with any signs between.
+abbrev pub is_utf8_name : (encoding : List ℕ) → Bool
+is_utf8_name encoding =
+    let name = in_lowercase (kept is_ascii_alphanumeric encoding) in
+    text_eq name (bytes "utf8") || text_eq name (bytes "unicode")
+
+abbrev pub leaves_utf8 : (name value : List ℕ) → Bool
+leaves_utf8 name value = text_eq name (bytes "client_encoding") && not (is_utf8_name value)
+
+-- The server ends its session with an error of these.
+abbrev pub ends_session : diagnostic-Severity → Bool
+ends_session Fatal = true
+ends_session Panic = true
+ends_session _ = false
+
+abbrev pub on_request : (tag : ℕ) → Connection → Result LoginStep error-ConnectionError → Turn
+on_request tag it (Ok (authentication-Step.Next state reply)) =
+    goes_on (record it { phase = Authenticating state; output = it.output ++ reply })
+on_request tag it (Ok authentication-Step.Done) = goes_on (record it { phase = Starting })
+on_request tag it (Err error) = fails error it
+
+abbrev pub with_pipeline : Connection → Option Event × Pipeline → Option Event × Connection
+with_pipeline it (event, left) = (event, record it { phase = connection-Phase.Open left })
+
+-- An event as the caller sees it, or `none` if it has no place in the phase.
+abbrev pub take_event : Phase → Event → Connection → Option Event × Connection
+take_event _ (event-Event.Notice notice) it = (some (event-Event.Notice notice), it)
+take_event Starting (event-Event.Notification said) it = (some (event-Event.Notification said), it)
+take_event (connection-Phase.Open _) (event-Event.Notification said) it = (some (event-Event.Notification said), it)
+take_event (connection-Phase.Open pipeline) (event-Event.Error error) it =
+    cond (ends_session error.severity) (some (event-Event.Error error), ended Closed it)
+      (with_pipeline it (take_answer pipeline (event-Event.Error error)))
+take_event (connection-Phase.Open pipeline) event it = with_pipeline it (take_answer pipeline event)
+-- The server ends a session it does not start.
+take_event (Authenticating _) (event-Event.Error error) it = (some (event-Event.Error error), ended Closed it)
+take_event Starting (event-Event.Error error) it = (some (event-Event.Error error), ended Closed it)
+take_event Starting (Ready status) it =
+    (some (Ready status), record it { phase = connection-Phase.Open no_requests })
+take_event _ _ it = (none, it)
+
+abbrev pub on_taken : (tag : ℕ) → Connection → Option Event × Connection → Turn
+on_taken tag it (none, _) = breaks tag Unexpected it
+on_taken tag it (some event, after) = gives event after
+
+abbrev pub on_status : (tag : ℕ) → Phase → (name value : List ℕ) → Connection → Turn
+on_status tag (Authenticating _) _ _ it = breaks tag Unexpected it
+on_status tag _ name value it =
+    cond (leaves_utf8 name value) (breaks tag ClientEncoding it) (gives (ParameterStatus name value) it)
+
+abbrev pub on_event : (tag : ℕ) → Event → Connection → Turn
+on_event tag (ParameterStatus name value) it = on_status tag it.phase name value it
+on_event tag event it = on_taken tag it (take_event it.phase event it)
+
+abbrev pub on_key : (tag : ℕ) → backend-CancelKey → Phase → Option backend-CancelKey → Connection → Turn
+on_key tag key Starting none it = goes_on (record it { cancel_key = some key })
+on_key tag key _ _ it = breaks tag Unexpected it
+
+abbrev pub on_message : (tag : ℕ) → Message → Connection → Turn
+on_message tag (backend-BackendMessage.Authentication request) it = elim it.phase [
+  | Authenticating state ↦ on_request tag it (login_step state request)
+  | _ ↦ breaks tag Unexpected it
+]
+on_message tag (backend-BackendMessage.CancelKey key) it = on_key tag key it.phase it.cancel_key it
+on_message tag (backend-BackendMessage.Event event) it = on_event tag event it
+
+-- The next message, if it is whole. One that is not stays, and a fault ends the connection.
+abbrev pub on_read : Answer × List ℕ → Connection → Turn
+on_read (Err error, _) it = fails (error-ConnectionError.Protocol error) it
+on_read (Ok none, _) it = answers (Ok none) it
+on_read (Ok (some (tag, message)), left) it = on_message tag message (with_unread left it)
+
+abbrev pub on_unread : Connection → Turn
+on_unread it = on_read (next_message it.inbox.most it.inbox.unread) it
+
+abbrev pub on_skipped : Option Event × Pipeline → Connection → Turn
+on_skipped (some event, left) it = gives event (record it { phase = connection-Phase.Open left })
+on_skipped (none, left) it = on_unread (record it { phase = connection-Phase.Open left })
+
+abbrev pub session_step : Connection → Turn
+session_step it = elim it.phase [
+  | connection-Phase.Ended error ↦ fails error it
+  | connection-Phase.Open pipeline ↦ on_skipped (take_skipped pipeline) it
+  | _ ↦ on_unread it
+]
+
+-- A message has a byte at least, so a run over more steps than there are bytes comes to its end.
+abbrev pub next_event_within : (steps : ℕ) → Connection → Outcome × Connection
+next_event_within zero it = (Ok none, it)
+next_event_within (suc steps) it = elim (session_step it) [
+  | answers outcome after ↦ (outcome, after)
+  | goes_on after ↦ next_event_within steps after
+]
+
+abbrev pub next_event : Connection → Outcome × Connection
+next_event it = next_event_within (length it.inbox.unread + 1) it
+
+-- What a fault leaves, whatever the step had done before.
+abbrev pub after_fault : Outcome → Connection → Connection
+after_fault (Ok _) it = it
+after_fault (Err error) it = ended error it

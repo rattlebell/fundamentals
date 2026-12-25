@@ -1,0 +1,354 @@
+-- The login: SCRAM-SHA-256 as RFC 5802 and RFC 7677 write it, and what each message of the server leads to.
+from Prim.Native.Nat use ℕ, bit_xor, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from Rattle.alloc.specs.Lists use concat
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.types use ops-range-RangeInclusive
+from Rattle.rattlebell__base64.specs use encoded, pad, table
+from Rattle.rattlebell__base64.types use Standard
+from Rattle.rattlebell__datetime.specs.Checks use checked
+from Rattle.rattlebell__hmac.specs use Took, hmac
+from Rattle.rattlebell__hmac.types use hmac-Hmac
+from Rattle.rattlebell__pbkdf2.specs use pbkdf2
+from Rattle.rattlebell__postgres.specs.Messages use scram_sha_256, scram_sha_256_plus
+from Rattle.rattlebell__postgres.specs.Requests use
+    as_options_error, iterations_of, password_message, sasl_initial_message, sasl_message
+from Rattle.rattlebell__postgres.specs.Texts use and_then, bounded_number, ok_of, ok_or, pieces, starts_with
+from Rattle.rattlebell__postgres.types use
+    AwaitingOk, ClearTextPassword, Done, FinalSent, FirstSent, MissingPassword, Next, Other, RefusedProof, Sasl,
+    SaslContinue, SaslFinal, UnboundChannel, Unexpected, UnprovenServer, UnsupportedMechanism, UnsupportedMethod,
+    Waiting, WrongNonce, WrongServerSignature, authentication-Authentication, authentication-Step,
+    backend-AuthenticationRequest, error-AuthenticationError, error-ConnectionError, frontend-MessageError,
+    options-Options, options-OptionsError, scram-ServerFirst
+from Rattle.rattlebell__sha2.specs use sha256
+from Rattle.rattlebell__sha2.types use sha256-Sha256
+from RattleGenerated.Prelude use Err, Ok, Result, ThisTarget
+from RattleLanguage.Options use bind, is_some, only_if
+from native.Bool use eqb, leb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], zip_with, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- Base64, section 4 of RFC 4648
+
+-- The value of a digit is its place in the table. That of any other byte is of no matter, as `from_base64` shows.
+abbrev pub place_in : List ℕ → (byte : ℕ) → ℕ
+place_in [] _ = 0
+place_in (first ∷ rest) byte = cond (eqb first byte) 0 (place_in rest byte + 1)
+
+abbrev pub digit_value : (byte : ℕ) → ℕ
+digit_value byte = cond (eqb byte pad) 0 (place_in (table Standard) byte)
+
+-- How many bytes a group of four digits holds, by its last two.
+abbrev pub bytes_in_group : (third fourth : ℕ) → ℕ
+bytes_in_group third fourth = cond (eqb third pad) 1 (cond (eqb fourth pad) 2 3)
+
+abbrev pub read_digits : List ℕ → List ℕ
+read_digits (first ∷ second ∷ third ∷ fourth ∷ rest) =
+    take (bytes_in_group third fourth) (big_endian 3 (
+      ((digit_value first * 64 + digit_value second) * 64 + digit_value third) * 64 + digit_value fourth))
+      ++ read_digits rest
+read_digits _ = []
+
+-- The bytes whose text this is, if it is the text of any.
+abbrev pub from_base64 : List ℕ → Option (List ℕ)
+from_base64 text = only_if (text_eq text (encoded Standard true (read_digits text))) (read_digits text)
+
+-- ---- The keys, section 3 of RFC 5802, with the names it gives them
+
+-- The hash takes blocks of 64 bytes and answers 32.
+abbrev pub sha256_mac : (key message : List ℕ) → List ℕ
+sha256_mac = hmac sha256 64
+
+abbrev pub salted_password : (password salt : List ℕ) (iterations : ℕ) → List ℕ
+salted_password password salt iterations = pbkdf2 (sha256_mac password) salt 32 iterations 32
+
+abbrev pub client_key : (salted : List ℕ) → List ℕ
+client_key salted = sha256_mac salted (bytes "Client Key")
+
+abbrev pub stored_key : (salted : List ℕ) → List ℕ
+stored_key salted = sha256 (client_key salted)
+
+abbrev pub client_signature : (salted auth_message : List ℕ) → List ℕ
+client_signature salted auth_message = sha256_mac (stored_key salted) auth_message
+
+abbrev pub client_proof : (salted auth_message : List ℕ) → List ℕ
+client_proof salted auth_message = zip_with bit_xor (client_key salted) (client_signature salted auth_message)
+
+abbrev pub server_key : (salted : List ℕ) → List ℕ
+server_key salted = sha256_mac salted (bytes "Server Key")
+
+abbrev pub server_signature : (salted auth_message : List ℕ) → List ℕ
+server_signature salted auth_message = sha256_mac (server_key salted) auth_message
+
+-- ---- The messages of the client, section 7
+
+-- An equals sign and a comma have a meaning in the message.
+abbrev pub escaped_byte : (byte : ℕ) → List ℕ
+escaped_byte byte = cond (eqb byte 61) (bytes "=3D") (cond (eqb byte 44) (bytes "=2C") [ byte ])
+
+abbrev pub escaped : (user : List ℕ) → List ℕ
+escaped = concat escaped_byte
+
+-- What a client holds once it named itself.
+pub record Client : Type 0 where
+  pub password : List ℕ
+  -- The nonce as text.
+  pub nonce : List ℕ
+  -- The data of `tls-server-end-point`.
+  pub channel_binding : Option (List ℕ)
+  -- The client-first message without the header of GS2.
+  pub bare : List ℕ
+
+-- The bounds under which its two messages have a length that the protocol can say.
+abbrev pub is_short : (channel_binding : Option (List ℕ)) → Bool
+is_short none = true
+is_short (some binding) = leb (length binding) 64
+
+pub record FitsMessages (client : Client) : Type 0 where
+  pub bare : length client.bare ≤ 40000
+  pub channel_binding : is_short client.channel_binding ≡ true
+
+abbrev pub new_client :
+    (user password nonce : List ℕ) (channel_binding : Option (List ℕ)) → Client
+new_client user password nonce channel_binding =
+    let nonce_text = encoded Standard true nonce in
+    record {
+      password = password;
+      nonce = nonce_text;
+      channel_binding = channel_binding;
+      bare = bytes "n=" ++ escaped user ++ bytes ",r=" ++ nonce_text;
+    }
+
+abbrev pub mechanism : (channel_binding : Option (List ℕ)) → List ℕ
+mechanism none = scram_sha_256
+mechanism (some _) = scram_sha_256_plus
+
+abbrev pub gs2_header : (channel_binding : Option (List ℕ)) → List ℕ
+gs2_header none = bytes "n,,"
+gs2_header (some _) = bytes "p=tls-server-end-point,,"
+
+abbrev pub client_first : Client → List ℕ
+client_first client = gs2_header client.channel_binding ++ client.bare
+
+-- The header, and the data behind it.
+abbrev pub cbind_input : (channel_binding : Option (List ℕ)) → List ℕ
+cbind_input none = gs2_header none
+cbind_input (some binding) = gs2_header (some binding) ++ binding
+
+abbrev pub client_final_without_proof : (channel_binding : Option (List ℕ)) (nonce : List ℕ) → List ℕ
+client_final_without_proof channel_binding nonce =
+    bytes "c=" ++ encoded Standard true (cbind_input channel_binding) ++ bytes ",r=" ++ nonce
+
+abbrev pub auth_message : Client → (server_first nonce : List ℕ) → List ℕ
+auth_message client server_first nonce =
+    client.bare ++ bytes "," ++ server_first ++ bytes ","
+      ++ client_final_without_proof client.channel_binding nonce
+
+abbrev pub client_final : (without_proof proof : List ℕ) → List ℕ
+client_final without_proof proof = without_proof ++ bytes ",p=" ++ encoded Standard true proof
+
+-- ---- The messages of the server
+
+-- A message of the server is a text of at most 1024 bytes.
+abbrev pub server_text : List ℕ → Result (List ℕ) error-AuthenticationError
+server_text message =
+    cond (is_utf8 message && leb (length message) 1024) (Ok message)
+      (Err error-AuthenticationError.MalformedMessage)
+
+abbrev pub behind : (prefix : List ℕ) → List ℕ → Option (List ℕ)
+behind prefix text = only_if (starts_with prefix text) (drop (length prefix) text)
+
+-- The nonce, the salt, and the count of iterations.
+abbrev pub ServerFirst : Type 0
+ServerFirst = List ℕ × List ℕ × ℕ
+
+-- What stands behind the third field are extensions, which a client passes over.
+abbrev pub server_first_fields : (fields : List (List ℕ)) → Option ServerFirst
+server_first_fields (first ∷ second ∷ third ∷ _) =
+    bind (behind (bytes "r=") first) λ nonce.
+    bind (bind (behind (bytes "s=") second) from_base64) λ salt.
+    bind (bind (behind (bytes "i=") third) (bounded_number (2 ^ 32 - 1))) λ count.
+    some (nonce, salt, count)
+server_first_fields _ = none
+
+abbrev pub read_server_first : List ℕ → Option ServerFirst
+read_server_first text = server_first_fields (pieces 44 text)
+
+abbrev pub fields_of : Option scram-ServerFirst → Option ServerFirst
+fields_of none = none
+fields_of (some it) = some (it.nonce.now, it.salt, it.count)
+
+-- The nonce of the server is that of the client and more.
+abbrev pub continues : (nonce : List ℕ) → (server_nonce : List ℕ) → Bool
+continues nonce server_nonce = starts_with nonce server_nonce && not (leb (length server_nonce) (length nonce))
+
+abbrev pub is_within : ops-range-RangeInclusive ℕ → (count : ℕ) → Bool
+is_within counts count = leb counts.start count && leb count counts.end
+
+-- PBKDF2 is defined from one iteration on.
+abbrev pub answer_checks : Client → ops-range-RangeInclusive ℕ → ServerFirst → List (Bool × error-AuthenticationError)
+answer_checks client counts (nonce, _, count) = [
+    (continues client.nonce nonce, WrongNonce),
+    (is_within counts count, error-AuthenticationError.Iterations count),
+    (not (eqb count 0), error-AuthenticationError.Iterations count)
+]
+
+-- The client-final message, and the signature the server has to answer it with.
+abbrev pub answered : Client → (server_first : List ℕ) → ServerFirst → List ℕ × List ℕ
+answered client server_first (nonce, salt, count) =
+    let salted = salted_password client.password salt count in
+    let whole = auth_message client server_first nonce in
+    (client_final (client_final_without_proof client.channel_binding nonce) (client_proof salted whole),
+      server_signature salted whole)
+
+abbrev pub answer_to : Client → ops-range-RangeInclusive ℕ → (server_first : List ℕ)
+    → Result (List ℕ × List ℕ) error-AuthenticationError
+answer_to client counts server_first =
+    and_then (server_text server_first) λ text.
+    and_then (ok_or error-AuthenticationError.MalformedMessage (read_server_first text)) λ fields.
+    checked (answer_checks client counts fields) (answered client text fields)
+
+abbrev pub first_piece : List (List ℕ) → Option (List ℕ)
+first_piece [] = none
+first_piece (first ∷ _) = some first
+
+abbrev pub signature_in : (server_final : List ℕ) → Option (List ℕ)
+signature_in server_final = bind (bind (first_piece (pieces 44 server_final)) (behind (bytes "v="))) from_base64
+
+abbrev pub check_final : (expected server_final : List ℕ) → Result Unit error-AuthenticationError
+check_final expected server_final =
+    and_then (server_text server_final) λ text.
+    cond (starts_with (bytes "e=") text) (Err RefusedProof) (
+      and_then (ok_or error-AuthenticationError.MalformedMessage (signature_in text)) λ signature.
+      cond (text_eq signature expected) (Ok tt) (Err WrongServerSignature))
+
+-- ---- The steps of the login
+
+-- The password message, if there is a password and clear text is allowed.
+abbrev pub allowed_message : (is_allowed : Bool) (password : Option (List ℕ)) → Option (List ℕ)
+allowed_message _ none = none
+allowed_message is_allowed (some password) = cond is_allowed (ok_of (password_message password)) none
+
+abbrev pub clear_text_of : options-Options → Option (List ℕ)
+clear_text_of options = allowed_message options.is_clear_text_password_allowed options.password
+
+-- What the client may answer the server with.
+pub record Held : Type 0 where
+  pub options : options-Options
+  pub nonce : List ℕ
+
+-- How far a login is, and what a message leads to. The expected signature stands for the state that checks it.
+abbrev pub LoginState : Type 0
+LoginState = authentication-Authentication Held Client (List ℕ)
+
+abbrev pub LoginStep : Type 0
+LoginStep = authentication-Step Held Client (List ℕ)
+
+abbrev pub first_state : options-Options → (nonce : List ℕ)
+    → Result LoginState options-OptionsError
+first_state options nonce =
+    and_then (as_options_error (password_fits options.password)) λ _.
+    Ok (Waiting (record { options = options; nonce = nonce }))
+  where
+  password_fits : Option (List ℕ) → Result (List ℕ) frontend-MessageError
+  password_fits none = Ok []
+  password_fits (some password) = password_message password
+
+-- Only a client without a password takes that the server asks for nothing.
+abbrev pub on_trust : Held → Result LoginStep error-AuthenticationError
+on_trust held = checked [ (not (is_some held.options.password), UnprovenServer) ] Done
+
+abbrev pub on_clear_text : Held → Result LoginStep error-AuthenticationError
+on_clear_text held =
+    and_then
+      (checked [
+        (not (is_some held.options.channel_binding), UnboundChannel),
+        (is_some held.options.password, MissingPassword)
+      ] tt) λ _.
+    and_then (ok_or ClearTextPassword (clear_text_of held.options)) λ message.
+    Ok (Next AwaitingOk message)
+
+abbrev pub on_sasl : Held → (has_scram has_scram_plus : Bool) → Result LoginStep error-AuthenticationError
+on_sasl held has_scram has_scram_plus =
+    let options = held.options in
+    and_then
+      (checked [
+        (not (is_some options.channel_binding) || has_scram_plus, UnboundChannel),
+        (is_some options.channel_binding || has_scram, UnsupportedMechanism)
+      ] tt) λ _.
+    and_then (ok_or MissingPassword options.password) λ password.
+    let client = new_client options.user password held.nonce options.channel_binding in
+    Ok (Next (FirstSent client (iterations_of options))
+      (sasl_initial_message (mechanism options.channel_binding) (client_first client)))
+
+abbrev pub on_continue : Client → ops-range-RangeInclusive ℕ → (server_first : List ℕ)
+    → Result LoginStep error-AuthenticationError
+on_continue client counts server_first =
+    and_then (answer_to client counts server_first) λ answer. Ok (Next (FinalSent answer.1) (sasl_message answer.0))
+
+abbrev pub on_final : (expected server_final : List ℕ) → Result LoginStep error-AuthenticationError
+on_final expected server_final = and_then (check_final expected server_final) λ _. Ok (Next AwaitingOk [])
+
+abbrev pub in_login : Result LoginStep error-AuthenticationError → Result LoginStep error-ConnectionError
+in_login (Ok step) = Ok step
+in_login (Err error) = Err (error-ConnectionError.Authentication error)
+
+abbrev pub out_of_place : Result LoginStep error-ConnectionError
+out_of_place = Err (error-ConnectionError.Protocol (record { tag = 82; kind = Unexpected }))
+
+abbrev pub login_step : LoginState → backend-AuthenticationRequest → Result LoginStep error-ConnectionError
+login_step (Waiting held) backend-AuthenticationRequest.Ok = in_login (on_trust held)
+login_step (Waiting held) backend-AuthenticationRequest.ClearTextPassword = in_login (on_clear_text held)
+login_step (Waiting held) (Sasl has_scram has_scram_plus) = in_login (on_sasl held has_scram has_scram_plus)
+login_step (Waiting _) (Other code) = in_login (Err (UnsupportedMethod code))
+login_step (Waiting _) _ = out_of_place
+login_step (FirstSent client counts) (SaslContinue message) = in_login (on_continue client counts message)
+-- The server breaks off the exchange before its proof.
+login_step (FirstSent _ _) backend-AuthenticationRequest.Ok = in_login (Err UnprovenServer)
+login_step (FirstSent _ _) _ = out_of_place
+login_step (FinalSent expected) (SaslFinal message) = in_login (on_final expected message)
+login_step (FinalSent _) backend-AuthenticationRequest.Ok = in_login (Err UnprovenServer)
+login_step (FinalSent _) _ = out_of_place
+login_step AwaitingOk backend-AuthenticationRequest.Ok = Ok Done
+login_step AwaitingOk _ = out_of_place
+
+-- ---- What a step sends, for the laws
+
+-- The password in clear text: the server asked for it, the options allow it, and nothing binds the login to a channel.
+abbrev pub SendsPassword : LoginState → backend-AuthenticationRequest → (sent : List ℕ) → Type 0
+SendsPassword (Waiting held) backend-AuthenticationRequest.ClearTextPassword sent =
+    (password : List ℕ)
+    × (held.options.password ≡ some password)
+    × (held.options.is_clear_text_password_allowed ≡ true)
+    × (held.options.channel_binding ≡ none)
+    × (password_message password ≡ Ok sent)
+SendsPassword _ _ _ = ⊥
+
+-- A message of SCRAM: the client-first message, which has no byte of the password, or the client-final one.
+abbrev pub SendsScram : LoginState → backend-AuthenticationRequest → (sent : List ℕ) → Type 0
+SendsScram (Waiting held) (Sasl _ _) sent =
+    (password : List ℕ)
+    × let client = new_client held.options.user password held.nonce held.options.channel_binding in
+      sent ≡ sasl_initial_message (mechanism client.channel_binding) (client_first client)
+SendsScram (FirstSent client counts) (SaslContinue server_first) sent =
+    (answer : List ℕ × List ℕ)
+    × (answer_to client counts server_first ≡ Ok answer)
+    × (sent ≡ sasl_message answer.0)
+SendsScram _ _ _ = ⊥
+
+-- The server-final message carries the signature that only a server that knows the password can give.
+abbrev pub ProvesServer : LoginState → backend-AuthenticationRequest → Type 0
+ProvesServer (FinalSent expected) (SaslFinal server_final) = check_final expected server_final ≡ Ok tt
+ProvesServer _ _ = ⊥
+
+-- `state` is the HMAC under `key` that has taken `message`, so its tag is the signature of the server.
+mod _ {𝓁} ⦃this_target : ThisTarget⦄ where
+  use Rattle.rattlebell__sha2.contracts {𝓁} as sha2
+
+  abbrev pub Signs : (key message : List ℕ) (state : hmac-Hmac sha256-Sha256) → Type 0
+  Signs = Took sha2.sha256-impl-crate-Digest-for-Sha256-members sha256

@@ -1,0 +1,124 @@
+-- The order in which a connection answers the requests of its caller.
+from Rattle.rattlebell__postgres.specs.Lemmas.Step use
+    Led, Stepped, at_once, awaits, broken, closed, failed, goes_in_login, is_aside, keyed, logged, none_skipped, opened,
+    passed_on, replied, skipped, step_answers, stepped, takes, told
+from Rattle.rattlebell__postgres.specs.Messages use Event, Message
+from Rattle.rattlebell__postgres.specs.Session use
+    Connection, Pipeline, Request, Turn, answers, gives, goes_on, is_closed_by_ready, next_event, session_step,
+    take_answer, take_skipped, with_unread
+from Rattle.rattlebell__postgres.types use
+    Bind, BindComplete, Close, CloseComplete, Columns, Complete, DescribePortal, DescribeStatement, EmptyQuery, Execute,
+    NoData, Parse, ParseComplete, PortalSuspended, Query, Ready, Skipped, Sync, connection-Phase, event-Event
+from RattleGenerated.Prelude use Ok
+from std.Bool use Bool, false, not, true
+from std.List use List, ◌∷◌
+from std.Option use none, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The event that closes a request, as the method that makes the request names it.
+abbrev pub closes : (oldest : Request) → (event : Event) → Bool
+closes Parse ParseComplete = true
+closes Bind BindComplete = true
+closes Close CloseComplete = true
+closes (DescribeStatement _) (Columns _) = true
+closes (DescribeStatement _) NoData = true
+closes DescribePortal (Columns _) = true
+closes DescribePortal NoData = true
+closes Execute (Complete _) = true
+closes Execute EmptyQuery = true
+closes Execute PortalSuspended = true
+closes (Query _) (Ready _) = true
+closes Sync (Ready _) = true
+closes oldest (event-Event.Error _) = not (is_closed_by_ready oldest)
+closes _ Skipped = true
+closes _ _ = false
+
+-- Once an error closed a request, the server passes over those behind it, up to the next `Sync`.
+abbrev pub skips_next : Event → Bool
+skips_next (event-Event.Error _) = true
+skips_next Skipped = true
+skips_next _ = false
+
+-- The event closes the oldest request, or that request waits on for the event that closes it. No other one moves.
+abbrev pub Ordered : (oldest : Request) → (rest : List Request) → (event : Event) → (left : Pipeline) → Type 0
+Ordered oldest rest event left = elim (closes oldest event) [
+  | true ↦ left ≡ record { requests = rest; is_skipping = skips_next event }
+  | false ↦ (still : Request) × (left ≡ record { requests = still ∷ rest; is_skipping = false })
+      × (closes still ≡ closes oldest)
+]
+
+answer_order : (oldest : Request) (rest : List Request) (left : Pipeline) (answer event : Event)
+    → take_answer (record { requests = oldest ∷ rest; is_skipping = false }) answer ≡ (some event, left)
+    → Ordered oldest rest event left
+answer_order oldest rest left answer event is = grind (is)
+
+aside_order : (oldest : Request) (rest : List Request) (event : Event) → is_aside event ≡ true
+    → Ordered oldest rest event (record { requests = oldest ∷ rest; is_skipping = false })
+aside_order oldest rest event aside = grind (aside)
+
+skipped_order : (oldest : Request) (rest : List Request) (pipeline left : Pipeline) (event : Event)
+    → pipeline.requests ≡ oldest ∷ rest → take_skipped pipeline ≡ (some event, left)
+    → Ordered oldest rest event left
+skipped_order oldest rest pipeline left event same is = by_flag pipeline.is_skipping refl oldest same
+  where
+    by_flag : (flag : Bool) → pipeline.is_skipping ≡ flag → (oldest : Request) → pipeline.requests ≡ oldest ∷ rest
+        → Ordered oldest rest event left
+    by_flag _ flag Sync same = absurd (grind only (same, is))
+    by_flag false flag oldest same = absurd (grind (same, is, flag))
+    by_flag true flag oldest same = grind (same, is, flag)
+
+none_skipping : (oldest : Request) (rest : List Request) (pipeline left : Pipeline)
+    → pipeline.requests ≡ oldest ∷ rest → take_skipped pipeline ≡ (none, left)
+    → left ≡ record { requests = oldest ∷ rest; is_skipping = false }
+none_skipping oldest rest pipeline left same is = grind (same, is)
+
+led_order : (oldest : Request) (rest : List Request) (left : Pipeline) (event : Event) (it after : Connection)
+    (message : Message) → Led it message (gives event after)
+    → it.phase ≡ connection-Phase.Open (record { requests = oldest ∷ rest; is_skipping = false })
+    → after.phase ≡ connection-Phase.Open left → Ordered oldest rest event left
+led_order oldest rest left event it after _ (passed_on _ _ answer _ same taken is) waits stands =
+    answer_order oldest rest left answer event (grind only (same, taken, is, waits, stands))
+led_order oldest rest left event it after _ (told _ aside is) waits stands =
+    let kept : record { requests = oldest ∷ rest; is_skipping = false } ≡ left = grind only (is, waits, stands) in
+    subst (Ordered oldest rest event) kept (aside_order oldest rest event (grind only (aside, is)))
+led_order oldest rest left event it after _ (replied _ _ _ _ _ same _ _) waits _ = absurd (grind only (same, waits))
+led_order oldest rest left event it after _ (logged _ _ _ same _ _) waits _ = absurd (grind only (same, waits))
+led_order oldest rest left event it after _ (keyed _ same _) waits _ = absurd (grind only (same, waits))
+led_order oldest rest left event it after _ (opened _ same _) waits _ = absurd (grind only (same, waits))
+led_order oldest rest left event it after _ (closed _ is) _ stands = absurd (grind only (is, stands))
+led_order oldest rest left event it after _ (broken _ is) _ _ = absurd (grind only is)
+
+-- The caller gets the answers in the order of its requests: an event closes the oldest one, or it leaves every one
+-- waiting.
+pub closes_in_order : (it after : Connection) (pipeline left : Pipeline) (oldest : Request) (rest : List Request)
+    (event : Event) → it.phase ≡ connection-Phase.Open pipeline → pipeline.requests ≡ oldest ∷ rest
+    → next_event it ≡ (Ok (some event), after) → after.phase ≡ connection-Phase.Open left
+    → Ordered oldest rest event left
+closes_in_order it after pipeline left oldest rest event same waits is stands = by_turn (session_step it) refl
+  where
+    by_way : Stepped it (gives event after) → Ordered oldest rest event left
+    by_way (skipped _ _ _ phase passed step) =
+        skipped_order oldest rest pipeline left event waits (grind only (same, phase, passed, step, stands))
+    by_way (takes ready tag message behind (at_once unopened _) _ led) = absurd (grind only (unopened, same))
+    by_way (takes ready tag message behind (none_skipped _ asked phase passed is_ready) _ led) =
+        led_order oldest rest left event (with_unread behind ready) after message led
+          (grind only (is_ready, none_skipping oldest rest pipeline asked waits (grind only (same, phase, passed))))
+          stands
+    by_way (awaits _ _ differs) = absurd (grind only differs)
+    by_way (failed _ differs) = absurd (grind only differs)
+    by_turn : (turn : Turn) → session_step it ≡ turn → Ordered oldest rest event left
+    by_turn (answers outcome between) step =
+        let read : (outcome, between) ≡ (Ok (some event), after) = sym (step_answers it between outcome step) ∙ is in
+        by_way (stepped it (gives event after) (step ∙ grind only read))
+    by_turn (goes_on between) step = absurd (grind only (same, (goes_in_login it between step).0))
+
+-- A request that the server passes over closes at once, whatever bytes came.
+pub skips : (it : Connection) (pipeline : Pipeline) (oldest : Request) (rest : List Request)
+    → it.phase ≡ connection-Phase.Open pipeline → pipeline ≡ record { requests = oldest ∷ rest; is_skipping = true }
+    → (oldest ≡ Sync → ⊥)
+    → next_event it ≡ (Ok (some Skipped),
+        record it { phase = connection-Phase.Open (record { requests = rest; is_skipping = true }) })
+skips it pipeline Sync rest same waits is_sync = absurd (is_sync refl)
+skips it pipeline oldest rest same waits is_sync =
+    step_answers it (record it { phase = connection-Phase.Open (record { requests = rest; is_skipping = true }) })
+      (Ok (some Skipped)) (grind only (same, waits))

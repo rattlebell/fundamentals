@@ -4,6 +4,9 @@
 //! Nothing past this file reads a byte of a message but the two texts of SCRAM, which it hands on as they
 //! came and `scram.rt` reads.
 
+use std::lang::rust::native::PartialEq;
+use std::marker::Model;
+
 use crate::bytes::{Reader, LENGTH_BYTES};
 use crate::data_type::{DataType, Format};
 use crate::diagnostic::{Diagnostic, Severity, SqlState};
@@ -40,15 +43,25 @@ pub(crate) struct Inbox {
     /// Where the next message starts.
     next: usize,
     max_message_length: usize,
+    ghost is_within: { next ≤ length buffer },
+}
+
+/// A clause sees the bytes not read yet and the limit, and nothing of how the bytes are kept.
+impl Model for Inbox {
+    ghost Value = { specs.Received };
+    ghost Inbox = { λ buffer next max_message_length. record { unread = drop next buffer; most = max_message_length } };
 }
 
 impl Inbox {
-    pub(crate) fn new(max_message_length: usize) -> Inbox {
+    pub(crate) fn new(max_message_length: usize) -> Inbox
+        ensures { result ≡ record { unread = []; most = max_message_length } }
+    {
         Inbox { buffer: Vec::new(), next: 0, max_message_length }
     }
 
-    #[partial]
-    pub(crate) fn receive(&mut self, bytes: &[u8]) {
+    pub(crate) fn receive(&mut self, bytes: &[u8])
+        ensures { self.new ≡ record self.old { unread = self.old.unread ++ bytes.now } }
+    {
         // Once most of the buffer is read, the rest moves to one of its own size, so each byte moves a
         // bounded number of times, and the memory of a long message is freed after it.
         if self.next > self.buffer.len() / 2 {
@@ -59,15 +72,19 @@ impl Inbox {
     }
 
     /// Drops all that was received.
-    pub(crate) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self)
+        ensures { self.new ≡ record self.old { unread = [] } }
+    {
         self.buffer = Vec::new();
         self.next = 0;
     }
 
     /// The next message with its tag, or `None` until the whole of it is there. A length over the limit
     /// is refused before the message arrives.
-    #[partial]
-    pub(crate) fn next_message(&mut self) -> Result<Option<(u8, BackendMessage)>, ProtocolError> {
+    pub(crate) fn next_message(&mut self) -> Result<Option<(u8, BackendMessage)>, ProtocolError>
+        ensures { (result, self.new.unread) ≡ specs.next_message self.old.most self.old.unread }
+        ensures keeps { self.new.most ≡ self.old.most }
+    {
         let mut reader = Reader::new(&self.buffer[self.next..]);
         let (Some(tag), Some(length)) = (reader.u8(), reader.i32()) else { return Ok(None) };
         let fault = |kind| ProtocolError { tag, kind };
@@ -85,12 +102,19 @@ impl Inbox {
 }
 
 /// Parses the body of the message that `tag` names.
-#[partial]
-fn read_message(tag: u8, body: &[u8]) -> Result<BackendMessage, ProtocolError> {
+fn read_message(tag: u8, body: &[u8]) -> Result<BackendMessage, ProtocolError>
+    ensures {
+        result ≡ elim (specs.message tag body.now) [
+          | Ok it ↦ Ok it
+          | Err kind ↦ Err (record { tag = tag; kind = kind })
+        ]
+    }
+{
     let fault = |kind| ProtocolError { tag, kind };
     let mut reader = Reader::new(body);
+    // A closure states what it gives, and a constructor passed as a function does not.
     let message = match tag {
-        b'R' => read_authentication(&mut reader).map(BackendMessage::Authentication),
+        b'R' => read_authentication(&mut reader).map(|request| BackendMessage::Authentication(request)),
         b'K' => reader.array().map(|key| BackendMessage::CancelKey(CancelKey(key))),
         b'G' | b'H' | b'W' => return Err(fault(ProtocolErrorKind::Copy)),
         _ => {
@@ -107,12 +131,12 @@ fn read_message(tag: u8, body: &[u8]) -> Result<BackendMessage, ProtocolError> {
                 b'C' => read_text(&mut reader).map(|tag| Event::Complete(CommandTag::new(tag))),
                 b'I' => Some(Event::EmptyQuery),
                 b's' => Some(Event::PortalSuspended),
-                b'E' => read_diagnostic(&mut reader).map(Event::Error),
-                b'N' => read_diagnostic(&mut reader).map(Event::Notice),
+                b'E' => read_diagnostic(&mut reader).map(|it| Event::Error(it)),
+                b'N' => read_diagnostic(&mut reader).map(|it| Event::Notice(it)),
                 b'A' => read_notification(&mut reader),
                 _ => return Err(fault(ProtocolErrorKind::Unknown)),
             };
-            event.map(BackendMessage::Event)
+            event.map(|event| BackendMessage::Event(event))
         }
     };
     let malformed = fault(ProtocolErrorKind::Malformed);
@@ -120,8 +144,9 @@ fn read_message(tag: u8, body: &[u8]) -> Result<BackendMessage, ProtocolError> {
     message.ok_or(malformed)
 }
 
-#[partial]
-fn read_authentication(reader: &mut Reader<'_>) -> Option<AuthenticationRequest> {
+fn read_authentication(reader: &mut Reader<'_>) -> Option<AuthenticationRequest>
+    ensures { specs.Reads (specs.read_authentication reader.old) result reader.new }
+{
     let request = match reader.i32()? {
         0 => AuthenticationRequest::Ok,
         3 => AuthenticationRequest::ClearTextPassword,
@@ -129,12 +154,12 @@ fn read_authentication(reader: &mut Reader<'_>) -> Option<AuthenticationRequest>
             let mut has_scram = false;
             let mut has_scram_plus = false;
             loop {
-                match reader.text()? {
-                    b"" => break,
-                    b"SCRAM-SHA-256" => has_scram = true,
-                    b"SCRAM-SHA-256-PLUS" => has_scram_plus = true,
-                    _ => {}
+                let name = reader.text()?;
+                if name.is_empty() {
+                    break;
                 }
+                has_scram = has_scram || PartialEq::eq(name, b"SCRAM-SHA-256".as_slice());
+                has_scram_plus = has_scram_plus || PartialEq::eq(name, b"SCRAM-SHA-256-PLUS".as_slice());
             }
             AuthenticationRequest::Sasl { has_scram, has_scram_plus }
         }
@@ -149,11 +174,15 @@ fn read_authentication(reader: &mut Reader<'_>) -> Option<AuthenticationRequest>
     Some(request)
 }
 
-fn read_parameter_status(reader: &mut Reader<'_>) -> Option<Event> {
+fn read_parameter_status(reader: &mut Reader<'_>) -> Option<Event>
+    ensures { specs.Reads (specs.read_parameter_status reader.old) result reader.new }
+{
     Some(Event::ParameterStatus { name: read_text(reader)?, value: read_text(reader)? })
 }
 
-fn read_ready(reader: &mut Reader<'_>) -> Option<Event> {
+fn read_ready(reader: &mut Reader<'_>) -> Option<Event>
+    ensures { specs.Reads (specs.read_ready reader.old) result reader.new }
+{
     let status = match reader.u8()? {
         b'I' => TransactionStatus::Idle,
         b'T' => TransactionStatus::Open,
@@ -163,7 +192,9 @@ fn read_ready(reader: &mut Reader<'_>) -> Option<Event> {
     Some(Event::Ready(status))
 }
 
-fn read_parameter_types(reader: &mut Reader<'_>) -> Option<Event> {
+fn read_parameter_types(reader: &mut Reader<'_>) -> Option<Event>
+    ensures { specs.Reads (specs.read_parameter_types reader.old) result reader.new }
+{
     let mut types = Vec::new();
     for _ in 0..reader.u16()? {
         types.push(DataType::from_oid(reader.u32()?));
@@ -171,23 +202,33 @@ fn read_parameter_types(reader: &mut Reader<'_>) -> Option<Event> {
     Some(Event::ParameterTypes(types))
 }
 
-fn read_columns(reader: &mut Reader<'_>) -> Option<Event> {
+fn read_columns(reader: &mut Reader<'_>) -> Option<Event>
+    ensures { specs.Reads (specs.read_columns reader.old) result reader.new }
+{
     let mut columns = Vec::new();
     for _ in 0..reader.u16()? {
-        columns.push(Column {
-            name: read_text(reader)?,
-            table_oid: reader.u32()?,
-            table_column: reader.i16()?,
-            data_type: DataType::from_oid(reader.u32()?),
-            type_length: reader.i16()?,
-            type_modifier: reader.i32()?,
-            format: Some(Format::from_code(reader.u16()?)?),
-        });
+        columns.push(read_column(reader)?);
     }
     Some(Event::Columns(columns))
 }
 
-fn read_row(reader: &mut Reader<'_>) -> Option<Event> {
+fn read_column(reader: &mut Reader<'_>) -> Option<Column>
+    ensures { specs.Reads (specs.read_column reader.old) result reader.new }
+{
+    Some(Column {
+        name: read_text(reader)?,
+        table_oid: reader.u32()?,
+        table_column: reader.i16()?,
+        data_type: DataType::from_oid(reader.u32()?),
+        type_length: reader.i16()?,
+        type_modifier: reader.i32()?,
+        format: Some(Format::from_code(reader.u16()?)?),
+    })
+}
+
+fn read_row(reader: &mut Reader<'_>) -> Option<Event>
+    ensures { specs.Reads (specs.read_row reader.old) result reader.new }
+{
     let mut values = Vec::new();
     for _ in 0..reader.u16()? {
         values.push(reader.nullable_bytes()?.map(<[u8]>::to_vec));
@@ -195,48 +236,91 @@ fn read_row(reader: &mut Reader<'_>) -> Option<Event> {
     Some(Event::Row(Row { values }))
 }
 
-/// Reads the fields of an `ErrorResponse` or a `NoticeResponse`: each a byte that names it and a text,
-/// and a zero byte behind the last. `None` if the bytes have another form or a required field is missing.
-#[partial]
-fn read_diagnostic(reader: &mut Reader<'_>) -> Option<Diagnostic> {
-    // Every field by the byte that names it, so one the package does not know is passed over, as the
-    // protocol asks of a client. Of a field sent twice the last counts.
-    let mut fields: [Option<&[u8]>; 256] = [None; 256];
-    loop {
-        let name = reader.u8()?;
-        if name == 0 {
-            break;
-        }
-        fields[usize::from(name)] = Some(reader.text()?);
-    }
-    let field = |name: u8| fields[usize::from(name)];
-    let text = |name: u8| field(name).map(|bytes| String::from_utf8_lossy(bytes).into_owned());
-    let number = |name: u8| std::str::from_utf8(field(name)?).ok()?.parse::<u32>().ok();
-    let severity = |name: u8| field(name).and_then(Severity::from_name);
+/// Reads an `ErrorResponse` or a `NoticeResponse`. `None` if the bytes have another form or a required field
+/// is missing.
+fn read_diagnostic(reader: &mut Reader<'_>) -> Option<Diagnostic>
+    ensures { specs.Reads (specs.read_diagnostic reader.old) result reader.new }
+{
+    let fields = Fields::read(reader)?;
     Some(Diagnostic {
         // `S` is the severity in the language of the server and `V` the one that is always English, which a
         // server since 9.6 sends too, and a pooler such as PgBouncer does not.
-        severity: severity(b'V').or(severity(b'S'))?,
-        code: SqlState::from_bytes(field(b'C')?)?,
-        message: text(b'M')?,
-        detail: text(b'D'),
-        hint: text(b'H'),
-        position: number(b'P'),
-        internal_position: number(b'p'),
-        internal_query: text(b'q'),
-        context: text(b'W'),
-        schema: text(b's'),
-        table: text(b't'),
-        column: text(b'c'),
-        data_type: text(b'd'),
-        constraint: text(b'n'),
-        file: text(b'F'),
-        line: number(b'L'),
-        routine: text(b'R'),
+        severity: fields.severity(b'V').or(fields.severity(b'S'))?,
+        code: SqlState::from_bytes(fields.get(b'C')?)?,
+        message: fields.text(b'M')?,
+        detail: fields.text(b'D'),
+        hint: fields.text(b'H'),
+        position: fields.number(b'P'),
+        internal_position: fields.number(b'p'),
+        internal_query: fields.text(b'q'),
+        context: fields.text(b'W'),
+        schema: fields.text(b's'),
+        table: fields.text(b't'),
+        column: fields.text(b'c'),
+        data_type: fields.text(b'd'),
+        constraint: fields.text(b'n'),
+        file: fields.text(b'F'),
+        line: fields.number(b'L'),
+        routine: fields.text(b'R'),
     })
 }
 
-fn read_notification(reader: &mut Reader<'_>) -> Option<Event> {
+/// The fields of an error or a notice by the byte that names each, so one the package does not know is
+/// passed over, as the protocol asks of a client. Of a field sent twice the last counts.
+struct Fields<'a> {
+    by_name: [Option<&'a [u8]>; 256],
+}
+
+impl<'a> Fields<'a> {
+    /// Reads fields, each a byte that names it and a text, up to a zero byte behind the last.
+    fn read(reader: &mut Reader<'a>) -> Option<Fields<'a>>
+        ensures {
+            elim result [
+              | Some fields ↦ (said : specs.Fields)
+                  × (specs.read_list specs.read_field reader.old ≡ Some (said, reader.new))
+                  × specs.Holds fields.by_name said
+              | None ↦ specs.read_list specs.read_field reader.old ≡ None
+            ]
+        }
+    {
+        let mut by_name: [Option<&'a [u8]>; 256] = [None; 256];
+        loop {
+            let name = reader.u8()?;
+            if name == 0 {
+                return Some(Fields { by_name });
+            }
+            by_name[usize::from(name)] = Some(reader.text()?);
+        }
+    }
+
+    fn get(&self, name: u8) -> Option<&'a [u8]>
+        ensures { specs.lent result ≡ specs.said_in self.now.by_name name }
+    {
+        self.by_name[usize::from(name)]
+    }
+
+    fn text(&self, name: u8) -> Option<String>
+        ensures { result ≡ specs.text_field (specs.said_in self.now.by_name) name }
+    {
+        Some(decode_text(self.get(name)?))
+    }
+
+    fn number(&self, name: u8) -> Option<u32>
+        ensures { result ≡ specs.number_field (specs.said_in self.now.by_name) name }
+    {
+        std::str::from_utf8(self.get(name)?).ok()?.parse().ok()
+    }
+
+    fn severity(&self, name: u8) -> Option<Severity>
+        ensures { result ≡ specs.severity_field (specs.said_in self.now.by_name) name }
+    {
+        Severity::from_name(self.get(name)?)
+    }
+}
+
+fn read_notification(reader: &mut Reader<'_>) -> Option<Event>
+    ensures { specs.Reads (specs.read_notification reader.old) result reader.new }
+{
     let process_id = reader.i32()?;
     let channel = read_text(reader)?;
     let payload = read_text(reader)?;
@@ -244,6 +328,23 @@ fn read_notification(reader: &mut Reader<'_>) -> Option<Event> {
 }
 
 /// A text up to its zero byte. The server sends UTF-8; a byte that is none reads as U+FFFD.
-fn read_text(reader: &mut Reader<'_>) -> Option<String> {
-    reader.text().map(|text| String::from_utf8_lossy(text).into_owned())
+fn read_text(reader: &mut Reader<'_>) -> Option<String>
+    ensures { specs.Reads (specs.read_lossy reader.old) result reader.new }
+{
+    Some(decode_text(reader.text()?))
+}
+
+/// The text of `bytes`, with U+FFFD in place of what is no UTF-8, as `String::from_utf8_lossy` gives it,
+/// which states no contract.
+fn decode_text(bytes: &[u8]) -> String
+    ensures { result ≡ specs.lossy bytes.now }
+{
+    let mut text = String::new();
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            text.push_str("\u{FFFD}");
+        }
+    }
+    text
 }
