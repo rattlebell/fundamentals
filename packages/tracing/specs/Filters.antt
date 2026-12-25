@@ -1,0 +1,157 @@
+-- A filter of log records: the directives of its text, and that the longest target that covers a record's decides.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.core.specs.Sequences.Sort use Perm
+from Rattle.core.specs.Text.Char use is_control, is_whitespace
+from Rattle.core.specs.Text.Characters use characters_of
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use IsSorted, Ordering, and_then, list_cmp, nat_cmp, text_eq
+from Rattle.rattlebell__tracing.specs.Entries use AreUnique, holds_key
+from Rattle.rattlebell__tracing.specs.Members use Piece, cut_last, equals, members
+from Rattle.rattlebell__tracing.specs.Scalars use level_of, severity
+from Rattle.rattlebell__tracing.types use
+    EmptyDirective, EmptyTarget, InvalidTarget, Repeated, TooManyDirectives, UnknownLevel, filter-Filter,
+    filter-FilterError, level-Level
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use any, is_some
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- The least level that is written, and `none` for `off`.
+abbrev pub Least : Type 0
+Least = Option level-Level
+
+-- A target and its least level.
+abbrev pub Directive : Type 0
+Directive = List ℕ × Least
+
+abbrev pub default_of : filter-Filter → Least
+default_of filter = filter.default
+
+abbrev pub directives_of : filter-Filter → List Directive
+directives_of filter = filter.directives
+
+abbrev pub filter_of : Least → List Directive → filter-Filter
+filter_of default directives = record { default = default; directives = directives }
+
+-- ---- What a filter writes
+
+-- The target itself, and each below it, split at `::` or `.`.
+abbrev pub covers : (covering target : List ℕ) → Bool
+covers covering target =
+    let rest = drop (length covering) target in
+    text_eq (take (length covering) target) covering
+    && (eqb (length rest) 0 || text_eq (take 2 rest) (bytes "::") || text_eq (take 1 rest) (bytes "."))
+
+-- The longest directive that covers the target, and of two as long the first.
+abbrev pub longest_covering : (target : List ℕ) → List Directive → Option Directive
+longest_covering _ [] = none
+longest_covering target (first ∷ rest) =
+    cond (covers first.0 target)
+      (elim (longest_covering target rest) [
+      | none ↦ some first
+      | some other ↦ cond (ltb (length first.0) (length other.0)) (some other) (some first)
+      ])
+      (longest_covering target rest)
+
+abbrev pub passes : Least → level-Level → Bool
+passes none _ = false
+passes (some least) level = leb (severity least) (severity level)
+
+abbrev pub least_for : filter-Filter → (target : List ℕ) → Least
+least_for filter target =
+    elim (longest_covering target (directives_of filter)) [ none ↦ default_of filter | some directive ↦ directive.1 ]
+
+abbrev pub is_enabled : filter-Filter → (target : List ℕ) → level-Level → Bool
+is_enabled filter target = passes (least_for filter target)
+
+-- The order in which a filter holds its directives: the longest target first, and those of one length by their bytes.
+abbrev pub by_length : (one other : Directive) → Ordering
+by_length one other = and_then (nat_cmp (length other.0) (length one.0)) (list_cmp nat_cmp one.0 other.0)
+
+abbrev pub IsFilter : List Directive → Type 0
+IsFilter directives = IsSorted by_length directives × AreUnique directives
+
+-- ---- Reading
+
+abbrev pub Reading : Type 0
+Reading = Result (Option Least × List Directive) filter-FilterError
+
+-- A level in any case, or `off`.
+abbrev pub read_least : (name : List ℕ) → Option Least
+read_least name =
+    cond (text_eq (in_lowercase name) (bytes "off")) (some none)
+      (elim (level_of name) [ none ↦ none | some level ↦ some (some level) ])
+
+-- White space, a control character, and `=` stand in no target.
+abbrev pub is_target : (text : List ℕ) → Bool
+is_target text = not (any (λ c. is_whitespace c || is_control c || eqb c equals) (characters_of text))
+
+-- A level and a target of the text, by the index at which each starts.
+abbrev pub checked_least : (name : List ℕ) (at : ℕ) → Result Least filter-FilterError
+checked_least name at = elim (read_least name) [ none ↦ Err (UnknownLevel at) | some least ↦ Ok least ]
+
+abbrev pub checked_target : (target : List ℕ) (at : ℕ) → Result (Unit {0}) filter-FilterError
+checked_target target at =
+    cond (eqb (length target) 0) (Err (EmptyTarget at)) (cond (is_target target) (Ok tt) (Err (InvalidTarget at)))
+
+-- A directive after those before it, of which one may be a level alone.
+abbrev pub read_directives : (default : Option Least) (before : List Directive) → List Piece → Reading
+read_directives default before [] = Ok (default, before)
+read_directives default before ((at, text) ∷ rest) =
+    cond (eqb (length text) 0) (Err (EmptyDirective at)) (
+      elim (cut_last equals text) [
+      | none ↦
+          elim (checked_least text at) [
+          | Err error ↦ Err error
+          | Ok least ↦ cond (is_some default) (Err (Repeated at)) (read_directives (some least) before rest)
+          ]
+      | some (target, level) ↦
+          elim (checked_target target at) [
+          | Err error ↦ Err error
+          | Ok _ ↦
+              elim (checked_least level (at + length target + 1)) [
+              | Err error ↦ Err error
+              | Ok least ↦
+                  cond (holds_key target before) (Err (Repeated at))
+                    (read_directives default (before ++ [ (target, least) ]) rest)
+              ]
+          ]
+      ])
+
+-- Of a text of at most `most` directives, with spaces around each.
+unfoldable pub read_filter : (most : ℕ) (text : List ℕ) → Reading
+read_filter most text =
+    let found = members [ 0x20 ] text in
+    cond (ltb most (length found)) (Err TooManyDirectives) (read_directives none [] found)
+
+-- Without a level alone, a target that no directive covers is off.
+abbrev pub given_default : Option Least → Least
+given_default none = none
+given_default (some least) = least
+
+-- The filter holds the directives of the text in its own order, so the one of the text leaves no trace.
+abbrev pub IsReadFrom : Reading → Result filter-Filter filter-FilterError → Type 0
+IsReadFrom reading (Ok filter) =
+    (default : Option Least) × (directives : List Directive) × (reading ≡ Ok (default, directives))
+    × (default_of filter ≡ given_default default)
+    × Perm directives (directives_of filter)
+    × IsFilter (directives_of filter)
+IsReadFrom reading (Err error) = reading ≡ Err error
+
+-- ---- What is shown of a fault
+
+abbrev pub shown_filter_fault : filter-FilterError → List ℕ
+shown_filter_fault (UnknownLevel at) = bytes "no level at index " ++ of_natural at
+shown_filter_fault (EmptyDirective at) = bytes "an empty directive at index " ++ of_natural at
+shown_filter_fault (EmptyTarget at) = bytes "an empty target at index " ++ of_natural at
+shown_filter_fault (InvalidTarget at) =
+    bytes "the target at index " ++ of_natural at ++ bytes " holds white space, a control character, or a ="
+shown_filter_fault (Repeated at) = bytes "the directive at index " ++ of_natural at ++ bytes " repeats an earlier one"
+shown_filter_fault TooManyDirectives = bytes "more directives than the limit"

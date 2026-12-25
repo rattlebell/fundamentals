@@ -1,0 +1,154 @@
+-- What is seen of a `SpanContext`, and the header `traceparent` of W3C Trace Context, level 1, section 3.2, written and read.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.core.specs.Text.Char use digit_value, is_ascii_digit, is_within
+from Rattle.core.specs.Text.Str use between
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__hex.specs use encoded
+from Rattle.rattlebell__tracing.specs.Scalars use id_of, id_text
+from Rattle.rattlebell__tracing.specs.Tracestate use state_of
+from Rattle.rattlebell__tracing.types use
+    ForbiddenVersion, Length, UnexpectedByte, ZeroParentId, ZeroTraceId, id-Id, span_context-SpanContext,
+    span_context-TraceparentError, trace_state-TraceState
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use all
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+abbrev pub Context : Type 0
+Context = span_context-SpanContext
+
+abbrev pub context_of : (trace span : id-Id) (is_sampled is_remote : Bool) → trace_state-TraceState → Context
+context_of trace span is_sampled is_remote state = record {
+  trace_id = trace;
+  span_id = span;
+  is_sampled = is_sampled;
+  is_remote = is_remote;
+  state = state;
+}
+
+abbrev pub trace_of : Context → id-Id
+trace_of context = context.trace_id
+
+abbrev pub span_of : Context → id-Id
+span_of context = context.span_id
+
+abbrev pub is_sampled : Context → Bool
+is_sampled context = context.is_sampled
+
+abbrev pub is_remote : Context → Bool
+is_remote context = context.is_remote
+
+abbrev pub tracestate_of : Context → trace_state-TraceState
+tracestate_of context = context.state
+
+abbrev pub with_sampled : (is_sampled : Bool) → Context → Context
+with_sampled is_sampled context = record context { is_sampled = is_sampled }
+
+abbrev pub with_state : trace_state-TraceState → Context → Context
+with_state state context = record context { state = state }
+
+-- ---- The flags
+
+-- The lowest bit says that the trace is sampled, and a program of level 1 sets no other.
+abbrev pub flags_of : Context → ℕ
+flags_of context = cond (is_sampled context) 1 0
+
+abbrev pub flags_text : Context → List ℕ
+flags_text context = encoded false [ flags_of context ]
+
+-- ---- Writing
+
+abbrev pub written_context : Context → List ℕ
+written_context context =
+    bytes "00-" ++ id_text (trace_of context) ++ bytes "-" ++ id_text (span_of context) ++ bytes "-" ++ flags_text context
+
+-- ---- Reading
+
+-- The length of a header of version 00, and the indexes at which its fields start.
+abbrev pub header_length : ℕ
+header_length = 55
+
+abbrev pub is_dash_at : (at : ℕ) → Bool
+is_dash_at at = eqb at 2 || eqb at 35 || eqb at 52
+
+-- A hexadecimal digit in lower case.
+abbrev pub is_digit : (byte : ℕ) → Bool
+is_digit byte = is_ascii_digit byte || is_within 0x61 0x66 byte
+
+abbrev pub fits_at : (at byte : ℕ) → Bool
+fits_at at byte = cond (is_dash_at at) (eqb byte 0x2d) (is_digit byte)
+
+-- The first byte that does not fit the format at its place, from `at` on.
+abbrev pub misfit : (at : ℕ) (text : List ℕ) → Option (ℕ × ℕ)
+misfit _ [] = none
+misfit at (byte ∷ rest) = cond (fits_at at byte) (misfit (at + 1) rest) (some (at, byte))
+
+abbrev pub first_misfit : (text : List ℕ) → Option (ℕ × ℕ)
+first_misfit text = misfit 0 (take header_length text)
+
+-- The bytes that pairs of hexadecimal digits write.
+abbrev pub paired : (digits : List ℕ) → List ℕ
+paired [] = []
+paired (_ ∷ []) = []
+paired (high ∷ low ∷ rest) = (digit_value high * 16 + digit_value low) ∷ paired rest
+
+-- The digits of `count` bytes.
+abbrev pub IsWritten : (count : ℕ) (digits : List ℕ) → Type 0
+IsWritten count digits = (length digits ≡ 2 * count) × (all is_digit digits ≡ true)
+
+abbrev pub id_in : (digits : List ℕ) → Option id-Id
+id_in digits = elim (id_of (paired digits)) [ Err _ ↦ none | Ok id ↦ some id ]
+
+-- Every flag but the lowest is ignored.
+abbrev pub is_sampled_text : (digits : List ℕ) → Bool
+is_sampled_text digits = elim (paired digits) [ [] ↦ false | flags ∷ _ ↦ eqb (flags % 2) 1 ]
+
+-- The fields of version 00, which a header of a higher version starts with.
+abbrev pub read_fields : (text : List ℕ) → Result Context span_context-TraceparentError
+read_fields text =
+    elim (id_in (between text 3 35)) [
+    | none ↦ Err ZeroTraceId
+    | some trace ↦
+        elim (id_in (between text 36 52)) [
+        | none ↦ Err ZeroParentId
+        | some span ↦ Ok (context_of trace span (is_sampled_text (between text 53 55)) true (state_of []))
+        ]
+    ]
+
+-- Version 00 has no byte after its fields, and a higher one has a `-` there or nothing.
+abbrev pub checked_version : (text : List ℕ) → Result (Unit {0}) span_context-TraceparentError
+checked_version text =
+    let version = take 2 text in
+    cond (text_eq version (bytes "ff")) (Err ForbiddenVersion) (
+      elim (get_elem? text header_length) [
+      | none ↦ Ok tt
+      | some next ↦
+          cond (text_eq version (bytes "00")) (Err (Length (length text)))
+            (cond (eqb next 0x2d) (Ok tt) (Err (UnexpectedByte header_length next)))
+      ])
+
+unfoldable pub read_context : (text : List ℕ) → Result Context span_context-TraceparentError
+read_context text =
+    cond (ltb (length text) header_length) (Err (Length (length text))) (
+      elim (first_misfit text) [
+      | some (at, byte) ↦ Err (UnexpectedByte at byte)
+      | none ↦ elim (checked_version text) [ Err fault ↦ Err fault | Ok _ ↦ read_fields text ]
+      ])
+
+-- ---- What is shown of a fault
+
+abbrev pub shown_context_fault : span_context-TraceparentError → List ℕ
+shown_context_fault (Length size) =
+    bytes "a traceparent of " ++ of_natural size ++ bytes " bytes in place of 55"
+shown_context_fault (UnexpectedByte at byte) =
+    bytes "byte 0x" ++ encoded false [ byte ] ++ bytes " at index " ++ of_natural at ++ bytes " does not fit a traceparent"
+shown_context_fault ForbiddenVersion = bytes "the version of the traceparent is ff"
+shown_context_fault ZeroTraceId = bytes "the trace id of the traceparent is zero"
+shown_context_fault ZeroParentId = bytes "the parent id of the traceparent is zero"

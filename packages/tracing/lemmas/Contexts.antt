@@ -1,0 +1,124 @@
+-- What the bytes of a `traceparent` are once each fits the format at its place.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Str use after_ascii
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Numbers.Radix use ParsesNatural
+from Rattle.core.specs.Text.Char use digit_value
+from Rattle.core.specs.Text.Str use IsBoundary, between, is_utf8
+from Rattle.rattlebell__hex.specs use All, Decodes, IsDigit, halves
+from Rattle.rattlebell__hex.specs.Lemmas.Laws use decoded_once
+from Rattle.rattlebell__hex.types use codec-DecodeError
+from Rattle.rattlebell__tracing.specs.Contexts use
+    IsWritten, first_misfit, fits_at, header_length, is_dash_at, is_digit, is_sampled_text, misfit, paired
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use all
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb
+from native.List use get_elem?, length, lengths, take
+from std.Bool use false, not, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+-- ---- Each byte at its place
+
+abbrev pub Fits : (text : List ℕ) → Type 0
+Fits text = header_length ≤ length text × (first_misfit text ≡ none)
+
+fitting_byte : (at total index byte : ℕ) (text : List ℕ) → misfit at (take total text) ≡ none → index < total
+    → get_elem? text index ≡ some byte → fits_at (at + index) byte ≡ true
+fitting_byte at zero index byte text _ before _ = absurd (omega only before)
+fitting_byte at (suc total) index byte [] _ _ found = absurd (grind only found)
+fitting_byte at (suc total) zero byte (first ∷ rest) fits _ found =
+    by_bool (fits_at at first) (λ e. grind only (e, found)) λ e. absurd (grind only (e, fits))
+fitting_byte at (suc total) (suc index) byte (first ∷ rest) fits before found =
+    by_bool (fits_at at first)
+      (λ e. grind only (fitting_byte (at + 1) total index byte rest (grind only (e, fits)) (omega only before) (grind only found)))
+      λ e. absurd (grind only (e, fits))
+
+byte_at : (text : List ℕ) (index : ℕ) → index < length text → (byte : ℕ) × (get_elem? text index ≡ some byte)
+byte_at [] index before = absurd (omega only before)
+byte_at (first ∷ _) zero _ = (first, refl)
+byte_at (_ ∷ rest) (suc index) before =
+    let (byte, found) = byte_at rest index (omega only before) in (byte, grind only found)
+
+-- Each byte that fits is ASCII, so the text can be cut behind it.
+pub cuts_at : (text : List ℕ) (index : ℕ) → is_utf8 text ≡ true → Fits text → index ≤ header_length → IsBoundary text index
+cuts_at text zero _ _ _ = (omega, λ _ later _. absurd (omega only later))
+cuts_at text (suc index) utf8 (long, fits) before =
+    let (byte, found) = byte_at text index (omega only (long, before)) in
+    let fitting = fitting_byte 0 header_length index byte text fits (omega only before) found in
+    after_ascii text index byte utf8 found (grind fitting)
+
+digits_between : (at total start end : ℕ) (text : List ℕ) → misfit at (take total text) ≡ none → end ≤ total
+    → ((index : ℕ) → start ≤ index → index < end → is_dash_at (at + index) ≡ false)
+    → all is_digit (between text start end) ≡ true
+digits_between at total start end [] _ _ _ = grind
+digits_between at total start zero (_ ∷ _) _ _ _ = grind
+digits_between at zero start (suc end) (_ ∷ _) _ before _ = absurd (omega only before)
+digits_between at (suc total) zero (suc end) (first ∷ rest) fits before no_dash =
+    by_bool (fits_at at first)
+      (λ e.
+        let later = digits_between (at + 1) total 0 end rest (grind only (e, fits)) (omega only before)
+          (λ index _ below. grind only (no_dash (suc index) omega (omega only below))) in
+        grind (e, later, no_dash 0 omega omega))
+      λ e. absurd (grind only (e, fits))
+digits_between at (suc total) (suc start) (suc end) (first ∷ rest) fits before no_dash =
+    by_bool (fits_at at first)
+      (λ e. grind only (digits_between (at + 1) total start end rest (grind only (e, fits)) (omega only before)
+        (λ index above below. grind only (no_dash (suc index) (omega only above) (omega only below)))))
+      λ e. absurd (grind only (e, fits))
+
+pub trace_digits : (text : List ℕ) → Fits text → IsWritten 16 (between text 3 35)
+trace_digits text (long, fits) =
+    (grind only (lengths, long), digits_between 0 header_length 3 35 text fits omega λ _ above below. grind only (above, below))
+
+pub parent_digits : (text : List ℕ) → Fits text → IsWritten 8 (between text 36 52)
+parent_digits text (long, fits) =
+    (grind only (lengths, long), digits_between 0 header_length 36 52 text fits omega λ _ above below. grind only (above, below))
+
+pub flags_digits : (text : List ℕ) → Fits text → IsWritten 1 (between text 53 55)
+flags_digits text (long, fits) =
+    (grind only (lengths, long), digits_between 0 header_length 53 55 text fits omega λ _ above below. grind only (above, below))
+
+-- ---- What digits say
+
+small_digit : (byte : ℕ) → is_digit byte ≡ true → digit_value byte < 16
+small_digit byte is = grind is
+
+are_digits : (digits : List ℕ) → all is_digit digits ≡ true → All IsDigit digits
+are_digits [] _ _ _ found = absurd (grind only found)
+are_digits (first ∷ _) fit zero _ found = grind only (small_digit first, fit, found)
+are_digits (_ ∷ rest) fit (suc index) byte found = are_digits rest (grind only fit) index byte (grind only found)
+
+halved : (count : ℕ) (digits : List ℕ) → IsWritten count digits
+    → (map digit_value digits ≡ halves (paired digits)) × (length (paired digits) ≡ count)
+halved count [] written = grind only written
+halved count (_ ∷ []) (even, _) = absurd (omega only even)
+halved zero (_ ∷ _ ∷ _) (even, _) = absurd (omega only even)
+halved (suc count) (high ∷ low ∷ rest) (even, fit) =
+    let (same, long) = halved count rest (omega only even, grind only fit) in
+    (grind only (same, small_digit high, small_digit low, fit), grind only long)
+
+-- `decode` accepts what is written so, and gives the bytes the digits stand for.
+pub decoded : (count : ℕ) (digits : List ℕ) (result : Result (List ℕ) codec-DecodeError) → IsWritten count digits
+    → Decodes digits result → (result ≡ Ok (paired digits)) × (length (paired digits) ≡ count)
+decoded count digits result written decodes =
+    let (same, long) = halved count digits written in
+    (decoded_once digits result (Ok (paired digits)) decodes (are_digits digits written.1, same), long)
+
+pub sampled_flag : {Error : Type 0} (digits : List ℕ) (result : Result ℕ Error) → IsWritten 1 digits
+    → ParsesNatural 16 255 digits result
+    → not (eqb (bit_and (elim result [ Ok flags ↦ flags | Err _ ↦ 0 ]) 1) 0) ≡ is_sampled_text digits
+sampled_flag [] _ (one, _) _ = absurd (omega only one)
+sampled_flag (_ ∷ []) _ (one, _) _ = absurd (omega only one)
+sampled_flag (_ ∷ _ ∷ _ ∷ _) _ (one, _) _ = absurd (omega only one)
+sampled_flag (high ∷ low ∷ []) result (_, fit) parses =
+    let small_high = small_digit high (grind only fit) in
+    let small_low = small_digit low (grind only fit) in
+    let flags = digit_value high * 16 + digit_value low in
+    let read : result ≡ Ok flags =
+      (parses flags).1 (inl ((λ e. grind only e), (small_high, (small_low, _)), grind only), omega only (small_high, small_low)) in
+    grind only (read, bit_and-two-pow-sub-one 1 flags)

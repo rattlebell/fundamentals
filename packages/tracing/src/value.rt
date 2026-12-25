@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 use std::fmt;
+use std::hash::Hasher;
 use std::lang::rust::native::{Eq, Hash, PartialEq};
 
 use rattlebell__json::Number;
@@ -9,8 +10,10 @@ use crate::attributes::Attributes;
 use crate::limits::Limits;
 use crate::secret::Secret;
 
+ghost { from Rattle.rattlebell__tracing.types use Double, Int, Map, Redacted, String };
+
 /// The value of an attribute: each case of the `AnyValue` of OpenTelemetry, and the place of a secret.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub enum Value {
     /// No value, which is a value of its own in OpenTelemetry.
     Empty,
@@ -41,12 +44,16 @@ pub struct Double {
 
 impl Double {
     /// The number.
-    pub fn get(&self) -> f64 {
+    pub fn get(&self) -> f64
+        ensures { result ≡ specs.number_of self.now }
+    {
         f64::from_bits(self.bits)
     }
 }
 
 impl From<f64> for Double {
+    ghost from_gives = { λ number double. double ≡ specs.double_of number };
+
     fn from(number: f64) -> Double {
         Double { bits: number.to_bits() }
     }
@@ -55,6 +62,8 @@ impl From<f64> for Double {
 /// Writes the digits of a JSON number, such as `1.0`, or `NaN`, `Infinity`, or `-Infinity`, the names
 /// OpenTelemetry gives the numbers JSON cannot hold.
 impl fmt::Display for Double {
+    ghost shows = { λ double. Some (specs.exactly (specs.double_text double)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let number = self.get();
         match Number::from_f64(number) {
@@ -68,29 +77,34 @@ impl fmt::Display for Double {
 
 impl Value {
     /// The value cut to the length and the depth of `limits`, as `Limits` says.
-    pub(crate) fn limited(self, limits: &Limits) -> Value {
-        self.limited_at(1, limits)
+    pub(crate) fn limited(self, limits: &Limits) -> Value
+        ensures { result ≡ specs.limited_value limits.now self }
+    {
+        self.limited_at(limits.max_value_depth(), limits)
     }
 
-    /// The value cut to `limits`, where an array or a map here is the `depth`th of its nesting.
-    fn limited_at(self, depth: usize, limits: &Limits) -> Value {
-        let is_too_deep = depth > limits.max_value_depth();
+    /// The value cut to `limits`, where arrays and maps may nest `levels` deep, itself counted.
+    pub(crate) fn limited_at(self, levels: usize, limits: &Limits) -> Value
+        ensures { result ≡ specs.limited_at levels limits.now self }
+    {
         match self {
             Value::String(text) => Value::String(first_characters(text, limits.max_value_length())),
             Value::Bytes(mut bytes) => {
                 bytes.truncate(limits.max_value_length());
                 Value::Bytes(bytes)
             }
-            Value::Array(_) | Value::Map(_) if is_too_deep => {
+            Value::Array(_) | Value::Map(_) if levels == 0 => {
                 discard(self);
                 Value::Empty
             }
             Value::Array(items) => {
-                Value::Array(items.into_iter().map(|item| item.limited_at(depth + 1, limits)).collect())
+                let mut limited = Vec::with_capacity(items.len());
+                for item in items {
+                    limited.push(item.limited_at(levels - 1, limits));
+                }
+                Value::Array(limited)
             }
-            Value::Map(entries) => {
-                Value::Map(entries.map_values(|value| value.limited_at(depth + 1, limits)))
-            }
+            Value::Map(entries) => Value::Map(entries.with_values_limited(levels - 1, limits)),
             other => other,
         }
     }
@@ -102,55 +116,73 @@ fn discard(value: Value) {
     let mut left = vec![value];
     while let Some(value) = left.pop() {
         match value {
-            Value::Array(items) => left.extend(items),
-            Value::Map(entries) => left.extend(entries.into_values()),
+            Value::Array(mut items) => left.append(&mut items),
+            Value::Map(entries) => {
+                for (_, value) in entries.into_entries() {
+                    left.push(value);
+                }
+            }
             _ => {}
         }
     }
 }
 
 /// The first `count` characters of `text`.
-fn first_characters(mut text: String, count: usize) -> String {
-    if let Some((end, _)) = text.char_indices().nth(count) {
+fn first_characters(mut text: String, count: usize) -> String
+    ensures { result ≡ specs.first_characters count text }
+{
+    if let Some((end, _)) = text.as_str().char_indices().nth(count) {
         text.truncate(end);
     }
     text
 }
 
 impl From<&str> for Value {
+    ghost from_gives = { λ text value. value ≡ String text.now };
+
     fn from(text: &str) -> Value {
         Value::String(String::from(text))
     }
 }
 
 impl From<String> for Value {
+    ghost from_gives = { λ text value. value ≡ String text };
+
     fn from(text: String) -> Value {
         Value::String(text)
     }
 }
 
 impl From<&String> for Value {
+    ghost from_gives = { λ text value. value ≡ String text.now };
+
     fn from(text: &String) -> Value {
         Value::String(text.clone())
     }
 }
 
 impl From<bool> for Value {
+    ghost from_gives = { λ it value. value ≡ specs.value_of_bool it };
+
     fn from(value: bool) -> Value {
         Value::Bool(value)
     }
 }
 
 impl From<f64> for Value {
+    ghost from_gives = { λ number value. value ≡ Double (specs.double_of number) };
+
     fn from(number: f64) -> Value {
         Value::Double(Double::from(number))
     }
 }
 
 macro_rules! from_integers_within_i64 {
-    ($($integer:ty),*) => {
+    ($gives:path: $($integer:ty),*) => {
         $(
             impl From<$integer> for Value {
+                ghost from_gives = { λ number value. value ≡ Int ($gives number) };
+
                 fn from(number: $integer) -> Value {
                     Value::Int(number as i64)
                 }
@@ -159,11 +191,14 @@ macro_rules! from_integers_within_i64 {
     };
 }
 
-from_integers_within_i64!(i8, i16, i32, i64, u8, u16, u32);
+from_integers_within_i64!(specs::as_signed: i8, i16, i32, i64);
+from_integers_within_i64!(specs::as_natural: u8, u16, u32);
 
 /// An integer above `i64::MAX`, which `Value::Int` cannot hold, becomes its decimal text, as
 /// OpenTelemetry maps it.
 impl From<u64> for Value {
+    ghost from_gives = { λ number value. value ≡ specs.value_of_natural number };
+
     fn from(number: u64) -> Value {
         if number <= i64::MAX as u64 {
             Value::Int(number as i64)
@@ -175,18 +210,24 @@ impl From<u64> for Value {
 
 /// As from a `u64`.
 impl From<usize> for Value {
+    ghost from_gives = { λ number value. value ≡ specs.value_of_natural number };
+
     fn from(number: usize) -> Value {
         Value::from(number as u64)
     }
 }
 
 impl From<Vec<Value>> for Value {
+    ghost from_gives = { λ items value. value ≡ specs.array_of items };
+
     fn from(items: Vec<Value>) -> Value {
         Value::Array(items)
     }
 }
 
 impl From<Attributes> for Value {
+    ghost from_gives = { λ entries value. value ≡ Map entries };
+
     fn from(entries: Attributes) -> Value {
         Value::Map(entries)
     }
@@ -194,6 +235,8 @@ impl From<Attributes> for Value {
 
 /// The place of the secret, which holds nothing of it.
 impl<T> From<&Secret<T>> for Value {
+    ghost from_gives = { λ _ value. value ≡ Redacted };
+
     fn from(_: &Secret<T>) -> Value {
         Value::Redacted
     }
@@ -201,7 +244,88 @@ impl<T> From<&Secret<T>> for Value {
 
 /// The place of the secret, which holds nothing of it.
 impl<T> From<Secret<T>> for Value {
+    ghost from_gives = { λ _ value. value ≡ Redacted };
+
     fn from(_: Secret<T>) -> Value {
         Value::Redacted
+    }
+}
+
+// These are written rather than derived, for the reason that `attributes.rt` states.
+
+impl PartialEq for Value {
+    ghost eq = { specs.same_value };
+
+    fn eq(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Empty, Value::Empty) => true,
+            (Value::String(one), Value::String(two)) => one.eq(two),
+            (Value::Bool(one), Value::Bool(two)) => one.eq(two),
+            (Value::Int(one), Value::Int(two)) => one.eq(two),
+            (Value::Double(one), Value::Double(two)) => one.eq(two),
+            (Value::Bytes(one), Value::Bytes(two)) => one.eq(two),
+            (Value::Array(one), Value::Array(two)) => {
+                if one.len() != two.len() {
+                    return false;
+                }
+                let mut index = 0;
+                while index < one.len() {
+                    if !one[index].eq(&two[index]) {
+                        return false;
+                    }
+                    index += 1;
+                }
+                true
+            }
+            (Value::Map(one), Value::Map(two)) => one.eq(two),
+            (Value::Redacted, Value::Redacted) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Value {}
+
+impl Hash for Value {
+    ghost hash = { specs.hash_value };
+
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Value::Empty => state.write_usize(0),
+            Value::String(text) => {
+                state.write_usize(1);
+                text.hash(state);
+            }
+            Value::Bool(value) => {
+                state.write_usize(2);
+                value.hash(state);
+            }
+            Value::Int(number) => {
+                state.write_usize(3);
+                number.hash(state);
+            }
+            Value::Double(number) => {
+                state.write_usize(4);
+                number.hash(state);
+            }
+            Value::Bytes(bytes) => {
+                state.write_usize(5);
+                bytes.hash(state);
+            }
+            Value::Array(items) => {
+                state.write_usize(6);
+                state.write_usize(items.len());
+                let mut index = 0;
+                while index < items.len() {
+                    items[index].hash(state);
+                    index += 1;
+                }
+            }
+            Value::Map(entries) => {
+                state.write_usize(7);
+                entries.hash(state);
+            }
+            Value::Redacted => state.write_usize(8),
+        }
     }
 }

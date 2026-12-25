@@ -5,6 +5,8 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use crate::list::{find_entry, members};
 
+ghost { from text.TextBytes use bytes };
+
 /// The most members the standard allows in a list.
 const MAX_MEMBERS: usize = 32;
 
@@ -22,6 +24,7 @@ const MAX_SYSTEM_LENGTH: usize = 14;
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TraceState {
     entries: Vec<(String, String)>,
+    ghost is_state: { specs.IsState entries },
 }
 
 /// Why a text is no `tracestate`. Every index counts bytes of the text from 0; `insert` gives 0, since
@@ -59,13 +62,17 @@ impl TraceState {
     /// The text is read by the grammar of the standard: space and tab around a member are dropped, and an
     /// empty member is skipped. On an `Err` go on with an empty state: a fault here says nothing about the
     /// `traceparent`.
-    pub fn parse(text: &str) -> Result<TraceState, TraceStateError> {
+    pub fn parse(text: &str) -> Result<TraceState, TraceStateError>
+        ensures { result ≡ specs.read_state 16447 text.now }
+    {
         TraceState::parse_with(text, DEFAULT_MAX_LENGTH)
     }
 
     /// The state of a header value, as `parse` reads it, of at most `max_length` bytes. The standard asks
     /// a program to pass on at least 512.
-    pub fn parse_with(text: &str, max_length: usize) -> Result<TraceState, TraceStateError> {
+    pub fn parse_with(text: &str, max_length: usize) -> Result<TraceState, TraceStateError>
+        ensures { result ≡ specs.read_state max_length text.now }
+    {
         if text.len() > max_length {
             return Err(TraceStateError::TooLong { length: text.len() });
         }
@@ -86,13 +93,20 @@ impl TraceState {
     }
 
     /// The value of the entry `key`, or `None` if no entry has it.
-    pub fn get(&self, key: &str) -> Option<&str> {
-        find_entry(&self.entries, key).map(|index| self.entries[index].1.as_str())
+    pub fn get(&self, key: &str) -> Option<&str>
+        ensures { specs.seen result ≡ specs.value_at key.now (specs.members_of self.now) }
+    {
+        match find_entry(&self.entries, key) {
+            Some(index) => Some(self.entries[index].1.as_str()),
+            None => None,
+        }
     }
 
     /// Sets the entry `key` to `value` and moves it to the front, where the standard wants the system that
     /// wrote last. In a full list of 32 a new entry drops the last one.
-    pub fn insert(&mut self, key: &str, value: &str) -> Result<(), TraceStateError> {
+    pub fn insert(&mut self, key: &str, value: &str) -> Result<(), TraceStateError>
+        ensures { (result, self.new) ≡ specs.inserted key.now value.now self.old }
+    {
         check_entry(key, 0, value, 0)?;
         self.remove(key);
         self.entries.truncate(MAX_MEMBERS - 1);
@@ -102,23 +116,40 @@ impl TraceState {
 
     /// Removes the entry `key` and answers its value, or `None` if no entry has it. Leave the entries of
     /// other systems, which need them to follow the trace.
-    pub fn remove(&mut self, key: &str) -> Option<String> {
-        find_entry(&self.entries, key).map(|index| self.entries.remove(index).1)
+    pub fn remove(&mut self, key: &str) -> Option<String>
+        ensures {
+            (result ≡ specs.value_at key.now (specs.members_of self.old))
+            × (self.new ≡ specs.state_without key.now self.old)
+        }
+    {
+        match find_entry(&self.entries, key) {
+            Some(index) => Some(self.entries.remove(index).1),
+            None => None,
+        }
     }
 
     /// The number of entries, at most 32.
-    pub fn len(&self) -> usize {
+    pub fn len(&self) -> usize
+        ensures {
+            let entries = specs.members_of self.now in
+            (result ≡ length entries) × specs.IsState entries
+        }
+    {
         self.entries.len()
     }
 
     /// Whether the state has no entries. Send no header then.
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length (specs.members_of self.now)) 0 }
+    {
         self.entries.is_empty()
     }
 }
 
 /// Refuses an entry whose key or value breaks the grammar, at the index where each starts.
-fn check_entry(key: &str, key_at: usize, value: &str, value_at: usize) -> Result<(), TraceStateError> {
+fn check_entry(key: &str, key_at: usize, value: &str, value_at: usize) -> Result<(), TraceStateError>
+    ensures { result ≡ specs.checked_member key.now key_at value.now value_at }
+{
     if !is_key(key) {
         return Err(TraceStateError::Key { index: key_at });
     }
@@ -129,36 +160,59 @@ fn check_entry(key: &str, key_at: usize, value: &str, value_at: usize) -> Result
 }
 
 /// Whether `text` is a key: a name of its own, or the name of a tenant, `@`, and the name of its system.
-fn is_key(text: &str) -> bool {
+/// Each starts with a letter, and that of a tenant may start with a digit.
+fn is_key(text: &str) -> bool
+    ensures { result ≡ specs.is_grammar_key text.now }
+{
     match text.split_once('@') {
-        None => is_name(text, MAX_SIMPLE_KEY_LENGTH, |first| first.is_ascii_lowercase()),
+        None => {
+            matches!(text.as_bytes().first(), Some(b'a'..=b'z')) && is_name(text, MAX_SIMPLE_KEY_LENGTH)
+        }
         Some((tenant, system)) => {
-            is_name(tenant, MAX_TENANT_LENGTH, |first| first.is_ascii_lowercase() || first.is_ascii_digit())
-                && is_name(system, MAX_SYSTEM_LENGTH, |first| first.is_ascii_lowercase())
+            matches!(tenant.as_bytes().first(), Some(b'a'..=b'z' | b'0'..=b'9'))
+                && is_name(tenant, MAX_TENANT_LENGTH)
+                && matches!(system.as_bytes().first(), Some(b'a'..=b'z'))
+                && is_name(system, MAX_SYSTEM_LENGTH)
         }
     }
 }
 
-/// Whether `text` is a name of 1 to `max_length` bytes of the grammar, the first one as `is_first` says.
-fn is_name(text: &str, max_length: usize, is_first: impl Fn(u8) -> bool) -> bool {
+/// Whether `text` holds at most `max_length` bytes, each one the grammar allows in a name.
+fn is_name(text: &str, max_length: usize) -> bool
+    ensures { result ≡ specs.is_name max_length text.now }
+{
     let bytes = text.as_bytes();
-    bytes.first().is_some_and(|&first| is_first(first))
-        && bytes.len() <= max_length
-        && bytes
-            .iter()
-            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'*' | b'/'))
+    bytes.len() <= max_length && bytes.iter().all(|&byte| is_key_byte(byte))
+}
+
+/// Whether the grammar allows `byte` in a name.
+fn is_key_byte(byte: u8) -> bool
+    ensures { result ≡ specs.is_key_byte byte }
+{
+    byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-' | b'*' | b'/')
 }
 
 /// Whether `text` is a value: 1 to 256 printable ASCII characters but `,` and `=`, the last one no space.
-fn is_value(text: &str) -> bool {
+fn is_value(text: &str) -> bool
+    ensures { result ≡ specs.is_grammar_value text.now }
+{
     let bytes = text.as_bytes();
     bytes.last().is_some_and(|&last| last != b' ')
         && bytes.len() <= MAX_VALUE_LENGTH
-        && bytes.iter().all(|byte| matches!(byte, b' '..=b'~') && !matches!(byte, b',' | b'='))
+        && bytes.iter().all(|&byte| is_value_byte(byte))
+}
+
+/// Whether the grammar allows `byte` in a value.
+fn is_value_byte(byte: u8) -> bool
+    ensures { result ≡ specs.is_value_byte byte }
+{
+    matches!(byte, b' '..=b'~') && byte != b',' && byte != b'='
 }
 
 /// Writes the header value, such as `rojo=00f067aa0ba902b7,congo=t61rcWkgMzE`.
 impl fmt::Display for TraceState {
+    ghost shows = { λ state. Some (specs.exactly (specs.written_state state)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (index, (key, value)) in self.entries.iter().enumerate() {
             let separator = if index == 0 { "" } else { "," };
@@ -169,6 +223,8 @@ impl fmt::Display for TraceState {
 }
 
 impl fmt::Display for TraceStateError {
+    ghost shows = { λ fault. Some (specs.exactly (specs.shown_state_fault fault)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TraceStateError::TooLong { length } => {
