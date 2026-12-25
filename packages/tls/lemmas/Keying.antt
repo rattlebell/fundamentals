@@ -1,0 +1,160 @@
+-- What arrives leaves of the direction from the server: the traffic secret, the longest message that it takes, and the
+-- bytes behind whole records.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.rattlebell__tls.specs.Lemmas.Cases use
+    AtFront, AtMessage, bad_message, bad_record, by_front, by_turn, front_at, message_at, part_message, part_record,
+    whole_message, whole_record
+from Rattle.rattlebell__tls.specs.Records use
+    Answer, Content, Front, Inbound, Next, NextRecord, Turn, front, is_ended, keys_for, next_message, plain,
+    received_from, refused, sealed, waits
+from Rattle.rattlebell__tls.specs.Running use answers, goes_on
+from Rattle.rattlebell__tls.types use
+    error-TlsError, messages-HandshakeMessage, record-ContentType, record-Protection
+from Rattle.rattlebell__tls_keys.specs use Opens, TrafficKeys
+from Rattle.rattlebell__tls_keys.types use error-OpenRecordError
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.List use length
+from std.Bool use false, true≢false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Keys of the same traffic secret, however many records they protected, or the same direction without keys.
+abbrev pub SameSecret : (before after : record-Protection) → Type 0
+SameSecret before after = elim before [
+    | record-Protection.Keyed keys ↦
+      (used : TrafficKeys) × (after ≡ record-Protection.Keyed used) × (used.secret ≡ keys.secret)
+    | other ↦ after ≡ other
+    ]
+
+pub secret_same : (before after : record-Protection) → after ≡ before → SameSecret before after
+secret_same record-Protection.Plain _ is = is
+secret_same (record-Protection.Keyed keys) _ is = (keys, is, refl)
+secret_same record-Protection.Ended _ is = is
+
+secret_then : (before between after : record-Protection) → SameSecret before between → SameSecret between after
+    → SameSecret before after
+secret_then record-Protection.Plain between after is later = rw is at later
+secret_then record-Protection.Ended between after is later = rw is at later
+secret_then (record-Protection.Keyed _) between after (_, is, same) later =
+    let (used, is', same') = rw is at later in (used, is', same' ∙ same)
+
+pub still_open : (before after : record-Protection) → SameSecret before after → is_ended before ≡ false
+    → is_ended after ≡ false
+still_open record-Protection.Plain _ is _ = rw is refl
+still_open (record-Protection.Keyed _) _ (_, is, _) _ = rw is refl
+still_open record-Protection.Ended _ _ ended = absurd (true≢false ended)
+
+-- `bytes` are whole records and then `rest`. A record has a header of 5 bytes, of which the last two count the bytes of
+-- the fragment behind it, RFC 8446, section 5.1.
+pub data AreRecords : (bytes rest : List ℕ) → Type 0 where
+  no_more : {rest : List ℕ} → AreRecords rest rest
+  one_more : {bytes rest : List ℕ} (code major minor high low : ℕ) (fragment : List ℕ)
+      → length fragment ≡ of_big_endian [ high, low ] → AreRecords bytes rest
+      → AreRecords (code ∷ major ∷ minor ∷ high ∷ low ∷ fragment ++ bytes) rest
+
+pub records_then : {bytes between rest : List ℕ} → AreRecords bytes between
+    → AreRecords between rest → AreRecords bytes rest
+records_then no_more later = later
+records_then (one_more code major minor high low fragment counts first) later =
+    one_more code major minor high low fragment counts (records_then first later)
+
+-- The secret of the direction and the longest message that it takes stay, and whole records are taken off.
+abbrev pub Leaves : (before after : Inbound) → Type 0
+Leaves before after = SameSecret before.protection after.protection × (after.max_message_len ≡ before.max_message_len)
+    × AreRecords before.unread after.unread
+
+leaves_then : (before between after : Inbound) → Leaves before between → Leaves between after → Leaves before after
+leaves_then before between after (secret, max, are) (secret', max', are') =
+    (secret_then before.protection between.protection after.protection secret secret', max' ∙ max,
+      records_then are are')
+
+-- It says nothing of the messages that are not whole yet, so a step that changes only these leaves the same.
+leaves_same : (before : Inbound) → Leaves before before
+leaves_same before = (secret_same before.protection before.protection refl, refl, no_more)
+
+-- ---- One record
+
+used_same : (keys used : TrafficKeys) (header fragment : List ℕ) (answer : Result (List ℕ) error-OpenRecordError)
+    → Opens keys header fragment used answer → used.secret ≡ keys.secret
+used_same _ _ _ _ (Ok _) opens = ap (λ it. it.secret) opens.2
+used_same _ _ _ _ (Err error-OpenRecordError.NotAuthentic) opens = ap (λ it. it.secret) opens.2
+used_same _ _ _ _ (Err error-OpenRecordError.SequenceNumberEnded) opens = ap (λ it. it.secret) opens.1
+
+keys_of : (protection : record-Protection) (kind : record-ContentType) (keys : TrafficKeys)
+    → keys_for protection kind ≡ some (some keys) → protection ≡ record-Protection.Keyed keys
+keys_of (record-Protection.Keyed _) record-ContentType.ApplicationData _ is = grind only is
+keys_of _ _ _ is = absurd (grind only is)
+
+-- The bytes behind a record that is whole. One that has to be opened came under the keys of the direction.
+abbrev IsCut : (protection : record-Protection) (unread : List ℕ) → Front → Type 0
+IsCut protection unread it = elim it [
+    | waits ↦ Unit {0}
+    | refused _ ↦ Unit {0}
+    | plain _ _ rest ↦ AreRecords unread rest
+    | sealed keys _ _ rest ↦ (protection ≡ record-Protection.Keyed keys) × AreRecords unread rest
+    ]
+
+front_cut : {protection : record-Protection} {unread : List ℕ} {it : Front} → AtFront protection unread it
+    → IsCut protection unread it
+front_cut (part_record _) = tt
+front_cut (bad_record _) = tt
+front_cut (whole_record {keys = none} is counts _ _) = rw is (one_more _ _ _ _ _ _ counts no_more)
+front_cut {protection = protection} (whole_record {kind = kind} {keys = some keys} is counts is_keys _) =
+    (keys_of protection kind keys is_keys, rw is (one_more _ _ _ _ _ _ counts no_more))
+
+record_leaves : (before after : Inbound) (content : Result (Option Content) error-TlsError)
+    → NextRecord before content after → Leaves before after
+record_leaves before after content reads =
+    let same = leaves_same before in
+    let cut = front_cut (front_at before.protection before.unread) in
+    by_front (front before.protection before.unread)
+      (λ is. subst (Leaves before) (sym (rw is at reads).1) same)
+      (λ _ is. subst (Leaves before) (sym (rw is at reads).1) same)
+      (λ _ _ _ is. subst (Leaves before) (sym (rw is at reads).1) (same.0, refl, rw is at cut))
+      (λ keys header fragment _ is.
+        let (used, answer, opens, _, leaves) = rw is at reads in
+        let (keyed, are) = rw is at cut in
+        let secret = subst (λ it. SameSecret it (record-Protection.Keyed used)) (sym keyed)
+              (used, refl, used_same keys used header fragment answer opens) in
+        subst (Leaves before) (sym leaves) (secret, refl, are))
+
+-- ---- All that arrives
+
+message_leaves : (before : Inbound) → Leaves before (next_message before).1
+message_leaves before = leaves (message_at before)
+  where
+    leaves : {next : List ℕ → Result (Option messages-HandshakeMessage) error-TlsError × Inbound}
+        → AtMessage before next → Leaves before (next before.unread).1
+    leaves (part_message _) = leaves_same before
+    leaves bad_message = leaves_same before
+    leaves (whole_message _ _) = leaves_same before
+
+says_leaves : (content : Result (Option Content) error-TlsError) (behind : Inbound)
+    → Leaves behind (received_from content behind).1
+says_leaves (Err _) = leaves_same
+says_leaves (Ok none) = leaves_same
+says_leaves (Ok (some (record-ContentType.Handshake, []))) = leaves_same
+says_leaves (Ok (some (record-ContentType.Handshake, _ ∷ _))) = leaves_same
+says_leaves (Ok (some (record-ContentType.ChangeCipherSpec, _))) = leaves_same
+says_leaves (Ok (some (record-ContentType.Alert, _))) = leaves_same
+says_leaves (Ok (some (record-ContentType.ApplicationData, _))) = leaves_same
+
+turn_leaves : (before after : Inbound) (answer : Option Answer) → Turn before answer after → Leaves before after
+turn_leaves before after answer turn =
+    let left = (next_message before).1 in
+    let taken = message_leaves before in
+    by_turn before after answer turn (λ _ _ _ leaves. subst (Leaves before) (sym leaves) taken)
+      (λ _ _ _ leaves. subst (Leaves before) (sym leaves) taken)
+      (λ content behind _ reads says.
+        let last = (received_from content behind).1 in
+        subst (Leaves before) (sym (ap (λ it. it.1) says)) (leaves_then before left last taken
+          (leaves_then left behind last (record_leaves left behind content reads) (says_leaves content behind))))
+
+pub next_leaves : {before after : Inbound} {answer : Answer} → Next before answer after → Leaves before after
+next_leaves {before = before} {after = after} {answer = answer} (answers turn) =
+    turn_leaves before after (some answer) turn
+next_leaves {before = before} {after = after} (goes_on {between = between} turn later) =
+    leaves_then before between after (turn_leaves before between none turn) (next_leaves later)

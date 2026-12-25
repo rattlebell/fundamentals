@@ -11,6 +11,8 @@
 //!
 //! The Finished ends them in `Phase::Connected`. A message that a state does not take is unexpected.
 
+use std::lang::rust::native::PartialEq;
+
 use rattlebell__datetime::DateTime;
 use rattlebell__tls_keys::{CipherSuite, HandshakeKeys, MasterSecret, Transcript};
 use rattlebell__x25519::PrivateKey;
@@ -57,7 +59,9 @@ impl Handshake {
         server_name: ServerName,
         time: DateTime,
         random: ClientRandom,
-    ) -> Option<(Handshake, Vec<u8>)> {
+    ) -> Option<(Handshake, Vec<u8>)>
+        ensures { result ≡ specs.started config server_name time random }
+    {
         let private_key = PrivateKey::from_bytes(random.key_share);
         let hello =
             ClientHello { random: random.hello, session_id: random.session_id, key_share: private_key.public_key() };
@@ -73,7 +77,11 @@ impl Handshake {
         message: &HandshakeMessage,
         inbound: &mut Inbound,
         outbound: &mut Outbound,
-    ) -> Result<Phase, TlsError> {
+    ) -> Result<Phase, TlsError>
+        ensures {
+            specs.TakesMessage self message.now (inbound.old, outbound.old) result (inbound.new, outbound.new)
+        }
+    {
         let next = match self {
             Handshake::ServerHello(state) => state.receive(message, inbound, outbound)?,
             Handshake::EncryptedExtensions(state) => Handshake::Certificate(state.receive(message)?),
@@ -106,17 +114,21 @@ impl AwaitsServerHello {
         message: &HandshakeMessage,
         inbound: &mut Inbound,
         outbound: &mut Outbound,
-    ) -> Result<Handshake, TlsError> {
-        if message.is_retry_request() {
-            self.retry(message, outbound).map(Handshake::ServerHello)
+    ) -> Result<Handshake, TlsError>
+        ensures { specs.TakesHello self message.now (inbound.old, outbound.old) result (inbound.new, outbound.new) }
+    {
+        Ok(if message.is_retry_request() {
+            Handshake::ServerHello(self.retry(message, outbound)?)
         } else {
-            self.agree(message, inbound, outbound).map(Handshake::EncryptedExtensions)
-        }
+            Handshake::EncryptedExtensions(self.agree(message, inbound, outbound)?)
+        })
     }
 
     /// Sends the ClientHello again with the cookie. A second HelloRetryRequest is refused unread, whatever it asks for
     /// (4.1.4).
-    fn retry(self, message: &HandshakeMessage, outbound: &mut Outbound) -> Result<AwaitsServerHello, TlsError> {
+    fn retry(self, message: &HandshakeMessage, outbound: &mut Outbound) -> Result<AwaitsServerHello, TlsError>
+        ensures { specs.RetriesHello self message.now outbound.old result outbound.new }
+    {
         let Sent::First { message: first } = self.sent else {
             return Err(TlsError::SecondRetryRequest);
         };
@@ -141,7 +153,9 @@ impl AwaitsServerHello {
         message: &HandshakeMessage,
         inbound: &mut Inbound,
         outbound: &mut Outbound,
-    ) -> Result<AwaitsEncryptedExtensions, TlsError> {
+    ) -> Result<AwaitsEncryptedExtensions, TlsError>
+        ensures { specs.AgreesOnKeys self message.now (inbound.old, outbound.old) result (inbound.new, outbound.new) }
+    {
         let answer = message.read::<ServerHello>()?;
         self.hello.check_session_id(&answer.session_id)?;
         let suite = answer.suite;
@@ -151,7 +165,7 @@ impl AwaitsServerHello {
                 transcript.add(&message);
                 transcript
             }
-            Sent::Second { suite: first_suite, transcript } if first_suite == suite => transcript,
+            Sent::Second { suite: first_suite, transcript } if first_suite.code() == suite.code() => transcript,
             Sent::Second { .. } => return Err(TlsError::CipherSuiteChanged),
         };
         transcript.add(message.encoding());
@@ -159,10 +173,10 @@ impl AwaitsServerHello {
         let keys = HandshakeKeys::new(secret.as_bytes(), &transcript.hash());
         let max_records = suite.max_records().min(self.expectations.config.limits().max_records_per_key());
         // The own keys come first, so that an alert about the other ones is protected.
-        outbound.replace_keys(keys.client, max_records);
-        inbound.replace_keys(keys.server)?;
-        let session = Session { transcript, master: keys.master, max_records };
-        Ok(AwaitsEncryptedExtensions { session, expectations: self.expectations })
+        outbound.protect(keys.client, max_records);
+        let session = Session { transcript, master: keys.master };
+        let next = AwaitsEncryptedExtensions { session, expectations: self.expectations };
+        inbound.replace_keys(keys.server).map(|()| next)
     }
 }
 
@@ -170,8 +184,6 @@ impl AwaitsServerHello {
 struct Session {
     transcript: Transcript,
     master: MasterSecret,
-    /// How many records one key of the client protects.
-    max_records: u64,
 }
 
 pub(crate) struct AwaitsEncryptedExtensions {
@@ -180,7 +192,9 @@ pub(crate) struct AwaitsEncryptedExtensions {
 }
 
 impl AwaitsEncryptedExtensions {
-    fn receive(self, message: &HandshakeMessage) -> Result<AwaitsCertificate, TlsError> {
+    fn receive(self, message: &HandshakeMessage) -> Result<AwaitsCertificate, TlsError>
+        ensures { specs.TakesExtensions self message.now result }
+    {
         let AwaitsEncryptedExtensions { mut session, expectations } = self;
         let EncryptedExtensions { has_server_name, alpn_protocol } = message.read()?;
         let not_offered =
@@ -193,7 +207,7 @@ impl AwaitsEncryptedExtensions {
             if offered.is_empty() {
                 return not_offered(ExtensionType::ApplicationLayerProtocolNegotiation);
             }
-            if !offered.contains(name) {
+            if !offered.iter().any(|it| PartialEq::eq(it.as_slice(), name.as_slice())) {
                 return Err(TlsError::InvalidAlpnProtocol);
             }
         }
@@ -218,9 +232,11 @@ pub(crate) struct AwaitsCertificate {
 
 impl AwaitsCertificate {
     /// Takes one CertificateRequest at most, and then the Certificate.
-    fn receive(self, message: &HandshakeMessage) -> Result<Handshake, TlsError> {
+    fn receive(self, message: &HandshakeMessage) -> Result<Handshake, TlsError>
+        ensures { specs.TakesCertificate self message.now result }
+    {
         let AwaitsCertificate { mut negotiated, expectations } = self;
-        if message.kind() == MessageKind::CertificateRequest && !negotiated.wants_certificate {
+        if matches!(message.kind(), MessageKind::CertificateRequest) && !negotiated.wants_certificate {
             message.read::<CertificateRequest>()?;
             negotiated.wants_certificate = true;
             negotiated.session.transcript.add(message.encoding());
@@ -238,7 +254,9 @@ pub(crate) struct AwaitsCertificateVerify {
 }
 
 impl AwaitsCertificateVerify {
-    fn receive(self, message: &HandshakeMessage) -> Result<AwaitsFinished, TlsError> {
+    fn receive(self, message: &HandshakeMessage) -> Result<AwaitsFinished, TlsError>
+        ensures { specs.TakesCertificateVerify self message.now result }
+    {
         let AwaitsCertificateVerify { mut negotiated, server } = self;
         let verify = message.read::<CertificateVerify>()?;
         let transcript = &mut negotiated.session.transcript;
@@ -260,9 +278,11 @@ impl AwaitsFinished {
         message: &HandshakeMessage,
         inbound: &mut Inbound,
         outbound: &mut Outbound,
-    ) -> Result<Phase, TlsError> {
+    ) -> Result<Phase, TlsError>
+        ensures { specs.Finishes self message.now (inbound.old, outbound.old) result (inbound.new, outbound.new) }
+    {
         let AwaitsFinished { negotiated: Negotiated { session, alpn_protocol, wants_certificate }, proof } = self;
-        let Session { mut transcript, master, max_records } = session;
+        let Session { mut transcript, master } = session;
         let keys = proof.finish(master, &mut transcript, message, inbound)?;
         inbound.replace_keys(keys.server)?;
         if wants_certificate {
@@ -271,7 +291,7 @@ impl AwaitsFinished {
             transcript.add(&certificate);
         }
         outbound.send_finished(&transcript.hash());
-        outbound.replace_keys(keys.client, max_records);
+        outbound.replace_keys(keys.client);
         Ok(Phase::Connected { alpn_protocol })
     }
 }

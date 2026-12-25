@@ -1,0 +1,294 @@
+-- What the handshake messages of a server say (RFC 8446, sections 4.1.3 to 4.6.3). Each reading keeps the order of the
+-- checks, so of several faults it names the first.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.rattlebell__tls.specs.Codes use key_update_code, key_updates, message_code, of_code
+from Rattle.rattlebell__tls.specs.Extensions use
+    Extensions, all_answered, ignore_unknown, read_extensions, require_extension, take_extension
+from Rattle.rattlebell__tls.specs.Wire use
+    Read, Reader, Reading, all_left, and_then, finished, give, malformed, outcome, short_message, take_bytes,
+    take_number, take_vector, then
+from Rattle.rattlebell__tls.types use
+    ApplicationLayerProtocolNegotiation, CipherSuiteNotOffered, CompressionSelected, Cookie, Downgrade, GroupNotOffered,
+    InvalidAlpnProtocol, InvalidCertificate, InvalidKeyShare, InvalidKeyUpdate, KeyShare, ServerName,
+    SignatureAlgorithms, SupportedGroups, SupportedVersions, UnexpectedCertificateContext, UnexpectedMessage,
+    UnsupportedVersion, UselessRetryRequest, VersionNotOffered, error-TlsError, message_kind-MessageKind,
+    messages-CertificateRequest, messages-CertificateVerify, messages-EncryptedExtensions, messages-Finished,
+    messages-HandshakeMessage, messages-Hello, messages-HelloRetryRequest, messages-KeyUpdate,
+    messages-NewSessionTicket, messages-ServerCertificate, messages-ServerHello
+from Rattle.rattlebell__tls_keys.specs use suite
+from Rattle.rattlebell__tls_keys.types use
+    Aes128GcmSha256, Aes256GcmSha384, ChaCha20Poly1305Sha256, cipher_suite-CipherSuite
+from Rattle.rattlebell__x509.specs use IsCertificate
+from Rattle.rattlebell__x509.types use certificate-Certificate, certificate_error-CertificateError
+from RattleGenerated.Prelude use Err, Ok, Result, ThisTarget
+from RattleLanguage.Options use find, is_some
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- A field that holds this reading and nothing else.
+abbrev pub whole : {A : Type 0} → Reading A → Reader → Result A error-TlsError
+whole reading field = and_then (reading field) λ (value, left). and_then (finished left) λ _. Ok value
+
+abbrev pub if_there : {A : Type 0} → (Reader → Result A error-TlsError) → Option Reader
+    → Result (Option A) error-TlsError
+if_there _ none = Ok none
+if_there reading (some field) = and_then (reading field) λ value. Ok (some value)
+
+-- ---- ServerHello and HelloRetryRequest, sections 4.1.3 and 4.1.4.
+
+-- What the two have in common.
+abbrev pub Hello : Type 0
+Hello = messages-Hello Reader
+
+-- The suites of the ClientHello, in its order.
+abbrev pub offered_suites : List cipher_suite-CipherSuite
+offered_suites = [ ChaCha20Poly1305Sha256, Aes128GcmSha256, Aes256GcmSha384 ]
+
+abbrev pub offered_suite : (code : ℕ) → Option cipher_suite-CipherSuite
+offered_suite code = find (λ it. eqb (suite it).code code) offered_suites
+
+-- The last bytes of the random of a server that knows TLS 1.3 and answers with an older version.
+abbrev pub is_downgrade : (random : List ℕ) → Bool
+is_downgrade random =
+    let mark = drop 24 random in
+    list_eq eqb mark (bytes "DOWNGRD" ++ [ 1 ]) || list_eq eqb mark (bytes "DOWNGRD" ++ [ 0 ])
+
+abbrev pub older_version : (version : ℕ) (random : List ℕ) → error-TlsError
+older_version version random = cond (is_downgrade random) Downgrade (UnsupportedVersion version)
+
+abbrev pub select_suite : (code compression : ℕ) → Result cipher_suite-CipherSuite error-TlsError
+select_suite code compression = elim (offered_suite code) [
+    | none ↦ Err (CipherSuiteNotOffered code)
+    | some it ↦ cond (eqb compression 0) (Ok it) (Err CompressionSelected)
+    ]
+
+-- What supported_versions selects decides what the rest means, so it is checked first.
+abbrev pub check_version : (version : ℕ) (random : List ℕ) → Option Reader → Result (Unit {0}) error-TlsError
+check_version version random none = Err (older_version version random)
+check_version _ _ (some field) =
+    and_then (whole (take_number 2) field) λ selected.
+      cond (eqb selected 0x0304) (Ok tt) (Err (VersionNotOffered selected))
+
+-- A server of TLS 1.2 may leave the extensions out as a whole.
+abbrev pub read_selected : (version : ℕ) (random : List ℕ) → Reading Extensions
+read_selected version random reader = elim reader.rest [
+    | [] ↦ Err (older_version version random)
+    | _ ∷ _ ↦
+      and_then (read_extensions reader) λ (extensions, after).
+      let (field, others) = take_extension SupportedVersions extensions in
+      and_then (check_version version random field) λ _. Ok (others, after)
+    ]
+
+abbrev pub read_session_id : Reading (List ℕ)
+read_session_id = then (take_vector 1 0) λ session_id reader.
+    cond (ltb 32 (length session_id.rest)) (Err (malformed reader)) (Ok (session_id.rest, reader))
+
+abbrev pub read_hello : Reading Hello
+read_hello =
+    then (take_number 2) λ version.
+    then (take_bytes 32) λ random.
+    then read_session_id λ session_id.
+    then (take_number 2) λ code.
+    then (take_number 1) λ compression.
+    then (read_selected version random) λ extensions.
+    then (outcome (select_suite code compression)) λ suite.
+    give (record { session_id = session_id; suite = suite; extensions = extensions })
+
+abbrev pub check_group : (code : ℕ) → Result (Unit {0}) error-TlsError
+check_group code = cond (eqb code 0x001d) (Ok tt) (Err (GroupNotOffered code))
+
+-- The public key of a KeyShareServerHello, section 4.2.8.
+abbrev pub read_key_share : Reader → Result (List ℕ) error-TlsError
+read_key_share field =
+    and_then (whole (then (take_number 2) λ group. then (outcome (check_group group)) λ _. take_vector 2 1) field)
+      λ key.
+      cond (eqb (length key.rest) 32) (Ok key.rest) (Err InvalidKeyShare)
+
+abbrev pub read_server_hello : Reading messages-ServerHello
+read_server_hello = then read_hello λ hello. outcome (
+    and_then (require_extension KeyShare hello.extensions) λ (field, others).
+    and_then (read_key_share field) λ key.
+    and_then (all_answered others) λ _.
+    Ok (record { session_id = hello.session_id; suite = hello.suite; key_share = key }))
+
+abbrev pub read_cookie : Option Reader → Result (List ℕ) error-TlsError
+read_cookie none = Err UselessRetryRequest
+read_cookie (some field) = and_then (whole (take_vector 2 1) field) λ cookie. Ok cookie.rest
+
+abbrev pub retry_by : (group : Option Reader) → Extensions → Result (List ℕ × Extensions) error-TlsError
+retry_by (some field) _ =
+    and_then (whole (then (take_number 2) λ group. outcome (check_group group)) field) λ _. Err UselessRetryRequest
+retry_by none extensions =
+    let (field, others) = take_extension Cookie extensions in
+    and_then (read_cookie field) λ cookie. Ok (cookie, others)
+
+-- The client has sent the share of its only group, so a cookie is all a server can ask for.
+abbrev pub read_retry : Extensions → Result (List ℕ × Extensions) error-TlsError
+read_retry extensions = let (group, others) = take_extension KeyShare extensions in retry_by group others
+
+abbrev pub read_hello_retry_request : Reading messages-HelloRetryRequest
+read_hello_retry_request = then read_hello λ hello. outcome (
+    and_then (read_retry hello.extensions) λ (cookie, others).
+    and_then (all_answered others) λ _.
+    Ok (record { session_id = hello.session_id; suite = hello.suite; cookie = cookie }))
+
+-- ---- EncryptedExtensions, section 4.3.1.
+
+-- A number of 2 bytes, of which nothing is kept.
+abbrev pub one_code : Reading (Unit {0})
+one_code = then (take_number 2) λ _. give tt
+
+-- A list of numbers of 2 bytes, one at least.
+abbrev pub check_codes : Reader → Result (Unit {0}) error-TlsError
+check_codes field =
+    and_then (take_vector 2 2 field) λ (codes, left). and_then (all_left one_code codes) λ _. finished left
+
+-- The one name in the answer to ALPN (RFC 7301, section 3.1).
+abbrev pub read_alpn_protocol : Reader → Result (List ℕ) error-TlsError
+read_alpn_protocol field =
+    and_then (whole (take_vector 2 2) field) λ names. and_then (take_vector 1 1 names) λ (name, left).
+      elim left.rest [ | [] ↦ Ok name.rest | _ ∷ _ ↦ Err InvalidAlpnProtocol ]
+
+abbrev pub read_encrypted_extensions : Reading messages-EncryptedExtensions
+read_encrypted_extensions = then read_extensions λ extensions. outcome (
+    let (name, unnamed) = take_extension ServerName extensions in
+    let (protocol, unselected) = take_extension ApplicationLayerProtocolNegotiation unnamed in
+    let (groups, others) = take_extension SupportedGroups unselected in
+    and_then (if_there finished name) λ _.
+    and_then (if_there read_alpn_protocol protocol) λ protocol.
+    and_then (if_there check_codes groups) λ _.
+    and_then (all_answered others) λ _.
+    Ok (record { has_server_name = is_some name; alpn_protocol = protocol }))
+
+-- ---- The messages of authentication, sections 4.3.2 and 4.4.
+
+-- The context of a certificate, or of the request for one, which is empty in the handshake.
+abbrev pub check_context : Reading (Unit {0})
+check_context = then (take_vector 1 0) λ context. outcome (
+    elim context.rest [ | [] ↦ Ok tt | _ ∷ _ ↦ Err UnexpectedCertificateContext ])
+
+abbrev pub read_certificate_request : Reading messages-CertificateRequest
+read_certificate_request =
+    then check_context λ _. then read_extensions λ extensions. outcome (
+      and_then (require_extension SignatureAlgorithms extensions) λ (field, others).
+      and_then (check_codes field) λ _.
+      and_then (ignore_unknown others) λ _.
+      Ok (record {}))
+
+-- The DER of one certificate, as `IsCertificate` takes it. The client offers no extension that may stand beside it.
+abbrev pub read_certificate : Reading (RefValue (List ℕ))
+read_certificate =
+    then (take_vector 3 1) λ certificate. then read_extensions λ extensions.
+    then (outcome (all_answered extensions)) λ _. give (record { now = certificate.rest })
+
+abbrev pub Parsed : Type 0
+Parsed = Result certificate-Certificate certificate_error-CertificateError
+
+abbrev pub kept : Parsed → List certificate-Certificate → List certificate-Certificate
+kept (Ok certificate) others = certificate ∷ others
+kept (Err _) others = others
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  -- The certificates in `encodings` that are well formed.
+  abbrev pub WellFormed : (encodings : List (RefValue (List ℕ))) → List certificate-Certificate → Type 0
+  WellFormed [] certificates = certificates ≡ []
+  WellFormed (encoding ∷ later) certificates =
+      (parsed : Parsed) × (others : List certificate-Certificate)
+      × IsCertificate encoding parsed × WellFormed later others × (certificates ≡ kept parsed others)
+
+  -- The first certificate has to be well formed. Another one that is not is left out, since section 4.4.2 asks to be
+  -- prepared for certificates no path needs.
+  abbrev pub ReadsServerCertificate : Reader → Read messages-ServerCertificate → Type 0
+  ReadsServerCertificate before result = elim (then check_context (λ _. take_vector 3 1) before) [
+      | Err error ↦ result ≡ Err error
+      | Ok (list, after) ↦ elim (read_certificate list) [
+        | Err error ↦ result ≡ Err error
+        | Ok (first, left) ↦
+          (parsed : Parsed) × IsCertificate first parsed × elim parsed [
+            | Err error ↦ result ≡ Err (InvalidCertificate error)
+            | Ok end_entity ↦ elim (all_left read_certificate left) [
+              | Err error ↦ result ≡ Err error
+              | Ok (encodings, _) ↦
+                (others : List certificate-Certificate) × WellFormed encodings others
+                × (result ≡ Ok (record { chain = record { end_entity = end_entity; others = others } }, after))
+              ]
+            ]
+        ]
+      ]
+
+abbrev pub read_certificate_verify : Reading messages-CertificateVerify
+read_certificate_verify =
+    then (take_number 2) λ scheme. then (take_vector 2 0) λ signature.
+    give (record { scheme = scheme; signature = signature.rest })
+
+abbrev pub read_finished : Reading messages-Finished
+read_finished reader = Ok (record { verify_data = reader.rest }, record reader { rest = [] })
+
+-- ---- The messages after the handshake, section 4.6.
+
+abbrev pub read_new_session_ticket : Reading messages-NewSessionTicket
+read_new_session_ticket =
+    then (take_bytes 4) λ _. then (take_bytes 4) λ _. then (take_vector 1 0) λ _. then (take_vector 2 1) λ _.
+    then read_extensions λ extensions. then (outcome (ignore_unknown extensions)) λ _.
+    give (record {})
+
+abbrev pub key_update_of : (value : ℕ) → Result messages-KeyUpdate error-TlsError
+key_update_of value = elim (of_code key_updates value) [ | some it ↦ Ok it | none ↦ Err (InvalidKeyUpdate value) ]
+
+abbrev pub read_key_update : Reading messages-KeyUpdate
+read_key_update = then (take_number 1) λ value. outcome (key_update_of value)
+
+-- ---- A whole message.
+
+abbrev pub is_kind : message_kind-MessageKind → messages-HandshakeMessage → Bool
+is_kind kind message = eqb (message_code message.kind) (message_code kind)
+
+abbrev pub body_of : messages-HandshakeMessage → Reader
+body_of message = record { rest = drop 4 message.encoding; message = message.kind }
+
+-- What a state that takes the kind `kind` alone answers to `message`, where `Reads` tells what a body reads to.
+abbrev pub ReadsMessage : {A : Type 0} → message_kind-MessageKind → (Reads : Reader → Read A → Type 0)
+    → messages-HandshakeMessage → Result A error-TlsError → Type 0
+ReadsMessage {A} kind Reads message result = elim (is_kind kind message) [
+    | false ↦ result ≡ Err (UnexpectedMessage message.kind)
+    | true ↦
+      (answer : Read A) × Reads (body_of message) answer
+      × (result ≡ and_then answer λ (body, left). and_then (finished left) λ _. Ok body)
+    ]
+
+abbrev pub read_message : {A : Type 0} → message_kind-MessageKind → Reading A → messages-HandshakeMessage
+    → Result A error-TlsError
+read_message kind reading message =
+    cond (is_kind kind message) (whole reading (body_of message)) (Err (UnexpectedMessage message.kind))
+
+-- ---- What the client sends after the handshake began, sections 4.4.2, 4.4.4, and 4.6.3.
+
+-- The Certificate of a client that has none: an empty context and an empty list.
+abbrev pub empty_certificate : List ℕ
+empty_certificate = short_message message_kind-MessageKind.Certificate [ 0, 0, 0, 0 ]
+
+abbrev pub finished_message : (verify_data : List ℕ) → List ℕ
+finished_message = short_message message_kind-MessageKind.Finished
+
+abbrev pub key_update_message : messages-KeyUpdate → List ℕ
+key_update_message update = short_message message_kind-MessageKind.KeyUpdate [ key_update_code update ]
+
+-- The random that makes a ServerHello a HelloRetryRequest, section 4.1.3.
+abbrev pub retry_random : List ℕ
+retry_random = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11,
+    0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c
+]
+
+abbrev pub is_retry_request : messages-HandshakeMessage → Bool
+is_retry_request message =
+    cond (is_kind message_kind-MessageKind.ServerHello message)
+      (list_eq eqb (take 32 (drop 6 message.encoding)) retry_random) false

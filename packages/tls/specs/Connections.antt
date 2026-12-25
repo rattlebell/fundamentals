@@ -1,0 +1,271 @@
+-- One connection: what each call of a caller makes of it, and what it answers.
+
+from Prim.Native.Nat use min, suc, ℕ, ◌+◌, ◌-◌, ◌^◌
+from Rattle.core.specs.Traits.Iterator use Steps
+from Rattle.rattlebell__datetime.specs use DateTime
+from Rattle.rattlebell__tls.specs.Codes use content_code
+from Rattle.rattlebell__tls.specs.Errors use alert_of
+from Rattle.rattlebell__tls.specs.Handshakes use TakesMessage, started
+from Rattle.rattlebell__tls.specs.Messages use is_kind, read_key_update, read_message, read_new_session_ticket
+from Rattle.rattlebell__tls.specs.Records use
+    Answer, Inbound, Next, ended_inbound, is_ended, new_inbound, update_inbound, with_more
+from Rattle.rattlebell__tls.specs.Running use Runs
+from Rattle.rattlebell__tls.specs.Sending use
+    Outbound, end_outbound, new_outbound, send_alert, send_data, send_key_update
+from Rattle.rattlebell__tls.specs.Wire use map_ok
+from Rattle.rattlebell__tls.types use
+    alert-AlertDescription, client-Client, client-ConnectionState, config-ClientConfig, config-ClientRandom,
+    error-ConfigError, error-SendError, error-TlsError, handshake-Handshake, handshake-Phase, inbound-Received,
+    message_kind-MessageKind, messages-HandshakeMessage, messages-KeyUpdate, record-ContentType
+from Rattle.rattlebell__x509.types use server_name-ServerName
+from RattleGenerated.Prelude use Err, Ok, Result, ThisTarget
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What a contract sees of a connection: where it stands, its two directions, the plaintext to hand over, its limits,
+-- and its three counters.
+abbrev pub Client : Type 0
+Client = client-Client Inbound
+
+-- What a call answers, and the connection it leaves.
+abbrev pub Outcome : Type 0
+Outcome = Result (Unit {0}) error-TlsError × Client
+
+abbrev pub Sent : Type 0
+Sent = Result (Unit {0}) error-SendError × Client
+
+-- ---- The start and the end.
+
+-- The connection that awaits the answer to its ClientHello.
+abbrev pub awaiting : config-ClientConfig → handshake-Handshake × List ℕ → Client
+awaiting config (handshake, client_hello) = record {
+    phase = handshake-Phase.Handshaking handshake;
+    inbound = new_inbound config.limits.max_handshake_message_bytes;
+    outbound = new_outbound client_hello;
+    plaintext = [];
+    limits = config.limits;
+    messages_since_data = 0;
+    owed_key_updates = 0;
+    empty_records = 0;
+}
+
+abbrev pub new_client : config-ClientConfig → server_name-ServerName → DateTime → config-ClientRandom
+    → Result Client error-ConfigError
+new_client config server_name time random = elim (started config server_name time random) [
+    | none ↦ Err error-ConfigError.AlpnProtocolsTooLong
+    | some start ↦ Ok (awaiting config start)
+    ]
+
+-- What the server learns of an error: its alert, unless it ended the connection by one of its own.
+abbrev pub told : error-TlsError → Outbound → Outbound
+told error outbound = elim (alert_of error) [ | none ↦ end_outbound outbound | some alert ↦ send_alert alert outbound ]
+
+-- An error ends both directions and is the answer of every later call.
+abbrev pub aborted : error-TlsError → Client → Client
+aborted error client = record client {
+    phase = handshake-Phase.Aborted error; inbound = ended_inbound client.inbound;
+        outbound = told error client.outbound }
+
+abbrev pub check_alive : Client → Result (Unit {0}) error-TlsError
+check_alive client = elim client.phase [ | handshake-Phase.Aborted error ↦ Err error | _ ↦ Ok tt ]
+
+-- The stream has to end behind the close_notify of the server.
+abbrev pub end_of_stream : Client → Outcome
+end_of_stream client = elim (check_alive client) [
+    | Err error ↦ (Err error, client)
+    | Ok _ ↦ cond (is_ended client.inbound.protection) (Ok tt, client)
+        (Err error-TlsError.Truncated, aborted error-TlsError.Truncated client)
+    ]
+
+abbrev pub close : Client → Outcome
+close client = elim client.phase [
+    | handshake-Phase.Handshaking _ ↦ (Ok tt, aborted error-TlsError.Canceled client)
+    | handshake-Phase.Connected _ ↦
+      (Ok tt, record client { outbound = send_alert alert-AlertDescription.CloseNotify client.outbound })
+    | handshake-Phase.Aborted error ↦ (Err error, client)
+    ]
+
+abbrev pub direction_state : (server_ended client_ended : Bool) → client-ConnectionState
+direction_state false false = client-ConnectionState.Connected
+direction_state true false = client-ConnectionState.ServerClosed
+direction_state false true = client-ConnectionState.ClientClosed
+direction_state true true = client-ConnectionState.Closed
+
+abbrev pub state : Client → client-ConnectionState
+state client = elim client.phase [
+    | handshake-Phase.Handshaking _ ↦ client-ConnectionState.Handshaking
+    | handshake-Phase.Aborted _ ↦ client-ConnectionState.Aborted
+    | handshake-Phase.Connected _ ↦
+      direction_state (is_ended client.inbound.protection) (is_ended client.outbound.protection)
+    ]
+
+abbrev pub alpn_protocol : Client → Option (List ℕ)
+alpn_protocol client = elim client.phase [ | handshake-Phase.Connected protocol ↦ protocol | _ ↦ none ]
+
+-- ---- What the caller sends.
+
+abbrev pub check_sending : Client → Result (Unit {0}) error-SendError
+check_sending client = elim client.phase [
+    | handshake-Phase.Handshaking _ ↦ Err error-SendError.NotConnected
+    | handshake-Phase.Connected _ ↦
+      cond (is_ended client.outbound.protection) (Err error-SendError.Closed) (Ok tt)
+    | handshake-Phase.Aborted error ↦ Err (error-SendError.Aborted error)
+    ]
+
+abbrev pub if_sending : (Client → Client) → Client → Sent
+if_sending change client =
+    elim (check_sending client) [ | Err error ↦ (Err error, client) | Ok _ ↦ (Ok tt, change client) ]
+
+abbrev pub send : (content : List ℕ) → Client → Sent
+send content = if_sending λ client. record client { outbound = send_data content client.outbound }
+
+-- The server is asked for a KeyUpdate of its own, which it then owes. One that closed its direction has no keys to
+-- change. More than 2^64 - 1 owed ones count as that many.
+abbrev pub update_keys : Client → Sent
+update_keys = if_sending λ client. cond (is_ended client.inbound.protection)
+    (record client { outbound = send_key_update messages-KeyUpdate.NotRequested client.outbound })
+    (record client {
+      outbound = send_key_update messages-KeyUpdate.Requested client.outbound;
+      owed_key_updates = min (client.owed_key_updates + 1) (2 ^ 64 - 1);
+    })
+
+-- ---- What arrives.
+
+abbrev pub is_handshaking : Client → Bool
+is_handshaking client = elim client.phase [ | handshake-Phase.Handshaking _ ↦ true | _ ↦ false ]
+
+abbrev pub unexpected : record-ContentType → Client → Outcome
+unexpected kind client = (Err (error-TlsError.UnexpectedRecord (content_code kind)), client)
+
+abbrev pub count_empty_record : Client → Outcome
+count_empty_record client = cond (leb client.limits.max_empty_records client.empty_records)
+    (Err error-TlsError.TooManyEmptyRecords, client)
+    (Ok tt, record client { empty_records = suc client.empty_records })
+
+abbrev pub take_data : (content : List ℕ) → Client → Outcome
+take_data [] client = count_empty_record client
+take_data (first ∷ later) client = (Ok tt, record client {
+    empty_records = 0; messages_since_data = 0; plaintext = client.plaintext ++ first ∷ later })
+
+-- The close_notify of the server, which ends its direction alone, and may not come before the server is proven.
+abbrev pub take_close : Client → Outcome
+take_close client = (Ok tt, record client { inbound = ended_inbound client.inbound })
+
+abbrev pub take_early_close : Client → Outcome
+take_early_close client = (Err error-TlsError.ClosedInHandshake, client)
+
+-- A KeyUpdate the server owed does not count.
+abbrev pub count_message : messages-HandshakeMessage → Client → Outcome
+count_message message client =
+    cond (is_kind message_kind-MessageKind.KeyUpdate message && ltb 0 client.owed_key_updates)
+      (Ok tt, record client { owed_key_updates = client.owed_key_updates - 1 })
+      (cond (leb client.limits.max_messages_between_data client.messages_since_data)
+        (Err error-TlsError.TooManyMessages, client)
+        (Ok tt, record client { messages_since_data = suc client.messages_since_data }))
+
+-- The keys of the server change, section 4.6.3, and those of the client if it asks for that.
+abbrev pub updated_client : messages-KeyUpdate → Client → Client
+updated_client update client = record client {
+    inbound = (update_inbound client.inbound).1;
+    outbound = elim update [
+      | messages-KeyUpdate.Requested ↦ send_key_update messages-KeyUpdate.NotRequested client.outbound
+      | messages-KeyUpdate.NotRequested ↦ client.outbound
+      ];
+  }
+
+abbrev pub follow_update : messages-KeyUpdate → Client → Outcome
+follow_update update client = elim (update_inbound client.inbound).0 [
+    | Err error ↦ (Err error, client)
+    | Ok _ ↦ (Ok tt, updated_client update client)
+    ]
+
+abbrev pub follow_message : messages-HandshakeMessage → Client → Outcome
+follow_message message client = cond (is_kind message_kind-MessageKind.NewSessionTicket message)
+    (map_ok (λ _. tt) (read_message message_kind-MessageKind.NewSessionTicket read_new_session_ticket message), client)
+    (elim (read_message message_kind-MessageKind.KeyUpdate read_key_update message) [
+      | Err error ↦ (Err error, client)
+      | Ok update ↦ follow_update update client
+      ])
+
+-- A message after the handshake, section 4.6: a ticket, which is dropped, or a KeyUpdate.
+abbrev pub take_later_message : messages-HandshakeMessage → Client → Outcome
+take_later_message message client = let (answer, counted) = count_message message client in elim answer [
+    | Err error ↦ (Err error, counted)
+    | Ok _ ↦ follow_message message counted
+    ]
+
+-- Where the connection stands after a step of the handshake. A step that failed gave its state up, so an error stands
+-- there until the right one takes its place.
+abbrev pub phase_after : Result handshake-Phase error-TlsError → handshake-Phase
+phase_after (Ok phase) = phase
+phase_after (Err _) = handshake-Phase.Aborted error-TlsError.Canceled
+
+abbrev pub without_empty_records : Client → Client
+without_empty_records client = record client { empty_records = 0 }
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  abbrev pub TakesStep : handshake-Handshake → messages-HandshakeMessage → (before : Client)
+      → Result (Unit {0}) error-TlsError → (after : Client) → Type 0
+  TakesStep state message before result after =
+      (next : Result handshake-Phase error-TlsError) × (directions : Inbound × Outbound)
+      × TakesMessage state message (before.inbound, before.outbound) next directions
+      × (result ≡ map_ok (λ _. tt) next)
+      × (after ≡ record before { phase = phase_after next; inbound = directions.0; outbound = directions.1 })
+
+  -- A message is a step of the handshake while that runs, and one of section 4.6 after it.
+  abbrev pub TakesAt : handshake-Phase → messages-HandshakeMessage → (before : Client)
+      → Result (Unit {0}) error-TlsError → (after : Client) → Type 0
+  TakesAt phase message before result after = elim phase [
+      | handshake-Phase.Handshaking state ↦ TakesStep state message before result after
+      | _ ↦ (result, after) ≡ take_later_message message before
+      ]
+
+  abbrev pub TakesAnyMessage : messages-HandshakeMessage → (before : Client) → Result (Unit {0}) error-TlsError
+      → (after : Client) → Type 0
+  TakesAnyMessage message before = TakesAt before.phase message before
+
+  -- What the connection makes of one thing that arrived. No data and no end of it comes before the server is proven.
+  abbrev pub Takes : inbound-Received → (before : Client) → Result (Unit {0}) error-TlsError → (after : Client)
+      → Type 0
+  Takes received before result after = elim received [
+      | inbound-Received.Message message ↦ TakesAnyMessage message (without_empty_records before) result after
+      | inbound-Received.Data content ↦
+        (result, after) ≡ cond (is_handshaking before)
+          (unexpected record-ContentType.ApplicationData before) (take_data content before)
+      | inbound-Received.ChangeCipherSpec ↦
+        (result, after) ≡ cond (is_handshaking before)
+          (count_empty_record before) (unexpected record-ContentType.ChangeCipherSpec before)
+      | inbound-Received.UserCanceled ↦ (result, after) ≡ count_empty_record before
+      | inbound-Received.CloseNotify ↦
+        (result, after) ≡ cond (is_handshaking before) (take_early_close before) (take_close before)
+      ]
+
+  -- One turn over the bytes that came: the next thing that arrived whole, and what it changes. An error ends the turns,
+  -- and so does the lack of more bytes.
+  abbrev pub TakesNext : Steps {0} Client (Result (Unit {0}) error-TlsError)
+  TakesNext before answer after =
+      (received : Answer) × (inbound : Inbound) × Next before.inbound received inbound
+      × (let left = record before { inbound = inbound } in elim received [
+        | Err error ↦ (answer ≡ some (Err error)) × (after ≡ left)
+        | Ok none ↦ (answer ≡ some (Ok tt)) × (after ≡ left)
+        | Ok (some it) ↦
+          (taken : Result (Unit {0}) error-TlsError) × Takes it left taken after
+          × (answer ≡ elim taken [ | Ok _ ↦ none | Err error ↦ some (Err error) ])
+        ])
+
+  abbrev pub TakesAll : (before : Client) → Result (Unit {0}) error-TlsError → (after : Client) → Type 0
+  TakesAll = Runs TakesNext
+
+  -- What `receive` answers to the next bytes, and the connection it leaves. Bytes behind the close_notify of the server
+  -- are ignored.
+  abbrev pub Receives : (received : List ℕ) (before : Client) → Result (Unit {0}) error-TlsError → (after : Client)
+      → Type 0
+  Receives received before result after = elim (check_alive before) [
+      | Err error ↦ (result ≡ Err error) × (after ≡ before)
+      | Ok _ ↦
+        (last : Client) × TakesAll (record before { inbound = with_more received before.inbound }) result last
+        × (after ≡ elim result [ | Ok _ ↦ last | Err error ↦ aborted error last ])
+      ]

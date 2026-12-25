@@ -1,0 +1,398 @@
+-- A connection that takes the bytes of a stream in two calls comes to where one call with all of them leads.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.rattlebell__tls.specs.Connections use
+    Client, Outcome, Receives, Takes, TakesAll, TakesAt, TakesNext, aborted, count_empty_record, count_message,
+    follow_message, follow_update, is_handshaking, take_data, take_early_close, take_later_message, unexpected,
+    without_empty_records
+from Rattle.rattlebell__tls.specs.Handshakes use
+    AgreesOnKeys, Connects, Finishes, TakesHello, TakesMessage, agreed
+from Rattle.rattlebell__tls.specs.Lemmas.Calling use by_life
+from Rattle.rattlebell__tls.specs.Lemmas.Cases use by_list, by_result
+from Rattle.rattlebell__tls.specs.Lemmas.Cutting use extended, next_more, next_then
+from Rattle.rattlebell__tls.specs.Lemmas.Keying use next_leaves, still_open
+from Rattle.rattlebell__tls.specs.Lemmas.Passing use all_pass, along_alive
+from Rattle.rattlebell__tls.specs.Lemmas.Shrinking use handshake_keeps, later_keeps
+from Rattle.rattlebell__tls.specs.Lemmas.Stepping use counting_by
+from Rattle.rattlebell__tls.specs.Lemmas.Turning use turn_ends, with_inbound
+from Rattle.rattlebell__tls.specs.Messages use is_kind, is_retry_request, read_key_update, read_message
+from Rattle.rattlebell__tls.specs.Records use
+    Answer, Inbound, Next, Turn, if_at_boundary, is_ended, with_more
+from Rattle.rattlebell__tls.specs.Running use answers, goes_on
+from Rattle.rattlebell__tls.specs.Sending use Outbound
+from Rattle.rattlebell__tls.types use
+    error-TlsError, handshake-AwaitsEncryptedExtensions, handshake-AwaitsFinished, handshake-AwaitsServerHello,
+    handshake-Handshake, handshake-Negotiated, handshake-Phase, inbound-Received, message_kind-MessageKind,
+    messages-HandshakeMessage, messages-KeyUpdate, record-ContentType, record-Protection
+from Rattle.rattlebell__tls_keys.specs use TrafficKeys
+from Rattle.rattlebell__tls_keys.types use transcript-Transcript
+from RattleGenerated.Prelude use Err, Ok, Result, ThisTarget
+from native.Bool use leb, ltb
+from std.Bool use false, true, true≢false, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- A direction that ended
+
+abbrev pub HoldsNothing : Inbound → Type 0
+HoldsNothing inbound = (inbound.unread ≡ []) × (inbound.messages ≡ [])
+
+abbrev pub Tidy : Inbound → Type 0
+Tidy inbound = is_ended inbound.protection ≡ true → HoldsNothing inbound
+
+-- A direction that holds nothing gives nothing.
+empty_waits : (protection : record-Protection) (max_message_len : ℕ) (after : Inbound) (answer : Option Answer)
+    → Turn (record { protection = protection; unread = []; messages = []; max_message_len = max_message_len })
+        answer after
+    → (answer ≡ some (Ok none))
+      × (after ≡ record { protection = protection; unread = []; messages = []; max_message_len = max_message_len })
+empty_waits _ _ _ _ (_, behind, (nothing, same), says) =
+    let says' = rw nothing at says in (ap (λ it. it.0) says', ap (λ it. it.1) says' ∙ same)
+
+ended_waits : (before after : Inbound) (answer : Answer) → is_ended before.protection ≡ true → HoldsNothing before
+    → Next before answer after → (answer ≡ Ok none) × (after ≡ before)
+ended_waits before after answer _ (no_bytes, no_messages) next = by_run next refl
+  where
+    is_empty : before ≡ record before { unread = []; messages = [] }
+    is_empty = ap₂ (λ unread messages. record before { unread = unread; messages = messages }) no_bytes no_messages
+
+    by_run : {start end : Inbound} {given : Answer} → Next start given end → start ≡ before
+        → (given ≡ Ok none) × (end ≡ before)
+    by_run {end = end} {given = given} (answers turn) is =
+        let (says, same) = empty_waits before.protection before.max_message_len end (some given)
+              (subst (λ it. Turn it (some given) end) (is ∙ is_empty) turn) in
+        (grind only says, same ∙ sym is_empty)
+    by_run (goes_on {between = between} turn _) is = absurd (grind only
+        ((empty_waits before.protection before.max_message_len between none
+          (subst (λ it. Turn it none between) (is ∙ is_empty) turn)).0))
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  pub ended_turn : (before after : Client) (answer : Option (Result (Unit {0}) error-TlsError))
+      → is_ended before.inbound.protection ≡ true → HoldsNothing before.inbound → TakesNext before answer after
+      → (answer ≡ some (Ok tt)) × (after.inbound ≡ before.inbound)
+  ended_turn before _ _ ended empty (Err error, inbound, arrives, _) =
+      absurd (grind only ((ended_waits before.inbound inbound (Err error) ended empty arrives).0))
+  ended_turn before _ _ ended empty (Ok none, inbound, arrives, (says, leaves)) =
+      (says, ap (λ it. it.inbound) leaves ∙ (ended_waits before.inbound inbound (Ok none) ended empty arrives).1)
+  ended_turn before _ _ ended empty (Ok (some it), inbound, arrives, _) =
+      absurd (grind only ((ended_waits before.inbound inbound (Ok (some it)) ended empty arrives).0))
+
+  -- Turns read alike from two directions that give the same first.
+  from_there : (client : Client) (here there : Inbound) {after : Client} {answer : Result (Unit {0}) error-TlsError}
+      → ((received : Answer) (left : Inbound) → Next there received left → Next here received left)
+      → TakesAll (with_inbound client there) answer after → TakesAll (with_inbound client here) answer after
+  from_there _ _ _ each (answers (received, left, arrives, rest)) =
+      answers (received, left, each received left arrives, rest)
+  from_there _ _ _ each (goes_on (received, left, arrives, rest) later) =
+      goes_on (received, left, each received left arrives, rest) later
+
+mod _ (more : List ℕ) where
+  -- ---- One step of the handshake
+
+  boundary_more : (inbound : Inbound) (protection : record-Protection)
+      → ((if_at_boundary (extended more inbound) protection).0 ≡ (if_at_boundary inbound protection).0)
+        × ((if_at_boundary (extended more inbound) protection).1 ≡ extended more (if_at_boundary inbound protection).1)
+  boundary_more inbound protection =
+      by_list inbound.messages (λ none. rw none (refl, refl)) (λ _ _ some. rw some (refl, refl))
+
+  -- What the step made of both directions, with `more` behind the bytes that are not read yet.
+  abbrev with_rest : Inbound × Outbound → Inbound × Outbound
+  with_rest it = (extended more it.0, it.1)
+
+  agree_more : (state : handshake-AwaitsServerHello) (message : messages-HandshakeMessage)
+      (before after : Inbound × Outbound) (result : Result handshake-AwaitsEncryptedExtensions error-TlsError)
+      → AgreesOnKeys state message before result after
+      → AgreesOnKeys state message (with_rest before) result (with_rest after)
+  agree_more state message before after result agrees = by_result (agreed state message)
+      (λ _ is.
+        let (transcript, hash, limit, up_to, hashes, limits, (says, leaves, sends)) = rw is at agrees in
+        let (same, left_same) = boundary_more before.0 _ in
+        rw is (transcript, hash, limit, up_to, hashes, limits,
+          (rw same says, ap (extended more) leaves ∙ sym left_same, sends)))
+      (λ _ is. let (says, leaves) = rw is at agrees in rw is (says, ap with_rest leaves))
+
+  hello_more : (state : handshake-AwaitsServerHello) (message : messages-HandshakeMessage)
+      (before after : Inbound × Outbound) (result : Result handshake-Handshake error-TlsError)
+      → TakesHello state message before result after
+      → TakesHello state message (with_rest before) result (with_rest after)
+  hello_more state message before after result takes = by_bool (is_retry_request message)
+      (λ is.
+        let (next, retries, says, leaves) = rw is at takes in
+        rw is (next, retries, says, ap (extended more) leaves))
+      (λ is.
+        let (next, agrees, says) = rw is at takes in
+        rw is (next, agree_more state message before after next agrees, says))
+
+  connect_more : (negotiated : handshake-Negotiated) (transcript : transcript-Transcript)
+      (keys : TrafficKeys × TrafficKeys) (before after : Inbound × Outbound)
+      (result : Result handshake-Phase error-TlsError) → Connects negotiated transcript keys before result after
+      → Connects negotiated transcript keys (with_rest before) result (with_rest after)
+  connect_more negotiated transcript keys before after result (leaves, says) =
+      let (same, left_same) = boundary_more before.0 (record-Protection.Keyed keys.1) in
+      (ap (extended more) leaves ∙ sym left_same, rw same says)
+
+  finish_more : (state : handshake-AwaitsFinished) (message : messages-HandshakeMessage)
+      (before after : Inbound × Outbound) (result : Result handshake-Phase error-TlsError)
+      → Finishes state message before result after
+      → Finishes state message (with_rest before) result (with_rest after)
+  finish_more state message before after result (Err error, transcript, opens, (says, leaves)) =
+      (Err error, transcript, opens, (says, ap with_rest leaves))
+  finish_more state message before after result (Ok keys, transcript, opens, connects) =
+      (Ok keys, transcript, opens, connect_more state.negotiated transcript keys before after result connects)
+
+  mod _ ⦃this_target : ThisTarget⦄ where
+    step_more : (state : handshake-Handshake) (message : messages-HandshakeMessage)
+        (before after : Inbound × Outbound) (result : Result handshake-Phase error-TlsError)
+        → TakesMessage state message before result after
+        → TakesMessage state message (with_rest before) result (with_rest after)
+    step_more (handshake-Handshake.ServerHello state) message before after _ (next, takes, says) =
+        (next, hello_more state message before after next takes, says)
+    step_more (handshake-Handshake.EncryptedExtensions _) _ _ _ _ (next, takes, says, leaves) =
+        (next, takes, says, ap with_rest leaves)
+    step_more (handshake-Handshake.Certificate _) _ _ _ _ (next, takes, says, leaves) =
+        (next, takes, says, ap with_rest leaves)
+    step_more (handshake-Handshake.CertificateVerify _) _ _ _ _ (next, takes, says, leaves) =
+        (next, takes, says, ap with_rest leaves)
+    step_more (handshake-Handshake.Finished state) message before after result finishes =
+        finish_more state message before after result finishes
+
+  -- ---- A message after the handshake
+
+  abbrev with_rest_of : Client → Client
+  with_rest_of client = with_inbound client (extended more client.inbound)
+
+  abbrev outcome_more : Outcome → Outcome
+  outcome_more it = (it.0, with_rest_of it.1)
+
+  counting_more : (client : Client) → count_empty_record (with_rest_of client)
+      ≡ outcome_more (count_empty_record client)
+  counting_more client = by_bool (leb client.limits.max_empty_records client.empty_records)
+      (λ is. rw is refl) (λ is. rw is refl)
+
+  counted_more : (message : messages-HandshakeMessage) (client : Client)
+      → count_message message (with_rest_of client) ≡ outcome_more (count_message message client)
+  counted_more message client =
+      by_bool (is_kind message_kind-MessageKind.KeyUpdate message && ltb 0 client.owed_key_updates) (λ is. rw is refl)
+        λ no. by_bool (leb client.limits.max_messages_between_data client.messages_since_data)
+          (λ is. rw (no, is) refl) (λ is. rw (no, is) refl)
+
+  updating_more : (update : messages-KeyUpdate) (client : Client)
+      → follow_update update (with_rest_of client) ≡ outcome_more (follow_update update client)
+  updating_more update client =
+      by_list client.inbound.messages (λ none. rw none refl) (λ _ _ some. rw some refl)
+
+  following_more : (message : messages-HandshakeMessage) (client : Client)
+      → follow_message message (with_rest_of client) ≡ outcome_more (follow_message message client)
+  following_more message client =
+      by_bool (is_kind message_kind-MessageKind.NewSessionTicket message) (λ is. rw is refl) λ no.
+      by_result (read_message message_kind-MessageKind.KeyUpdate read_key_update message)
+        (λ update is. rw (no, is) (updating_more update client)) (λ _ is. rw (no, is) refl)
+
+  later_more : (message : messages-HandshakeMessage) (client : Client)
+      → take_later_message message (with_rest_of client) ≡ outcome_more (take_later_message message client)
+  later_more message client =
+      let counted = count_message message client in
+      let same = counted_more message client in
+      by_result counted.0
+        (λ _ is. rw (same, is) (following_more message counted.1)) (λ _ is. rw (same, is) refl)
+
+  -- ---- Whatever arrived
+
+  abbrev with_more_of : Client → Client
+  with_more_of client = with_inbound client (with_more more client.inbound)
+
+  open_more : (client : Client) → is_ended client.inbound.protection ≡ false
+      → with_more_of client ≡ with_rest_of client
+  open_more client is_open = rw is_open refl
+
+  -- What a turn leaves: the same with the bytes that came too late for it, and nothing where the direction ended.
+  abbrev Carries : (Leaves : Client → Type 0) → (after : Client) → Type 0
+  Carries Leaves after = Leaves (with_more_of after) × Tidy after.inbound
+
+  carries : (Leaves : Client → Type 0) (after : Client) → is_ended after.inbound.protection ≡ false
+      → Leaves (with_rest_of after) → Carries Leaves after
+  carries Leaves after is_open leaves =
+      (subst Leaves (sym (open_more after is_open)) leaves, λ ended. absurd (true≢false (sym ended ∙ is_open)))
+
+  -- A step that does not touch the direction from the server.
+  same_carries : (step : Client → Outcome) (before after : Client) (result : Result (Unit {0}) error-TlsError)
+      → is_ended before.inbound.protection ≡ false → step (with_rest_of before) ≡ outcome_more (step before)
+      → (step before).1.inbound ≡ before.inbound → (result, after) ≡ step before
+      → Carries (λ it. (result, it) ≡ step (with_rest_of before)) after
+  same_carries step before after result is_open steps_more keeps same =
+      carries (λ it. (result, it) ≡ step (with_rest_of before)) after (rw (ap (λ it. it.1) same, keeps) is_open)
+        (ap outcome_more same ∙ sym steps_more)
+
+  counting_carries : (before after : Client) (result : Result (Unit {0}) error-TlsError)
+      → is_ended before.inbound.protection ≡ false → (result, after) ≡ count_empty_record before
+      → Carries (λ it. (result, it) ≡ count_empty_record (with_rest_of before)) after
+  counting_carries before after result is_open =
+      same_carries count_empty_record before after result is_open (counting_more before)
+        (counting_by (λ it. it.inbound ≡ before.inbound) before refl (λ _. refl))
+
+  mod _ ⦃this_target : ThisTarget⦄ where
+    message_more : (phase : handshake-Phase) (message : messages-HandshakeMessage) (before after : Client)
+        (result : Result (Unit {0}) error-TlsError) → is_ended before.inbound.protection ≡ false
+        → TakesAt phase message before result after
+        → TakesAt phase message (with_rest_of before) result (with_rest_of after)
+          × (is_ended after.inbound.protection ≡ false)
+    message_more (handshake-Phase.Handshaking state) message before _ _ is_open (next, directions, step, says, leaves) =
+        let here : Inbound × Outbound = (before.inbound, before.outbound) in
+        ((next, with_rest directions, step_more state message here directions next step, says, ap with_rest_of leaves),
+          rw leaves ((handshake_keeps state message here directions next step).1 is_open))
+    message_more (handshake-Phase.Connected _) message before _ _ is_open takes =
+        (ap outcome_more takes ∙ sym (later_more message before),
+          rw (ap (λ it. it.1) takes) ((later_keeps message before).1 is_open))
+    message_more (handshake-Phase.Aborted _) message before _ _ is_open takes =
+        (ap outcome_more takes ∙ sym (later_more message before),
+          rw (ap (λ it. it.1) takes) ((later_keeps message before).1 is_open))
+
+    takes_more : (received : inbound-Received) (before after : Client) (result : Result (Unit {0}) error-TlsError)
+        → is_ended before.inbound.protection ≡ false → Takes received before result after
+        → Carries (Takes received (with_rest_of before) result) after
+    takes_more (inbound-Received.Message message) before after result is_open takes =
+        let (takes', after_open) =
+              message_more before.phase message (without_empty_records before) after result is_open takes in
+        carries (Takes (inbound-Received.Message message) (with_rest_of before) result) after after_open takes'
+    takes_more (inbound-Received.Data []) before after result is_open takes = by_bool (is_handshaking before)
+        (λ is. rw is (same_carries (unexpected record-ContentType.ApplicationData) before after result is_open refl refl
+          (rw is at takes)))
+        (λ is. rw is (counting_carries before after result is_open (rw is at takes)))
+    takes_more (inbound-Received.Data (first ∷ later)) before after result is_open takes =
+        by_bool (is_handshaking before)
+          (λ is.
+            rw is (same_carries (unexpected record-ContentType.ApplicationData) before after result is_open refl refl
+              (rw is at takes)))
+          (λ is.
+            rw is (same_carries (take_data (first ∷ later)) before after result is_open refl refl (rw is at takes)))
+    takes_more inbound-Received.ChangeCipherSpec before after result is_open takes = by_bool (is_handshaking before)
+        (λ is. rw is (counting_carries before after result is_open (rw is at takes)))
+        (λ is.
+          rw is (same_carries (unexpected record-ContentType.ChangeCipherSpec) before after result is_open refl refl
+            (rw is at takes)))
+    takes_more inbound-Received.UserCanceled before after result is_open same =
+        counting_carries before after result is_open same
+    takes_more inbound-Received.CloseNotify before after result is_open takes = by_bool (is_handshaking before)
+        (λ is. rw is (same_carries take_early_close before after result is_open refl refl (rw is at takes)))
+        (λ is.
+          let same = rw is at takes in
+          (rw is (ap (λ it. (it.0, with_more_of it.1)) same), rw (ap (λ it. it.1) same) (λ _. (refl, refl))))
+
+    -- One turn that ends in anything but the lack of more bytes.
+    open_turn : (before after : Client) (answer : Option (Result (Unit {0}) error-TlsError))
+        → is_ended before.inbound.protection ≡ false → TakesNext before answer after → (answer ≡ some (Ok tt) → ⊥)
+        → Carries (TakesNext (with_rest_of before) answer) after
+    open_turn before after answer is_open (Err error, inbound, arrives, (says, leaves)) _ =
+        let still = still_open before.inbound.protection inbound.protection (next_leaves arrives).0 is_open in
+        carries (TakesNext (with_rest_of before) answer) after (rw leaves still)
+          (Err error, extended more inbound, next_more more arrives (λ is. grind only is),
+            (says, ap with_rest_of leaves))
+    open_turn _ _ _ _ (Ok none, _, _, (says, _)) no_end = absurd (no_end says)
+    open_turn before after _ is_open (Ok (some it), inbound, arrives, (taken, takes, says)) _ =
+        let still = still_open before.inbound.protection inbound.protection (next_leaves arrives).0 is_open in
+        let (takes', tidy) = takes_more it (with_inbound before inbound) after taken still takes in
+        ((Ok (some it), extended more inbound, next_more more arrives (λ is. grind only is),
+          (taken, takes', says)), tidy)
+
+    turn_more : (before after : Client) (answer : Option (Result (Unit {0}) error-TlsError)) → Tidy before.inbound
+        → TakesNext before answer after → (answer ≡ some (Ok tt) → ⊥)
+        → Carries (TakesNext (with_more_of before) answer) after
+    turn_more before after answer tidy turn no_end = by_bool (is_ended before.inbound.protection)
+        (λ ended. absurd (no_end (ended_turn before after answer ended (tidy ended) turn).0))
+        (λ is_open. subst (λ it. Carries (TakesNext it answer) after) (sym (open_more before is_open))
+          (open_turn before after answer is_open turn no_end))
+
+    all_more : {before after : Client} {answer : Result (Unit {0}) error-TlsError} → TakesAll before answer after
+        → (answer ≡ Ok tt → ⊥) → Tidy before.inbound → TakesAll (with_more_of before) answer (with_more_of after)
+    all_more {before = before} {after = after} {answer = answer} (answers turn) no_end tidy =
+        answers (turn_more before after (some answer) tidy turn (λ is. no_end (grind only is))).0
+    all_more {before = before} (goes_on {between = between} turn later) no_end tidy =
+        let (turn', tidy') = turn_more before between none tidy turn (λ is. grind only is) in
+        goes_on turn' (all_more later no_end tidy')
+
+    -- Turns that stopped for the lack of more bytes go on, once these come, as if they had been there from the start.
+    all_then : {before between after : Client} {given answer : Result (Unit {0}) error-TlsError}
+        → TakesAll before given between → given ≡ Ok tt → Tidy before.inbound
+        → TakesAll (with_more_of between) answer after → TakesAll (with_more_of before) answer after
+    all_then {before = before} {between = between} {after = after} {answer = answer} (answers turn) is tidy later =
+        let (inbound, arrives, leaves) =
+              turn_ends before between (subst (λ it. TakesNext before (some it) between) is turn) in
+        from_there before (with_more more before.inbound) (with_more more inbound)
+          (by_bool (is_ended before.inbound.protection)
+            (λ ended received it next.
+              let same = (ended_waits before.inbound inbound (Ok none) ended (tidy ended) arrives).1 in
+              subst (λ it'. Next (with_more more it') received it) same next)
+            (λ is_open received it next.
+              let still = still_open before.inbound.protection inbound.protection (next_leaves arrives).0 is_open in
+              rw is_open (next_then more arrives refl (rw still at next))))
+          (subst (λ it. TakesAll (with_more_of it) answer after) leaves later)
+    all_then {before = before} (goes_on {between = between} turn first) is tidy later =
+        let (turn', tidy') = turn_more before between none tidy turn (λ is. grind only is) in
+        goes_on turn' (all_then first is tidy' later)
+
+  -- An error drops the bytes that are not read yet.
+  aborted_more : (error : error-TlsError) (client : Client) → aborted error (with_more_of client) ≡ aborted error client
+  aborted_more error client = by_bool (is_ended client.inbound.protection) (λ is. rw is refl) (λ is. rw is refl)
+
+-- ---- One call after another
+
+given_more : (one two : List ℕ) (inbound : Inbound)
+    → with_more (one ++ two) inbound ≡ with_more two (with_more one inbound)
+given_more one two inbound = by_bool (is_ended inbound.protection)
+    (λ is. rw (is, is) refl) (λ is. rw (is, is, append_assoc inbound.unread one two) refl)
+
+pub given_tidy : (bytes : List ℕ) (inbound : Inbound) → Tidy inbound → Tidy (with_more bytes inbound)
+given_tidy bytes inbound tidy = by_bool (is_ended inbound.protection)
+    (λ is. rw is tidy) (λ is. rw is (λ ended. absurd (true≢false (sym ended ∙ is))))
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  -- All bytes at once give the answer of the last call, and the same connection. It holds also where the first call
+  -- fails, since every later one says the same.
+  pub calls_joined : (one two : List ℕ) (before between after : Client)
+      (given result : Result (Unit {0}) error-TlsError)
+      → Tidy before.inbound → Receives one before given between → Receives two between result after
+      → Receives (one ++ two) before result after
+  calls_joined one two before between after given result tidy first second = by_life before
+      (λ error over.
+        let (_, same) = rw over at first in
+        let (says, same') = rw same at second in
+        rw over (says, same'))
+      (λ alive is_alive.
+        let start = with_inbound before (with_more one before.inbound) in
+        let tidy' = given_tidy one before.inbound tidy in
+        let joined : with_inbound before (with_more (one ++ two) before.inbound) ≡ with_more_of two start =
+              ap (with_inbound before) (given_more one two before.inbound) in
+        by_result given
+          (λ _ is.
+            let (last, all, leaves) = rw (alive, is) at first in
+            by_life between
+              (λ error over.
+                absurd (along_alive (all_pass all refl) is_alive error (sym (ap (λ it. it.phase) leaves) ∙ over)))
+              (λ still _.
+                let (end, later, ends) = rw still at second in
+                let later' = subst (λ it. TakesAll (with_more_of two it) result end) leaves later in
+                rw alive (end, subst (λ it. TakesAll it result end) (sym joined)
+                  (all_then two all refl tidy' later'), ends)))
+          (λ error is.
+            let (last, all, leaves) = rw (alive, is) at first in
+            let (says, same) = rw leaves at second in
+            let all' = all_more two all (λ is. grind only is) tidy' in
+            rw (alive, says) (with_more_of two last,
+              subst (λ it. TakesAll it (Err error) (with_more_of two last)) (sym joined) all',
+              same ∙ sym (aborted_more two error last))))
+
+  pub all_tidy : {before after : Client} {answer : Result (Unit {0}) error-TlsError} → TakesAll before answer after
+      → answer ≡ Ok tt → Tidy before.inbound → Tidy after.inbound
+  all_tidy {before = before} {after = after} (answers turn) is tidy =
+      let (inbound, arrives, leaves) =
+            turn_ends before after (subst (λ it. TakesNext before (some it) after) is turn) in
+      let left = ap (λ it. it.inbound) leaves in
+      by_bool (is_ended before.inbound.protection)
+        (λ ended. rw (left ∙ (ended_waits before.inbound inbound (Ok none) ended (tidy ended) arrives).1) tidy)
+        (λ is_open.
+          let still = still_open before.inbound.protection inbound.protection (next_leaves arrives).0 is_open in
+          rw left (λ ended. absurd (true≢false (sym ended ∙ still))))
+  all_tidy {before = before} (goes_on {between = between} turn later) is tidy =
+      all_tidy later is (turn_more [] before between none tidy turn (λ is. grind only is)).1

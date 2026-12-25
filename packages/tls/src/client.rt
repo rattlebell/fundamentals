@@ -51,7 +51,7 @@ pub struct Client {
     messages_since_data: usize,
     /// How many KeyUpdates the client asked for and the server has not sent. One may answer several requests (RFC 8446,
     /// 4.6.3), so some may stay owed, never more than the calls of `update_keys`.
-    owed_key_updates: usize,
+    owed_key_updates: u64,
     /// How many records without content came in a row.
     empty_records: usize,
 }
@@ -66,7 +66,9 @@ impl Client {
         server_name: ServerName,
         time: DateTime,
         random: ClientRandom,
-    ) -> Result<Client, ConfigError> {
+    ) -> Result<Client, ConfigError>
+        ensures { result ≡ specs.new_client config.now server_name time random }
+    {
         let limits = config.limits();
         let (handshake, client_hello) =
             Handshake::start(config.clone(), server_name, time, random).ok_or(ConfigError::AlpnProtocolsTooLong)?;
@@ -86,15 +88,23 @@ impl Client {
     /// after an `Err`: the alert for the server, and the data that came before the fault.
     ///
     /// Bytes after the close_notify of the server are ignored.
-    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), TlsError> {
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), TlsError>
+        ensures { specs.Receives bytes.now self.old result self.new }
+    {
         self.check_alive()?;
         self.inbound.receive(bytes);
-        self.read_all().map_err(|error| self.abort(error))
+        let result = self.read_all();
+        if let Err(error) = result {
+            self.abort(error);
+        }
+        result
     }
 
     /// Says that the socket ended. `Ok(())` when the server had closed its direction, else `Truncated`: whoever cut
     /// the stream may have taken data off its end.
-    pub fn end_of_stream(&mut self) -> Result<(), TlsError> {
+    pub fn end_of_stream(&mut self) -> Result<(), TlsError>
+        ensures { (result, self.new) ≡ specs.end_of_stream self.old }
+    {
         self.check_alive()?;
         if self.inbound.is_ended() {
             return Ok(());
@@ -103,7 +113,9 @@ impl Client {
     }
 
     /// Protects `data` for the server.
-    pub fn send(&mut self, data: &[u8]) -> Result<(), SendError> {
+    pub fn send(&mut self, data: &[u8]) -> Result<(), SendError>
+        ensures { (result, self.new) ≡ specs.send «data».now self.old }
+    {
         self.check_sending()?;
         self.outbound.send_data(data);
         Ok(())
@@ -111,14 +123,16 @@ impl Client {
 
     /// Changes to new keys and asks the server to do the same, so that whoever learns the present ones cannot read what
     /// follows. The client changes its own keys by itself before they protected too many records.
-    pub fn update_keys(&mut self) -> Result<(), SendError> {
+    pub fn update_keys(&mut self) -> Result<(), SendError>
+        ensures { (result, self.new) ≡ specs.update_keys self.old }
+    {
         self.check_sending()?;
         // A server that closed its direction sends nothing more, so it has no keys to change.
         if self.inbound.is_ended() {
             self.outbound.update_keys(KeyUpdate::NotRequested);
         } else {
             self.outbound.update_keys(KeyUpdate::Requested);
-            self.owed_key_updates += 1;
+            self.owed_key_updates = self.owed_key_updates.saturating_add(1);
         }
         Ok(())
     }
@@ -127,7 +141,9 @@ impl Client {
     /// the server still comes. A second call does nothing.
     ///
     /// Before the handshake ended it gives the connection up as a whole, with the error `Canceled` from then on.
-    pub fn close(&mut self) -> Result<(), TlsError> {
+    pub fn close(&mut self) -> Result<(), TlsError>
+        ensures { (result, self.new) ≡ specs.close self.old }
+    {
         match &self.phase {
             Phase::Handshaking(_) => {
                 self.abort(TlsError::Canceled);
@@ -142,17 +158,25 @@ impl Client {
     }
 
     /// Hands over the bytes to write to the socket, in order. Nothing of them is left.
-    pub fn take_output(&mut self) -> Vec<u8> {
+    pub fn take_output(&mut self) -> Vec<u8>
+        ensures { result ≡ self.old.outbound.output }
+        ensures left { self.new ≡ record self.old { outbound = record self.old.outbound { output = [] } } }
+    {
         self.outbound.take()
     }
 
     /// Hands over the data of the server that came since the last call. Nothing of it is left.
-    pub fn take_plaintext(&mut self) -> Vec<u8> {
+    pub fn take_plaintext(&mut self) -> Vec<u8>
+        ensures { result ≡ self.old.plaintext }
+        ensures left { self.new ≡ record self.old { plaintext = [] } }
+    {
         mem::take(&mut self.plaintext)
     }
 
     /// Where the connection stands.
-    pub fn state(&self) -> ConnectionState {
+    pub fn state(&self) -> ConnectionState
+        ensures { result ≡ specs.state self.now }
+    {
         match (&self.phase, self.inbound.is_ended(), self.outbound.is_ended()) {
             (Phase::Handshaking(_), _, _) => ConnectionState::Handshaking,
             (Phase::Aborted(_), _, _) => ConnectionState::Aborted,
@@ -165,21 +189,27 @@ impl Client {
 
     /// The protocol the server selected by ALPN, once the handshake ended. `None` when it selected none, which a server
     /// may do although the client offered some.
-    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+    pub fn alpn_protocol(&self) -> Option<&[u8]>
+        ensures { specs.map (λ protocol. protocol.now) result ≡ specs.alpn_protocol self.now }
+    {
         match &self.phase {
             Phase::Connected { alpn_protocol } => alpn_protocol.as_deref(),
             Phase::Handshaking(_) | Phase::Aborted(_) => None,
         }
     }
 
-    fn check_alive(&self) -> Result<(), TlsError> {
+    fn check_alive(&self) -> Result<(), TlsError>
+        ensures { result ≡ specs.check_alive self.now }
+    {
         match &self.phase {
             Phase::Aborted(error) => Err(*error),
             Phase::Handshaking(_) | Phase::Connected { .. } => Ok(()),
         }
     }
 
-    fn check_sending(&self) -> Result<(), SendError> {
+    fn check_sending(&self) -> Result<(), SendError>
+        ensures { result ≡ specs.check_sending self.now }
+    {
         match &self.phase {
             Phase::Handshaking(_) => Err(SendError::NotConnected),
             Phase::Connected { .. } if self.outbound.is_ended() => Err(SendError::Closed),
@@ -189,7 +219,10 @@ impl Client {
     }
 
     /// Ends the connection by `error`, which it answers again: sends its alert and drops every key.
-    fn abort(&mut self, error: TlsError) -> TlsError {
+    fn abort(&mut self, error: TlsError) -> TlsError
+        ensures { result ≡ error }
+        ensures ends { self.new ≡ specs.aborted error self.old }
+    {
         match error.alert() {
             Some(alert) => self.outbound.send_alert(alert),
             None => self.outbound.end(),
@@ -199,14 +232,18 @@ impl Client {
         error
     }
 
-    fn read_all(&mut self) -> Result<(), TlsError> {
+    fn read_all(&mut self) -> Result<(), TlsError>
+        ensures { specs.TakesAll self.old result self.new }
+    {
         while let Some(received) = self.inbound.next()? {
             self.take(received)?;
         }
         Ok(())
     }
 
-    fn take(&mut self, received: Received) -> Result<(), TlsError> {
+    fn take(&mut self, received: Received) -> Result<(), TlsError>
+        ensures { specs.Takes received self.old result self.new }
+    {
         let is_handshaking = matches!(self.phase, Phase::Handshaking(_));
         let unexpected = |kind: ContentType| Err(TlsError::UnexpectedRecord { content_type: kind.code() });
         match received {
@@ -233,12 +270,19 @@ impl Client {
         }
     }
 
-    fn count_empty_record(&mut self) -> Result<(), TlsError> {
+    fn count_empty_record(&mut self) -> Result<(), TlsError>
+        ensures { (result, self.new) ≡ specs.count_empty_record self.old }
+    {
+        if self.empty_records >= self.limits.max_empty_records() {
+            return Err(TlsError::TooManyEmptyRecords);
+        }
         self.empty_records += 1;
-        (self.empty_records <= self.limits.max_empty_records()).then_some(()).ok_or(TlsError::TooManyEmptyRecords)
+        Ok(())
     }
 
-    fn take_message(&mut self, message: &HandshakeMessage) -> Result<(), TlsError> {
+    fn take_message(&mut self, message: &HandshakeMessage) -> Result<(), TlsError>
+        ensures { specs.TakesAnyMessage message.now self.old result self.new }
+    {
         // The handshake gives up its state for the next one. In between stands an error, which stays when the step
         // fails, until `abort` puts the right one there.
         match mem::replace(&mut self.phase, Phase::Aborted(TlsError::Canceled)) {
@@ -254,17 +298,19 @@ impl Client {
     }
 
     /// Takes a message after the handshake, 4.6.
-    fn take_later_message(&mut self, message: &HandshakeMessage) -> Result<(), TlsError> {
-        if message.kind() == MessageKind::KeyUpdate && self.owed_key_updates > 0 {
+    fn take_later_message(&mut self, message: &HandshakeMessage) -> Result<(), TlsError>
+        ensures { (result, self.new) ≡ specs.take_later_message message.now self.old }
+    {
+        if matches!(message.kind(), MessageKind::KeyUpdate) && self.owed_key_updates > 0 {
             self.owed_key_updates -= 1;
+        } else if self.messages_since_data >= self.limits.max_messages_between_data() {
+            return Err(TlsError::TooManyMessages);
         } else {
             self.messages_since_data += 1;
-            if self.messages_since_data > self.limits.max_messages_between_data() {
-                return Err(TlsError::TooManyMessages);
-            }
         }
-        if message.kind() == MessageKind::NewSessionTicket {
-            return message.read::<NewSessionTicket>().map(|_| ());
+        if matches!(message.kind(), MessageKind::NewSessionTicket) {
+            message.read::<NewSessionTicket>()?;
+            return Ok(());
         }
         let update = message.read::<KeyUpdate>()?;
         self.inbound.update_keys()?;

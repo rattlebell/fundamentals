@@ -3,10 +3,14 @@
 //! The presentation language of RFC 8446, 3: numbers with the highest byte first, and vectors with their length in
 //! front. Every length and every position of a message is counted here.
 
+use std::marker::Model;
 use std::mem;
 
 use crate::error::TlsError;
 use crate::message_kind::MessageKind;
+
+ghost { from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian };
+ghost { from native.List use drop, length, take };
 
 /// The bytes of the length of a handshake message.
 const MESSAGE_LENGTH_LEN: usize = 3;
@@ -20,27 +24,42 @@ pub(crate) struct Reader<'a> {
     message: MessageKind,
 }
 
+impl<'a> Model for Reader<'a> {
+    ghost Value = { specs.Reader };
+    ghost Reader = { λ rest message. record { rest = rest.now; message = message } };
+}
+
 impl<'a> Reader<'a> {
     /// A reader of `body`, the content of a message of the kind `message`.
-    pub(crate) fn new(body: &'a [u8], message: MessageKind) -> Reader<'a> {
+    pub(crate) fn new(body: &'a [u8], message: MessageKind) -> Reader<'a>
+        ensures { result ≡ record { rest = body.now; message = message } }
+    {
         Reader { rest: body, message }
     }
 
     /// The kind of the message this reads.
-    pub(crate) fn message(&self) -> MessageKind {
+    pub(crate) fn message(&self) -> MessageKind
+        ensures { result ≡ self.now.message }
+    {
         self.message
     }
 
     /// The error for a message whose syntax does not hold.
-    pub(crate) fn malformed(&self) -> TlsError {
+    pub(crate) fn malformed(&self) -> TlsError
+        ensures { result ≡ specs.malformed self.now }
+    {
         TlsError::MalformedMessage { message: self.message }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool
+        ensures { (result ≡ true) ↔ (self.now.rest ≡ []) }
+    {
         self.rest.is_empty()
     }
 
-    pub(crate) fn read_array<const N: usize>(&mut self) -> Result<[u8; N], TlsError> {
+    pub(crate) fn read_array<const N: usize>(&mut self) -> Result<[u8; N], TlsError>
+        ensures { specs.outcome result self.new ≡ specs.take_bytes N self.old }
+    {
         let Some((array, rest)) = self.rest.split_first_chunk::<N>() else {
             return Err(self.malformed());
         };
@@ -48,17 +67,24 @@ impl<'a> Reader<'a> {
         Ok(*array)
     }
 
-    pub(crate) fn read_u8(&mut self) -> Result<u8, TlsError> {
+    pub(crate) fn read_u8(&mut self) -> Result<u8, TlsError>
+        ensures { specs.outcome result self.new ≡ specs.take_number 1 self.old }
+    {
         let [byte] = self.read_array()?;
         Ok(byte)
     }
 
-    pub(crate) fn read_u16(&mut self) -> Result<u16, TlsError> {
+    pub(crate) fn read_u16(&mut self) -> Result<u16, TlsError>
+        ensures { specs.outcome result self.new ≡ specs.take_number 2 self.old }
+    {
         Ok(u16::from_be_bytes(self.read_array()?))
     }
 
     /// The content of a vector whose length takes `WIDTH` bytes, 1 to 3, and is at least `shortest`.
-    pub(crate) fn read_vector<const WIDTH: usize>(&mut self, shortest: usize) -> Result<Reader<'a>, TlsError> {
+    pub(crate) fn read_vector<const WIDTH: usize>(&mut self, shortest: usize) -> Result<Reader<'a>, TlsError>
+        requires { WIDTH ≤ 3 }
+        ensures { specs.outcome result self.new ≡ specs.take_vector WIDTH shortest self.old }
+    {
         let length = number_of(&self.read_array::<WIDTH>()?);
         if length < shortest || length > self.rest.len() {
             return Err(self.malformed());
@@ -69,37 +95,73 @@ impl<'a> Reader<'a> {
     }
 
     /// Every byte that is left.
-    pub(crate) fn read_rest(&mut self) -> &'a [u8] {
+    pub(crate) fn read_rest(&mut self) -> &'a [u8]
+        ensures { result.now ≡ self.old.rest }
+        ensures empties { self.new ≡ record self.old { rest = [] } }
+    {
         mem::take(&mut self.rest)
     }
 
+    /// What `read` makes of each element that is left, which takes a byte at least.
+    pub(crate) fn read_all<T>(
+        &mut self,
+        read: impl Fn(&mut Reader<'a>) -> Result<T, TlsError>,
+    ) -> Result<Vec<T>, TlsError>
+        requires { (one : _) × specs.IsReadBy (impl-Fn-Fn.post read) one × specs.Progresses one }
+        ensures {
+            (one : _) → specs.IsReadBy (impl-Fn-Fn.post read) one → specs.Progresses one
+            → specs.outcome result self.new ≡ specs.all_left one self.old
+        }
+    {
+        let mut elements = Vec::new();
+        while !self.is_empty() {
+            elements.push(read(self)?);
+        }
+        Ok(elements)
+    }
+
     /// `Ok(())` when every byte was read.
-    pub(crate) fn finish(self) -> Result<(), TlsError> {
+    pub(crate) fn finish(self) -> Result<(), TlsError>
+        ensures { result ≡ specs.finished self }
+    {
         self.is_empty().then_some(()).ok_or(self.malformed())
     }
 }
 
 /// The number whose bytes are `bytes`, at most 3 of them.
-fn number_of(bytes: &[u8]) -> usize {
+fn number_of(bytes: &[u8]) -> usize
+    requires { length bytes.now ≤ 3 }
+    ensures { result ≡ of_big_endian bytes.now }
+{
     bytes.iter().fold(0, |number, byte| number << 8 | *byte as usize)
 }
 
 /// The kind, the length of the body, and the bytes after the header of the message `bytes` start with, or `None`
 /// while its header is not whole.
-pub(crate) fn read_message_header(bytes: &[u8]) -> Option<(u8, usize)> {
+pub(crate) fn read_message_header(bytes: &[u8]) -> Option<(u8, usize)>
+    ensures { result ≡ specs.message_header bytes.now }
+    ensures fits { (kind size : _) → result ≡ Some (kind, size) → size < 2 ^ 24 }
+{
     let (&[kind, length @ ..], _) = bytes.split_first_chunk::<MESSAGE_HEADER_LEN>()?;
     Some((kind, number_of(&length)))
 }
 
 /// Takes the message with a body of `length` bytes from the front of `bytes`, its header included, or answers `None`
 /// while it is not whole.
-pub(crate) fn take_message(bytes: &mut Vec<u8>, length: usize) -> Option<Vec<u8>> {
-    let end = MESSAGE_HEADER_LEN + length;
-    (bytes.len() >= end).then(|| bytes.drain(..end).collect())
+pub(crate) fn take_message(bytes: &mut Vec<u8>, length: usize) -> Option<Vec<u8>>
+    requires { length < 2 ^ 24 }
+    ensures { (result, bytes.new) ≡ specs.cut_message length bytes.old }
+{
+    let message = bytes.get(..MESSAGE_HEADER_LEN + length)?.to_vec();
+    bytes.drain(..message.len());
+    Some(message)
 }
 
 /// The body of `message`, a whole handshake message.
-pub(crate) fn body_of(message: &[u8]) -> &[u8] {
+pub(crate) fn body_of(message: &[u8]) -> &[u8]
+    requires { 4 ≤ length message.now }
+    ensures { result.now ≡ drop 4 message.now }
+{
     &message[MESSAGE_HEADER_LEN..]
 }
 
@@ -109,44 +171,83 @@ pub(crate) struct Writer {
     has_overflow: bool,
 }
 
+impl Model for Writer {
+    ghost Value = { specs.Written };
+    ghost Writer = { λ bytes has_overflow. cond has_overflow None (Some bytes) };
+}
+
 impl Writer {
-    pub(crate) fn new() -> Writer {
+    pub(crate) fn new() -> Writer
+        ensures { result ≡ Some [] }
+    {
         Writer { bytes: Vec::new(), has_overflow: false }
     }
 
     /// The handshake message of the kind `kind` with the body `write` writes, or `None` when a vector is too long.
-    pub(crate) fn message(kind: MessageKind, write: impl FnOnce(&mut Writer)) -> Option<Vec<u8>> {
+    pub(crate) fn message(kind: MessageKind, write: impl FnOnce(&mut Writer)) -> Option<Vec<u8>>
+        requires { (writer : _) → impl-FnOnce-FnOnce.pre write writer }
+        ensures {
+            (body : specs.Written) × impl-FnOnce-FnOnce.post write (record { old = Some []; new = body }) tt
+            × (result ≡ specs.message kind body)
+        }
+    {
         let mut writer = Writer::new();
         writer.write_u8(kind.code());
         writer.write_vector::<MESSAGE_LENGTH_LEN>(write);
         writer.finish()
     }
 
-    pub(crate) fn write_u8(&mut self, value: u8) {
+    pub(crate) fn write_u8(&mut self, value: u8)
+        ensures { self.new ≡ specs.joined self.old (Some [ value ]) }
+    {
         self.bytes.push(value);
     }
 
-    pub(crate) fn write_u16(&mut self, value: u16) {
+    pub(crate) fn write_u16(&mut self, value: u16)
+        ensures { self.new ≡ specs.joined self.old (Some (big_endian 2 value)) }
+    {
         self.write_bytes(&value.to_be_bytes());
     }
 
-    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8])
+        ensures { self.new ≡ specs.joined self.old (Some bytes.now) }
+    {
         self.bytes.extend_from_slice(bytes);
     }
 
     /// Writes the vector of what `write` writes, with its length in `WIDTH` bytes, 1 to 3, in front.
-    pub(crate) fn write_vector<const WIDTH: usize>(&mut self, write: impl FnOnce(&mut Writer)) {
+    pub(crate) fn write_vector<const WIDTH: usize>(&mut self, write: impl FnOnce(&mut Writer))
+        requires { WIDTH ≤ 3 × ((writer : _) → impl-FnOnce-FnOnce.pre write writer) }
+        ensures {
+            (content : specs.Written) × impl-FnOnce-FnOnce.post write (record { old = Some []; new = content }) tt
+            × (self.new ≡ specs.joined self.old (specs.vector WIDTH content))
+        }
+    {
         let mut content = Writer::new();
         write(&mut content);
-        let length = (content.bytes.len() as u64).to_be_bytes();
-        let (high, low) = length.split_at(length.len() - WIDTH);
-        self.has_overflow |= content.has_overflow || high.iter().any(|byte| *byte != 0);
-        self.write_bytes(low);
+        let length = content.bytes.len() as u64;
+        self.has_overflow |= content.has_overflow || length >> (8 * WIDTH) != 0;
+        self.write_bytes(&length.to_be_bytes()[8 - WIDTH..]);
         self.write_bytes(&content.bytes);
     }
 
+    /// Writes each of `items` as `write` does, one behind the other.
+    pub(crate) fn write_each<T>(&mut self, items: &[T], write: impl Fn(&mut Writer, &T))
+        requires { (args : _) → impl-Fn-Fn.pre write args }
+        ensures {
+            (part_of : _) → specs.Writes (impl-Fn-Fn.post write) part_of
+            → self.new ≡ specs.joined self.old (specs.all_joined (specs.each part_of items.now))
+        }
+    {
+        for item in items {
+            write(self, item);
+        }
+    }
+
     /// What was written, or `None` when a vector is longer than its length can say.
-    pub(crate) fn finish(self) -> Option<Vec<u8>> {
+    pub(crate) fn finish(self) -> Option<Vec<u8>>
+        ensures { result ≡ self }
+    {
         (!self.has_overflow).then_some(self.bytes)
     }
 }

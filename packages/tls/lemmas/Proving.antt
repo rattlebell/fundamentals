@@ -1,0 +1,512 @@
+-- What the messages that a connection took prove of the server, state after state of the handshake.
+
+from Prim.Native.Nat use min, ℕ, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.rattlebell__tls.specs.ClientHello use client_hello
+from Rattle.rattlebell__tls.specs.Handshakes use
+    Adds, AgreesOnKeys, Connects, Hashes, Holds, OpensData, ProvesServer, RetriesHello, SearchesChain,
+    TakesCertificateVerify, TakesExtensions, TakesMessage, agreed, answered, check_finished, check_session_id,
+    check_suite, retried, selected_protocol, shared_secret, transcript_of, with_transcript
+from Rattle.rattlebell__tls.specs.Lemmas.Calling use Messages
+from Rattle.rattlebell__tls.specs.Lemmas.Cases use both, by_list, by_option, by_result, by_sent
+from Rattle.rattlebell__tls.specs.Lemmas.Keying use SameSecret
+from Rattle.rattlebell__tls.specs.Lemmas.Limiting use IsLimitOf, IsWithin, answered_max, two_left
+from Rattle.rattlebell__tls.specs.Lemmas.Stepping use step_by
+from Rattle.rattlebell__tls.specs.Messages use
+    ReadsMessage, ReadsServerCertificate, is_kind, read_certificate_verify, read_finished, read_hello_retry_request,
+    read_message, read_server_hello
+from Rattle.rattlebell__tls.specs.Records use Inbound, replace_keys
+from Rattle.rattlebell__tls.specs.Sending use Outbound
+from Rattle.rattlebell__tls.types use
+    handshake-AwaitsCertificate, handshake-AwaitsCertificateVerify, handshake-AwaitsEncryptedExtensions,
+    handshake-AwaitsFinished, handshake-AwaitsServerHello, handshake-Handshake, handshake-Negotiated, handshake-Phase,
+    handshake-Sent, handshake-Session, hello-Expectations, message_kind-MessageKind, messages-CertificateVerify,
+    messages-Finished, messages-HandshakeMessage, messages-ServerCertificate, messages-ServerHello, record-Protection
+from Rattle.rattlebell__tls.specs.Wire use map_ok
+from Rattle.rattlebell__tls_keys.specs use
+    Secret, TrafficKeys, derived, finished, fresh, handshake_secret, master_secret, suite
+use Rattle.rattlebell__tls_keys.specs.Rfc8446 as rfc
+from Rattle.rattlebell__tls_keys.types use cipher_suite-CipherSuite, transcript-Transcript, transcript-TranscriptHash
+from Rattle.rattlebell__x25519.specs use all_zero, x25519
+from Rattle.rattlebell__x509.types use chain-VerifiedServer
+from RattleGenerated.Prelude use Ok, ThisTarget
+from native.Bool use eqb
+from std.Bool use true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- What the messages say
+
+-- What a ServerHello settles: the suite, the secret of the key exchange, and the messages up to it, as the transcript
+-- holds them.
+pub record Agreement : Type 0 where
+  pub it : cipher_suite-CipherSuite
+  pub shared : List ℕ
+  pub greeting : List ℕ
+
+abbrev pub digest : Agreement → (messages : List ℕ) → List ℕ
+digest agreement messages = (suite agreement.it).hash.digest messages
+
+-- The traffic secret of the server in the handshake, section 7.1.
+abbrev pub server_secret : Agreement → Secret
+server_secret agreement = derived (handshake_secret agreement.it agreement.shared) (bytes "s hs traffic")
+    (digest agreement agreement.greeting)
+
+abbrev pub encodings : Messages → List ℕ
+encodings [] = []
+encodings (message ∷ later) = message.encoding ++ encodings later
+
+-- A client that started with this private key and this first ClientHello, and what it expects of the server.
+mod _ ⦃this_target : ThisTarget⦄ (expectations : hello-Expectations) (private_key first : List ℕ) where
+  -- `taken` ends with the ServerHello of `agreement`. It came at once, or after the one HelloRetryRequest and the
+  -- ClientHello `second` that answered it. The transcript then starts with a hash of the first one, section 4.4.1.
+  abbrev pub Greets : (taken : Messages) → Agreement → Type 0
+  Greets taken agreement =
+      (hello : messages-HandshakeMessage) × (answer : messages-ServerHello)
+      × (read_message message_kind-MessageKind.ServerHello read_server_hello hello ≡ Ok answer)
+      × (agreement.it ≡ answer.suite) × (agreement.shared ≡ x25519 private_key answer.key_share)
+      × (((taken ≡ [ hello ]) × (agreement.greeting ≡ first ++ hello.encoding))
+        ⊎ ((retry : messages-HandshakeMessage) × (second : List ℕ) × (taken ≡ [ retry, hello ])
+          × (agreement.greeting
+            ≡ (rfc.message_hash (suite agreement.it).hash first ++ retry.encoding ++ second) ++ hello.encoding)))
+
+  -- `messages` is the transcript up to the last message of `taken`.
+  abbrev pub Transcribes : (taken : Messages) → Agreement → (messages : List ℕ) → Type 0
+  Transcribes taken agreement messages =
+      (greeted later : Messages) × (taken ≡ greeted ++ later) × Greets greeted agreement
+      × (messages ≡ agreement.greeting ++ encodings later)
+
+  -- The chain in a Certificate leads to `server`.
+  abbrev pub Certifies : (certificate : messages-HandshakeMessage) → chain-VerifiedServer → Type 0
+  Certifies certificate server =
+      (read : messages-ServerCertificate)
+      × ReadsMessage message_kind-MessageKind.Certificate ReadsServerCertificate certificate (Ok read)
+      × SearchesChain expectations read (Ok server)
+
+  -- The owner of the certificate signed the transcript that has this hash.
+  abbrev pub Signs : chain-VerifiedServer → (transcript_hash : List ℕ) → (verify : messages-HandshakeMessage) → Type 0
+  Signs server transcript_hash verify =
+      (read : messages-CertificateVerify)
+      × (read_message message_kind-MessageKind.CertificateVerify read_certificate_verify verify ≡ Ok read)
+      × ProvesServer server transcript_hash read (Ok tt)
+
+  -- The Finished is the one that the secret of the server gives for the transcript that has this hash.
+  abbrev pub Confirms : Agreement → (transcript_hash : List ℕ) → (finish : messages-HandshakeMessage) → Type 0
+  Confirms agreement transcript_hash finish =
+      (read : messages-Finished)
+      × (read_message message_kind-MessageKind.Finished read_finished finish ≡ Ok read)
+      × (read.verify_data ≡ finished (server_secret agreement) transcript_hash)
+
+  -- The server that the client asked for proved itself by a Certificate, a CertificateVerify over the transcript up to
+  -- it, and a Finished over the transcript up to that one, which came one after another.
+  abbrev pub Proven : (taken : Messages) → Type 0
+  Proven taken =
+      (agreement : Agreement) × (server : chain-VerifiedServer) × (before later : Messages)
+      × (certificate verify finish : messages-HandshakeMessage) × (messages : List ℕ)
+      × (taken ≡ before ++ certificate ∷ verify ∷ finish ∷ later)
+      × Transcribes (before ++ [ certificate ]) agreement messages
+      × Certifies certificate server × Signs server (digest agreement messages) verify
+      × Confirms agreement (digest agreement (messages ++ verify.encoding)) finish
+
+  -- ---- What each state holds
+
+  abbrev IsUnder : Secret → record-Protection → Type 0
+  IsUnder secret protection =
+      (used : TrafficKeys) × (protection ≡ record-Protection.Keyed used) × (used.secret ≡ secret)
+
+  -- The session took `messages`, and both directions stand as agreed: the records of the server under its secret, and
+  -- those of the client under a limit of the suite.
+  abbrev Stands : Agreement → (messages : List ℕ) → handshake-Session → Inbound × Outbound → Type 0
+  Stands agreement messages session (inbound, outbound) =
+      Holds agreement.it messages session.transcript × (session.master ≡ master_secret agreement.it agreement.shared)
+      × IsUnder (server_secret agreement) inbound.protection
+      × IsLimitOf expectations.config.limits.max_records_per_key agreement.it outbound.max_records
+
+  -- A state after the ServerHello and before the Certificate.
+  abbrev HasAgreed : (taken : Messages) → handshake-Session → Inbound × Outbound → Type 0
+  HasAgreed taken session directions =
+      (agreement : Agreement) × (messages : List ℕ) × Transcribes taken agreement messages
+      × Stands agreement messages session directions
+
+  abbrev pub IsSound : (taken : Messages) → handshake-Handshake → Inbound × Outbound → Type 0
+  IsSound taken (handshake-Handshake.ServerHello state) _ =
+      (state.private_key ≡ private_key) × (state.expectations ≡ expectations) × elim state.sent [
+        | handshake-Sent.First message ↦ (message ≡ first) × (taken ≡ [])
+        | handshake-Sent.Second it transcript ↦
+          (retry : messages-HandshakeMessage) × (second : List ℕ) × (taken ≡ [ retry ])
+          × Holds it (rfc.message_hash (suite it).hash first ++ retry.encoding ++ second) transcript
+        ]
+  IsSound taken (handshake-Handshake.EncryptedExtensions state) directions =
+      (state.expectations ≡ expectations) × HasAgreed taken state.session directions
+  IsSound taken (handshake-Handshake.Certificate state) directions =
+      (state.expectations ≡ expectations) × HasAgreed taken state.negotiated.session directions
+  IsSound taken (handshake-Handshake.CertificateVerify state) directions =
+      (before : Messages) × (certificate : messages-HandshakeMessage) × (taken ≡ before ++ [ certificate ])
+      × Certifies certificate state.server × HasAgreed taken state.negotiated.session directions
+  IsSound taken (handshake-Handshake.Finished state) directions =
+      (agreement : Agreement) × (server : chain-VerifiedServer) × (before : Messages)
+      × (certificate verify : messages-HandshakeMessage) × (messages : List ℕ)
+      × (taken ≡ before ++ [ certificate, verify ]) × Transcribes (before ++ [ certificate ]) agreement messages
+      × Certifies certificate server × Signs server (digest agreement messages) verify
+      × Stands agreement (messages ++ verify.encoding) state.negotiated.session directions
+
+  -- What the client sends is protected, by keys that have a record left. A key has to have two for that.
+  abbrev pub SendsWithin : Outbound → Type 0
+  SendsWithin outbound =
+      let per_key = expectations.config.limits.max_records_per_key in 2 ≤ per_key → IsWithin per_key outbound
+
+  abbrev pub PhaseIsSound : (taken : Messages) → handshake-Phase → Inbound × Outbound → Type 0
+  PhaseIsSound taken phase directions = elim phase [
+      | handshake-Phase.Handshaking state ↦ IsSound taken state directions
+      | handshake-Phase.Connected _ ↦ Proven taken × SendsWithin directions.1
+      | handshake-Phase.Aborted _ ↦ Unit {0}
+      ]
+
+  -- ---- What stays
+
+  still_under : (secret : Secret) (before after : record-Protection) → SameSecret before after → IsUnder secret before
+      → IsUnder secret after
+  still_under _ _ _ same (_, is, holds) = let (used, is', still) = rw is at same in (used, is', still ∙ holds)
+
+  -- The secret of the server and the limit of the client are the same.
+  abbrev pub KeepsKeys : (before after : Inbound × Outbound) → Type 0
+  KeepsKeys before after =
+      SameSecret before.0.protection after.0.protection × (after.1.max_records ≡ before.1.max_records)
+
+  still_stands : (agreement : Agreement) (messages : List ℕ) (session : handshake-Session)
+      (before after : Inbound × Outbound) → KeepsKeys before after → Stands agreement messages session before
+      → Stands agreement messages session after
+  still_stands agreement _ _ before after (same, same_limit) (holds, master, under, (limit, is_limit, allowed)) =
+      (holds, master, still_under (server_secret agreement) before.0.protection after.0.protection same under,
+        (limit, is_limit, same_limit ∙ allowed))
+
+  still_agreed : (taken : Messages) (session : handshake-Session) (before after : Inbound × Outbound)
+      → KeepsKeys before after → HasAgreed taken session before → HasAgreed taken session after
+  still_agreed _ session before after keeps (agreement, messages, transcribes, stands) =
+      (agreement, messages, transcribes, still_stands agreement messages session before after keeps stands)
+
+  -- What arrives between two messages changes nothing about a state.
+  pub still_sound : (taken : Messages) (state : handshake-Handshake) (before after : Inbound × Outbound)
+      → KeepsKeys before after → IsSound taken state before → IsSound taken state after
+  still_sound _ (handshake-Handshake.ServerHello _) _ _ _ sound = sound
+  still_sound taken (handshake-Handshake.EncryptedExtensions state) before after keeps (own, agrees) =
+      (own, still_agreed taken state.session before after keeps agrees)
+  still_sound taken (handshake-Handshake.Certificate state) before after keeps (own, agrees) =
+      (own, still_agreed taken state.negotiated.session before after keeps agrees)
+  still_sound taken (handshake-Handshake.CertificateVerify state) before after keeps
+      (earlier, certificate, is, certifies, agrees) =
+      (earlier, certificate, is, certifies, still_agreed taken state.negotiated.session before after keeps agrees)
+  still_sound _ (handshake-Handshake.Finished state) before after keeps
+      (agreement, server, earlier, certificate, verify, messages, is, transcribes, certifies, signs, stands) =
+      (agreement, server, earlier, certificate, verify, messages, is, transcribes, certifies, signs,
+        still_stands agreement (messages ++ verify.encoding) state.negotiated.session before after keeps stands)
+
+  -- A message after the Finished takes nothing back.
+  pub proven_more : (taken more : Messages) → Proven taken → Proven (taken ++ more)
+  proven_more taken more
+      (agreement, server, before, later, certificate, verify, finish, messages, is, transcribes, certifies,
+          signs, confirms) =
+      (agreement, server, before, later ++ more, certificate, verify, finish, messages,
+        ap (λ it. it ++ more) is ∙ append_assoc before (certificate ∷ verify ∷ finish ∷ later) more, transcribes,
+        certifies, signs, confirms)
+
+  -- ---- One step
+
+  transcribes_more : (taken : Messages) (agreement : Agreement) (messages : List ℕ)
+      (message : messages-HandshakeMessage)
+      → Transcribes taken agreement messages
+      → Transcribes (taken ++ [ message ]) agreement (messages ++ message.encoding)
+  transcribes_more _ agreement _ message (greeted, later, is, greets, says) =
+      (greeted, later ++ [ message ], ap (λ it. it ++ [ message ]) is ∙ append_assoc greeted later [ message ], greets,
+        ap (λ it. it ++ message.encoding) says ∙ append_assoc agreement.greeting (encodings later) message.encoding
+          ∙ ap (λ it. agreement.greeting ++ it) (sym (encoded later)))
+    where
+      encoded : (later : Messages) → encodings (later ++ [ message ]) ≡ encodings later ++ message.encoding
+      encoded [] = append-nil message.encoding
+      encoded (one ∷ others) = ap (λ it. one.encoding ++ it) (encoded others)
+          ∙ sym (append_assoc one.encoding (encodings others) message.encoding)
+
+  holds_more : (it : cipher_suite-CipherSuite) (messages message : List ℕ) (before after : transcript-Transcript)
+      → Adds message before after → Holds it messages before → Holds it (messages ++ message) after
+  holds_more _ messages _ _ _ (same, adds) (is, took) = (same ∙ is, adds messages took)
+
+  agreed_more : (taken : Messages) (message : messages-HandshakeMessage) (session : handshake-Session)
+      (after : transcript-Transcript) (directions : Inbound × Outbound) → Adds message.encoding session.transcript after
+      → HasAgreed taken session directions
+      → HasAgreed (taken ++ [ message ]) (with_transcript session after) directions
+  agreed_more taken message session after _ adds (agreement, messages, transcribes, (holds, master, under, allowed)) =
+      (agreement, messages ++ message.encoding, transcribes_more taken agreement messages message transcribes,
+        (holds_more agreement.it messages message.encoding session.transcript after adds holds, master, under, allowed))
+
+  -- The hash of a transcript is that of the messages it holds.
+  hash_of : (it : cipher_suite-CipherSuite) (messages : List ℕ) (transcript : transcript-Transcript)
+      (hash : transcript-TranscriptHash) → Holds it messages transcript → Hashes transcript hash
+      → hash.bytes ≡ (suite it).hash.digest messages
+  hash_of _ messages _ _ (is, took) (_, hashes) =
+      hashes messages took ∙ ap (λ suite'. (suite suite').hash.digest messages) is
+
+  -- A HelloRetryRequest, whose answer starts the transcript anew.
+  retry_sound : (taken : Messages) (message : messages-HandshakeMessage) (state : handshake-AwaitsServerHello)
+      (before after : Inbound × Outbound) (next : handshake-AwaitsServerHello)
+      → is_kind message_kind-MessageKind.ServerHello message ≡ true
+      → RetriesHello state message before.1 (Ok next) after.1
+      → IsSound taken (handshake-Handshake.ServerHello state) before
+      → IsSound (taken ++ [ message ]) (handshake-Handshake.ServerHello next) after
+  retry_sound taken message state _ after next _ retries (own_key, own, sent) = by_sent state.sent
+      (λ hello is_first. by_result (retried state message)
+        (λ found is.
+          let (transcript, holds, says, _) = rw is at retries in
+          let (is_own, nothing) = rw is_first at sent in
+          let read = read_message message_kind-MessageKind.ServerHello read_hello_retry_request message in
+          let (request, _, more) = both read _ found (rw is_first at is) in
+          let (_, _, ends) = both (check_session_id state.hello request.session_id) _ found more in
+          by_option (client_hello state.hello state.expectations (some request.cookie))
+            (λ none. absurd (grind only (rw none at ends)))
+            (λ second is_second.
+              let same : found.0 ≡ hello = grind only (rw is_second at ends) in
+              let made : handshake-AwaitsServerHello =
+                    record state { sent = handshake-Sent.Second found.1 transcript } in
+              let is_made : made ≡ next = grind only says in
+              let holds' = subst
+                    (λ it. Holds found.1
+                      (rfc.message_hash (suite found.1).hash it ++ message.encoding ++ found.2) transcript)
+                    (same ∙ is_own) holds in
+              subst (λ it. IsSound (taken ++ [ message ]) (handshake-Handshake.ServerHello it) after) is_made
+                (own_key, own, (message, found.2, ap (λ it. it ++ [ message ]) nothing, holds'))))
+        (λ _ is. absurd (grind only ((rw is at retries).0))))
+      (λ _ _ is. absurd (grind only ((rw is at retries).0)))
+
+  secret_is : (peer secret : List ℕ) (own : List ℕ) → shared_secret own peer ≡ Ok secret → secret ≡ x25519 own peer
+  secret_is peer _ own is = by_bool (list_eq eqb (x25519 own peer) all_zero)
+      (λ zero. absurd (grind only (rw zero at is))) (λ other. grind only (rw other at is))
+
+  same_suite : (one other : cipher_suite-CipherSuite) → eqb (suite one).code (suite other).code ≡ true → one ≡ other
+  same_suite cipher_suite-CipherSuite.Aes128GcmSha256 cipher_suite-CipherSuite.Aes128GcmSha256 _ = refl
+  same_suite cipher_suite-CipherSuite.Aes256GcmSha384 cipher_suite-CipherSuite.Aes256GcmSha384 _ = refl
+  same_suite cipher_suite-CipherSuite.ChaCha20Poly1305Sha256 cipher_suite-CipherSuite.ChaCha20Poly1305Sha256 _ = refl
+  same_suite _ _ is = absurd (grind only is)
+
+  -- The keys that the transcript up to a ServerHello gives.
+  keys_sound : (taken : Messages) (state : handshake-AwaitsServerHello) (next : handshake-AwaitsEncryptedExtensions)
+      (inbound left : Inbound) (outbound : Outbound) (agreement : Agreement) (transcript : transcript-Transcript)
+      (hash : transcript-TranscriptHash) → state.expectations ≡ expectations → Greets taken agreement
+      → Holds agreement.it agreement.greeting transcript → Hashes transcript hash
+      → IsLimitOf expectations.config.limits.max_records_per_key agreement.it outbound.max_records
+      → (let server = fresh (derived (handshake_secret hash.suite agreement.shared) (bytes "s hs traffic")
+               hash.bytes) in
+         let (answer, kept) = replace_keys server inbound in
+         let next' : handshake-AwaitsEncryptedExtensions = record {
+             session = record { transcript = transcript; master = master_secret hash.suite agreement.shared };
+             expectations = state.expectations;
+           } in
+         (Ok next ≡ map_ok (λ _. next') answer) × (left ≡ kept))
+      → IsSound taken (handshake-Handshake.EncryptedExtensions next) (left, outbound)
+  keys_sound taken state next inbound left outbound agreement transcript hash own greets holds hashes allowed =
+      by_list inbound.messages
+        (λ nothing (says, leaves).
+          let hash_is = hash_of agreement.it agreement.greeting transcript hash holds hashes in
+          let suite_is : hash.suite ≡ agreement.it = hashes.0 ∙ holds.0 in
+          let says' = rw nothing at says in
+          let leaves' = rw nothing at leaves in
+          let is_own : next.expectations ≡ state.expectations = grind only says' in
+          let same : transcript ≡ next.session.transcript = grind only says' in
+          let master : next.session.master ≡ master_secret hash.suite agreement.shared = grind only says' in
+          let made : cipher_suite-CipherSuite → List ℕ → Secret =
+                λ it bytes'. derived (handshake_secret it agreement.shared) (bytes "s hs traffic") bytes' in
+          (is_own ∙ own, (agreement, agreement.greeting,
+            (taken, [], sym (append-nil taken), greets, sym (append-nil agreement.greeting)),
+            (subst (Holds agreement.it agreement.greeting) same holds,
+              master ∙ ap (λ it. master_secret it agreement.shared) suite_is,
+              (fresh (made hash.suite hash.bytes), ap (λ it. it.protection) leaves', ap₂ made suite_is hash_is),
+              allowed))))
+        (λ _ _ some (says, _). absurd (grind only (rw some at says)))
+
+  agree_sound : (taken : Messages) (message : messages-HandshakeMessage) (state : handshake-AwaitsServerHello)
+      (before after : Inbound × Outbound) (next : handshake-AwaitsEncryptedExtensions)
+      → AgreesOnKeys state message before (Ok next) after → IsSound taken (handshake-Handshake.ServerHello state) before
+      → IsSound (taken ++ [ message ]) (handshake-Handshake.EncryptedExtensions next) after
+  agree_sound taken message state before after next agrees (own_key, own, sent) = by_result (agreed state message)
+      (λ found is.
+        let (transcript, hash, limit, up_to, hashes, is_limit, (says, leaves, sends)) = rw is at agrees in
+        let read = read_message message_kind-MessageKind.ServerHello read_server_hello message in
+        let (answer, reads, more) = both read _ found is in
+        let (_, _, checks) = both (check_session_id state.hello answer.session_id) _ found more in
+        let (_, suite_is, shares) = both (check_suite state.sent answer.suite) _ found checks in
+        let (secret, is_secret, ends) = both (shared_secret state.private_key answer.key_share) _ found shares in
+        let is_suite : found.0 ≡ answer.suite = grind only ends in
+        let same_secret : found.1 ≡ secret = grind only ends in
+        let is_shared : found.1 ≡ x25519 private_key answer.key_share =
+              same_secret ∙ secret_is answer.key_share secret state.private_key is_secret
+                ∙ ap (λ it. x25519 it answer.key_share) own_key in
+        let allowed : IsLimitOf expectations.config.limits.max_records_per_key found.0 after.1.max_records =
+              (limit, is_limit, ap (λ it. it.max_records) sends
+                ∙ ap (λ it. min limit it.config.limits.max_records_per_key) own) in
+        let made : List ℕ → Agreement = λ greeting. record { it = found.0; shared = found.1; greeting = greeting } in
+        let sound : (greeting : List ℕ) → Greets (taken ++ [ message ]) (made greeting)
+              → Holds found.0 greeting transcript
+              → IsSound (taken ++ [ message ]) (handshake-Handshake.EncryptedExtensions next) after =
+              λ greeting greets holds. keys_sound (taken ++ [ message ]) state next before.0 after.0 after.1
+                (made greeting) transcript hash own greets holds hashes allowed (says, leaves) in
+        by_sent state.sent
+          (λ hello is_first.
+            let (is_own, nothing) = rw is_first at sent in
+            let holds = subst (λ it. Holds found.0 (it ++ message.encoding) transcript) is_own (rw is_first at up_to) in
+            sound (first ++ message.encoding) (message, answer, reads, is_suite, is_shared,
+              inl (ap (λ it. it ++ [ message ]) nothing, refl)) holds)
+          (λ suite' earlier is_second.
+            let (retry, second, taken_is, holds) = rw is_second at sent in
+            let start = rfc.message_hash (suite suite').hash first ++ retry.encoding ++ second in
+            let same : suite' ≡ found.0 = same_suite suite' answer.suite
+                  (checked suite' earlier answer.suite is_second suite_is)
+                  ∙ sym is_suite in
+            let holds' = holds_more suite' start message.encoding earlier transcript (rw is_second at up_to) holds in
+            sound ((rfc.message_hash (suite found.0).hash first ++ retry.encoding ++ second) ++ message.encoding)
+              (message, answer, reads, is_suite, is_shared,
+                inr (retry, second, ap (λ it. it ++ [ message ]) taken_is, refl))
+              (subst (λ it. Holds it ((rfc.message_hash (suite it).hash first ++ retry.encoding ++ second)
+                ++ message.encoding) transcript) same holds')))
+      (λ _ is. absurd (grind only ((rw is at agrees).0)))
+    where
+      checked : (it : cipher_suite-CipherSuite) (earlier : transcript-Transcript) (other : cipher_suite-CipherSuite)
+          → state.sent ≡ handshake-Sent.Second it earlier → {found : Unit {0}} → check_suite state.sent other ≡ Ok found
+          → eqb (suite it).code (suite other).code ≡ true
+      checked it _ other is_second is = by_bool (eqb (suite it).code (suite other).code) (λ same. same)
+          (λ differs. absurd (grind only (rw (is_second, differs) at is)))
+
+  extensions_sound : (taken : Messages) (message : messages-HandshakeMessage)
+      (state : handshake-AwaitsEncryptedExtensions) (directions : Inbound × Outbound)
+      (next : handshake-AwaitsCertificate) → TakesExtensions state message (Ok next)
+      → IsSound taken (handshake-Handshake.EncryptedExtensions state) directions
+      → IsSound (taken ++ [ message ]) (handshake-Handshake.Certificate next) directions
+  extensions_sound taken message state directions next takes (own, agrees) =
+      by_result (selected_protocol state.expectations message)
+        (λ _ is.
+          let (transcript, adds, says) = rw is at takes in
+          let agrees' = agreed_more taken message state.session transcript directions adds agrees in
+          let same : next.expectations ≡ state.expectations = grind only says in
+          let same' : with_transcript state.session transcript ≡ next.negotiated.session = grind only says in
+          (same ∙ own, subst (λ it. HasAgreed (taken ++ [ message ]) it directions) same' agrees'))
+        (λ _ is. absurd (grind only (rw is at takes)))
+
+  signature_sound : (taken : Messages) (message : messages-HandshakeMessage)
+      (state : handshake-AwaitsCertificateVerify) (directions : Inbound × Outbound) (next : handshake-AwaitsFinished)
+      → TakesCertificateVerify state message (Ok next)
+      → IsSound taken (handshake-Handshake.CertificateVerify state) directions
+      → IsSound (taken ++ [ message ]) (handshake-Handshake.Finished next) directions
+  signature_sound taken message state directions next takes
+      (before, certificate, taken_is, certifies, (agreement, messages, transcribes, (holds, master, under, allowed))) =
+      by_result (read_message message_kind-MessageKind.CertificateVerify read_certificate_verify message)
+        (λ verify reads.
+          let (hash, proven, hashes, proves, rest) = rw reads at takes in
+          by_result proven
+            (λ _ is.
+              let (transcript, _, adds, says) = rw is at rest in
+              let session = with_transcript state.negotiated.session transcript in
+              let same : session ≡ next.negotiated.session = grind only says in
+              let hash_is = hash_of agreement.it messages (transcript_of state.negotiated) hash holds hashes in
+              let proves' = rw (is, hash_is) at proves in
+              let holds' = holds_more agreement.it messages message.encoding (transcript_of state.negotiated)
+                    transcript adds holds in
+              (agreement, state.server, before, certificate, message, messages,
+                ap (λ it. it ++ [ message ]) taken_is ∙ append_assoc before [ certificate ] [ message ],
+                subst (λ it. Transcribes it agreement messages) taken_is transcribes, certifies,
+                (verify, reads, proves'),
+                subst (λ it. Stands agreement (messages ++ message.encoding) it directions) same
+                  (holds', master, under, allowed)))
+            (λ _ is. absurd (grind only (rw is at rest))))
+        (λ _ is. absurd (grind only (rw is at takes)))
+
+  -- The keys of the application data are unused, and the limit of the suite holds for them.
+  opened_fresh : (master : Secret) (message : messages-HandshakeMessage) (protection : record-Protection)
+      (before after : transcript-Transcript) (keys : TrafficKeys × TrafficKeys)
+      → OpensData master message protection before (Ok keys) after
+      → (keys.0.number ≡ 0) × (keys.0.secret.suite ≡ master.suite)
+  opened_fresh master message protection _ _ keys opens =
+      by_result (read_message message_kind-MessageKind.Finished read_finished message)
+        (λ received reads.
+          let (hash, _, checks) = rw reads at opens in
+          by_result (check_finished protection hash.bytes received.verify_data)
+            (λ _ is.
+              let (server_hash, _, _, says) = rw is at checks in
+              let same : keys.0 ≡ fresh (derived master (bytes "c ap traffic") server_hash.bytes) = grind only says in
+              (ap (λ it. it.number) same, ap (λ it. it.secret.suite) same))
+            (λ _ is. absurd (grind only ((rw is at checks).0))))
+        (λ _ is. absurd (grind only ((rw is at opens).0)))
+
+  connected_within : (negotiated : handshake-Negotiated) (transcript : transcript-Transcript)
+      (keys : TrafficKeys × TrafficKeys) (before after : Inbound × Outbound) (next : handshake-Phase)
+      → Connects negotiated transcript keys before (Ok next) after → keys.0.number ≡ 0
+      → IsLimitOf expectations.config.limits.max_records_per_key keys.0.secret.suite before.1.max_records
+      → SendsWithin after.1
+  connected_within negotiated _ (client, server) (inbound, outbound) after _ connects unused allowed =
+      by_result (replace_keys server inbound).0
+        (λ _ is.
+          let (_, (_, hash, _, _, _, leaves)) = rw is at connects in
+          let per_key = expectations.config.limits.max_records_per_key in
+          let suite' = client.secret.suite in
+          let left = answered negotiated.wants_certificate hash.bytes outbound in
+          λ two. subst (IsWithin per_key) (sym leaves) (subst (λ it. IsLimitOf per_key suite' it × (client.number < it))
+            (sym (answered_max negotiated.wants_certificate hash.bytes outbound))
+            (allowed, omega only (unused, two_left per_key suite' outbound.max_records two allowed))))
+        (λ _ is. let (_, (says, _)) = rw is at connects in absurd (grind only says))
+
+  finish_proves : (taken : Messages) (state : handshake-AwaitsFinished) (message : messages-HandshakeMessage)
+      (directions : Inbound × Outbound) (keys : TrafficKeys × TrafficKeys) (transcript : transcript-Transcript)
+      → IsSound taken (handshake-Handshake.Finished state) directions
+      → OpensData state.negotiated.session.master message directions.0.protection
+          (transcript_of state.negotiated) (Ok keys) transcript
+      → Proven (taken ++ [ message ])
+  finish_proves _ state message directions _ _
+      (agreement, server, earlier, certificate, verify, messages, taken_is, transcribes, certifies, signs,
+        (holds, _, (used, protected, same), _))
+      opens =
+      by_result (read_message message_kind-MessageKind.Finished read_finished message)
+        (λ received reads.
+          let (hash, hashes, checks) = rw reads at opens in
+          by_result (check_finished directions.0.protection hash.bytes received.verify_data)
+            (λ _ is.
+              let checked = rw protected at is in
+              let hash_is = hash_of agreement.it (messages ++ verify.encoding) (transcript_of state.negotiated)
+                    hash holds hashes in
+              by_bool (list_eq eqb received.verify_data (finished used.secret hash.bytes))
+                (λ equal.
+                  let gives = same_if_list_eq eqb received.verify_data (finished used.secret hash.bytes) equal
+                        λ _ _ same. grind_qf same in
+                  (agreement, server, earlier, [], certificate, verify, message, messages,
+                    ap (λ it. it ++ [ message ]) taken_is ∙ append_assoc earlier [ certificate, verify ] [ message ],
+                    transcribes, certifies, signs,
+                    (received, reads, gives ∙ ap₂ (λ secret bytes. finished secret bytes) same hash_is)))
+                (λ other. absurd (grind only (rw other at checked))))
+            (λ _ is. absurd (grind only ((rw is at checks).0))))
+        (λ _ is. absurd (grind only ((rw is at opens).0)))
+
+  -- What a step makes of a sound state is sound, and a client that it connects had the server proven.
+  pub step_sound : (taken : Messages) (state : handshake-Handshake) (message : messages-HandshakeMessage)
+      (before after : Inbound × Outbound) (next : handshake-Phase) → IsSound taken state before
+      → TakesMessage state message before (Ok next) after → PhaseIsSound (taken ++ [ message ]) next after
+  step_sound taken state message before after next sound takes = step_by message
+      (λ state before next after. IsSound taken state before → PhaseIsSound (taken ++ [ message ]) next after)
+      (retry_sound taken message) (agree_sound taken message) (extensions_sound taken message)
+      (λ state directions transcript _ _ adds (own, agrees).
+        (own, agreed_more taken message state.negotiated.session transcript directions adds agrees))
+      (λ state directions certificate server transcript reads searches adds (own, agrees).
+        let searches' = subst (λ it. SearchesChain it certificate (Ok server)) own searches in
+        (taken, message, refl, (certificate, reads, searches'),
+          agreed_more taken message state.negotiated.session transcript directions adds agrees))
+      (signature_sound taken message)
+      (λ state before after keys transcript opens connects sound.
+        let (agreement, _, _, _, _, _, _, _, _, _, (_, master, _, allowed)) = sound in
+        let session = state.negotiated.session in
+        let (unused, same) = opened_fresh session.master message before.0.protection session.transcript transcript
+            keys opens in
+        let suite_is : keys.0.secret.suite ≡ agreement.it = same ∙ ap (λ it. it.suite) master in
+        (finish_proves taken state message before keys transcript sound opens,
+          connected_within state.negotiated transcript keys before after _ connects unused
+            (subst (λ it. IsLimitOf expectations.config.limits.max_records_per_key it before.1.max_records)
+              (sym suite_is) allowed)))
+      state before after next takes sound

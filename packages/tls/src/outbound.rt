@@ -2,11 +2,13 @@
 
 use std::mem;
 
-use rattlebell__tls_keys::{TrafficKeys, TranscriptHash, TAG_LEN};
+use rattlebell__tls_keys::{SealRecordError, TrafficKeys, TranscriptHash, TAG_LEN};
 
 use crate::alert::AlertDescription;
 use crate::messages::{finished, KeyUpdate};
 use crate::record::{ContentType, Protection, CHANGE_CIPHER_SPEC, MAX_CONTENT_LEN};
+
+ghost { from native.List use length };
 
 /// The version in the header of the first record, for old middleboxes (RFC 8446, 5.1).
 const FIRST_RECORD_VERSION: [u8; 2] = [3, 1];
@@ -20,40 +22,62 @@ pub(crate) struct Outbound {
     /// How many records one key protects at most, its KeyUpdate included.
     max_records: u64,
     has_changed_cipher_spec: bool,
+    ghost has_update: { 2 ≤ max_records },
 }
 
 impl Outbound {
     /// The direction whose first record carries `client_hello`.
-    pub(crate) fn new(client_hello: &[u8]) -> Outbound {
+    pub(crate) fn new(client_hello: &[u8]) -> Outbound
+        ensures { result ≡ specs.new_outbound client_hello.now }
+    {
         let mut output = Vec::new();
         write_plain(&mut output, ContentType::Handshake, FIRST_RECORD_VERSION, client_hello);
         Outbound { protection: Protection::Plain, output, max_records: u64::MAX, has_changed_cipher_spec: false }
     }
 
     /// Hands over the bytes for the socket.
-    pub(crate) fn take(&mut self) -> Vec<u8> {
+    pub(crate) fn take(&mut self) -> Vec<u8>
+        ensures { result ≡ self.old.output }
+        ensures left { self.new ≡ record self.old { output = [] } }
+    {
         mem::take(&mut self.output)
     }
 
     /// Sends the ClientHello after a HelloRetryRequest.
-    pub(crate) fn send_second_hello(&mut self, client_hello: &[u8]) {
+    pub(crate) fn send_second_hello(&mut self, client_hello: &[u8])
+        ensures { self.new ≡ specs.send_second_hello client_hello.now self.old }
+    {
         self.change_cipher_spec();
         self.send_message(client_hello);
     }
 
-    /// Protects what follows with `keys`, each key for `max_records` records at most.
-    pub(crate) fn replace_keys(&mut self, keys: TrafficKeys, max_records: u64) {
-        self.protection = Protection::Keyed(keys);
+    /// Protects what follows with `keys`, and each key from here on for `max_records` records at most.
+    pub(crate) fn protect(&mut self, keys: TrafficKeys, max_records: u64)
+        requires { 2 ≤ max_records }
+        ensures { self.new ≡ record (specs.under keys self.old) { max_records = max_records } }
+    {
         self.max_records = max_records;
+        self.replace_keys(keys);
+    }
+
+    /// Protects what follows with `keys`.
+    pub(crate) fn replace_keys(&mut self, keys: TrafficKeys)
+        ensures { self.new ≡ specs.under keys self.old }
+    {
+        self.protection = Protection::Keyed(keys);
     }
 
     /// Sends a handshake message in records of its own.
-    pub(crate) fn send_message(&mut self, message: &[u8]) {
+    pub(crate) fn send_message(&mut self, message: &[u8])
+        ensures { self.new ≡ specs.send_message message.now self.old }
+    {
         self.send(ContentType::Handshake, message);
     }
 
     /// Sends the Finished of the client after the messages of `hash`, under the keys of the handshake.
-    pub(crate) fn send_finished(&mut self, hash: &TranscriptHash) {
+    pub(crate) fn send_finished(&mut self, hash: &TranscriptHash)
+        ensures { self.new ≡ specs.send_finished hash.now.bytes self.old }
+    {
         if let Protection::Keyed(keys) = &self.protection {
             let message = finished(&keys.finished(hash));
             self.send_message(&message);
@@ -61,7 +85,9 @@ impl Outbound {
     }
 
     /// Sends application data. Before the last record a key may protect, it updates the key.
-    pub(crate) fn send_data(&mut self, data: &[u8]) {
+    pub(crate) fn send_data(&mut self, data: &[u8])
+        ensures { self.new ≡ specs.send_data data.now self.old }
+    {
         for part in data.chunks(MAX_CONTENT_LEN) {
             if self.is_key_used_up() {
                 self.update_keys(KeyUpdate::NotRequested);
@@ -71,7 +97,9 @@ impl Outbound {
     }
 
     /// Whether the key may protect one record more and no other, the one of its KeyUpdate.
-    fn is_key_used_up(&self) -> bool {
+    fn is_key_used_up(&self) -> bool
+        ensures { result ≡ specs.is_used_up self.now }
+    {
         match &self.protection {
             Protection::Keyed(keys) => keys.sequence_number() >= self.max_records - 1,
             Protection::Plain | Protection::Ended => false,
@@ -79,7 +107,9 @@ impl Outbound {
     }
 
     /// Sends a KeyUpdate under the old key and goes on to the next one, 4.6.3. After the end it does nothing.
-    pub(crate) fn update_keys(&mut self, update: KeyUpdate) {
+    pub(crate) fn update_keys(&mut self, update: KeyUpdate)
+        ensures { self.new ≡ specs.send_key_update update self.old }
+    {
         self.send_message(&update.encode());
         if let Protection::Keyed(keys) = &mut self.protection {
             keys.update();
@@ -88,25 +118,33 @@ impl Outbound {
 
     /// Sends an alert and ends the direction. A close_notify follows a user_canceled, which says nothing about the end
     /// (6.1).
-    pub(crate) fn send_alert(&mut self, alert: AlertDescription) {
+    pub(crate) fn send_alert(&mut self, alert: AlertDescription)
+        ensures { self.new ≡ specs.send_alert alert self.old }
+    {
         self.send(ContentType::Alert, &alert.encode());
-        if alert == AlertDescription::UserCanceled {
+        if matches!(alert, AlertDescription::UserCanceled) {
             self.send(ContentType::Alert, &AlertDescription::CloseNotify.encode());
         }
         self.end();
     }
 
     /// Ends the direction: its keys are dropped, and nothing more is sent.
-    pub(crate) fn end(&mut self) {
+    pub(crate) fn end(&mut self)
+        ensures { self.new ≡ specs.end_outbound self.old }
+    {
         self.protection = Protection::Ended;
     }
 
-    pub(crate) fn is_ended(&self) -> bool {
+    pub(crate) fn is_ended(&self) -> bool
+        ensures { result ≡ specs.is_ended self.now.protection }
+    {
         matches!(self.protection, Protection::Ended)
     }
 
     /// Writes `content` as records, protected as the direction stands.
-    fn send(&mut self, content_type: ContentType, content: &[u8]) {
+    fn send(&mut self, content_type: ContentType, content: &[u8])
+        ensures { self.new ≡ specs.sent content_type content.now self.old }
+    {
         if matches!(self.protection, Protection::Keyed(_)) {
             self.change_cipher_spec();
         }
@@ -114,7 +152,12 @@ impl Outbound {
             Protection::Plain => write_plain(&mut self.output, content_type, RECORD_VERSION, content),
             Protection::Keyed(keys) => {
                 for part in content.chunks(MAX_CONTENT_LEN) {
-                    write_sealed(&mut self.output, keys, content_type, part);
+                    // No key gets this far: a part is short for its cipher, and the key is updated before its last
+                    // number. If one did, the direction would end here, since what follows a gap says something else.
+                    if write_sealed(&mut self.output, keys, content_type, part).is_err() {
+                        self.end();
+                        return;
+                    }
                 }
             }
             Protection::Ended => {}
@@ -123,7 +166,9 @@ impl Outbound {
 
     /// Sends the one change_cipher_spec of the compatibility mode, unless it was sent, before the second ClientHello
     /// or else the first protected record (D.4).
-    fn change_cipher_spec(&mut self) {
+    fn change_cipher_spec(&mut self)
+        ensures { self.new ≡ specs.change_cipher_spec self.old }
+    {
         if !self.has_changed_cipher_spec {
             self.has_changed_cipher_spec = true;
             write_plain(&mut self.output, ContentType::ChangeCipherSpec, RECORD_VERSION, &CHANGE_CIPHER_SPEC);
@@ -132,26 +177,46 @@ impl Outbound {
 }
 
 /// Writes `content` as records without protection.
-fn write_plain(output: &mut Vec<u8>, content_type: ContentType, version: [u8; 2], content: &[u8]) {
+fn write_plain(output: &mut Vec<u8>, content_type: ContentType, version: [u8; 2], content: &[u8])
+    ensures { output.new ≡ output.old ++ specs.plain_records version content_type content.now }
+{
     for part in content.chunks(MAX_CONTENT_LEN) {
         output.extend_from_slice(&header(content_type, version, part.len()));
         output.extend_from_slice(part);
     }
 }
 
-/// Writes `content`, at most `MAX_CONTENT_LEN` bytes, as one protected record without padding, 5.2.
-fn write_sealed(output: &mut Vec<u8>, keys: &mut TrafficKeys, content_type: ContentType, content: &[u8]) {
+/// Writes `content`, at most `MAX_CONTENT_LEN` bytes, as one protected record without padding, 5.2. After an `Err`
+/// nothing is written and the keys are as before.
+fn write_sealed(
+    output: &mut Vec<u8>,
+    keys: &mut TrafficKeys,
+    content_type: ContentType,
+    content: &[u8],
+) -> Result<(), SealRecordError>
+    ensures {
+        let expected = specs.sealed_record keys.old content_type content.now in
+        elim result [
+          | Ok _ ↦
+            (written : List ℕ) × (expected ≡ Some written) × (output.new ≡ output.old ++ written)
+            × (keys.new ≡ specs.after_record keys.old)
+          | Err _ ↦ (expected ≡ None) × (output.new ≡ output.old) × (keys.new ≡ keys.old)
+        ]
+    }
+{
     let mut plaintext = content.to_vec();
     plaintext.push(content_type.code());
     let header = header(ContentType::ApplicationData, RECORD_VERSION, plaintext.len() + TAG_LEN);
-    // A record is far below the longest message of a cipher, and the key is updated before its last number.
-    let sealed = keys.seal(&header, &plaintext).unwrap();
+    let sealed = keys.seal(&header, &plaintext)?;
     output.extend_from_slice(&header);
     output.extend_from_slice(&sealed);
+    Ok(())
 }
 
 /// The header of a record with `length` bytes after it, which are fewer than 2^16.
-fn header(content_type: ContentType, version: [u8; 2], length: usize) -> [u8; 5] {
+fn header(content_type: ContentType, version: [u8; 2], length: usize) -> [u8; 5]
+    ensures { result ≡ specs.record_header content_type version length }
+{
     let [major, minor] = version;
     let [high, low] = (length as u16).to_be_bytes();
     [content_type.code(), major, minor, high, low]
