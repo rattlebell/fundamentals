@@ -34,9 +34,10 @@ An implementation of `Digest` or `Compress` says what its results are through th
   `Rattle.std.specs.Lemmas.Streams`. One that clones a state asks for `core::clone::ExactClone` beside `Digest`.
 - `hashed-is` of `Rattle.rattlebell__sha2.specs.Lemmas.Messages` reads such a promise at one of the four functions, as
   `result ≡ sha256 message`. Beside it, `Lemmas.Digests` holds the length of each digest, and `Lemmas.Engines` that two
-  engines over one message are equal.
-- `Lemmas.HashFunctions` proves the code that `hash_functions!` writes. A package that calls the macro gives the ghost
-  members of its implementations in `specs/Impls.antt`, as this one does.
+  engines over one message are equal, where the compression allows one result for each block, as that of the four
+  functions does.
+- `Lemmas.HashFunctions` proves the code that `hash_functions!` writes, and names what its loops keep. A package that
+  calls the macro gives the ghost members of its implementations in `specs/Impls.antt`, as this one does.
 
 ## Example
 
