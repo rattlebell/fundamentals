@@ -1,3 +1,603 @@
 -- `TimeZone::from_transitions`: the zone that follows the transitions of a file.
 from RattleGenerated.Prelude use ThisTarget
-mod Transitions ⦃this_target : ThisTarget⦄ where
+mod Transitions {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.core.specs.Derive.Shapes use order_ends
+from Rattle.core.specs.Lemmas.Traits.Cmp use equals_itself, text_total
+from Rattle.core.specs.Lemmas.Traits.Hash use same_text
+from Rattle.core.specs.Sequences.Slice use Gets, HasAt
+from Rattle.core.specs.Traits.Cmp use is_gt
+from Rattle.rattlebell__datetime.specs.Instant use
+    DateTime, IsFromUnix, IsInstant, first_second, last_second, unix_seconds
+from Rattle.rattlebell__datetime.specs.Lemmas.Laws use field_order, in_range
+from Rattle.rattlebell__datetime.types use datetime-RangeError as RangeError
+from Rattle.rattlebell__timezone.crate.invariants.Zone {𝓁} use HasGone, staying
+use Rattle.rattlebell__timezone.crate.needs as needs
+from Rattle.rattlebell__timezone.specs.Lemmas.Moment use made_outside, moment_order, one_moment
+from Rattle.rattlebell__timezone.specs.Lemmas.Periods use
+    after_second, at_most_or_after, before_second, none_after
+from Rattle.rattlebell__timezone.specs.Lemmas.RuleChanges use rule_observes_once
+from Rattle.rattlebell__timezone.specs.Offset use IsOffset
+from Rattle.rattlebell__timezone.specs.Reading use first_moment, moment
+from Rattle.rattlebell__timezone.specs.Rule use IsRule, RuleObserves
+from Rattle.rattlebell__timezone.specs.TimeZone use
+    Follows, GoesOn, IsZone, Observes, Zone, ended_after, first_instant, last_start, last_transition,
+    later_of, second_of, type_after
+from Rattle.rattlebell__timezone.types use
+    local_type-LocalTimeType as LocalTimeType, rule-Rule as Rule, zone-Ended as Ended, zone-Transition as Transition
+from RattleGenerated.Prelude use Err, Ok
+from RattleIntegers.Integer use leb_ℤ, ltb_ℤ, pos, ℤ, ◌<ℤ◌, ◌≤ℤ◌
+from RattleIntegers.Proofs.Integer use integers
+from RattleLanguage.Options use any
+from RattleOwnership.References use RefValue
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length, length-append, take
+from native.Nat use eq-or-lt_of_le
+from std.Bool use Bool, cond, false, or-true, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Elements of an appended list
+
+mod _ {A : Type 0} where
+  in_front : (front back : List A) {i : ℕ} {x : A} → HasAt front i x → HasAt (front ++ back) i x
+  in_front [] _ at = absurd (grind only at)
+  in_front (_ ∷ _) _ {i = zero} at = at
+  in_front (_ ∷ front) back {i = suc i} at = in_front front back {i = i} at
+
+  at_end : (front back : List A) (x : A) → HasAt (front ++ x ∷ back) (length front) x
+  at_end [] _ _ = refl
+  at_end (_ ∷ front) back x = at_end front back x
+
+  in_front_or_last : (front : List A) (last : A) {i : ℕ} {x : A} → HasAt (front ++ [ last ]) i x
+      → HasAt front i x ⊎ ((i ≡ length front) × (x ≡ last))
+  in_front_or_last [] _ {i = zero} at = inr (refl, grind only at)
+  in_front_or_last [] _ {i = suc _} at = absurd (grind only at)
+  in_front_or_last (_ ∷ _) _ {i = zero} at = inl at
+  in_front_or_last (_ ∷ front) last {i = suc i} at =
+      elim (in_front_or_last front last {i = i} at) [
+      | inl holds ↦ inl holds
+      | inr (is_end, is_last) ↦ inr (ap suc is_end, is_last) ]
+
+  is_within : (list : List A) {i : ℕ} {x : A} → HasAt list i x → i < length list
+  is_within [] at = absurd (grind only at)
+  is_within (_ ∷ _) {i = zero} _ = omega
+  is_within (_ ∷ rest) {i = suc i} at = omega only (is_within rest {i = i} at)
+
+-- ---- One more transition
+
+abbrev AreUpTo : List Transition → (second : ℤ) → Type 0
+AreUpTo seen second = (i : ℕ) (x : Transition) → HasAt seen i x → x.at ≤ℤ second
+
+type_after_next : (first : LocalTimeType) (seen : List Transition) (next : Transition) (second : ℤ)
+    → AreUpTo seen next.at
+    → type_after first (seen ++ [ next ]) second
+      ≡ cond (leb_ℤ next.at second) next.local_type (type_after first seen second)
+type_after_next _ [] _ _ _ = refl
+type_after_next first (x ∷ seen) next second upto =
+    grind only (integers, upto 0 x refl,
+      type_after_next x.local_type seen next second (λ i y at. upto (suc i) y at))
+
+-- One that lies after the second and all behind it change nothing there.
+type_before : (first : LocalTimeType) (seen rest : List Transition) (next : Transition) (second : ℤ)
+    → second <ℤ next.at → type_after first (seen ++ next ∷ rest) second ≡ type_after first seen second
+type_before _ [] _ _ _ behind = grind only (integers, behind)
+type_before first (x ∷ seen) rest next second behind =
+    grind only (type_before x.local_type seen rest next second behind)
+
+last_start_next : (seen : List Transition) (next : Transition) → AreUpTo seen next.at → next.at ≤ℤ last_second
+    → last_start (seen ++ [ next ]) ≡ later_of next.at first_second
+last_start_next [] _ _ within = grind only (integers, within)
+last_start_next (x ∷ seen) next upto within =
+    grind only (integers, within, upto 0 x refl, last_start_next seen next (λ i y at. upto (suc i) y at) within)
+
+last_start_stays : (seen rest : List Transition) (next : Transition) → last_second <ℤ next.at
+    → last_start (seen ++ next ∷ rest) ≡ last_start seen
+last_start_stays [] _ _ behind = grind only (integers, behind)
+last_start_stays (x ∷ seen) rest next behind = grind only (last_start_stays seen rest next behind)
+
+last_start_upto : (seen : List Transition) (second : ℤ) → AreUpTo seen second → first_second ≤ℤ second
+    → last_start seen ≤ℤ second
+last_start_upto [] _ _ from = from
+last_start_upto (x ∷ seen) second upto from =
+    grind only (integers, upto 0 x refl, from, last_start_upto seen second (λ i y at. upto (suc i) y at) from)
+
+last_is_next : (seen : List Transition) (next : Transition) → last_transition (seen ++ [ next ]) ≡ some next
+last_is_next [] _ = refl
+last_is_next (_ ∷ []) _ = refl
+last_is_next (_ ∷ x ∷ seen) next = last_is_next (x ∷ seen) next
+
+no_last : (seen : List Transition) → last_transition seen ≡ none → last_start seen ≡ first_second
+no_last [] _ = refl
+no_last (_ ∷ []) is = absurd (grind only is)
+no_last (_ ∷ x ∷ seen) is = absurd (never x seen is) where
+  never : (x : Transition) (seen : List Transition) → last_transition (x ∷ seen) ≡ none → ⊥
+  never _ [] is = grind only is
+  never _ (y ∷ seen) is = never y seen is
+
+any_behind : (seen rest : List Transition) (next : Transition) → last_second <ℤ next.at
+    → any (λ it. ltb_ℤ last_second it.at) (seen ++ next ∷ rest) ≡ true
+any_behind [] _ _ behind = grind only (integers, behind)
+any_behind (x ∷ seen) rest next behind = grind only (any_behind seen rest next behind, or-true)
+
+none_behind : (seen : List Transition) → AreUpTo seen last_second → any (λ it. ltb_ℤ last_second it.at) seen ≡ false
+none_behind [] _ = refl
+none_behind (x ∷ seen) upto =
+    grind only (integers, upto 0 x refl, none_behind seen (λ i y at. upto (suc i) y at))
+
+-- ---- One more local time that ended
+
+ended_after_next : (ended : List Ended) (next : Ended) (place : ℤ)
+    → ended_after (ended ++ [ next ]) place
+      ≡ elim (ended_after ended place) [
+        some it ↦ some it
+      | none ↦ cond (ltb_ℤ place (moment next.end)) (some next) none ]
+ended_after_next [] _ _ = refl
+ended_after_next (x ∷ ended) next place = grind only (ended_after_next ended next place)
+
+-- ---- What the loop does with the transition `next`, whose instant is `at`
+
+-- Once the last change is taken back when it lies at the same instant.
+record IsReady (first : LocalTimeType) (seen : List Transition) (ended : List Ended) (at : DateTime)
+    (current : LocalTimeType) : Type 0 where
+  in_order : IsZone (staying ended at current)
+  strictly : (i : ℕ) (x : Ended) → HasAt ended i x → moment x.end <ℤ moment at
+  before : (place : ℤ) → first_moment ≤ℤ place → place <ℤ moment at
+      → Observes (staying ended at current) place (type_after first seen (second_of place))
+
+-- With no change at that instant, nothing is taken back.
+kept : (first : LocalTimeType) (seen : List Transition) (ended : List Ended) (rule_from at : DateTime)
+    (current : LocalTimeType) → HasGone first seen ended rule_from current → IsInstant at → at.nanosecond ≡ 0
+    → ((i : ℕ) (x : Ended) → HasAt ended i x → moment x.end <ℤ moment at) → IsReady first seen ended at current
+kept first seen ended rule_from at current gone is_at on_second strict = record {
+  in_order = record {
+    ascending = gone.in_order.ascending;
+    after_first = gone.in_order.after_first;
+    before_rule = λ i x at_i. grind only (integers, strict i x at_i);
+    on_seconds = gone.in_order.on_seconds;
+    rule_on_second = on_second;
+    from_instant = is_at;
+    offsets = gone.in_order.offsets;
+    is_rule = gone.in_order.is_rule;
+    changes = gone.in_order.changes;
+    last_changes = gone.in_order.last_changes;
+  };
+  strictly = strict;
+  before = λ place from until. elim (at_most_or_after (moment rule_from) place) [
+    | inl past ↦
+        rw (none_after ended place (λ i x at_i. grind only (integers, gone.in_order.before_rule i x at_i, past)))
+          (gone.from_then (second_of place)
+            (before_second place (unix_seconds rule_from)
+              (grind only (integers, past, gone.in_order.rule_on_second))))
+    | inr early ↦ gone.before place from early ];
+}
+
+-- Without the last change, what it ended goes on.
+popped : (first : LocalTimeType) (seen : List Transition) (front : List Ended) (last : Ended) (rule_from at : DateTime)
+    (current : LocalTimeType) → HasGone first seen (front ++ [ last ]) rule_from current → IsInstant at
+    → last.end ≡ at → IsReady first seen front at last.local_type
+popped first seen front last rule_from at current gone is_at same = record {
+  in_order = record {
+    ascending = λ i j x y order at_i at_j.
+        zone.ascending i j x y order (in_front front [ last ] at_i) (in_front front [ last ] at_j);
+    after_first = λ i x at_i. zone.after_first i x (in_front front [ last ] at_i);
+    before_rule = λ i x at_i. grind only (integers, earlier i x at_i);
+    on_seconds = λ i x at_i. zone.on_seconds i x (in_front front [ last ] at_i);
+    rule_on_second = rw (sym same) (zone.on_seconds (length front) last last_at);
+    from_instant = is_at;
+    offsets = λ i x at_i. zone.offsets i x (in_front front [ last ] at_i);
+    is_rule = zone.offsets (length front) last last_at;
+    changes = λ i x y at_i at_j. zone.changes i x y (in_front front [ last ] at_i) (in_front front [ last ] at_j);
+    last_changes = λ i x at_i is_end. zone.changes i x last (in_front front [ last ] at_i) (rw is_end last_at);
+  };
+  strictly = earlier;
+  before = λ place from until. by_end place until (ended_after front place) refl
+      (gone.before place from (grind only (integers, until, last_before)));
+} where
+  zone : IsZone (staying (front ++ [ last ]) rule_from current)
+  zone = gone.in_order
+
+  last_at : HasAt (front ++ [ last ]) (length front) last
+  last_at = at_end front [] last
+
+  last_before : moment at ≤ℤ moment rule_from
+  last_before = rw (sym same) (zone.before_rule (length front) last last_at)
+
+  earlier : (i : ℕ) (x : Ended) → HasAt front i x → moment x.end <ℤ moment at
+  earlier i x at_i =
+      rw (sym same)
+        (zone.ascending i (length front) x last (is_within front at_i) (in_front front [ last ] at_i) last_at)
+
+  by_end : (place : ℤ) → place <ℤ moment at → (found : Option Ended) → ended_after front place ≡ found
+      → {type : LocalTimeType} → Observes (staying (front ++ [ last ]) rule_from current) place type
+      → Observes (staying front at last.local_type) place type
+  by_end place until found is observed =
+      grind only (integers, until, found, is, same, ended_after_next front last place, observed)
+
+mod _ (first : LocalTimeType) (seen : List Transition) (next : Transition) (at : DateTime) (is_at : IsInstant at)
+    (upto : AreUpTo seen next.at) (within : next.at ≤ℤ last_second) (on_second : at.nanosecond ≡ 0)
+    (at_is : unix_seconds at ≡ later_of next.at first_second) (is_offset : IsOffset next.local_type.utc_offset) where
+  same_before : (place : ℤ) → first_moment ≤ℤ place → place <ℤ moment at
+      → type_after first (seen ++ [ next ]) (second_of place) ≡ type_after first seen (second_of place)
+  same_before place from until =
+      grind only (integers, type_after_next first seen next (second_of place) upto, at_is,
+        before_second place first_second from,
+        after_second place (unix_seconds at) (grind only (integers, until, on_second)))
+
+  gone_on : (ended : List Ended) → IsZone (staying ended at next.local_type)
+      → ((place : ℤ) → first_moment ≤ℤ place → place <ℤ moment at
+        → Observes (staying ended at next.local_type) place (type_after first seen (second_of place)))
+      → HasGone first (seen ++ [ next ]) ended at next.local_type
+  gone_on ended in_order before = record {
+    in_order = in_order;
+    rule_from_is = at_is ∙ sym (last_start_next seen next upto within);
+    within = λ i x at_i. elim (in_front_or_last seen next at_i) [
+      | inl earlier ↦ grind only (integers, at_is, upto i x earlier)
+      | inr (_, is) ↦ grind only (integers, at_is, is) ];
+    before = λ place from until. rw (same_before place from until) (before place from until);
+    from_then = λ second from. grind only (integers, type_after_next first seen next second upto, at_is, from);
+    last = λ it is. grind only (last_is_next seen next, is, at_is);
+  }
+
+  -- The local time changes, after the first instant.
+  pushed : (ended : List Ended) (current : LocalTimeType) → IsReady first seen ended at current
+      → next.local_type ≢ current → first_moment <ℤ moment at
+      → HasGone first (seen ++ [ next ]) (ended ++ [ record { local_type = current; end = at; } ]) at next.local_type
+  pushed ended current ready changes after_first = gone_on (ended ++ [ last ]) (record {
+    ascending = λ i j x y order at_i at_j.
+        elim (in_front_or_last ended last at_i) [
+        | inl front ↦ elim (in_front_or_last ended last at_j) [
+            | inl front' ↦ zone.ascending i j x y order front front'
+            | inr (_, is) ↦ rw is (ready.strictly i x front) ]
+        | inr (is_end, _) ↦ absurd (nothing_behind (omega only (order, is_end)) at_j) ];
+    after_first = λ i x at_i. elim (in_front_or_last ended last at_i) [
+      | inl front ↦ zone.after_first i x front
+      | inr (_, is) ↦ rw is after_first ];
+    before_rule = λ i x at_i. elim (in_front_or_last ended last at_i) [
+      | inl front ↦ zone.before_rule i x front
+      | inr (_, is) ↦ rw is (grind only integers) ];
+    on_seconds = λ i x at_i. elim (in_front_or_last ended last at_i) [
+      | inl front ↦ zone.on_seconds i x front
+      | inr (_, is) ↦ rw is on_second ];
+    rule_on_second = on_second;
+    from_instant = is_at;
+    offsets = λ i x at_i. elim (in_front_or_last ended last at_i) [
+      | inl front ↦ zone.offsets i x front
+      | inr (_, is) ↦ rw is zone.is_rule ];
+    is_rule = is_offset;
+    changes = λ i x y at_i at_j. elim (in_front_or_last ended last at_i) [
+      | inl front ↦ elim (in_front_or_last ended last at_j) [
+          | inl front' ↦ zone.changes i x y front front'
+          | inr (is_end, is) ↦ rw is (zone.last_changes i x front is_end) ]
+      | inr (is_end, _) ↦ absurd (nothing_behind (omega only is_end) at_j) ];
+    last_changes = λ i x at_i is_last. elim (in_front_or_last ended last at_i) [
+      | inl front ↦ absurd (omega only (is_last, length-append ended [ last ], is_within ended front))
+      | inr (_, is) ↦ rw is (λ same. changes (sym same)) ];
+  }) λ place from until.
+      by_end place until (ended_after ended place) refl (ready.before place from until) where
+    last : Ended
+    last = record { local_type = current; end = at; }
+
+    zone : IsZone (staying ended at current)
+    zone = ready.in_order
+
+    nothing_behind : {j : ℕ} {y : Ended} → length ended < j → HasAt (ended ++ [ last ]) j y → ⊥
+    nothing_behind behind at_j =
+        absurd (omega only (behind, is_within (ended ++ [ last ]) at_j, length-append ended [ last ]))
+
+    by_end : (place : ℤ) → place <ℤ moment at → (found : Option Ended) → ended_after ended place ≡ found
+        → {type : LocalTimeType} → Observes (staying ended at current) place type
+        → Observes (staying (ended ++ [ last ]) at next.local_type) place type
+    by_end place until found is observed =
+        grind only (integers, until, found, is, ended_after_next ended last place, observed)
+
+  -- It stays, or nothing lies before the instant.
+  stayed : (ended : List Ended) (current : LocalTimeType) → IsReady first seen ended at current
+      → (next.local_type ≡ current) ⊎ (moment at ≤ℤ first_moment)
+      → HasGone first (seen ++ [ next ]) ended at next.local_type
+  stayed ended current ready (inl same) =
+      gone_on ended (rw same ready.in_order) (λ place from until. rw same (ready.before place from until))
+  stayed ended current ready (inr at_first) = gone_on ended (record {
+    ascending = λ i _ x _ _ at_i _. absurd (nothing i x at_i);
+    after_first = λ i x at_i. absurd (nothing i x at_i);
+    before_rule = λ i x at_i. absurd (nothing i x at_i);
+    on_seconds = λ i x at_i. absurd (nothing i x at_i);
+    rule_on_second = on_second;
+    from_instant = is_at;
+    offsets = λ i x at_i. absurd (nothing i x at_i);
+    is_rule = is_offset;
+    changes = λ i x _ at_i _. absurd (nothing i x at_i);
+    last_changes = λ i x at_i _. absurd (nothing i x at_i);
+  }) λ place from until. absurd (grind only (integers, from, until, at_first)) where
+    nothing : (i : ℕ) (x : Ended) → HasAt ended i x → ⊥
+    nothing i x at_i =
+        grind only (integers, ready.in_order.after_first i x at_i, ready.strictly i x at_i, at_first)
+
+-- ---- The two ends
+
+-- A transition after the years ends the walk.
+finished_early : (first : LocalTimeType) (seen rest : List Transition) (next : Transition) (rule : Rule)
+    (ended : List Ended) (rule_from : DateTime) (current : LocalTimeType)
+    → HasGone first seen ended rule_from current → last_second <ℤ next.at
+    → Follows first (seen ++ next ∷ rest) rule (staying ended rule_from current)
+finished_early first seen rest next rule ended rule_from current gone behind = record {
+  rule_from = grind only (integers, gone.in_order.rule_on_second, gone.rule_from_is,
+    last_start_stays seen rest next behind);
+  rule_is = rw (any_behind seen rest next behind, type_before first seen rest next last_second behind,
+      gone.from_then last_second (in_range rule_from gone.in_order.from_instant).1) refl;
+  observes = λ place from until.
+      let early : second_of place <ℤ next.at =
+        grind only (integers, behind, (in_range rule_from gone.in_order.from_instant).1,
+          after_second place (unix_seconds rule_from)
+            (grind only (integers, until, gone.in_order.rule_on_second))) in
+      rw (type_before first seen rest next (second_of place) early) (gone.before place from until);
+}
+
+-- Else the rule takes over from the last one, whose local time it gives.
+rule_goes_on : (first : LocalTimeType) (seen : List Transition) (rule : Rule) (ended : List Ended)
+    (rule_from : DateTime) (current : LocalTimeType)
+    → HasGone first seen ended rule_from current → GoesOn seen rule → first_second <ℤ unix_seconds rule_from
+    → RuleObserves rule (unix_seconds rule_from) current
+rule_goes_on first seen rule ended rule_from current gone goes_on after = by_last (last_transition seen) refl where
+  by_last : (last : Option Transition) → last_transition seen ≡ last
+      → RuleObserves rule (unix_seconds rule_from) current
+  by_last none is = absurd (grind only (integers, after, gone.rule_from_is, no_last seen is))
+  by_last (some last) is =
+      let (type_is, from_is) = gone.last last is in
+      let same : unix_seconds rule_from ≡ last.at = grind only (integers, from_is, after) in
+      let observed : RuleObserves rule last.at last.local_type = rw is at goes_on in
+      rw (same, sym type_is) observed
+
+finished : (first : LocalTimeType) (seen : List Transition) (rule : Rule) (ended : List Ended) (rule_from : DateTime)
+    (current : LocalTimeType)
+    → HasGone first seen ended rule_from current → IsRule rule → GoesOn seen rule
+    → let zone : Zone = record { ended = ended; rule_from = rule_from; rule = rule; } in
+      IsZone zone × Follows first seen rule zone
+finished first seen rule ended rule_from current gone is_rule goes_on =
+    (record {
+      ascending = gone.in_order.ascending;
+      after_first = gone.in_order.after_first;
+      before_rule = gone.in_order.before_rule;
+      on_seconds = gone.in_order.on_seconds;
+      rule_on_second = gone.in_order.rule_on_second;
+      from_instant = gone.in_order.from_instant;
+      offsets = gone.in_order.offsets;
+      is_rule = is_rule;
+      changes = gone.in_order.changes;
+      last_changes = λ i x at_i is_last observed.
+          let after : first_second <ℤ unix_seconds rule_from =
+            grind only (integers, gone.in_order.after_first i x at_i, gone.in_order.before_rule i x at_i,
+              gone.in_order.rule_on_second) in
+          gone.in_order.last_changes i x at_i is_last
+            (rule_observes_once rule (unix_seconds rule_from) x.local_type current observed (observed_there after));
+    }, record {
+      rule_from = grind only (integers, gone.in_order.rule_on_second, gone.rule_from_is);
+      rule_is = rw (none_behind seen (λ i x at_i.
+        grind only (integers, gone.within i x at_i, (in_range rule_from gone.in_order.from_instant).1))) refl;
+      observes = λ place from until.
+          by_end place from until (ended_after ended place) refl (gone.before place from until);
+    }) where
+  observed_there : first_second <ℤ unix_seconds rule_from → RuleObserves rule (unix_seconds rule_from) current
+  observed_there = rule_goes_on first seen rule ended rule_from current gone goes_on
+
+  by_end : (place : ℤ) → first_moment ≤ℤ place → place <ℤ moment rule_from
+      → (found : Option Ended) → ended_after ended place ≡ found
+      → {type : LocalTimeType} → Observes (staying ended rule_from current) place type
+      → Observes (record { ended = ended; rule_from = rule_from; rule = rule; }) place type
+  by_end _ _ _ (some _) found observed = rw found (rw found at observed)
+  by_end place from until none found {type = type} observed =
+      let early = after_second place (unix_seconds rule_from)
+        (grind only (integers, until, gone.in_order.rule_on_second)) in
+      let after : first_second <ℤ unix_seconds rule_from =
+        grind only (integers, early, before_second place first_second from) in
+      let there : later_of (second_of place) (unix_seconds rule_from) ≡ unix_seconds rule_from =
+        grind only (integers, early) in
+      let same : type ≡ current = rw found at observed in
+      rw (found, there, same) (observed_there after)
+
+-- ---- What the calls of the loop give
+
+-- `at` is the instant of a transition at `second`, or the first there is for one before the years.
+record IsInstantOf (second : ℤ) (at : DateTime) : Type 0 where
+  within : second ≤ℤ last_second
+  on_second : at.nanosecond ≡ 0
+  is : unix_seconds at ≡ later_of second first_second
+
+instant_of : (second : ℤ) (at : DateTime) → IsFromUnix second 0 (Ok at) → IsInstantOf second at
+instant_of second at (is_at, second_is, nanosecond) =
+    let (from, to) = in_range at is_at in
+    record {
+      within = rw (sym second_is) to;
+      on_second = nanosecond;
+      is = grind only (integers, second_is, from);
+    }
+
+first_of : (second : ℤ) (error : RangeError) (at : DateTime) → IsFromUnix second 0 (Err error) → second <ℤ pos 0
+    → at ≡ first_instant → IsInstantOf second at
+first_of second error at refused early at_is =
+    let (outside, _) = made_outside second 0 error omega refused in
+    record {
+      within = grind only (integers, early);
+      on_second = ap (λ it. it.nanosecond) at_is;
+      is = grind only (integers, early, outside, at_is);
+    }
+
+mod _ {A : Type 0} where
+  split_behind : (x : A) (rest : List A) {last : A} → get_elem? (x ∷ rest) (length rest) ≡ some last
+      → x ∷ rest ≡ take (length rest) (x ∷ rest) ++ [ last ]
+  split_behind _ [] is = grind only is
+  split_behind x (y ∷ rest) is = ap (λ it. x ∷ it) (split_behind y rest is)
+
+  split_last : (list : List A) {last : A} → HasAt list (length list - 1) last
+      → list ≡ take (length list - 1) list ++ [ last ]
+  split_last [] is = absurd (grind only is)
+  split_last (x ∷ rest) is =
+      let place : suc (length rest) - 1 ≡ length rest = omega in
+      rw place (split_behind x rest (rw place at is))
+
+-- The last change lies at another instant, so each lies before it.
+strictly_before : (first : LocalTimeType) (seen : List Transition) (ended : List Ended) (rule_from at : DateTime)
+    (current : LocalTimeType) → HasGone first seen ended rule_from current → IsInstant at → at.nanosecond ≡ 0
+    → unix_seconds rule_from ≤ℤ unix_seconds at
+    → ((i : ℕ) (x : Ended) → HasAt ended i x → IsInstant x.end)
+    → ((x : Ended) → HasAt ended (length ended - 1) x → x.end ≢ at)
+    → (i : ℕ) (x : Ended) → HasAt ended i x → moment x.end <ℤ moment at
+strictly_before first seen ended rule_from at current gone is_at on_second later each apart i x at_i =
+    elim (at_most_or_after (moment at) (moment x.end)) [
+    | inl met ↦ absurd (by_place (eq-or-lt_of_le (is_within ended at_i)) (grind only (integers, met, upto i x at_i)))
+    | inr before ↦ before ] where
+  upto : (j : ℕ) (y : Ended) → HasAt ended j y → moment y.end ≤ℤ moment at
+  upto j y at_j =
+      grind only (integers, gone.in_order.before_rule j y at_j, gone.in_order.rule_on_second, on_second, later)
+
+  by_place : (suc i ≡ length ended) ⊎ (suc i < length ended) → moment x.end ≡ moment at → ⊥
+  by_place (inl is_last) met =
+      let place : length ended - 1 ≡ i = omega only is_last in
+      apart x (rw place at_i) (one_moment x.end at (each i x at_i) is_at met)
+  by_place (inr inner) met =
+      let y = get_or ended (suc i) x in
+      let at_next : HasAt ended (suc i) y = get_elem?-eq-get_or ended x inner in
+      grind only (integers, met, upto (suc i) y at_next, gone.in_order.ascending i (suc i) x y omega at_i at_next)
+
+is_after_first : (at : DateTime) → IsInstant at → (answer : Bool)
+    → answer ≡ is_gt (some (field_order at first_instant)) → answer ≡ ltb_ℤ first_moment (moment at)
+is_after_first at is answer given =
+    given ∙ ap (λ order. is_gt (some order)) (moment_order at first_instant is omega) ∙ grind only integers
+
+-- The last change by what `last` finds.
+mod _ (ended : List Ended) (at : DateTime) where
+  last_meets : (found : Option (RefValue Ended))
+      → Gets (0 < length ended) (λ it. HasAt ended (length ended - 1) it.now) found → found ≢ none
+      → ((it : RefValue Ended) → found ≡ some it → it.now.end ≡ at)
+      → (last : Ended) × HasAt ended (length ended - 1) last × (last.end ≡ at)
+  last_meets (some it) (_, at_last) _ meets = (it.now, at_last, meets it refl)
+  last_meets none _ is_some _ = absurd (is_some refl)
+
+  last_is_apart : (found : Option (RefValue Ended))
+      → Gets (0 < length ended) (λ it. HasAt ended (length ended - 1) it.now) found
+      → ((it : RefValue Ended) → found ≡ some it → it.now.end ≢ at)
+      → (x : Ended) → HasAt ended (length ended - 1) x → x.end ≢ at
+  last_is_apart (some it) (_, at_last) differs x at_x same = differs it refl (grind only (at_last, at_x, same))
+  last_is_apart none empty _ x at_x _ = empty (omega only (is_within ended at_x))
+
+pub zone-impl-TimeZone-from_transitions-returns-else-at-lt0 :
+    needs.zone-impl-TimeZone-from_transitions-returns-else-at-lt0-goal {𝓁}
+zone-impl-TimeZone-from_transitions-returns-else-at-lt0 known =
+    let (seen, all, gone) = known.loop-transition.invariant in
+    let next = known.in-Some.field-0 in
+    let rest = known.borrow-next.new in
+    let is_next : known.loop-transition.transition-iterator ≡ next ∷ rest =
+      (rw known.in-Some.is at known.next.ensures.value).lower in
+    let (outside, _) =
+      made_outside next.at 0 known.in-Err.field-0 omega (rw known.in-Err.is at known.from_unix.ensures.value) in
+    let behind : last_second <ℤ next.at = grind only (integers, outside, known.if-at-lt0.is) in
+    rw (all ∙ ap (λ it. seen ++ it) is_next)
+      (finished_early known.args.first seen rest next known.args.rule known.loop-transition.ended
+        known.loop-transition.rule_from known.loop-transition.current gone behind)
+
+pub zone-impl-TimeZone-from_transitions-loop-transition-preserved :
+    needs.zone-impl-TimeZone-from_transitions-loop-transition-preserved-goal {𝓁}
+zone-impl-TimeZone-from_transitions-loop-transition-preserved known =
+    let (seen, all, gone) = known.loop-transition.invariant in
+    let first = known.args.first in
+    let ended = known.loop-transition.ended in
+    let rule_from = known.loop-transition.rule_from in
+    let current = known.loop-transition.current in
+    let next = known.in-Some.field-0 in
+    let rest = known.borrow-next.new in
+    let at = known.after-match-from_unix.at in
+    let is_at : IsInstant at = known.ranges-after-match-from_unix.at-facts in
+    let is_next : known.loop-transition.transition-iterator ≡ next ∷ rest =
+      (rw known.in-Some.is at known.next.ensures.value).lower in
+    let placed : known.args.transitions ≡ seen ++ next ∷ rest = all ∙ ap (λ it. seen ++ it) is_next in
+    let upto : AreUpTo seen next.at =
+      λ i x at_i. (rw placed at known.requires.in_order) i (length seen) x next (is_within seen at_i)
+        (in_front seen (next ∷ rest) at_i) (at_end seen rest next) in
+    let is_offset : IsOffset next.local_type.utc_offset =
+      (rw placed at known.requires.in_range) (length seen) next (at_end seen rest next) in
+    let instant : IsInstantOf next.at at = elim known.after-match-from_unix.branch [
+      | inl way ↦
+          rw way.at-is (instant_of next.at way.in-Ok.field-0 (rw way.in-Ok.is at known.from_unix.ensures.value))
+      | inr way ↦
+          first_of next.at way.in-Err.field-0 at (rw way.in-Err.is at known.from_unix.ensures.value)
+            way.if-at-lt0.is way.at-is ] in
+    let later : unix_seconds rule_from ≤ℤ unix_seconds at =
+      rw (gone.rule_from_is, instant.is)
+        (last_start_upto seen (later_of next.at first_second) (λ i x at_i. grind only (integers, upto i x at_i))
+          (grind only integers)) in
+    let same : known.deref.result.now ≡ ended = known.deref.ensures.value in
+    let each : (i : ℕ) (x : Ended) → HasAt ended i x → IsInstant x.end =
+      λ i x at_i. known.deref.range-items-end-facts i x (rw same at_i) in
+    let ready : IsReady first seen known.if-is_some_and.ended at known.if-is_some_and.current =
+      elim known.if-is_some_and.branch [
+      | inl way ↦
+          let (last, at_last, meets) =
+            last_meets ended at known.last.result (rw same at known.last.ensures.value)
+              (λ is. grind only ((rw is at known.is_some_and.ensures.value).0, way.if-is_some_and.is))
+              (λ it is.
+                let call = (rw is at known.is_some_and.ensures.value).lower in
+                grind only (call.self-returns, call.eq.ensures, way.if-is_some_and.is)) in
+          let gone_before = rw (split_last ended at_last) at gone in
+          rw (way.ended-is, way.current-is, way.pop.ensures.rest)
+            (elim way.after-match-pop.branch [
+            | inl it ↦
+                let popped_is : it.in-Some-pop.field-0 ≡ last =
+                  grind only (it.in-Some-pop.is, way.pop.ensures.last, at_last) in
+                rw (it.current-is, popped_is)
+                  (popped first seen (take (length ended - 1) ended) last rule_from at current gone_before is_at meets)
+            | inr it ↦ absurd (grind only (it.in-None.is, way.pop.ensures.last, at_last)) ])
+      | inr way ↦
+          rw (way.ended-is, way.current-is)
+            (kept first seen ended rule_from at current gone is_at instant.on_second
+              (strictly_before first seen ended rule_from at current gone is_at instant.on_second later each
+                (last_is_apart ended at known.last.result (rw same at known.last.ensures.value)
+                  (λ it is same_end.
+                    let call = (rw is at known.is_some_and.ensures.value).lower in
+                    grind only (call.self-returns, call.eq.ensures, way.if-is_some_and.is, same_end))))) ] in
+    let gone_next :
+        HasGone first (seen ++ [ next ]) known.after-if-not-eq.ended at next.local_type =
+      elim known.after-if-not-eq.branch [
+      | inl way ↦
+          rw way.ended-is
+            (rw way.push.ensures.value
+              (pushed first seen next at is_at upto instant.within instant.on_second instant.is is_offset
+                known.if-is_some_and.ended known.if-is_some_and.current ready
+                (λ is. grind only (way.if-not-eq.is, known.eq.ensures.value, is,
+                  equals_itself text_total next.local_type.designation))
+                (grind only (integers, way.if-gt.is,
+                  is_after_first at is_at way.gt.result (grind only (way.gt.ensures.value, order_ends))))))
+      | inr way ↦
+          rw way.ended-is
+            (stayed first seen next at is_at upto instant.within instant.on_second instant.is is_offset
+              known.if-is_some_and.ended known.if-is_some_and.current ready
+              (elim way.not-then-not-eq.branch [
+              | inl it ↦
+                  inl (grind only (it.if-not-eq.is, known.eq.ensures.value,
+                    same_text next.local_type.designation known.if-is_some_and.current.designation))
+              | inr it ↦
+                  inr (grind only (integers, it.if-gt.is,
+                    is_after_first at is_at it.gt.result (grind only (it.gt.ensures.value, order_ends)))) ])) ] in
+    (seen ++ [ next ], placed ∙ sym (append_assoc seen [ next ] rest), gone_next)
+
+pub zone-impl-TimeZone-from_transitions-invariant_of-result-2 :
+    needs.zone-impl-TimeZone-from_transitions-invariant_of-result-2-goal {𝓁}
+zone-impl-TimeZone-from_transitions-invariant_of-result-2 known =
+    let (seen, all, gone) = known.loop-transition.invariant in
+    let whole : known.args.transitions ≡ seen =
+      all ∙ ap (λ it. seen ++ it) (rw known.in-None-next.is at known.next.ensures.value).lower.0 ∙ append-nil seen in
+    record {
+      in_order =
+        (finished known.args.first seen known.args.rule known.loop-transition.ended known.loop-transition.rule_from
+          known.loop-transition.current gone known.requires.is_rule (rw whole at known.requires.goes_on)).0;
+    }
+
+pub zone-impl-TimeZone-from_transitions-returns : needs.zone-impl-TimeZone-from_transitions-returns-goal {𝓁}
+zone-impl-TimeZone-from_transitions-returns known =
+    let (seen, all, gone) = known.loop-transition.invariant in
+    let whole : known.args.transitions ≡ seen =
+      all ∙ ap (λ it. seen ++ it) (rw known.in-None-next.is at known.next.ensures.value).lower.0 ∙ append-nil seen in
+    rw whole
+      (finished known.args.first seen known.args.rule known.loop-transition.ended known.loop-transition.rule_from
+        known.loop-transition.current gone known.requires.is_rule (rw whole at known.requires.goes_on)).1
