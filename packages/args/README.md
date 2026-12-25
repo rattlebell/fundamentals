@@ -5,7 +5,33 @@ and how many positionals. `Spec::parse` reads the arguments into `Matches`, or a
 the argument at fault. Bad input is an `Err`, never a panic, and no function does IO: nothing is printed, no
 environment is read, and the program is never ended.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- No function panics, and each ends, so a `#[total]` caller can call them. `Spec::parse` runs an iterator of its
+  caller, so it ends if the `into_iter`, the `next`, and the drop of that iterator end and it runs out of items.
+- `Spec::new`, `flag`, `option`, and `positionals` return exactly the spec their docs describe: a long name or a letter
+  declared already stays with its first declaration.
+- `Spec::parse` returns the one result that `specs/Reading.antt` gives for the arguments of the iterator: the matches,
+  or the first error. An `index` counts as `enumerate` does, so it is exact below `2 ^ usize::BITS` arguments.
+- `is_set`, `count`, `value`, `values`, and `positionals` return exactly what the matches hold for a name.
+- `Spec::usage` returns exactly the text of `specs/Showing.antt`, and `Display` of `ParseError` writes exactly the text
+  of the error for a plain `{}`.
+
+`lemmas/` holds what follows for the proofs of a caller, to import from `Rattle.rattlebell__args.specs.Lemmas`:
+
+- `Finding`: every match comes from a declaration. An undeclared name has the count 0 and no value, a flag has the
+  number of times it was given, up to `usize::MAX`, and an option has its values in order.
+- `Accounting` and `Saying`: no argument is lost and none is invented. Each one gives its flags and its value, or is a
+  positional or the value of the option before it; only the first `--` and an option without its value give nothing.
+  After `--` each argument is a positional.
+- `Naming`: an error names an argument that was given, with its index. `TooFewPositionals` names none.
+- `Distinct`: the long names and the letters of a spec stay distinct under `flag` and `option`.
+- `Listed`: for a `Vec` of arguments the contract of `Spec::parse` becomes one equation.
+
+Not proven: the text `Display` writes for a hole with options such as `{:>60}`, the text `Debug` writes, how much work
+a parse takes, and that the memory suffices.
 
 ## Example
 
