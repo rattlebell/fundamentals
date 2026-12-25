@@ -3,13 +3,13 @@
 pub mod Lemmas
 pub mod Rfc8446
 pub mod States
+pub mod Texts
 
 from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
 from Rattle.rattlebell__aead.specs use Algorithm
 from Rattle.rattlebell__aead.types use error-MessageTooLong
 from Rattle.rattlebell__sha2.specs use Sha256Took, Sha384Took
 use Rattle.rattlebell__tls_keys.specs.Rfc8446 as rfc
-pub from Rattle.rattlebell__tls_keys.specs.States use *
 from Rattle.rattlebell__tls_keys.types use
     Aes128GcmSha256, Aes256GcmSha384, ChaCha20Poly1305Sha256, MessageTooLong, NotAuthentic, cipher_suite-CipherSuite,
     error-OpenRecordError, error-SealRecordError, transcript-RunningHash, transcript-Transcript
@@ -18,17 +18,25 @@ from std.List use List
 from std.Logic use ◌≢◌
 from std.Path use ◌≡◌
 
+-- The private `Secret` and the contracts of private functions alone write these, so they can change with them.
+pub from Rattle.rattlebell__tls_keys.specs.States use HoldsSha256, HoldsSha384, IsKeyed
+
 -- What RFC 8446 says of a suite.
 abbrev pub suite : cipher_suite-CipherSuite → rfc.Suite
 suite Aes128GcmSha256 = rfc.tls_aes_128_gcm_sha256
 suite Aes256GcmSha384 = rfc.tls_aes_256_gcm_sha384
 suite ChaCha20Poly1305Sha256 = rfc.tls_chacha20_poly1305_sha256
 
--- Section 5.5: how many records one key may protect. For AES-GCM that is 2^24.5 rounded down, the largest number whose
--- square is at most 2^49. For ChaCha20-Poly1305 the sequence number ends first, whose last value protects none.
+-- 2^24.5 rounded down: the largest number whose square is at most 2^49.
+abbrev pub IsGcmLimit : (limit : ℕ) → Type 0
+IsGcmLimit limit = limit * limit ≤ 2 ^ 49 × 2 ^ 49 < suc limit * suc limit
+
+-- Section 5.5: how many records one key may protect. For ChaCha20-Poly1305 the sequence number ends first, whose last
+-- value protects none.
 abbrev pub IsRecordLimit : cipher_suite-CipherSuite → (limit : ℕ) → Type 0
+IsRecordLimit Aes128GcmSha256 limit = IsGcmLimit limit
+IsRecordLimit Aes256GcmSha384 limit = IsGcmLimit limit
 IsRecordLimit ChaCha20Poly1305Sha256 limit = limit ≡ 2 ^ 64 - 1
-IsRecordLimit _ limit = limit * limit ≤ 2 ^ 49 × 2 ^ 49 < suc limit * suc limit
 
 -- A hash in progress took the bytes `message`, in however many parts.
 abbrev pub HasTaken : (message : List ℕ) → transcript-RunningHash → Type 0
@@ -43,6 +51,30 @@ pub record Secret : Type 0 where
   pub suite : cipher_suite-CipherSuite
   pub bytes : List ℕ
 
+-- The secret that `make` gives for the hash function of the suite `it`.
+abbrev pub secret_of : (it : cipher_suite-CipherSuite) (make : rfc.HashFunction → List ℕ) → Secret
+secret_of it make = record { suite = it; bytes = make (suite it).hash; }
+
+-- The secrets of section 7.1 that a handshake with the suite `it` makes from the secret of its key exchange.
+abbrev pub handshake_secret : (it : cipher_suite-CipherSuite) (shared_secret : List ℕ) → Secret
+handshake_secret it shared_secret = secret_of it λ hash. rfc.handshake_secret hash shared_secret
+
+abbrev pub master_secret : (it : cipher_suite-CipherSuite) (shared_secret : List ℕ) → Secret
+master_secret it shared_secret = secret_of it λ hash. rfc.master_secret hash shared_secret
+
+-- What the sections 7.1, 7.2, and 4.4.4 make of a secret: another one under a label, the next traffic secret, and the
+-- content of a Finished.
+mod _ (secret : Secret) where
+  abbrev pub derived : (label transcript_hash : List ℕ) → Secret
+  derived label transcript_hash =
+      secret_of secret.suite λ hash. rfc.derive_secret hash secret.bytes label transcript_hash
+
+  abbrev pub next_traffic_secret : Secret
+  next_traffic_secret = secret_of secret.suite λ hash. rfc.next_traffic_secret hash secret.bytes
+
+  abbrev pub finished : (transcript_hash : List ℕ) → List ℕ
+  finished = rfc.verify_data (suite secret.suite).hash secret.bytes
+
 -- What a contract sees of `TrafficKeys`: the traffic secret and the sequence number of the next record.
 pub record TrafficKeys : Type 0 where
   pub secret : Secret
@@ -55,7 +87,11 @@ fresh traffic_secret = record { secret = traffic_secret; number = 0; }
 abbrev pub after_record : (keys : TrafficKeys) → TrafficKeys
 after_record keys = record { secret = keys.secret; number = suc keys.number; }
 
--- What the RFC makes of the plaintext of the next record of `keys`.
+-- The nonce of the next record of `keys`.
+abbrev pub next_nonce : (keys : TrafficKeys) → List ℕ
+next_nonce keys = rfc.nonce (rfc.write_iv (suite keys.secret.suite) keys.secret.bytes) keys.number
+
+-- What the RFC makes of the plaintext of that record.
 abbrev pub next_record : (keys : TrafficKeys) (associated_data plaintext : List ℕ)
     → Result (List ℕ) error-MessageTooLong
 next_record keys = rfc.seal_record (suite keys.secret.suite) keys.secret.bytes keys.number
@@ -83,7 +119,8 @@ Opens before associated_data sealed after result =
     | Err error-OpenRecordError.SequenceNumberEnded ↦ (before.number ≡ 2 ^ 64 - 1) × (after ≡ before)
     ]
 
--- The contracts of private functions alone write the words from here on, so they can change with them.
+-- The contracts of private functions and the facts of private types alone write the words from here on, so they can
+-- change with them.
 
 -- The hash function of a hash in progress.
 abbrev pub hash_of : transcript-RunningHash → rfc.HashFunction
@@ -94,3 +131,9 @@ hash_of (transcript-RunningHash.Sha384 _) = rfc.with_sha384
 pub record RecordCipher : Type 0 where
   pub algorithm : Algorithm (List ℕ)
   pub key : List ℕ
+
+-- The cipher for the records under `traffic_secret`.
+abbrev pub cipher_of : (traffic_secret : Secret) → RecordCipher
+cipher_of traffic_secret =
+    let suite = suite traffic_secret.suite in
+    record { algorithm = suite.algorithm; key = rfc.write_key suite traffic_secret.bytes; }

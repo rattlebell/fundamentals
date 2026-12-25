@@ -9,7 +9,7 @@ function does IO.
 
 `bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. `specs/Rfc8446.antt`
 writes the key schedule and the records from RFC 8446, over the specs of `@rattlebell/hkdf`, `@rattlebell/hmac`,
-`@rattlebell/sha2`, and `@rattlebell/aead`:
+`@rattlebell/sha2`, and `@rattlebell/aead`. They hold for every input up to the lengths under [Limits](#limits):
 
 - Every function is total: none panics and each ends, so a `#[total]` caller can call them.
 - `HandshakeKeys::new` answers exactly the keys of the client and server handshake traffic secrets and the master secret
@@ -41,15 +41,19 @@ once and stays below `max_records`; the text `Display` writes for a hole with op
 - `Rattle.rattlebell__tls_keys.specs` holds the words of the contracts. `suite` gives what the RFC says of a
   `CipherSuite`: its `code`, `hash`, `algorithm`, and `key_length`. `Took messages transcript` says that a `Transcript`
   took exactly these bytes; `Transcript::new` starts it with none, and `add` appends.
-- In a contract a `MasterSecret` is a record of its `suite` and the `bytes` of the secret, and `TrafficKeys` are the
-  `secret`, such a record too, and the `number` of the next record. `fresh secret` are the keys before their first
-  record and `after_record keys` those after one more. `Seals` and `Opens` say what `seal` and `open` answer and leave.
+- In a contract a `MasterSecret` is a `Secret`, a record of its `suite` and its `bytes`, and `TrafficKeys` are the
+  `secret`, such a record too, and the `number` of the next record. `handshake_secret`, `master_secret`, `derived`, and
+  `next_traffic_secret` are the secrets of the key schedule, and `finished` is the content of a Finished. `fresh secret`
+  are the keys before their first record and `after_record keys` those after one more. `Seals` and `Opens` say what
+  `seal` and `open` answer and leave.
+- `Rattle.rattlebell__tls_keys.specs.Texts` holds the texts of the errors.
 - `Rattle.rattlebell__tls_keys.specs.Rfc8446` holds the definitions of the RFC, such as `derive_secret`,
   `handshake_secret`, `master_secret`, `verify_data`, `write_key`, `write_iv`, `nonce`, and `seal_record`.
 - `Rattle.rattlebell__tls_keys.specs.Lemmas.Laws` holds what follows: `round_trip`, that opening what the other end
-  sealed gives the plaintext back and leaves both ends at the same keys; `no_nonce_twice`, that no two records of one
-  traffic secret have the same nonce; `length-sealed`, that a sealed record is 16 bytes longer than its plaintext; and
-  the lengths of the secrets, the keys, the IVs, and the content of a Finished.
+  sealed gives the plaintext back and leaves both ends at the same keys; `no_nonce_twice`, that no two records one
+  `TrafficKeys` seals before its next update have the same nonce; `length-sealed`, that a sealed record is 16 bytes
+  longer than its plaintext; and `length-digest`, `length-next_stage`, `length-expand_label`, and `length-verify_data`,
+  the lengths of a transcript hash, of the secrets, the keys, and the IVs, and of the content of a Finished.
 
 ## Example
 
@@ -144,6 +148,10 @@ fn protect(keys: &mut TrafficKeys, data: &[u8]) -> Result<Vec<u8>, SealRecordErr
 ## Limits
 
 - Pre-shared keys, 0-RTT, the exporter, and the resumption secret are not there, nor are the suites with AES-CCM.
+- The messages of a transcript have at most 2^61 - 1 bytes together and a shared secret at most 2^61 - 65 with SHA-256,
+  and 2^125 - 1 and 2^125 - 129 with SHA-384, by the limits of [`@rattlebell/sha2`](../sha2) and
+  [`@rattlebell/hmac`](../hmac). Past those, the length field of the hash wraps instead of aborting, and the specs
+  follow the code instead of the RFC.
 - The code is written with no branch and no index that depends on a secret, over packages written alike. Rattle proves
   nothing about timing, and no build can promise what the compiled code does about it, so this is no proof against a
   timing side channel.
