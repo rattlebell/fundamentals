@@ -23,7 +23,7 @@ message up to the lengths under [Limits](#limits):
   writer does.
 
 Of another hash function, this holds as far as its implementation of `Digest` promises what it
-computes. `Sha1` promises nothing so far, so nothing is proven of `Hmac<Sha1>`.
+computes. Of one that promises nothing, nothing is proven.
 
 Not proven: that `specs/Rfc2104.antt` says what the RFC says, which a reader has to compare;
 anything about timing; the text `Display` writes for a hole with options such as `{:>60}`, and the
@@ -36,8 +36,9 @@ text `Debug` writes; and that the memory suffices.
   `Took H-Digest hash key message state` says that `state` is keyed with `key` and has taken
   `message`, and `Computes H-Digest hash` that `hash` gives the bytes of each digest of `H`.
 - Every contract but that of `update` asks for `Computes`. `computes` of
-  `Rattle.rattlebell__hmac.specs.Lemmas.Laws` proves it for the functions of `@rattlebell/sha2`, so
-  a caller of `Hmac::<Sha256>::mac` learns `result ≡ hmac sha256 64 key data`.
+  `Rattle.rattlebell__hmac.specs.Lemmas.Laws` proves it for the functions of `@rattlebell/sha2`, and
+  for any other that promises its digest in their words, `Starts`, `Takes`, and `Answers`. So a
+  caller of `Hmac::<Sha256>::mac` learns `result ≡ hmac sha256 64 key data`.
 - A function generic over `H: Digest` passes the premise on: it promises its result for every `hash`
   with `Computes H-Digest hash`. `Digest` promises nothing of the clone of a state, so one that
   clones an `Hmac<H>` asks for `core::clone::ExactClone` beside `Digest`.
