@@ -2,7 +2,6 @@
 
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
-use std::str::FromStr;
 
 use crate::error::InvalidValue;
 
@@ -67,15 +66,23 @@ impl Date {
     pub(crate) fn from_text(text: &str) -> Option<Date>
         ensures { result ≡ specs.read_date text.now }
     {
-        let [year, month, day] = split_in_three(text, '-')?;
-        Date::new(parse_digits(year, 4)?, parse_digits(month, 2)?, parse_digits(day, 2)?).ok()
+        let (year, month, day) = split_in_three(text, '-')?;
+        let year = parse_digits(year, 4, 4)? as u16;
+        let month = parse_digits(month, 2, 2)? as u8;
+        let day = parse_digits(day, 2, 2)? as u8;
+        Date::new(year, month, day).ok()
     }
 }
 
 /// The date as MySQL writes it, such as `2024-02-29`.
 impl fmt::Display for Date {
+    ghost shows = { λ date. Some (specs.exactly (specs.shown_date date)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
+        let year = padded(4, u32::from(self.year));
+        let month = padded(2, u32::from(self.month));
+        let day = padded(2, u32::from(self.day));
+        write!(f, "{}-{}-{}", year, month, day)
     }
 }
 
@@ -150,8 +157,23 @@ impl Time {
         (self.magnitude() % MICROSECONDS_PER_SECOND) as u32
     }
 
-    fn magnitude(&self) -> u64 {
+    fn magnitude(&self) -> u64
+        ensures { result ≡ specs.size self.now }
+        ensures bounds { result ≤ specs.longest_span }
+    {
         self.microseconds.unsigned_abs()
+    }
+
+    /// The parts of the span but its sign.
+    fn clock(&self) -> Clock
+        ensures { result ≡ specs.clock_of self.now }
+    {
+        Clock {
+            hours: self.hours(),
+            minutes: self.minutes(),
+            seconds: self.seconds(),
+            microseconds: self.microseconds(),
+        }
     }
 
     /// The span `text` writes in the form of `Display`, with a fraction of 1 to 6 digits or none.
@@ -159,19 +181,17 @@ impl Time {
         ensures { result ≡ specs.read_time text.now }
     {
         let unsigned = text.strip_prefix('-');
-        let (hours, minutes, seconds, microseconds) = parse_clock(unsigned.unwrap_or(text), 3)?;
-        Time::new(unsigned.is_some(), hours, minutes, seconds, microseconds).ok()
+        let clock = Clock::from_text(unsigned.unwrap_or(text), 3)?;
+        Time::new(unsigned.is_some(), clock.hours, clock.minutes, clock.seconds, clock.microseconds).ok()
     }
 }
 
 /// The span as MySQL writes it, such as `-838:59:58.000001`: the fraction only where it is not zero.
 impl fmt::Display for Time {
+    ghost shows = { λ time. Some (specs.exactly (specs.shown_time time)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.is_negative() {
-            write!(f, "-")?;
-        }
-        write!(f, "{:02}:{:02}:{:02}", self.hours(), self.minutes(), self.seconds())?;
-        write_fraction(f, self.microseconds())
+        write!(f, "{}{}", if self.is_negative() { "-" } else { "" }, self.clock())
     }
 }
 
@@ -242,64 +262,146 @@ impl DateTime {
         ensures { result ≡ specs.read_date_time text.now }
     {
         let (date, time) = text.split_once(' ')?;
-        let (hour, minute, second, microsecond) = parse_clock(time, 2)?;
-        DateTime::new(Date::from_text(date)?, hour, minute, second, microsecond).ok()
+        let clock = Clock::from_text(time, 2)?;
+        let hour = u8::try_from(clock.hours).ok()?;
+        DateTime::new(Date::from_text(date)?, hour, clock.minutes, clock.seconds, clock.microseconds).ok()
     }
 }
 
 /// The date and time as MySQL writes them, such as `2024-02-29 13:14:15.123456`: the fraction only where
 /// it is not zero.
 impl fmt::Display for DateTime {
+    ghost shows = { λ it. Some (specs.exactly (specs.shown_date_time it)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {:02}:{:02}:{:02}", self.date, self.hour, self.minute, self.second)?;
-        write_fraction(f, self.microsecond)
+        let clock = Clock {
+            hours: u16::from(self.hour),
+            minutes: self.minute,
+            seconds: self.second,
+            microseconds: self.microsecond,
+        };
+        write!(f, "{} {}", self.date, clock)
     }
 }
 
 /// Whether the parts below the hour are each in their range.
-fn is_in_hour(minutes: u8, seconds: u8, microseconds: u32) -> bool {
+fn is_in_hour(minutes: u8, seconds: u8, microseconds: u32) -> bool
+    ensures { result ≡ specs.is_in_hour minutes seconds microseconds }
+{
     minutes <= 59 && seconds <= 59 && microseconds <= LAST_MICROSECOND
 }
 
-fn write_fraction(f: &mut fmt::Formatter<'_>, microseconds: u32) -> fmt::Result {
-    if microseconds == 0 {
-        return Ok(());
-    }
-    write!(f, ".{:06}", microseconds)
+/// The part a span and a time of day write alike, `hh:mm:ss` with an optional fraction.
+struct Clock {
+    hours: u16,
+    minutes: u8,
+    seconds: u8,
+    microseconds: u32,
 }
 
-/// The hours, minutes, seconds, and microseconds of `hh:mm:ss` with an optional fraction, where the
-/// hours have 2 to `most_hour_digits` digits.
-fn parse_clock<Hours: FromStr>(text: &str, most_hour_digits: usize) -> Option<(Hours, u8, u8, u32)> {
-    let (whole, microseconds) = match text.split_once('.') {
-        Some((whole, fraction)) => (whole, parse_fraction_microseconds(fraction)?),
-        None => (text, 0),
-    };
-    let [hours, minutes, seconds] = split_in_three(whole, ':')?;
-    let hours = parse_digits(hours, hours.len().clamp(2, most_hour_digits))?;
-    Some((hours, parse_digits(minutes, 2)?, parse_digits(seconds, 2)?, microseconds))
+impl Clock {
+    /// The clock `text` writes, whose hours have 2 to `most_hour_digits` digits, and whose fraction has
+    /// 1 to 6.
+    fn from_text(text: &str, most_hour_digits: usize) -> Option<Clock>
+        requires fits { 10 ^ most_hour_digits ≤ 2 ^ 16 }
+        ensures { result ≡ specs.read_clock most_hour_digits text.now }
+    {
+        match text.split_once('.') {
+            Some((whole, fraction)) => {
+                Clock::from_whole_text(whole, most_hour_digits, parse_fraction(fraction)?)
+            }
+            None => Clock::from_whole_text(text, most_hour_digits, 0),
+        }
+    }
+
+    /// The clock of these `microseconds` whose other parts `text` writes.
+    fn from_whole_text(text: &str, most_hour_digits: usize, microseconds: u32) -> Option<Clock>
+        requires fits { 10 ^ most_hour_digits ≤ 2 ^ 16 }
+        ensures { result ≡ specs.read_whole_clock most_hour_digits text.now microseconds }
+    {
+        let (hours, minutes, seconds) = split_in_three(text, ':')?;
+        let hours = parse_digits(hours, 2, most_hour_digits)? as u16;
+        let minutes = parse_digits(minutes, 2, 2)? as u8;
+        let seconds = parse_digits(seconds, 2, 2)? as u8;
+        Some(Clock { hours, minutes, seconds, microseconds })
+    }
+}
+
+/// The fraction is only written where it is not zero.
+impl fmt::Display for Clock {
+    ghost shows = { λ clock. Some (specs.exactly (specs.shown_clock clock)) };
+
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hours = padded(2, u32::from(self.hours));
+        let minutes = padded(2, u32::from(self.minutes));
+        let seconds = padded(2, u32::from(self.seconds));
+        if self.microseconds == 0 {
+            return write!(f, "{}:{}:{}", hours, minutes, seconds);
+        }
+        write!(f, "{}:{}:{}.{}", hours, minutes, seconds, padded(FRACTION_DIGITS, self.microseconds))
+    }
+}
+
+/// A number in decimal digits, with zeros before them up to `width` digits.
+///
+/// It stands in the place of a hole such as `{:02}`, since the library states no text for a hole with
+/// options.
+struct Padded {
+    width: usize,
+    number: u32,
+    ghost is_narrow: { width ≤ 9 },
+}
+
+/// `number` in `width` digits, or in as many more as it has.
+fn padded(width: usize, number: u32) -> Padded
+    requires is_narrow { width ≤ 9 }
+    ensures { result ≡ record { width = width; number = number } }
+{
+    Padded { width, number }
+}
+
+impl fmt::Display for Padded {
+    ghost shows = { λ it. Some (specs.exactly (specs.padded it.width it.number)) };
+
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The least number that has a digit in front of the places so far, and so needs no zero there.
+        let mut longer = 10;
+        for _ in 1..self.width {
+            if self.number < longer {
+                write!(f, "0")?;
+            }
+            longer *= 10;
+        }
+        write!(f, "{}", self.number)
+    }
 }
 
 /// The microseconds of the 1 to 6 digits behind the point.
-fn parse_fraction_microseconds(text: &str) -> Option<u32> {
-    let mut microseconds: u32 = parse_digits(text, text.len().clamp(1, FRACTION_DIGITS))?;
-    for _ in text.len()..FRACTION_DIGITS {
-        microseconds *= 10;
-    }
-    Some(microseconds)
+fn parse_fraction(text: &str) -> Option<u32>
+    ensures { result ≡ specs.read_fraction text.now }
+{
+    let digits = parse_digits(text, 1, FRACTION_DIGITS)?;
+    Some(digits * 10_u32.pow((FRACTION_DIGITS - text.len()) as u32))
 }
 
 /// The parts of `text` around its first two separators. A third one stays in the last part, where no
 /// digit is.
-fn split_in_three(text: &str, separator: char) -> Option<[&str; 3]> {
+fn split_in_three(text: &str, separator: char) -> Option<(&str, &str, &str)>
+    requires is_ascii { separator < 128 }
+    ensures { specs.three_texts result ≡ specs.three_parts separator text.now }
+{
     let (first, rest) = text.split_once(separator)?;
     let (second, third) = rest.split_once(separator)?;
-    Some([first, second, third])
+    Some((first, second, third))
 }
 
-/// The number `text` writes in exactly `width` digits.
-fn parse_digits<Number: FromStr>(text: &str, width: usize) -> Option<Number> {
-    if text.len() != width || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+/// The number `text` writes in `least` to `most` digits.
+fn parse_digits(text: &str, least: usize, most: usize) -> Option<u32>
+    requires some_digit { 0 < least }
+    requires fits { 10 ^ most ≤ 2 ^ 32 }
+    ensures { result ≡ specs.read_digits least most text.now }
+{
+    if text.len() < least || text.len() > most || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     text.parse().ok()
