@@ -10,6 +10,8 @@ use rattlebell__datetime::DateTime;
 use crate::local_type::LocalTimeType;
 use crate::period::Period;
 
+ghost { from std.List use map };
+
 const SECONDS_PER_DAY: i64 = 86_400;
 
 /// The seconds of 400 years, after which the calendar repeats with the same weekdays, and every rule
@@ -48,6 +50,7 @@ pub(crate) struct YearlyTime {
     /// The seconds after the midnight that starts the date. They may lie before it or some days after
     /// it.
     pub(crate) seconds: i32,
+    ghost in_range: { specs.IsYearlyTime date seconds },
 }
 
 /// A date of each year, in one of the three forms of a TZ string.
@@ -72,7 +75,10 @@ struct YearlyChange<'a> {
 impl Rule {
     /// The rule of `yearly`, `Fixed` where its dates leave one of the two local times no room, as those
     /// of `XXX3EDT4,0/0,J365/23` do, or lie on one instant.
-    pub(crate) fn yearly(yearly: YearlyRule) -> Rule {
+    pub(crate) fn yearly(yearly: YearlyRule) -> Rule
+        ensures { specs.IsRuleOf yearly result }
+        ensures is_rule { specs.IsRule result }
+    {
         match yearly.only_type() {
             Some(local_type) => Rule::Fixed(local_type.clone()),
             None => Rule::Yearly(yearly),
@@ -81,7 +87,9 @@ impl Rule {
 
     /// The period around `second`, a count of Unix seconds that may lie outside the years 0000 to 9999.
     /// A change outside them bounds no period.
-    pub(crate) fn period_at(&self, second: i64) -> Period<'_> {
+    pub(crate) fn period_at(&self, second: i64) -> Period<'_>
+        ensures { specs.IsRulePeriod self.now second result }
+    {
         match self {
             Rule::Fixed(local_type) => Period { start: None, end: None, local_type },
             Rule::Yearly(yearly) => yearly.period_at(second),
@@ -96,7 +104,9 @@ impl YearlyRule {
     /// second holds, up to the earliest of those behind it in that order. A time of up to 167 hours can
     /// move a change into the next year, behind the first ones of that year: a start that comes before
     /// the end of the year before then goes on with daylight saving time, and that end is void.
-    fn period_at(&self, second: i64) -> Period<'_> {
+    fn period_at(&self, second: i64) -> Period<'_>
+        ensures { specs.IsYearlyPeriod self.now second result }
+    {
         let reduced = second.rem_euclid(SECONDS_PER_CYCLE);
         let year = year_of(reduced);
         // Within ten days of its own year each change lies, so the first one here is before the second,
@@ -119,7 +129,13 @@ impl YearlyRule {
 
     /// The two changes of `year` in the order of their instants, the start of daylight saving time
     /// first where both are one instant.
-    fn changes_of(&self, year: u16) -> [YearlyChange<'_>; 2] {
+    fn changes_of(&self, year: u16) -> [YearlyChange<'_>; 2]
+        requires { year ≤ 9999 }
+        ensures {
+            map specs.change_of result
+              ≡ [ specs.first_in self.now (pos year), specs.second_change_in self.now (pos year) ]
+        }
+    {
         let start = self.start.in_year(year) - self.standard.utc_offset() as i64;
         let end = self.end.in_year(year) - self.daylight.utc_offset() as i64;
         let start = YearlyChange { at: start, local_type: &self.daylight };
@@ -133,11 +149,18 @@ impl YearlyRule {
 
     /// The one local time that holds from every change of the cycle, or `None` when both do at some
     /// time. A rule with changes that change something answers after its first year or so.
-    fn only_type(&self) -> Option<&LocalTimeType> {
+    fn only_type(&self) -> Option<&LocalTimeType>
+        ensures {
+            elim result [
+              | Some only ↦ specs.IsAlways self.now only.now
+              | None ↦ (it : specs.LocalTimeType) → ¬ specs.IsAlways self.now it
+            ]
+        }
+    {
         let first = self.period_at(0).local_type;
         for year in FIRST_YEAR_OF_CYCLE..=LAST_YEAR_OF_CYCLE {
             for change in self.changes_of(year) {
-                if self.period_at(change.at).local_type != first {
+                if !self.period_at(change.at).local_type.eq(first) {
                     return None;
                 }
             }
@@ -148,14 +171,21 @@ impl YearlyRule {
 
 impl YearlyTime {
     /// The Unix seconds at which a clock in UTC shows this time in `year`.
-    fn in_year(&self, year: u16) -> i64 {
+    fn in_year(&self, year: u16) -> i64
+        requires { year ≤ 9999 }
+        ensures { result ≡ specs.second_in self.now (pos year) }
+    {
         self.date.midnight_in(year) + self.seconds as i64
     }
 }
 
 impl YearlyDate {
     /// The Unix seconds of the midnight in UTC that starts this date in `year`.
-    fn midnight_in(&self, year: u16) -> i64 {
+    fn midnight_in(&self, year: u16) -> i64
+        requires in_calendar { year ≤ 9999 }
+        requires in_range { specs.IsYearlyDate self.now }
+        ensures { result ≡ specs.midnight_of (specs.day_in self.now (pos year)) }
+    {
         match *self {
             YearlyDate::CommonDay(day) if day < 60 => {
                 first_of(year, 1).unix_seconds() + (day as i64 - 1) * SECONDS_PER_DAY
@@ -170,14 +200,11 @@ impl YearlyDate {
                 let first = first_of(year, month);
                 // `Weekday` counts from Monday, a TZ string from Sunday.
                 let days_to_weekday = (weekday + 6 - first.weekday() as u8) % 7;
-                let days = days_to_weekday as i64 + (week as i64 - 1) * 7;
-                let midnight = first.unix_seconds() + days * SECONDS_PER_DAY;
-                let next_month = if month == 12 { first_of(year + 1, 1) } else { first_of(year, month + 1) };
+                let days = days_to_weekday + (week - 1) * 7;
                 // Only week 5 can lead out of the month, by less than a week.
-                if midnight < next_month.unix_seconds() {
-                    midnight
-                } else {
-                    midnight - 7 * SECONDS_PER_DAY
+                match DateTime::new(year, month, days + 1, 0, 0, 0, 0) {
+                    Ok(date) => date.unix_seconds(),
+                    Err(_) => first.unix_seconds() + (days as i64 - 7) * SECONDS_PER_DAY,
                 }
             }
         }
@@ -185,14 +212,21 @@ impl YearlyDate {
 }
 
 /// The midnight in UTC that starts a month.
-fn first_of(year: u16, month: u8) -> DateTime {
-    // Every year here is one of 1968 to 2372 and every month one of 1 to 12, so the fields are valid. The
+fn first_of(year: u16, month: u8) -> DateTime
+    requires { year ≤ 9999 × 1 ≤ month × month ≤ 12 }
+    ensures { result ≡ specs.date_time year month 1 0 0 0 0 }
+{
+    // Every year here is one of 1968 to 2371 and every month one of 1 to 12, so the fields are valid. The
     // fallback stands because no input may panic.
     DateTime::new(year, month, 1, 0, 0, 0, 0).unwrap_or(DateTime::UNIX_EPOCH)
 }
 
 /// The year of a second of the cycle.
-fn year_of(reduced: i64) -> u16 {
+fn year_of(reduced: i64) -> u16
+    requires { pos 0 ≤ℤ reduced × reduced <ℤ specs.seconds_per_cycle }
+    ensures { specs.IsYearOf reduced (pos result) }
+    ensures range { 1970 ≤ result × result ≤ 2369 }
+{
     // The cycle lies in the years of `DateTime`. The fallback stands because no input may panic.
     DateTime::from_unix(reduced, 0).unwrap_or(DateTime::UNIX_EPOCH).year()
 }

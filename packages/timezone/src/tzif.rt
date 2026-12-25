@@ -11,6 +11,8 @@ use crate::rule::Rule;
 use crate::tz_string::{parse_rule, TzStringErrorKind};
 use crate::zone::{TimeZone, Transition};
 
+ghost { from std.List use map };
+
 /// The version byte of a file that ends after its first data block.
 const VERSION_1: u8 = 0;
 
@@ -40,20 +42,26 @@ impl Limits {
     /// The memory and the work of the read are linear in the length, so it bounds both. It also bounds
     /// the changes of the zone, of which a file can put many into two days, and with them the work of
     /// `instants_of`.
-    pub fn with_max_length(self, length: usize) -> Limits {
+    pub fn with_max_length(self, length: usize) -> Limits
+        ensures { result.max_length ≡ length }
+    {
         let mut limits = self;
         limits.max_length = length;
         limits
     }
 
     /// The most bytes a file may have.
-    pub fn max_length(&self) -> usize {
+    pub fn max_length(&self) -> usize
+        ensures { result ≡ self.now.max_length }
+    {
         self.max_length
     }
 }
 
 /// A length of 16 KiB. The largest file of the database has about 4 KiB.
 impl Default for Limits {
+    ghost is_default = { λ limits. limits.max_length ≡ specs.default_max_length };
+
     fn default() -> Limits {
         Limits { max_length: 16_384 }
     }
@@ -111,12 +119,16 @@ pub enum TzifErrorKind {
 impl TimeZone {
     /// The zone of the `bytes` of a TZif file, such as `/usr/share/zoneinfo/Europe/Berlin`, under the
     /// default `Limits`.
-    pub fn from_tzif(bytes: &[u8]) -> Result<TimeZone, TzifError> {
+    pub fn from_tzif(bytes: &[u8]) -> Result<TimeZone, TzifError>
+        ensures { specs.ReadsTzif specs.default_max_length bytes.now result }
+    {
         TimeZone::from_tzif_with(bytes, Limits::default())
     }
 
     /// The zone of the `bytes` of a TZif file, as `from_tzif` reads it, under the given `limits`.
-    pub fn from_tzif_with(bytes: &[u8], limits: Limits) -> Result<TimeZone, TzifError> {
+    pub fn from_tzif_with(bytes: &[u8], limits: Limits) -> Result<TimeZone, TzifError>
+        ensures { specs.ReadsTzif limits.max_length bytes.now result }
+    {
         if bytes.len() > limits.max_length {
             return Err(fault(TzifErrorKind::TooLong, limits.max_length));
         }
@@ -143,7 +155,9 @@ impl TimeZone {
     }
 }
 
-fn fault(kind: TzifErrorKind, index: usize) -> TzifError {
+fn fault(kind: TzifErrorKind, index: usize) -> TzifError
+    ensures { result ≡ specs.fault kind index }
+{
     TzifError { kind, index }
 }
 
@@ -152,6 +166,7 @@ fn fault(kind: TzifErrorKind, index: usize) -> TzifError {
 struct Count {
     value: usize,
     at: usize,
+    ghost in_four_bytes: { value < 2 ^ 32 },
 }
 
 struct Header {
@@ -168,7 +183,10 @@ struct Header {
 impl Header {
     /// The bytes of the data block with times of `time_length` bytes. Each count is below 2^32, so the
     /// sum is far below the bound of a `u64`.
-    fn block_length(&self, time_length: usize) -> u64 {
+    fn block_length(&self, time_length: usize) -> u64
+        requires { time_length ≤ 8 }
+        ensures { result ≡ specs.block_length self.now time_length }
+    {
         self.transitions.value as u64 * (time_length as u64 + 1)
             + self.types.value as u64 * 6
             + self.designations.value as u64
@@ -178,7 +196,9 @@ impl Header {
     }
 
     /// The first count that contradicts the format, by section 3.1.
-    fn check_counts(&self) -> Result<(), TzifError> {
+    fn check_counts(&self) -> Result<(), TzifError>
+        ensures { result ≡ specs.check_counts self.now }
+    {
         let types = self.types.value;
         let is_all_or_none = |count: Count| count.value == 0 || count.value == types;
         let invalid = if types == 0 || types > MAX_TYPES {
@@ -212,10 +232,15 @@ struct Footer {
 impl Block {
     /// The zone of this block and the footer after it, whose rule gives the local time of the last
     /// transition.
-    fn zone(mut self, footer: Option<Footer>) -> Result<TimeZone, TzifError> {
+    fn zone(mut self, footer: Option<Footer>) -> Result<TimeZone, TzifError>
+        requires is_rule { elim footer [ Some footer ↦ specs.IsRule footer.rule | None ↦ Unit ] }
+        requires in_range { specs.AreInRange self.transitions }
+        requires in_order { specs.NeverFall self.transitions }
+        ensures { specs.IsZoneOf self footer result }
+    {
         let rule = match (footer, self.transitions.last_mut()) {
             (Some(footer), Some(last)) => {
-                if footer.rule.period_at(last.at).local_type != &last.local_type {
+                if !footer.rule.period_at(last.at).local_type.eq(&last.local_type) {
                     return Err(fault(TzifErrorKind::FooterMismatch, footer.at));
                 }
                 footer.rule
@@ -245,33 +270,63 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn unexpected_end(&self) -> TzifError {
+    fn unexpected_end(&self) -> TzifError
+        ensures { result ≡ specs.fault specs.TzifErrorKind.UnexpectedEnd (length self.now.cursor.bytes.now) }
+    {
         fault(TzifErrorKind::UnexpectedEnd, self.cursor.index() + self.cursor.remaining())
     }
 
-    fn take(&mut self, count: usize) -> Result<&'a [u8], TzifError> {
+    fn take(&mut self, count: usize) -> Result<&'a [u8], TzifError>
+        ensures {
+            specs.ReadsPart count self.old.cursor self.new.cursor (λ it. it.now) result
+              (specs.octets self.old.cursor.bytes.now self.old.cursor.index count)
+        }
+    {
         match self.cursor.take(count) {
             Some(bytes) => Ok(bytes),
             None => Err(self.unexpected_end()),
         }
     }
 
-    fn byte(&mut self) -> Result<u8, TzifError> {
+    fn byte(&mut self) -> Result<u8, TzifError>
+        ensures {
+            specs.ReadsPart 1 self.old.cursor self.new.cursor (λ it. it) result
+              (specs.unsigned_in 1 self.old.cursor.bytes.now self.old.cursor.index)
+        }
+    {
         Ok(self.take(1)?[0])
     }
 
     /// An integer of `length` bytes, at most 8, the highest first.
-    fn unsigned(&mut self, length: usize) -> Result<u64, TzifError> {
+    fn unsigned(&mut self, length: usize) -> Result<u64, TzifError>
+        requires { length ≤ 8 }
+        ensures {
+            specs.ReadsPart length self.old.cursor self.new.cursor (λ it. it) result
+              (specs.unsigned_in length self.old.cursor.bytes.now self.old.cursor.index)
+        }
+        ensures range { elim result [ Ok value ↦ value < 256 ^ length | Err _ ↦ Unit ] }
+    {
         Ok(self.take(length)?.iter().fold(0, |value, &byte| value << 8 | byte as u64))
     }
 
     /// An integer of 4 bytes in two's complement.
-    fn signed(&mut self) -> Result<i32, TzifError> {
+    fn signed(&mut self) -> Result<i32, TzifError>
+        ensures {
+            specs.ReadsPart 4 self.old.cursor self.new.cursor (λ it. it) result
+              (specs.signed_in 4 self.old.cursor.bytes.now self.old.cursor.index)
+        }
+    {
         Ok(self.unsigned(4)? as u32 as i32)
     }
 
     /// A time of 4 or 8 bytes in two's complement.
-    fn time(&mut self, length: usize) -> Result<i64, TzifError> {
+    fn time(&mut self, length: usize) -> Result<i64, TzifError>
+        requires { specs.IsTimeLength length }
+        ensures {
+            specs.ReadsPart length self.old.cursor self.new.cursor (λ it. it) result
+              (specs.signed_in length self.old.cursor.bytes.now self.old.cursor.index)
+        }
+    {
         if length == SHORT_TIME_LENGTH {
             Ok(self.signed()? as i64)
         } else {
@@ -279,15 +334,25 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn count(&mut self) -> Result<Count, TzifError> {
+    fn count(&mut self) -> Result<Count, TzifError>
+        ensures {
+            specs.ReadsPart 4 self.old.cursor self.new.cursor (λ it. it) result
+              (specs.count_in self.old.cursor.bytes.now self.old.cursor.index)
+        }
+    {
         let at = self.cursor.index();
         Ok(Count { value: self.unsigned(4)? as usize, at })
     }
 
     /// A header, section 3.1, whose counts stay unchecked.
-    fn header(&mut self) -> Result<Header, TzifError> {
+    fn header(&mut self) -> Result<Header, TzifError>
+        ensures {
+            specs.ReadsPart specs.header_length self.old.cursor self.new.cursor (λ it. it) result
+              (specs.header_at self.old.cursor.bytes.now self.old.cursor.index)
+        }
+    {
         let magic_at = self.cursor.index();
-        if self.take(4)? != b"TZif" {
+        if !self.take(4)?.eq(b"TZif") {
             return Err(fault(TzifErrorKind::NotTzif, magic_at));
         }
         let version_at = self.cursor.index();
@@ -309,7 +374,13 @@ impl<'a> Reader<'a> {
     }
 
     /// The length of the data block of `header`, when so many bytes are left.
-    fn block_length(&self, header: &Header, time_length: usize) -> Result<usize, TzifError> {
+    fn block_length(&self, header: &Header, time_length: usize) -> Result<usize, TzifError>
+        requires { time_length ≤ 8 }
+        ensures {
+            let length = specs.block_length header.now time_length in
+            result ≡ specs.then (specs.octets self.now.cursor.bytes.now self.now.cursor.index length) (λ _. Ok length)
+        }
+    {
         let length = header.block_length(time_length);
         if length > self.cursor.remaining() as u64 {
             return Err(self.unexpected_end());
@@ -318,7 +389,15 @@ impl<'a> Reader<'a> {
     }
 
     /// The data block of `header`, section 3.2.
-    fn block(&mut self, header: &Header, time_length: usize) -> Result<Block, TzifError> {
+    fn block(&mut self, header: &Header, time_length: usize) -> Result<Block, TzifError>
+        requires { specs.IsTimeLength time_length }
+        ensures {
+            specs.ReadsPart (specs.block_length header.now time_length) self.old.cursor self.new.cursor (λ it. it) result
+              (specs.block_at header.now time_length self.old.cursor.bytes.now self.old.cursor.index)
+        }
+        ensures in_range { elim result [ Ok block ↦ specs.AreInRange block.transitions | Err _ ↦ Unit ] }
+        ensures in_order { elim result [ Ok block ↦ specs.NeverFall block.transitions | Err _ ↦ Unit ] }
+    {
         header.check_counts()?;
         // Before a count sizes any memory, the file has to hold as many bytes.
         self.block_length(header, time_length)?;
@@ -360,7 +439,15 @@ impl<'a> Reader<'a> {
     }
 
     /// The local time types, and the designations after them that they name.
-    fn types(&mut self, header: &Header) -> Result<Vec<LocalTimeType>, TzifError> {
+    fn types(&mut self, header: &Header) -> Result<Vec<LocalTimeType>, TzifError>
+        requires {
+            self.old.cursor.index + specs.types_length header.now ≤ length self.old.cursor.bytes.now
+        }
+        ensures {
+            specs.ReadsPart (specs.types_length header.now) self.old.cursor self.new.cursor (λ it. it) result
+              (specs.types_at header.now self.old.cursor.bytes.now self.old.cursor.index)
+        }
+    {
         let mut records = Vec::with_capacity(header.types.value);
         for _ in 0..header.types.value {
             let at = self.cursor.index();
@@ -404,7 +491,18 @@ impl<'a> Reader<'a> {
         &mut self,
         header: &Header,
         time_length: usize,
-    ) -> Result<Vec<LeapSecond>, TzifError> {
+    ) -> Result<Vec<LeapSecond>, TzifError>
+        requires is_time { specs.IsTimeLength time_length }
+        requires fits {
+            self.old.cursor.index + header.now.leap_seconds.value * (time_length + 4)
+              ≤ length self.old.cursor.bytes.now
+        }
+        ensures {
+            specs.ReadsPart (header.now.leap_seconds.value * (time_length + 4)) self.old.cursor self.new.cursor
+              (λ it. it) result
+              (specs.leap_seconds_at header.now time_length self.old.cursor.bytes.now self.old.cursor.index)
+        }
+    {
         let count = header.leap_seconds.value;
         let can_be_cut = header.version == VERSION_4;
         let mut table: Vec<LeapSecond> = Vec::with_capacity(count);
@@ -430,7 +528,13 @@ impl<'a> Reader<'a> {
     }
 
     /// The footer, section 3.3, or `None` for one with an empty TZ string.
-    fn footer(&mut self) -> Result<Option<Footer>, TzifError> {
+    fn footer(&mut self) -> Result<Option<Footer>, TzifError>
+        ensures {
+            specs.ReadsFooter self.old.cursor self.new.cursor result
+              (specs.footer_at self.old.cursor.bytes.now self.old.cursor.index)
+        }
+        ensures is_rule { elim result [ Ok (Some footer) ↦ specs.IsRule footer.rule | _ ↦ Unit ] }
+    {
         let start = self.cursor.index();
         if self.byte()? != b'\n' {
             return Err(fault(TzifErrorKind::InvalidFooter, start));
@@ -453,7 +557,10 @@ impl<'a> Reader<'a> {
 ///
 /// The leap second that is added to a minute has no Unix time. A transition at it is seen from the
 /// second after it on, so the two of them can come to one Unix time.
-fn without_leap_seconds(times: Vec<i64>, table: &[LeapSecond]) -> Vec<i64> {
+fn without_leap_seconds(times: Vec<i64>, table: &[LeapSecond]) -> Vec<i64>
+    requires { specs.Ascend times }
+    ensures { result ≡ map (specs.unix_time table.now) times }
+{
     let mut later = table.iter().peekable();
     // A table that is cut at its start does not say what held before it. The first correction it has
     // keeps the times in order.
@@ -477,6 +584,8 @@ fn without_leap_seconds(times: Vec<i64>, table: &[LeapSecond]) -> Vec<i64> {
 }
 
 impl fmt::Display for TzifErrorKind {
+    ghost shows = { λ kind. Some (specs.exactly (specs.tzif_kind_text kind)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
             TzifErrorKind::TooLong => "file longer than the limit",
@@ -500,6 +609,8 @@ impl fmt::Display for TzifErrorKind {
 }
 
 impl fmt::Display for TzifError {
+    ghost shows = { λ error. Some (specs.exactly (specs.tzif_text error)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} at index {}", self.kind, self.index)
     }

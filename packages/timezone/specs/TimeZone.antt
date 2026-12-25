@@ -1,0 +1,235 @@
+-- A time zone: the local time it observes at each instant, where it changes, and what follows for the readings of its
+-- clocks. An instant is its `moment` here, a number of nanoseconds, so the one just before it is one less.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.rattlebell__datetime.specs.Instant use DateTime, date_time, first_second, last_second, unix_seconds
+from Rattle.rattlebell__datetime.types use datetime-RangeError as RangeError
+from Rattle.rattlebell__timezone.specs.Offset use IsOffset, greatest_offset, least_offset, utc_type
+from Rattle.rattlebell__timezone.specs.Reading use
+    IsNearest, IsReading, IsShownAt, first_moment, last_moment, moment, seconds_long
+from Rattle.rattlebell__timezone.specs.Rule use IsRule, RuleChanges, RuleObserves
+from Rattle.rattlebell__timezone.types use
+    instants-LocalInstants as LocalInstants, local_type-LocalTimeType as LocalTimeType, period-Period as Period,
+    rule-Rule as Rule, zone-Ended as Ended, zone-Transition as Transition
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use floor_div, leb_ℤ, ltb_ℤ, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from RattleLanguage.Options use any
+from native.List use length
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The local times before the last change that a file lists, each with the change that ended it, and the rule that decides
+-- from `rule_from` on. A contract sees a `TimeZone` as this.
+pub record Zone : Type 0 where
+  pub ended : List Ended
+  pub rule_from : DateTime
+  pub rule : Rule
+
+-- The type of the code has this of every value, so each goal about a `TimeZone` knows it, in any crate.
+pub record IsZone (zone : Zone) : Type 0 where
+  pub ascending : (i j : ℕ) (x y : Ended) → i < j → HasAt zone.ended i x → HasAt zone.ended j y
+      → moment x.end <ℤ moment y.end
+  pub after_first : (i : ℕ) (x : Ended) → HasAt zone.ended i x → first_moment <ℤ moment x.end
+  pub before_rule : (i : ℕ) (x : Ended) → HasAt zone.ended i x → moment x.end ≤ℤ moment zone.rule_from
+  -- A change lies on a whole second.
+  pub on_seconds : (i : ℕ) (x : Ended) → HasAt zone.ended i x → x.end.nanosecond ≡ 0
+  pub rule_on_second : zone.rule_from.nanosecond ≡ 0
+  pub offsets : (i : ℕ) (x : Ended) → HasAt zone.ended i x → IsOffset x.local_type.utc_offset
+  pub is_rule : IsRule zone.rule
+  -- Each change goes over to another local time.
+  pub changes : (i : ℕ) (x y : Ended) → HasAt zone.ended i x → HasAt zone.ended (i + 1) y
+      → x.local_type ≢ y.local_type
+  pub last_changes : (i : ℕ) (x : Ended) → HasAt zone.ended i x → i + 1 ≡ length zone.ended
+      → ¬ RuleObserves zone.rule (unix_seconds zone.rule_from) x.local_type
+
+-- ---- What a zone observes
+
+-- The first of the local times that ended after `place`.
+abbrev pub ended_after : List Ended → (place : ℤ) → Option Ended
+ended_after [] _ = none
+ended_after (first ∷ rest) place = cond (ltb_ℤ place (moment first.end)) (some first) (ended_after rest place)
+
+abbrev pub second_of : (place : ℤ) → ℤ
+second_of place = floor_div place (10 ^ 9)
+
+abbrev pub later_of : ℤ → ℤ → ℤ
+later_of a b = cond (ltb_ℤ a b) b a
+
+abbrev pub Observes : Zone → (place : ℤ) → LocalTimeType → Type 0
+Observes zone place type =
+    elim (ended_after zone.ended place) [
+      some ended ↦ type ≡ ended.local_type
+    | none ↦ RuleObserves zone.rule (later_of (second_of place) (unix_seconds zone.rule_from)) type ]
+
+-- A change of the file, or one of the rule after that.
+abbrev pub IsChange : Zone → (place : ℤ) → Type 0
+IsChange zone place =
+    ((i : ℕ) × (x : Ended) × HasAt zone.ended i x × (place ≡ moment x.end))
+    ⊎ ((second : ℤ) × (place ≡ seconds_long second) × (unix_seconds zone.rule_from <ℤ second)
+        × RuleChanges zone.rule second)
+
+abbrev pub IsFirst : (ℤ → Type 0) → ℤ → Type 0
+IsFirst Has place = Has place × ((other : ℤ) → Has other → place ≤ℤ other)
+
+abbrev pub IsLast : (ℤ → Type 0) → ℤ → Type 0
+IsLast Has place = Has place × ((other : ℤ) → Has other → other ≤ℤ place)
+
+-- The change that began the local time at `place`, and the one that ends it, none for one outside the years of `DateTime`.
+abbrev pub IsStart : Zone → (place : ℤ) → Option DateTime → Type 0
+IsStart zone place (some at) = IsLast (λ it. IsChange zone it × it ≤ℤ place) (moment at)
+IsStart zone place none = (it : ℤ) → IsChange zone it → it ≤ℤ place → ⊥
+
+abbrev pub IsEnd : Zone → (place : ℤ) → Option DateTime → Type 0
+IsEnd zone place (some at) = IsFirst (λ it. IsChange zone it × place <ℤ it) (moment at)
+IsEnd zone place none = (it : ℤ) → IsChange zone it → place <ℤ it → last_moment <ℤ it
+
+-- The stretch of time around `place`.
+pub record IsPeriod (zone : Zone) (place : ℤ) (period : Period) : Type 0 where
+  pub observes : Observes zone place period.local_type.now
+  pub start : IsStart zone place period.start
+  pub end : IsEnd zone place period.end
+
+-- The one just before, or the first there is.
+abbrev pub before : (at : DateTime) → ℤ
+before at = later_of (moment at -ℤ pos 1) first_moment
+
+-- ---- What its clocks show
+
+abbrev pub Shows : Zone → (instant : DateTime) → Result DateTime RangeError → Type 0
+Shows zone instant reading =
+    (type : LocalTimeType) × Observes zone (moment instant) type × IsReading instant type.utc_offset reading
+
+-- The place at which a clock with this offset shows `local`.
+abbrev pub shown_at : (local : DateTime) → LocalTimeType → ℤ
+shown_at local type = moment local -ℤ seconds_long type.utc_offset
+
+abbrev pub IsWithin : (place : ℤ) → Type 0
+IsWithin place = first_moment ≤ℤ place × place ≤ℤ last_moment
+
+abbrev pub IsShown : Zone → (local : DateTime) (place : ℤ) → Type 0
+IsShown zone local place =
+    IsWithin place × (type : LocalTimeType) × Observes zone place type × (place ≡ shown_at local type)
+
+-- The local times on the two sides of a change.
+abbrev pub Meets : Zone → (place : ℤ) (old new : LocalTimeType) → Type 0
+Meets zone place old new =
+    (first_moment <ℤ place × place ≤ℤ last_moment) × Observes zone (place -ℤ pos 1) old × Observes zone place new
+
+-- At `place` the clock was set forward over `local`, or back over it.
+abbrev pub Skips : Zone → (local : DateTime) (place : ℤ) → Type 0
+Skips zone local place =
+    (old new : LocalTimeType) × Meets zone place old new
+      × place ≤ℤ shown_at local old × shown_at local new <ℤ place
+
+abbrev pub Repeats : Zone → (local : DateTime) (place : ℤ) → Type 0
+Repeats zone local place =
+    (old new : LocalTimeType) × Meets zone place old new
+      × shown_at local old <ℤ place × place ≤ℤ shown_at local new
+
+-- The instants a skipped reading names: under the offset after the change, and under the one before it.
+abbrev pub IsRead : Zone → (local : DateTime) (change : ℤ) (earlier later : Result DateTime RangeError) → Type 0
+IsRead zone local change earlier later =
+    (old new : LocalTimeType) × Meets zone change old new
+      × IsShownAt local new.utc_offset earlier × IsShownAt local old.utc_offset later
+
+-- Where some clock could show `local`, by the bounds of an offset.
+abbrev pub IsNear : (local : DateTime) (place : ℤ) → Type 0
+IsNear local place =
+    IsWithin place × moment local -ℤ seconds_long greatest_offset ≤ℤ place
+      × place ≤ℤ moment local -ℤ seconds_long least_offset
+
+-- Near `local`, the offset at `place` gives it an instant outside the years, and no later one does.
+abbrev pub IsOutside : Zone → (local : DateTime) → RangeError → Type 0
+IsOutside zone local error =
+    let Outside : ℤ → Type 0 = λ it. IsNear local it × (type : LocalTimeType) × Observes zone it type
+      × IsShownAt local type.utc_offset (Err error) in
+    (place : ℤ) × Outside place
+      × ((it : ℤ) (type : LocalTimeType) → place <ℤ it → IsNear local it → Observes zone it type
+          → IsWithin (shown_at local type))
+
+-- What the reading `local` names.
+abbrev pub Names : Zone → (local : DateTime) → Result LocalInstants RangeError → Type 0
+Names zone local (Ok (LocalInstants.One only)) =
+    IsShown zone local (moment only) × ((it : ℤ) → IsShown zone local it → it ≡ moment only)
+Names zone local (Ok (LocalInstants.Overlap change earlier later)) =
+    IsFirst (IsShown zone local) (moment earlier) × IsLast (IsShown zone local) (moment later)
+      × moment earlier <ℤ moment later
+      × IsFirst (λ it. moment earlier <ℤ it × Repeats zone local it) (moment change)
+Names zone local (Ok (LocalInstants.Gap change earlier later)) =
+    ((it : ℤ) → ¬ IsShown zone local it) × IsFirst (Skips zone local) (moment change)
+      × IsRead zone local (moment change) (Ok earlier) (Ok later)
+Names zone local (Err error) =
+    ((it : ℤ) → ¬ IsShown zone local it)
+      × (((change : ℤ) × (earlier later : Result DateTime RangeError) × IsFirst (Skips zone local) change
+            × IsRead zone local change earlier later
+            × ((earlier ≡ Err error) ⊎ ((it : DateTime) × (earlier ≡ Ok it) × (later ≡ Err error))))
+          ⊎ (((it : ℤ) → ¬ Skips zone local it) × IsOutside zone local error))
+
+-- `least` is the first place after every reading before `at`, or the reading at the first instant there is.
+abbrev pub IsAbove : Zone → (at least : ℤ) → Type 0
+IsAbove zone at least =
+    let Reads : (place reading : ℤ) → Type 0 = λ place reading. (type : LocalTimeType) × Observes zone place type
+      × (reading ≡ place +ℤ seconds_long type.utc_offset) in
+    ((at ≡ first_moment) × Reads first_moment least)
+    ⊎ (first_moment <ℤ at
+        × ((place reading : ℤ) → first_moment ≤ℤ place → place <ℤ at → Reads place reading → reading <ℤ least)
+        × (place : ℤ) × first_moment ≤ℤ place × place <ℤ at × Reads place (least -ℤ pos 1))
+
+abbrev pub IsLatestBefore : Zone → (instant local : DateTime) → Type 0
+IsLatestBefore zone instant local = (least : ℤ) × IsAbove zone (moment instant) least × IsNearest least local
+
+-- ---- How a zone comes about
+
+abbrev pub first_instant : DateTime
+first_instant = date_time 0 1 1 0 0 0 0
+
+abbrev pub zone_of : Rule → Zone
+zone_of rule = record { ended = []; rule_from = first_instant; rule = rule; }
+
+abbrev pub utc : Zone
+utc = zone_of (Rule.Fixed utc_type)
+
+-- The local time that transitions in the order of time leave at `second`.
+abbrev pub type_after : (first : LocalTimeType) → List Transition → (second : ℤ) → LocalTimeType
+type_after first [] _ = first
+type_after first (transition ∷ rest) second =
+    cond (leb_ℤ transition.at second) (type_after transition.local_type rest second) first
+
+-- The last transition that no year leaves out, or the first second there is.
+abbrev pub last_start : List Transition → ℤ
+last_start [] = first_second
+last_start (transition ∷ rest) =
+    cond (leb_ℤ transition.at last_second) (later_of transition.at (last_start rest)) first_second
+
+-- The zone that observes `first`, goes through the transitions, and follows `rule` from the last one on. A last one after
+-- the years leaves the rule nothing to decide.
+pub record Follows (first : LocalTimeType) (transitions : List Transition) (rule : Rule) (zone : Zone) : Type 0 where
+  pub rule_from : moment zone.rule_from ≡ seconds_long (last_start transitions)
+  pub rule_is : zone.rule ≡ cond (any (λ it. ltb_ℤ last_second it.at) transitions)
+      (Rule.Fixed (type_after first transitions last_second)) rule
+  pub observes : (place : ℤ) → first_moment ≤ℤ place → place <ℤ moment zone.rule_from
+      → Observes zone place (type_after first transitions (second_of place))
+
+-- ---- Of the contracts, only those of private functions write these
+
+abbrev pub last_transition : List Transition → Option Transition
+last_transition [] = none
+last_transition (only ∷ []) = some only
+last_transition (_ ∷ next ∷ rest) = last_transition (next ∷ rest)
+
+abbrev pub AreInRange : List Transition → Type 0
+AreInRange transitions =
+    (i : ℕ) (it : Transition) → HasAt transitions i it → IsOffset it.local_type.utc_offset
+
+abbrev pub NeverFall : List Transition → Type 0
+NeverFall transitions =
+    (i j : ℕ) (x y : Transition) → i < j → HasAt transitions i x → HasAt transitions j y → x.at ≤ℤ y.at
+
+-- The rule gives the local time of the last transition.
+abbrev pub GoesOn : List Transition → Rule → Type 0
+GoesOn transitions rule =
+    elim (last_transition transitions) [ some last ↦ RuleObserves rule last.at last.local_type | none ↦ Unit ]

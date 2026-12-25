@@ -1,0 +1,157 @@
+-- The rule of a TZ string, POSIX and RFC 9636, section 3.3.2: standard time and daylight saving time, and the two dates
+-- of each year on which one goes over to the other. The years are all of ℤ, so nothing here has a first or a last one.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.rattlebell__datetime.specs.Calendar use day_number, is_leap, last_day
+from Rattle.rattlebell__datetime.specs.Instant use DateTime, IsFromUnix
+from Rattle.rattlebell__datetime.types use datetime-RangeError as RangeError
+from Rattle.rattlebell__timezone.specs.Offset use IsOffset
+from Rattle.rattlebell__timezone.types use
+    local_type-LocalTimeType as LocalTimeType, period-Period as Period, rule-Rule as Rule,
+    rule-YearlyChange as YearlyChange, rule-YearlyDate as YearlyDate, rule-YearlyRule as YearlyRule,
+    rule-YearlyTime as YearlyTime
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use
+    floor_div, ltb_ℤ, modulo, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, ◌&&◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- Dates of the year
+
+abbrev pub IsYearlyDate : YearlyDate → Type 0
+IsYearlyDate (YearlyDate.CommonDay day) = 1 ≤ day × day ≤ 365
+IsYearlyDate (YearlyDate.DaysAfterNewYear days) = days ≤ 365
+IsYearlyDate (YearlyDate.WeekdayOfMonth month week weekday) =
+    (1 ≤ month × month ≤ 12) × (1 ≤ week × week ≤ 5) × weekday ≤ 6
+
+-- 167:59:59 before or after the midnight that starts the date.
+abbrev pub IsTimeOfDate : (seconds : ℤ) → Type 0
+IsTimeOfDate seconds = negsuc 604798 ≤ℤ seconds × seconds ≤ℤ pos 604799
+
+abbrev pub IsYearlyTime : (date : YearlyDate) (seconds : ℤ) → Type 0
+IsYearlyTime date seconds = IsYearlyDate date × IsTimeOfDate seconds
+
+abbrev pub IsYearlyRule : YearlyRule → Type 0
+IsYearlyRule rule =
+    (IsOffset rule.standard.utc_offset × IsOffset rule.daylight.utc_offset)
+      × IsYearlyTime rule.start.date rule.start.seconds × IsYearlyTime rule.end.date rule.end.seconds
+
+-- The first day from `day` on that is this weekday, 0 for Sunday. 1970-01-01 was a Thursday.
+abbrev pub first_from : (day : ℤ) (weekday : ℕ) → ℤ
+first_from day weekday = day +ℤ pos (modulo (pos weekday -ℤ (day +ℤ pos 4)) 7)
+
+-- The day that the date is in `year`.
+abbrev pub day_in : YearlyDate → (year : ℤ) → ℤ
+-- `Jn`: 29 February isn't counted.
+day_in (YearlyDate.CommonDay day) year =
+    day_number year 1 1 +ℤ pos (day - 1 + cond (is_leap year && leb 60 day) 1 0)
+day_in (YearlyDate.DaysAfterNewYear days) year = day_number year 1 1 +ℤ pos days
+-- `Mm.w.d`: week 1 starts with the month, and week 5 stands for the last seven days of it.
+day_in (YearlyDate.WeekdayOfMonth month week weekday) year =
+    let first = day_number year month 1 in
+    first_from (first +ℤ pos (cond (eqb week 5) (last_day year month - 7) (7 * (week - 1)))) weekday
+
+abbrev pub midnight_of : (day : ℤ) → ℤ
+midnight_of day = day *ℤ pos 86400
+
+abbrev pub second_in : YearlyTime → (year : ℤ) → ℤ
+second_in time year = midnight_of (day_in time.date year) +ℤ time.seconds
+
+abbrev pub IsRule : Rule → Type 0
+IsRule (Rule.Fixed always) = IsOffset always.utc_offset
+IsRule (Rule.Yearly rule) = IsYearlyRule rule
+
+-- ---- The changes of a rule
+
+-- From the second `at`, `local_type` holds.
+pub record Change : Type 0 where
+  pub at : ℤ
+  pub local_type : LocalTimeType
+
+-- A date is read by the clock that stands until then.
+abbrev pub start_in : YearlyRule → (year : ℤ) → Change
+start_in rule year =
+    record { at = second_in rule.start year -ℤ rule.standard.utc_offset; local_type = rule.daylight; }
+
+abbrev pub end_in : YearlyRule → (year : ℤ) → Change
+end_in rule year =
+    record { at = second_in rule.end year -ℤ rule.daylight.utc_offset; local_type = rule.standard; }
+
+abbrev pub ends_first : YearlyRule → (year : ℤ) → Bool
+ends_first rule year = ltb_ℤ (end_in rule year).at (start_in rule year).at
+
+-- The first and the second change of a year, the start before the end where both are one instant.
+abbrev pub first_in : YearlyRule → (year : ℤ) → Change
+first_in rule year = cond (ends_first rule year) (end_in rule year) (start_in rule year)
+
+abbrev pub second_change_in : YearlyRule → (year : ℤ) → Change
+second_change_in rule year = cond (ends_first rule year) (start_in rule year) (end_in rule year)
+
+-- All changes in their order, two for each year.
+abbrev pub change : YearlyRule → (place : ℤ) → Change
+change rule place =
+    let year = floor_div place 2 in
+    cond (eqb (modulo place 2) 0) (first_in rule year) (second_change_in rule year)
+
+-- The last change at or before `second` holds there. A change that lies behind a later one in time, as a time of 167
+-- hours can bring it into the next year, holds nowhere.
+abbrev pub Holds : YearlyRule → (second place : ℤ) → Type 0
+Holds rule second place =
+    ((change rule place).at ≤ℤ second) × ((later : ℤ) → place <ℤ later → second <ℤ (change rule later).at)
+
+abbrev pub YearlyObserves : YearlyRule → (second : ℤ) → LocalTimeType → Type 0
+YearlyObserves rule second type = (place : ℤ) × Holds rule second place × (type ≡ (change rule place).local_type)
+
+abbrev pub RuleObserves : Rule → (second : ℤ) → LocalTimeType → Type 0
+RuleObserves (Rule.Fixed always) _ type = type ≡ always
+RuleObserves (Rule.Yearly rule) second type = YearlyObserves rule second type
+
+-- A change holds from `second` on.
+abbrev pub RuleChanges : Rule → (second : ℤ) → Type 0
+RuleChanges (Rule.Fixed _) _ = ⊥
+RuleChanges (Rule.Yearly rule) second = (place : ℤ) × Holds rule second place × ((change rule place).at ≡ second)
+
+-- ---- One local time for ever
+
+abbrev pub IsAlways : YearlyRule → LocalTimeType → Type 0
+IsAlways rule type = (second : ℤ) → YearlyObserves rule second type
+
+-- Two dates that leave one of the two local times no room are a rule with the other one alone.
+abbrev pub IsRuleOf : YearlyRule → Rule → Type 0
+IsRuleOf yearly rule =
+    ((type : LocalTimeType) × IsAlways yearly type × (rule ≡ Rule.Fixed type))
+    ⊎ ((((type : LocalTimeType) → ¬ IsAlways yearly type)) × (rule ≡ Rule.Yearly yearly))
+
+-- ---- Of the contracts, only those of private functions write these
+
+abbrev pub change_of : YearlyChange → Change
+change_of it = record { at = it.at; local_type = it.local_type.now; }
+
+-- 400 years, after which the days and the weekdays of the calendar come back.
+abbrev pub seconds_per_cycle : ℤ
+seconds_per_cycle = pos (146097 * 86400)
+
+abbrev pub IsYearOf : (second year : ℤ) → Type 0
+IsYearOf second year =
+    midnight_of (day_number year 1 1) ≤ℤ second × second <ℤ midnight_of (day_number (year +ℤ pos 1) 1 1)
+
+-- The instant of a change, or none for one outside the years of `DateTime`.
+abbrev pub IsBound : (second : ℤ) → Option DateTime → Type 0
+IsBound second bound =
+    (made : Result DateTime RangeError) × IsFromUnix second 0 made
+      × (bound ≡ elim made [ Ok at ↦ some at | Err _ ↦ none ])
+
+-- The change that holds, and the earliest of those behind it.
+abbrev pub IsYearlyPeriod : YearlyRule → (second : ℤ) → Period → Type 0
+IsYearlyPeriod rule second period =
+    (place next : ℤ) × Holds rule second place × (period.local_type.now ≡ (change rule place).local_type)
+      × place <ℤ next × ((later : ℤ) → place <ℤ later → (change rule next).at ≤ℤ (change rule later).at)
+      × IsBound (change rule place).at period.start × IsBound (change rule next).at period.end
+
+abbrev pub IsRulePeriod : Rule → (second : ℤ) → Period → Type 0
+IsRulePeriod (Rule.Fixed always) _ period =
+    (period.start ≡ none) × (period.end ≡ none) × (period.local_type.now ≡ always)
+IsRulePeriod (Rule.Yearly rule) second period = IsYearlyPeriod rule second period
