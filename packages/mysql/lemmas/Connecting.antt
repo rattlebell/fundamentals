@@ -1,16 +1,18 @@
--- How a connection reads its events, one payload at a time.
-from Prim.Native.Nat use suc, ℕ, ◌<◌
+-- How a connection reads its events, one payload at a time, and that it does not matter where their bytes are cut.
+from Prim.Native.Nat use ℕ, ◌<◌
 from Rattle.rattlebell__mysql.specs.Connecting use
-    Connection, EventAnswer, connection_step, read_event, take_next, take_payload, waits_for_tls
-from Rattle.rattlebell__mysql.specs.Lemmas.Packets use payload_taken
-from Rattle.rattlebell__mysql.specs.Lemmas.Running use GoesDown, enough
-from Rattle.rattlebell__mysql.specs.Packets use Payload
+    Connection, EventAnswer, check_open, connection_step, failed, next_event, read_event, receive, take_next, take_payload,
+    waits_for_tls
+from Rattle.rattlebell__mysql.specs.Lemmas.Packets use cut_stream, payload_taken
+from Rattle.rattlebell__mysql.specs.Lemmas.Running use GoesDown, by_steps, run_goes_on, run_same
+from Rattle.rattlebell__mysql.specs.Packets use Payload, received
+from Rattle.rattlebell__mysql.types use Exchanging, Idle, LoggingIn, connection-Phase
 from RattleGenerated.Prelude use Err, Ok
 from native.List use length
 from std.Bool use Bool, false, true
-from std.List use List
-from std.Option use none, some
-from std.Path use refl, ◌≡◌
+from std.List use List, append_assoc, ◌++◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 -- What waits for a payload takes nothing more off the stream.
 nothing_more_taken : (payload : List ℕ) (it after : Connection) → take_payload payload it ≡ (Ok none, after)
@@ -31,13 +33,98 @@ payload_read before after is = at (waits_for_tls before) refl (take_next before)
         let same = nothing_more_taken payload behind after (grind (is, goes, taken)) in
         grind only (less, same)
 
-pub answers : {it after : Connection} {answer : EventAnswer} → connection_step it ≡ (some answer, after)
-    → read_event it ≡ (answer, after)
-answers is = grind only is
-
 pub goes_on : {it after : Connection} → connection_step it ≡ (none, after) → read_event it ≡ read_event after
-goes_on {it} {after} is =
-    let less = payload_read it after is in
-    grind only
-      (is, enough {otherwise = Ok none} payload_read (length it.packets.unread) (suc (length after.packets.unread)) after less
-        omega)
+goes_on {it} {after} = run_goes_on {otherwise = Ok none} payload_read {it = it} {after = after}
+
+-- ---- Where the bytes are cut
+
+abbrev pub is_open : Connection → Type 0
+is_open it = check_open it ≡ Ok tt
+
+abbrev with_more : (more : List ℕ) → Connection → Connection
+with_more more it = record it { packets = received more it.packets }
+
+-- A step, once more bytes have come behind those it was taken in: one that waited is taken again.
+abbrev step_resumed : (more : List ℕ) → Option EventAnswer × Connection → Option EventAnswer × Connection
+step_resumed more (none, after) = (none, with_more more after)
+step_resumed more (some (Ok none), after) = connection_step (with_more more after)
+step_resumed more (some (Ok (some event)), after) = (some (Ok (some event)), with_more more after)
+step_resumed more (some (Err error), after) = (some (Err error), after)
+
+step_more : (more : List ℕ) (it : Connection)
+    → connection_step (with_more more it) ≡ step_resumed more (connection_step it)
+step_more more it = at (waits_for_tls it) refl (take_next it) refl
+  where
+    at : (waits : Bool) → waits_for_tls it ≡ waits → (read : Payload × Connection) → take_next it ≡ read
+        → connection_step (with_more more it) ≡ step_resumed more (connection_step it)
+    at true waiting _ _ = grind (waiting)
+    at false goes (Err _, _) taken = grind (goes, taken, cut_stream more it.packets)
+    at false goes (Ok none, _) taken = grind (goes, taken, cut_stream more it.packets)
+    at false goes (Ok (some payload), behind) taken = grind (goes, taken, cut_stream more it.packets)
+
+-- Only an error ends the connection.
+abbrev OpenUnlessError : EventAnswer × Connection → Type 0
+OpenUnlessError (Ok _, after) = is_open after
+OpenUnlessError (Err _, _) = Unit {0}
+
+stays_open : (it after : Connection) (answer : Option EventAnswer) → connection_step it ≡ (answer, after) → is_open it
+    → elim answer [ | none ↦ is_open after | some answer ↦ OpenUnlessError (answer, after) ]
+stays_open it after answer is opened = at (waits_for_tls it) refl (take_next it) refl
+  where
+    at : (waits : Bool) → waits_for_tls it ≡ waits → (read : Payload × Connection) → take_next it ≡ read
+        → elim answer [ | none ↦ is_open after | some answer ↦ OpenUnlessError (answer, after) ]
+    at true waiting _ _ = grind (is, waiting, opened)
+    at false goes (Err _, _) taken = grind (is, goes, taken, opened)
+    at false goes (Ok none, _) taken = grind (is, goes, taken, opened)
+    at false goes (Ok (some payload), behind) taken = grind (is, goes, taken, opened)
+
+-- What was read, once more bytes have come behind those it was read from: a read that waited goes on.
+abbrev read_resumed : (more : List ℕ) → EventAnswer × Connection → EventAnswer × Connection
+read_resumed more (Ok none, after) = read_event (with_more more after)
+read_resumed more (Ok (some event), after) = (Ok (some event), with_more more after)
+read_resumed more (Err error, after) = (Err error, after)
+
+read_more : (more : List ℕ) (it : Connection) → is_open it
+    → OpenUnlessError (read_event it) × (read_event (with_more more it) ≡ read_resumed more (read_event it))
+read_more more = by_steps {otherwise = Ok none} payload_read
+    (λ it found. is_open it → OpenUnlessError found × (read_event (with_more more it) ≡ read_resumed more found))
+    (λ it after found step later opened.
+      let (still, same) = later (stays_open it after none step opened) in
+      (still, goes_on {it = with_more more it} {after = with_more more after} (grind only (step_more more it, step)) ∙ same))
+    (λ it after answer step opened.
+      (stays_open it after (some answer) step opened, at it after answer (step_more more it ∙ ap (step_resumed more) step)))
+  where
+    at : (it after : Connection) (answer : EventAnswer)
+        → connection_step (with_more more it) ≡ step_resumed more (some answer, after)
+        → read_event (with_more more it) ≡ read_resumed more (answer, after)
+    at it after (Ok none) same =
+        run_same {otherwise = Ok none} payload_read {it = with_more more it} {other = with_more more after} same
+    at _ _ (Ok (some _)) same = grind only same
+    at _ _ (Err _) same = grind only same
+
+-- Where the caller cuts the received bytes changes no event, no error, and no state behind one: what `next_event`
+-- answers after both parts is what it answers after the first, or, where it waits there, what it answers once the second
+-- has come as well.
+pub cut_anywhere : (first second : List ℕ) (it : Connection)
+    → let (answer, after) = next_event (receive first it).1 in
+      next_event (receive (first ++ second) it).1 ≡ elim answer [
+        | Ok none ↦ next_event (receive second after).1
+        | Ok (some event) ↦ (Ok (some event), (receive second after).1)
+        | Err error ↦ (Err error, after)
+      ]
+cut_anywhere first second it = at it.phase refl
+  where
+    both : with_more (first ++ second) it ≡ with_more second (with_more first it)
+    both = grind only (append_assoc it.packets.unread first second)
+
+    at : (phase : connection-Phase) → it.phase ≡ phase
+        → let (answer, after) = next_event (receive first it).1 in
+          next_event (receive (first ++ second) it).1 ≡ elim answer [
+            | Ok none ↦ next_event (receive second after).1
+            | Ok (some event) ↦ (Ok (some event), (receive second after).1)
+            | Err error ↦ (Err error, after)
+          ]
+    at (LoggingIn _) is = grind only (is, both, read_more second (with_more first it) (grind only is))
+    at Idle is = grind only (is, both, read_more second (with_more first it) (grind only is))
+    at (Exchanging _) is = grind only (is, both, read_more second (with_more first it) (grind only is))
+    at (connection-Phase.Failed _) is = grind only is

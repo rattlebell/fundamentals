@@ -1,14 +1,25 @@
--- How the packets of the stream are read and written, one part at a time.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
-from Rattle.rattlebell__mysql.specs.Lemmas.Running use GoesDown, enough
+-- How the packets of the stream are read and written, one part at a time, and the laws of whole payloads.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.core.specs.Numbers.FloatText use begins
+from Rattle.rattlebell__mysql.specs.Lemmas.Bytes use number_back
+from Rattle.rattlebell__mysql.specs.Lemmas.Running use GoesDown, by_steps, run_goes_on
+from Rattle.rattlebell__mysql.specs.Lemmas.Wire use bytes_taken
+from Rattle.rattlebell__mysql.specs.Lists use is_empty
 from Rattle.rattlebell__mysql.specs.Packets use
-    Payload, Stream, full_part, next_number, next_payload, packet_step, part_written, written
-from Rattle.rattlebell__mysql.specs.Running use until_answer
-from RattleGenerated.Prelude use Ok
-from native.List use drop, length, length-drop, lengths, take
-from std.List use List, append_assoc, ◌++◌
+    Payload, Stream, framed, full_part, next_number, next_payload, number_behind, packet_step, part, part_written, parts,
+    received, take_part, written
+from Rattle.rattlebell__mysql.specs.Replies use error_header
+from RattleGenerated.Prelude use Err, Ok
+from native.Bool use eqb, leb, ltb
+from native.List use
+    drop, drop-append_of_le, length, length-drop, length-take_of_le, lengths, take, take-append-drop, take-append_of_le
+from std.Bool use false, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
-from std.Path use refl, ◌≡◌
+from std.Path use refl, ◌∙◌, ◌≡◌
 
 -- ---- Reading
 
@@ -21,30 +32,22 @@ pub answers : {it after : Stream} {answer : Payload} → packet_step it ≡ (som
 answers is = grind only is
 
 pub goes_on : {it after : Stream} → packet_step it ≡ (none, after) → next_payload it ≡ next_payload after
-goes_on {it} {after} is =
-    let less = part_taken it after is in
-    grind only (is, enough {otherwise = Ok none} part_taken (length it.unread) (suc (length after.unread)) after less omega)
+goes_on {it} {after} = run_goes_on {otherwise = Ok none} part_taken {it = it} {after = after}
 
 -- So does a whole payload.
-taken_within : (most : ℕ) (it after : Stream) (payload : List ℕ)
-    → until_answer packet_step (Ok none) most it ≡ (Ok (some payload), after)
-    → length after.unread < length it.unread
-taken_within zero _ _ _ is = absurd (grind only is)
-taken_within (suc most) it after payload is = at (packet_step it) refl λ behind. taken_within most behind after payload
-  where
-    at : (step : Option Payload × Stream) → packet_step it ≡ step
-        → ((behind : Stream) → until_answer packet_step (Ok none) most behind ≡ (Ok (some payload), after)
-          → length after.unread < length behind.unread)
-        → length after.unread < length it.unread
-    at (some _, _) first _ = grind (first, is, lengths)
-    at (none, behind) first later =
-        let less = part_taken it behind first in
-        let rest = later behind (grind only (is, first)) in
-        omega only (less, rest)
-
 pub payload_taken : (it after : Stream) (payload : List ℕ) → next_payload it ≡ (Ok (some payload), after)
     → length after.unread < length it.unread
-payload_taken it = taken_within (suc (length it.unread)) it
+payload_taken it after payload is =
+    let all = by_steps {otherwise = Ok none} part_taken
+        (λ it found. (payload : List ℕ) → found.0 ≡ Ok (some payload) → length found.1.unread < length it.unread)
+        (λ it after found first later payload is.
+          let less = part_taken it after first in
+          let rest = later payload is in
+          omega only (less, rest))
+        (λ it after answer step payload is. grind (step, is, lengths))
+        it in
+    let less = all payload (grind only is) in
+    grind only (less, is)
 
 -- ---- Writing
 
@@ -61,3 +64,107 @@ full_part_first payload it long =
     let one_more : length payload / full_part ≡ suc more = omega only (long, length-drop full_part payload) in
     let number : (it.number + suc more + 1) % 256 ≡ (next_number it.number + more + 1) % 256 = omega in
     grind only (one_more, number, append_assoc)
+
+-- ---- A payload that is written is read back
+
+part_read : (content after : List ℕ) (it : Stream) → length content ≤ full_part
+    → length it.joined + length content ≤ it.limit → it.unread ≡ part it.number content ++ after
+    → packet_step it ≡ take_part content after it
+part_read content after it short fits is =
+    grind (is, number_back 3 (length content) (omega only short), bytes_taken content after, fits)
+
+parts_read : (more : ℕ) (payload rest : List ℕ) (it : Stream) → length payload / full_part ≡ more
+    → length it.joined + length payload ≤ it.limit → it.unread ≡ parts more it.number payload ++ rest
+    → next_payload it ≡ (
+        Ok (some (it.joined ++ payload)),
+        record it { unread = rest; joined = []; number = (it.number + more + 1) % 256 }
+      )
+parts_read zero payload rest it one fits is =
+    let short : length payload < full_part = omega only one in
+    let step = part_read payload rest it (omega only short) fits is in
+    grind only (step, short)
+parts_read (suc more) payload rest it one fits is =
+    let front = take full_part payload in
+    let behind = drop full_part payload in
+    let full : length front ≡ full_part = length-take_of_le full_part payload (omega only one) in
+    let whole = take-append-drop full_part payload in
+    let left : length behind ≡ length payload - full_part = length-drop full_part payload in
+    let after = parts more (next_number it.number) behind ++ rest in
+    let step = part_read front after it (omega only full) (grind only (full, fits, one)) (grind (is, append_assoc)) in
+    let next : Stream = record it {
+      unread = after; joined = it.joined ++ front; number = next_number it.number;
+    } in
+    let goes : packet_step it ≡ (none, next) = grind only (step, full) in
+    let later = parts_read more behind rest next (omega only (one, left))
+        (grind (lengths, full, left, fits, one)) refl in
+    let number : (next_number it.number + more + 1) % 256 ≡ (it.number + suc more + 1) % 256 = omega in
+    grind only (goes_on {it = it} {after = next} goes, later, number, whole, append_assoc it.joined front behind)
+
+-- What `framed` writes for a payload within the limit is read as that payload, whatever its length, and exactly its
+-- bytes are taken.
+pub packet_round : (payload rest : List ℕ) (it : Stream) → length payload ≤ it.limit → it.joined ≡ []
+    → it.unread ≡ framed it.number payload ++ rest
+    → next_payload it
+      ≡ (Ok (some payload), record it { unread = rest; joined = []; number = number_behind it.number payload })
+packet_round payload rest it fits fresh is =
+    grind only (parts_read (length payload / full_part) payload rest it refl (grind only (fresh, fits)) is, fresh)
+
+-- ---- Where the stream is cut
+
+-- A step that does not wait stays the same when more bytes follow.
+step_more : (more : List ℕ) (it : Stream)
+    → (packet_step it ≡ (some (Ok none), it))
+      ⊎ (packet_step (received more it) ≡ ((packet_step it).0, received more (packet_step it).1))
+step_more more it = at it.unread refl
+  where
+    at : (unread : List ℕ) → it.unread ≡ unread
+        → (packet_step it ≡ (some (Ok none), it))
+          ⊎ (packet_step (received more it) ≡ ((packet_step it).0, received more (packet_step it).1))
+    at [] is = inl (grind only is)
+    at (_ ∷ []) is = inl (grind only is)
+    at (_ ∷ _ ∷ []) is = inl (grind only is)
+    at (_ ∷ _ ∷ _ ∷ []) is = inl (grind only is)
+    at (low ∷ middle ∷ high ∷ number ∷ rest) is =
+        let size = of_little_endian [ low, middle, high ] in
+        by_bool (ltb (it.limit - length it.joined) size) (λ long. inr (grind only (is, long))) λ fits.
+        by_bool (leb size (length rest))
+          (λ enough.
+            let front = take-append_of_le size rest more (grind only enough) in
+            let behind = drop-append_of_le size rest more (grind only enough) in
+            by_bool (eqb number it.number)
+              (λ due. inr (grind (is, fits, due, enough, front, behind, lengths)))
+              (λ other. inr (grind (is, fits, other, enough, front, behind, lengths))))
+          (λ missing. by_bool (eqb number it.number)
+            (λ due. inl (grind only (is, fits, due, missing)))
+            (λ other.
+              -- Only the start of an ERR is awaited under another number.
+              by_bool (is_empty it.joined && (is_empty rest || begins error_header rest))
+                (λ error. inl (grind only (is, fits, other, missing, error)))
+                (λ no_error. inr (at_fault rest is fits other missing no_error))))
+      where
+        at_fault : (rest : List ℕ) → it.unread ≡ low ∷ middle ∷ high ∷ number ∷ rest
+            → ltb (it.limit - length it.joined) (of_little_endian [ low, middle, high ]) ≡ false
+            → eqb number it.number ≡ false → leb (of_little_endian [ low, middle, high ]) (length rest) ≡ false
+            → (is_empty it.joined && (is_empty rest || begins error_header rest)) ≡ false
+            → packet_step (received more it) ≡ ((packet_step it).0, received more (packet_step it).1)
+        at_fault [] is fits other missing no_error = grind only (is, fits, other, missing, no_error)
+        at_fault (_ ∷ _) is fits other missing no_error = grind only (is, fits, other, missing, no_error)
+
+-- An answer, once more bytes have come behind those it was found in: what waited is looked for again.
+abbrev pub resumed : (more : List ℕ) → Payload × Stream → Payload × Stream
+resumed more (Ok none, after) = next_payload (received more after)
+resumed more (Ok (some payload), after) = (Ok (some payload), received more after)
+resumed more (Err error, after) = (Err error, received more after)
+
+-- Where the bytes are cut changes no payload, no error, and no state behind one.
+pub cut_stream : (more : List ℕ) (it : Stream) → next_payload (received more it) ≡ resumed more (next_payload it)
+cut_stream more = by_steps {otherwise = Ok none} part_taken
+    (λ it found. next_payload (received more it) ≡ resumed more found)
+    (λ it after found step later. elim (step_more more it) [
+      | inl waits ↦ absurd (grind only (step, waits))
+      | inr same ↦ goes_on {it = received more it} {after = received more after} (grind only (same, step)) ∙ later
+    ])
+    (λ it after answer step. elim (step_more more it) [
+      | inl waits ↦ grind only (step, waits)
+      | inr same ↦ grind only (same, step)
+    ])
