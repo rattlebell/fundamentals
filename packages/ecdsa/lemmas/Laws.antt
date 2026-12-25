@@ -1,0 +1,156 @@
+-- What follows from the contracts of this package, for a caller: bytes have one decoding, both numbers of a signature
+-- are in range, and what signing makes is a signature. `computes` gives what `verify` asks of a hash function.
+
+from Prim.Native.Nat use ℕ
+use Prim.Native.Nat as N
+from Rattle.rattlebell__der.specs use integer_pair_of
+from Rattle.rattlebell__ecdsa.specs use
+    Decodes, Domain, HasX, IsEncoding, IsOnCurve, IsRefused, IsSignature, IsSignatureOf, Point, at,
+    domain, infinity, multiple, of_big_endian, plus, quotient
+from Rattle.rattlebell__ecdsa.types use
+    CoordinateNotReduced, NotOnCurve, UnsupportedForm, WrongLength, curve-Curve, key_error-KeyError,
+    public_key-PublicKey
+from Rattle.rattlebell__ecdsa.specs.Lemmas.Domains use is_domain
+from Rattle.rattlebell__ecdsa.specs.Lemmas.Field use
+    cancel, follows, multiple_to_same, pushed, small_apart, ◌⊞◌, ◌⊡◌
+from Rattle.rattlebell__ecdsa.specs.Lemmas.Group use points, quotient_is, quotient_small
+from Rattle.rattlebell__ecdsa.specs.Lemmas.Multiples use
+    IsGroup, multiple_of_product, multiple_of_remainder, multiple_of_sum
+from Rattle.rattlebell__modular.specs.Lemmas.Primes use IsPrime
+from Rattle.rattlebell__sha2.specs use Answers, Hashed, Starts, Takes
+from Rattle.rattlebell__sha2.specs.Lemmas.Messages use hashed-is
+from RattleFloats.Solve.Rat use alike, atom, ring
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleOwnership.References use RefValue
+from native.Int use neg, of_nat, 𝟙, ◌*◌, ◌+◌, ◌∣◌
+from native.List use take
+use native.Nat
+from std.List use List
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What refuses bytes leaves them no point.
+refused_has_no_point : (of_curve : curve-Curve) (bytes : List ℕ) (error : key_error-KeyError)
+    → IsRefused (domain of_curve) bytes error
+    → IsEncoding (domain of_curve) bytes
+    → ⊥
+refused_has_no_point _ _ UnsupportedForm other ((marked, _), _) = other marked
+refused_has_no_point _ _ WrongLength (_, other) ((_, long), _) = other long
+refused_has_no_point _ _ CoordinateNotReduced (_, large) (_, (small_x, small_y, _)) = elim large [
+    | inl large_x ↦ omega only (large_x, small_x)
+    | inr large_y ↦ omega only (large_y, small_y)
+  ]
+refused_has_no_point _ _ NotOnCurve (_, _, _, off) (_, on) = off on
+
+one_error : (of_curve : curve-Curve) (bytes : List ℕ) (first second : key_error-KeyError)
+    → IsRefused (domain of_curve) bytes first
+    → IsRefused (domain of_curve) bytes second
+    → first ≡ second
+one_error _ _ UnsupportedForm UnsupportedForm _ _ = refl
+one_error _ _ UnsupportedForm WrongLength other (marked, _) = absurd (other marked)
+one_error _ _ UnsupportedForm CoordinateNotReduced other ((marked, _), _) = absurd (other marked)
+one_error _ _ UnsupportedForm NotOnCurve other ((marked, _), _, _, _) = absurd (other marked)
+one_error _ _ WrongLength UnsupportedForm (marked, _) other = absurd (other marked)
+one_error _ _ WrongLength WrongLength _ _ = refl
+one_error _ _ WrongLength CoordinateNotReduced (_, other) ((_, long), _) = absurd (other long)
+one_error _ _ WrongLength NotOnCurve (_, other) ((_, long), _, _, _) = absurd (other long)
+one_error _ _ CoordinateNotReduced UnsupportedForm ((marked, _), _) other = absurd (other marked)
+one_error _ _ CoordinateNotReduced WrongLength ((_, long), _) (_, other) = absurd (other long)
+one_error _ _ CoordinateNotReduced CoordinateNotReduced _ _ = refl
+one_error _ _ CoordinateNotReduced NotOnCurve (_, large) (_, small_x, small_y, _) = grind (large, small_x, small_y)
+one_error _ _ NotOnCurve UnsupportedForm ((marked, _), _, _, _) other = absurd (other marked)
+one_error _ _ NotOnCurve WrongLength ((_, long), _, _, _) (_, other) = absurd (other long)
+one_error _ _ NotOnCurve CoordinateNotReduced (_, small_x, small_y, _) (_, large) = grind (large, small_x, small_y)
+one_error _ _ NotOnCurve NotOnCurve _ _ = refl
+
+-- Bytes have one result.
+pub decoded_once : (of_curve : curve-Curve) (bytes : List ℕ)
+    (first second : Result public_key-PublicKey key_error-KeyError)
+    → Decodes of_curve bytes first
+    → Decodes of_curve bytes second
+    → first ≡ second
+decoded_once of_curve bytes (Ok first) (Ok second) (first_curve, first_bytes, _) (second_curve, second_bytes, _) =
+    grind (first_curve, first_bytes, second_curve, second_bytes)
+decoded_once of_curve bytes (Err first) (Err second) is_first is_second =
+    ap Err (one_error of_curve bytes first second is_first is_second)
+decoded_once of_curve bytes (Ok _) (Err error) (_, _, is) refused =
+    absurd (refused_has_no_point of_curve bytes error refused is)
+decoded_once of_curve bytes (Err error) (Ok _) refused (_, _, is) =
+    absurd (refused_has_no_point of_curve bytes error refused is)
+
+-- A signature is the DER encoding of two numbers from 1 to one less than the order.
+pub in_range : (of_curve : curve-Curve) (key : Point) (digest signature : List ℕ)
+    → IsSignature of_curve key digest signature
+    → (r : RefValue (List ℕ)) × (s : RefValue (List ℕ))
+      × (integer_pair_of (record { now = signature }) ≡ Ok (r, s))
+      × (0 N.< of_big_endian r.now) × (of_big_endian r.now N.< (domain of_curve).order)
+      × (0 N.< of_big_endian s.now) × (of_big_endian s.now N.< (domain of_curve).order)
+in_range _ _ _ _ (r, s, read, (some_r, small_r, some_s, small_s, _)) = (r, s, read, some_r, small_r, some_s, small_s)
+
+-- `Computes` of each hash function of `rattlebell__sha2`, and of any other whose relations stand for messages as theirs
+-- do and whose digest is an array.
+pub computes : {State : Type 0} {HasTaken : List ℕ → State → Type 0} {hash : List ℕ → List ℕ}
+    (message digest bytes : List ℕ)
+    → Hashed (Starts HasTaken) (Takes HasTaken) (Answers HasTaken hash) message digest
+    → bytes ≡ digest
+    → bytes ≡ hash message
+computes _ _ _ hashed is = is ∙ hashed-is hashed
+
+-- What FIPS 186-5, 6.4.1 makes of a private number, a nonce, and a digest is a signature under the key [private]G.
+pub signed : (of_curve : curve-Curve) (secret nonce r : ℕ) (digest : List ℕ)
+    → let of_domain = domain of_curve in
+      let s = quotient of_domain.order (of_big_endian (take of_domain.length digest) N.+ r N.* secret) nonce in
+      0 N.< nonce
+      → nonce N.< of_domain.order
+      → HasX of_domain (multiple of_domain nonce of_domain.base) r
+      → 0 N.< r
+      → 0 N.< s
+      → IsSignatureOf of_domain (multiple of_domain secret of_domain.base) digest r s
+signed of_curve secret nonce r digest some small has_x some_r some_s =
+    (some_r, below (multiple of_domain nonce G) has_x, some_s, quotient_small (e N.+ r N.* secret) nonce some_n,
+      subst (λ point. HasX of_domain point r) (sym sum_is) has_x)
+  where
+    of_domain : Domain
+    of_domain = domain of_curve
+    n : ℕ
+    n = of_domain.order
+    G : Point
+    G = of_domain.base
+    e : ℕ
+    e = of_big_endian (take of_domain.length digest)
+    s : ℕ
+    s = quotient n (e N.+ r N.* secret) nonce
+    u : ℕ
+    u = quotient n e s
+    v : ℕ
+    v = quotient n r s
+    some_n : 0 N.< n
+    some_n = omega only small
+    below : (point : Point) → HasX of_domain point r → r N.< n
+    below infinity is = elim is [ ]
+    below (at x _) is = subst (λ it. it N.< n) is (Nat.mod-lt x some_n)
+    n_is_prime : IsPrime n
+    n_is_prime = (is_domain of_curve).prime_order
+    apart_s : of_nat n ∣ of_nat s → ⊥
+    apart_s = small_apart s some_s (quotient_small (e N.+ r N.* secret) nonce some_n)
+    -- s (u + dv) = e + rd = ks, so u + dv = k.
+    is_nonce : (u N.+ secret N.* v) N.% n ≡ nonce N.% n
+    is_nonce = multiple_to_same (u N.+ secret N.* v) nonce (cancel n_is_prime (of_nat s) _ apart_s (follows
+      (simp pushed (ring (reify atom) unfold alike in tt))
+      (quotient_is n_is_prime e s apart_s
+        ⊞ of_nat secret ⊡ quotient_is n_is_prime r s apart_s
+        ⊞ neg 𝟙 ⊡ quotient_is n_is_prime (e N.+ r N.* secret) nonce (small_apart nonce some small))))
+    group : IsGroup (IsOnCurve of_domain) (plus of_domain) infinity (multiple of_domain)
+    group = points (is_domain of_curve).is_curve
+    on : IsOnCurve of_domain G
+    on = (is_domain of_curve).base_on_curve
+    repeats : (times : ℕ) → multiple of_domain (times N.% n) G ≡ multiple of_domain times G
+    repeats times = multiple_of_remainder group times n G on (is_domain of_curve).base_order
+    sum_is : plus of_domain (multiple of_domain u G) (multiple of_domain v (multiple of_domain secret G))
+        ≡ multiple of_domain nonce G
+    sum_is =
+      ap (plus of_domain (multiple of_domain u G)) (sym (multiple_of_product group secret v G on))
+      ∙ sym (multiple_of_sum group u (secret N.* v) G on)
+      ∙ sym (repeats (u N.+ secret N.* v))
+      ∙ ap (λ times. multiple of_domain times G) is_nonce
+      ∙ repeats nonce

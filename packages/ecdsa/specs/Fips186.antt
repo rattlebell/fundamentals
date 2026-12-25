@@ -1,0 +1,110 @@
+-- The words of FIPS 186-5 for ECDSA, and of SP 800-186 for the curves P-256 and P-384 with their group. They say
+-- nothing of the code of this package.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from native.Bool use eqb
+from native.List use take
+from std.Bool use cond
+from std.List use List
+from std.Path use ◌≡◌
+
+-- A point of a curve: the point at infinity, or one with coordinates.
+pub data Point : Type 0 where
+  infinity : Point
+  at : (x y : ℕ) → Point
+
+-- The curve y^2 = x^3 - 3x + b modulo `prime`, with a base point of prime order. The prime and the order fill
+-- `length` bytes.
+pub record Domain : Type 0 where
+  pub prime : ℕ
+  pub b : ℕ
+  pub order : ℕ
+  pub base : Point
+  pub length : ℕ
+
+-- SP 800-186, 3.2.1.3.
+unfoldable pub p256 : Domain
+p256 = record {
+  prime = 2 ^ 256 - 2 ^ 224 + 2 ^ 192 + 2 ^ 96 - 1;
+  b = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b;
+  order = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551;
+  base = at
+    0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296
+    0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5;
+  length = 32
+}
+
+-- SP 800-186, 3.2.1.4.
+unfoldable pub p384 : Domain
+p384 = record {
+  prime = 2 ^ 384 - 2 ^ 128 - 2 ^ 96 + 2 ^ 32 - 1;
+  b = 0xb3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef;
+  order = 0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973;
+  base = at
+    0xaa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7
+    0x3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f;
+  length = 48
+}
+
+-- Modulo m: a - b, the inverse of a for a prime m, by Fermat, and a / b.
+abbrev pub difference : (m a b : ℕ) → ℕ
+difference m a b = (a + (m - b % m)) % m
+
+unfoldable pub inverse : (m a : ℕ) → ℕ
+inverse m a = a ^ (m - 2) % m
+
+abbrev pub quotient : (m a b : ℕ) → ℕ
+quotient m a b = a * inverse m b % m
+
+-- y^2 = x^3 - 3x + b, with 3x on the other side. The point at infinity is on every curve.
+abbrev pub IsOnCurve : (domain : Domain) → Point → Type 0
+IsOnCurve domain infinity = Unit
+IsOnCurve domain (at x y) =
+    (x < domain.prime) × (y < domain.prime)
+    × ((y * y + 3 * x) % domain.prime ≡ (x * x * x + domain.b) % domain.prime)
+
+-- The line of this slope through (x1, y1) and a point at x2 meets the curve once more. This is that point with the
+-- sign of its y turned.
+abbrev pub third : (p slope x1 y1 x2 : ℕ) → Point
+third p slope x1 y1 x2 =
+    let x3 = difference p (slope * slope) (x1 + x2) in
+    at x3 (difference p (slope * difference p x1 x3) y1)
+
+-- The sum of two points: opposite ones give infinity, equal ones take the tangent, and all others the chord.
+abbrev pub plus : (domain : Domain) → (a b : Point) → Point
+plus _ infinity b = b
+plus _ (at x y) infinity = at x y
+plus domain (at x1 y1) (at x2 y2) =
+    let p = domain.prime in
+    cond (eqb x1 x2)
+      (cond (eqb ((y1 + y2) % p) 0)
+        infinity
+        (third p (quotient p (difference p (3 * (x1 * x1)) 3) (2 * y1)) x1 y1 x2))
+      (third p (quotient p (difference p y1 y2) (difference p x1 x2)) x1 y1 x2)
+
+-- [n]point
+unfoldable pub multiple : (domain : Domain) → (n : ℕ) → (point : Point) → Point
+multiple _ zero _ = infinity
+multiple domain (suc n) point = plus domain (multiple domain n point) point
+
+-- The x of the point is r modulo the order. The point at infinity has no x.
+abbrev pub HasX : (domain : Domain) → Point → (r : ℕ) → Type 0
+HasX _ infinity _ = ⊥
+HasX domain (at x _) r = x % domain.order ≡ r
+
+-- (r, s) is a signature under `key` of the message with this digest (FIPS 186-5, 6.4.2), whose leftmost `length` bytes
+-- count, as many bits as the order has.
+abbrev pub IsSignatureOf : (domain : Domain) → (key : Point) → (digest : List ℕ) → (r s : ℕ) → Type 0
+IsSignatureOf domain key digest r s =
+    let n = domain.order in
+    let of_base = quotient n (of_big_endian (take domain.length digest)) s in
+    let of_key = quotient n r s in
+    (0 < r) × (r < n) × (0 < s) × (s < n)
+    × HasX domain (plus domain (multiple domain of_base domain.base) (multiple domain of_key key)) r
+
+-- X, Y, and Z are homogeneous coordinates of the point: (X/Z, Y/Z), and Z is 0 for infinity.
+abbrev pub AreCoordinates : (domain : Domain) → Point → (X Y Z : ℕ) → Type 0
+AreCoordinates domain infinity X Y Z = (X % domain.prime ≡ 0) × (0 < Y % domain.prime) × (Z % domain.prime ≡ 0)
+AreCoordinates domain (at x y) X Y Z =
+    (X % domain.prime ≡ x * Z % domain.prime) × (Y % domain.prime ≡ y * Z % domain.prime) × (0 < Z % domain.prime)

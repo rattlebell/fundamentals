@@ -14,23 +14,12 @@ struct Field;
 struct Order;
 
 /// What makes a curve, each number in the length of the field. The order has as many bits as the prime.
-pub(crate) struct Parameters {
-    pub(crate) prime: &'static [u8],
-    pub(crate) b: &'static [u8],
-    pub(crate) order: &'static [u8],
-    /// The coordinates x and y of the base point.
-    pub(crate) base: &'static [u8],
-}
-
-/// What a key asks of its curve, whatever the count of its limbs.
-pub(crate) trait Group {
-    /// `Ok(())` when `coordinates` are the x and then the y of a point of the curve, each below the prime
-    /// and in the length of the field.
-    fn check_coordinates(&self, coordinates: &[u8]) -> Result<(), KeyError>;
-
-    /// Whether (`r`, `s`) is a signature of `digest` under the key with `coordinates`, which
-    /// `check_coordinates` admitted (FIPS 186-5, 6.4.2).
-    fn is_signature(&self, coordinates: &[u8], digest: &[u8], r: &[u8], s: &[u8]) -> bool;
+pub(crate) struct Parameters<const LENGTH: usize> {
+    pub(crate) prime: [u8; LENGTH],
+    pub(crate) b: [u8; LENGTH],
+    pub(crate) order: [u8; LENGTH],
+    pub(crate) base_x: [u8; LENGTH],
+    pub(crate) base_y: [u8; LENGTH],
 }
 
 /// A curve whose prime and whose order have `N` limbs of 64 bits.
@@ -39,6 +28,11 @@ pub(crate) struct Weierstrass<const N: usize> {
     order: Modulus<Order, N>,
     b: Residue<Field, N>,
     base: Point<N>,
+    ghost is_known: { specs.IsKnown (specs.made_of N field order b base) },
+    ghost is_reduced: { specs.IsReduced field b },
+    ghost is_base: {
+        specs.Represents (specs.made_of N field order b base) field base (specs.made_of N field order b base).base
+    },
 }
 
 /// The point (X/Z, Y/Z) in projective coordinates; the point at infinity is (0, 1, 0).
@@ -50,35 +44,117 @@ struct Point<const N: usize> {
 }
 
 impl<const N: usize> Point<N> {
-    /// The point whose x and then y are `coordinates`, each below the prime of `field`.
-    fn from_coordinates(field: &Modulus<Field, N>, coordinates: &[u8]) -> Point<N> {
-        let (x, y) = coordinates.split_at(coordinates.len() / 2);
+    /// The point (x, y) whose coordinates are the numbers `x` and `y`, each below the prime of `field`.
+    fn from_coordinates(field: &Modulus<Field, N>, x: &[u8], y: &[u8]) -> Point<N>
+        ensures {
+            specs.IsResidueOf field.now (specs.of_big_endian x.now) result.x
+            × specs.IsResidueOf field.now (specs.of_big_endian y.now) result.y
+            × specs.IsResidueOf field.now 1 result.z
+        }
+    {
         Point { x: field.reduce(x), y: field.reduce(y), z: field.one() }
     }
 }
 
 impl<const N: usize> Weierstrass<N> {
-    pub(crate) fn new(parameters: &Parameters) -> Weierstrass<N> {
+    pub(crate) fn new<const LENGTH: usize>(parameters: &Parameters<LENGTH>) -> Weierstrass<N>
+        requires { specs.IsKnown (specs.stated N parameters.now) }
+        ensures { specs.domain_of N result ≡ specs.stated N parameters.now }
+    {
         // Both moduli are odd and fit `N` limbs, so this never panics.
-        let field = Modulus::from_be_bytes(parameters.prime).unwrap();
-        let order = Modulus::from_be_bytes(parameters.order).unwrap();
-        let base = Point::from_coordinates(&field, parameters.base);
-        Weierstrass { field, order, b: field.reduce(parameters.b), base }
+        let field = Modulus::from_be_bytes(&parameters.prime).unwrap();
+        let order = Modulus::from_be_bytes(&parameters.order).unwrap();
+        let base = Point::from_coordinates(&field, &parameters.base_x, &parameters.base_y);
+        Weierstrass { field, order, b: field.reduce(&parameters.b), base }
+    }
+
+    /// `Ok(())` when `coordinates` are the x and then the y of a point of the curve, each below the prime
+    /// and in the length of the field.
+    pub(crate) fn check_coordinates(&self, coordinates: &[u8]) -> Result<(), KeyError>
+        ensures {
+            elim result [
+              | Ok _ ↦ specs.IsEncoding (specs.domain_of N self.now) (4 ∷ coordinates.now)
+              | Err error ↦ specs.IsRefused (specs.domain_of N self.now) (4 ∷ coordinates.now) error
+            ]
+        }
+    {
+        if coordinates.len() != 2 * self.number_length() {
+            return Err(KeyError::WrongLength);
+        }
+        let field = &self.field;
+        let (x, y) = coordinates.split_at(self.number_length());
+        let not_reduced = |_: NotReduced| KeyError::CoordinateNotReduced;
+        let x = field.residue(x).map_err(not_reduced)?;
+        let y = field.residue(y).map_err(not_reduced)?;
+
+        // x^3 - 3x + b
+        let three = field.reduce(&[3]);
+        let right = field.add(&field.multiply(&x, &field.subtract(&field.square(&x), &three)), &self.b);
+        if field.square(&y).is_equal(&right) {
+            Ok(())
+        } else {
+            Err(KeyError::NotOnCurve)
+        }
+    }
+
+    /// Whether (`r`, `s`) is a signature of `digest` under the key with `coordinates`, which
+    /// `check_coordinates` admitted (FIPS 186-5, 6.4.2).
+    pub(crate) fn is_signature(&self, coordinates: &[u8], digest: &[u8], r: &[u8], s: &[u8]) -> bool
+        requires { specs.IsEncoding (specs.domain_of N self.now) (4 ∷ coordinates.now) }
+        ensures {
+            (result ≡ true) ↔ specs.IsSignatureOf
+              (specs.domain_of N self.now)
+              (specs.point_of (specs.domain_of N self.now) (4 ∷ coordinates.now))
+              digest.now
+              (specs.of_big_endian r.now)
+              (specs.of_big_endian s.now)
+        }
+    {
+        let (Some(r), Some(s)) = (self.signature_number(r), self.signature_number(s)) else {
+            return false;
+        };
+        let order = &self.order;
+        let digest = order.reduce(&digest[..digest.len().min(self.number_length())]);
+        let inverse = order.inverse_modulo_prime(&s);
+        let of_base = order.to_be_bytes(&order.multiply(&digest, &inverse));
+        let of_key = order.to_be_bytes(&order.multiply(&r, &inverse));
+
+        let (zero, one) = (self.field.zero(), self.field.one());
+        let (x, y) = coordinates.split_at(self.number_length());
+        let key = Point::from_coordinates(&self.field, x, y);
+        let sum = sum_of_multiples(
+            Point { x: zero, y: one, z: zero },
+            &[(self.base, &of_base), (key, &of_key)],
+            |left, right| self.add(left, right),
+        );
+
+        // A sum at the point at infinity has no x and is refused here: it gives 0, and r is not 0.
+        self.x_modulo_order(&sum).is_equal(&r)
     }
 
     /// The length in bytes of a coordinate, and of the order.
-    fn number_length() -> usize {
+    fn number_length(&self) -> usize
+        ensures { result ≡ 8 * N }
+    {
         8 * N
     }
 
     /// A number r or s of a signature: at least 1 and below the order.
-    fn signature_number(&self, bytes: &[u8]) -> Option<Residue<Order, N>> {
+    fn signature_number(&self, bytes: &[u8]) -> Option<Residue<Order, N>>
+        ensures { specs.IsSignatureNumber self.now.order (specs.of_big_endian bytes.now) result }
+    {
         let number = self.order.residue(bytes).ok()?;
         (!number.is_equal(&self.order.zero())).then_some(number)
     }
 
     /// The x of `point`, modulo the order; 0 for the point at infinity, since the inverse of its Z = 0 is 0.
-    fn x_modulo_order(&self, point: &Point<N>) -> Residue<Order, N> {
+    fn x_modulo_order(&self, point: &Point<N>) -> Residue<Order, N>
+        ensures {
+            (a : specs.Point)
+            → specs.Represents (specs.domain_of N self.now) self.now.field point.now a
+            → specs.IsResidueOf self.now.order (specs.x_or_nothing a) result
+        }
+    {
         let x = self.field.multiply(&point.x, &self.field.inverse_modulo_prime(&point.z));
         self.order.reduce(&self.field.to_be_bytes(&x))
     }
@@ -86,7 +162,15 @@ impl<const N: usize> Weierstrass<N> {
     /// `left + right`, for every two points of the curve, equal ones and the point at infinity among them:
     /// algorithm 4 of Renes, Costello, and Batina, "Complete addition formulas for prime order elliptic
     /// curves" (2016), for a = -3.
-    fn add(&self, left: &Point<N>, right: &Point<N>) -> Point<N> {
+    fn add(&self, left: &Point<N>, right: &Point<N>) -> Point<N>
+        ensures {
+            (a b : specs.Point)
+            → specs.Represents (specs.domain_of N self.now) self.now.field left.now a
+            → specs.Represents (specs.domain_of N self.now) self.now.field right.now b
+            → specs.Represents (specs.domain_of N self.now) self.now.field result
+                (specs.plus (specs.domain_of N self.now) a b)
+        }
+    {
         let field = &self.field;
         let triple = |value: &Residue<Field, N>| field.add(&field.add(value, value), value);
 
@@ -115,49 +199,5 @@ impl<const N: usize> Weierstrass<N> {
             y: field.add(&field.multiply(&above, &below), &field.multiply(&tangent, &mixed)),
             z: field.add(&field.multiply(&yz, &below), &field.multiply(&xy, &tangent)),
         }
-    }
-}
-
-impl<const N: usize> Group for Weierstrass<N> {
-    fn check_coordinates(&self, coordinates: &[u8]) -> Result<(), KeyError> {
-        if coordinates.len() != 2 * Self::number_length() {
-            return Err(KeyError::WrongLength);
-        }
-        let field = &self.field;
-        let (x, y) = coordinates.split_at(Self::number_length());
-        let not_reduced = |_: NotReduced| KeyError::CoordinateNotReduced;
-        let x = field.residue(x).map_err(not_reduced)?;
-        let y = field.residue(y).map_err(not_reduced)?;
-
-        // x^3 - 3x + b
-        let three = field.reduce(&[3]);
-        let right = field.add(&field.multiply(&x, &field.subtract(&field.square(&x), &three)), &self.b);
-        if field.square(&y).is_equal(&right) {
-            Ok(())
-        } else {
-            Err(KeyError::NotOnCurve)
-        }
-    }
-
-    fn is_signature(&self, coordinates: &[u8], digest: &[u8], r: &[u8], s: &[u8]) -> bool {
-        let (Some(r), Some(s)) = (self.signature_number(r), self.signature_number(s)) else {
-            return false;
-        };
-        let order = &self.order;
-        let digest = order.reduce(&digest[..digest.len().min(Self::number_length())]);
-        let inverse = order.inverse_modulo_prime(&s);
-        let of_base = order.to_be_bytes(&order.multiply(&digest, &inverse));
-        let of_key = order.to_be_bytes(&order.multiply(&r, &inverse));
-
-        let (zero, one) = (self.field.zero(), self.field.one());
-        let key = Point::from_coordinates(&self.field, coordinates);
-        let sum = sum_of_multiples(
-            Point { x: zero, y: one, z: zero },
-            &[(self.base, &of_base), (key, &of_key)],
-            |left, right| self.add(left, right),
-        );
-
-        // A sum at the point at infinity has no x and is refused here: it gives 0, and r is not 0.
-        self.x_modulo_order(&sum).is_equal(&r)
     }
 }

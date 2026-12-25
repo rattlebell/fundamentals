@@ -4,8 +4,6 @@ The check of ECDSA signatures of FIPS 186-5 over the curves P-256 and P-384, wit
 functions of [`@rattlebell/sha2`](../sha2). It has no signing and no key generation. No input aborts,
 and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
-
 ## Example
 
 ```rust
@@ -51,6 +49,35 @@ assert_eq!(PublicKey::from_sec1(Curve::P256, &[0x04; 65]), Err(KeyError::NotOnCu
   `CoordinateNotReduced` for a coordinate at or above the prime of the field, or `NotOnCurve`;
   `InvalidSignature`: a unit struct that names no reason. Both have `Display` and the lawful `Eq`,
   `Ord`, and `Hash`.
+
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state. `specs/Lib.antt` says what they mean by a key, an
+error, and a signature. It rests on `specs/Fips186.antt`, a definition of the two curves, the sum of two points, and the
+equation of the check written from SP 800-186 and FIPS 186-5:
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- `from_sec1` returns `Ok` exactly for the uncompressed encoding of a point of the curve, and the key holds that curve
+  and that point. Any other bytes give the one `KeyError` that "API" above names for the first rule they break.
+- `curve` returns the curve `from_sec1` took.
+- `verify` returns `Ok(())` exactly when the signature is the DER encoding of a pair (r, s), both numbers are at least 1
+  and below the order n, and the x of the point `[e/s]G + [r/s]Q` is r modulo n. Q is the point of the key, G the base
+  point, and e the number in the leftmost 32 bytes of the digest for P-256 and the leftmost 48 for P-384. The point at
+  infinity has no x, so it is refused.
+- `Display` of both errors writes exactly their text for a plain `{}`, and fails only when its writer does. A later
+  version may word a text anew.
+
+The proof takes no fact about the curves on trust: it shows that the prime and the order of each are prime, that the
+base point has that order, that the points form a group, and that the formula the code adds points with gives their sum.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
+`Rattle.rattlebell__ecdsa.specs.Lemmas.Laws`: bytes have one result, both numbers of a signature are in range, what the
+signing of FIPS 186-5, 6.4.1 makes is a signature under the key of the signer, and each hash function of
+`rattlebell__sha2` meets what `verify` asks of one.
+
+Not proven: that both files of `specs/` say what the standards say, which a reader has to compare; that a signature is
+hard to forge; anything about timing; the text `Display` writes for a hole with options such as `{:>60}`, and the text
+`Debug` writes; and that the memory suffices.
 
 ## Limits
 
