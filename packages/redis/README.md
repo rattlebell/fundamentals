@@ -5,7 +5,27 @@ The client side of the protocol of Redis and Valkey, RESP2 and RESP3, as a state
 them: the reply of each command, the outcome of a transaction, and the messages of publish and subscribe. Bad input is
 an `Err`, never a panic, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- Every function is total, but for the `Debug` of the types named below: none panics and each ends, so a `#[total]`
+  caller can call them.
+- A builder of `commands` returns exactly the parts of its command, for each option its types hold. `Command::encode`
+  writes exactly these parts, each behind its length, as `specs/Wire.antt` states it.
+- A reader of `commands` or of a `Reply` returns exactly what the reply says, or the error that fits.
+- A `Decoder` goes through the bytes it received by the steps of `specs/Decoding.antt`: each call returns the frame, the
+  fault with its kind and offset, or `None` that these steps give. They refuse what is beyond a limit at the header that
+  announces it.
+- A `Connection` does with each call exactly what `specs/Connecting.antt` states: the request it takes or the reason not
+  to, the bytes it writes, the events it answers, and the error it ends with.
+- Two replies are equal under `==` exactly if they are the same value, and equal replies have one hash.
+- `Display` of the errors and of `StreamId` writes exactly their text for a plain `{}`, and fails only when its writer
+  does.
+
+Not proven: that the specs say what the specification of RESP and the servers say, which a reader has to compare; the
+text `Display` writes for a hole with options such as `{:>60}`; the text `Debug` writes; and that the memory and the
+stack suffice. The `Debug` of `Reply`, `Frame`, `Event`, `Execution`, and `Decoder` is partial.
 
 ## What the caller brings
 
@@ -165,6 +185,8 @@ before you read more, and `pending` tells how many requests are open.
 
 The types derive the lawful `Eq`, `Ord`, and `Hash`, but for these:
 
+- `Reply` holds replies, for which no derive is total, so its `Clone`, `PartialEq`, `Eq`, and `Hash` are written by hand
+  and their laws proven. They give what a derive gives.
 - `Options` holds the password, and so does the output of a `Connection`, so neither has `Debug`, a comparison, or a
   `Hash`.
 - `Double` is an `f64` held by its bits, so its equality is that of the bits, with one NaN that equals itself, and
