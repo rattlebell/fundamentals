@@ -101,7 +101,7 @@ impl Render<'_> {
 
     fn render_body<'a>(&mut self, body: &'a [Node], frame: &'a Frame<'a>, nesting: Nesting) -> Result<(), RenderError>
         requires { specs.FrameFits self.old.set.now frame.now }
-        requires fits { specs.NodesFitIn self.old.set.now frame.now body.now }
+        requires fits { specs.FitNodes (specs.setting_at self.old.set.now frame.now.template) body.now }
         ensures { self.new.set ≡ self.old.set }
     {
         for node in body {
@@ -112,53 +112,39 @@ impl Render<'_> {
 
     fn render_node<'a>(&mut self, node: &'a Node, frame: &'a Frame<'a>, nesting: Nesting) -> Result<(), RenderError>
         requires { specs.FrameFits self.old.set.now frame.now }
-        requires fits { specs.NodeFits self.old.set.now frame.now node.now }
+        requires fits { specs.FitsNode (specs.setting_at self.old.set.now frame.now.template) node.now }
         ensures { self.new.set ≡ self.old.set }
     {
-        self.step(frame, node.offset)?;
+        self.meter.step().map_err(|kind| self.fault(frame, node.offset, kind))?;
+        // Every tag counts as open while what it stands for is rendered.
+        let inside = match &node.kind {
+            NodeKind::Static { .. } | NodeKind::Value { .. } => nesting,
+            _ => self.open(frame, nesting, node.offset)?,
+        };
         match &node.kind {
             NodeKind::Static { end, traits } => {
                 let text = &self.set.template(frame.template).text[node.offset..*end];
-                match write_static(text, *traits, &mut self.seam, &mut self.meter) {
-                    Ok(()) => Ok(()),
-                    Err(kind) => Err(self.fault(frame, node.offset, kind)),
-                }
+                write_static(text, *traits, &mut self.seam, &mut self.meter)
+                    .map_err(|kind| self.fault(frame, node.offset, kind))
             }
             NodeKind::Value { value, place } => {
                 let written = self.evaluate(value, frame, nesting)?;
-                match write_value(written, place.within(frame.place), nesting, &mut self.seam, &mut self.meter) {
-                    Ok(()) => Ok(()),
-                    Err(kind) => Err(self.fault(frame, value.offset, kind)),
-                }
+                write_value(written, place.within(frame.place), nesting, &mut self.seam, &mut self.meter)
+                    .map_err(|kind| self.fault(frame, value.offset, kind))
             }
-            _ => {
-                let inside = self.open(frame, nesting, node.offset)?;
-                self.render_piece(node, frame, inside)
-            }
-        }
-    }
-
-    /// Renders what `node`, a tag, stands for, with `nesting` inside of it.
-    fn render_piece<'a>(&mut self, node: &'a Node, frame: &'a Frame<'a>, nesting: Nesting) -> Result<(), RenderError>
-        requires { specs.FrameFits self.old.set.now frame.now }
-        requires fits { specs.NodeFits self.old.set.now frame.now node.now }
-        ensures { self.new.set ≡ self.old.set }
-    {
-        match &node.kind {
-            NodeKind::Static { .. } | NodeKind::Value { .. } => Ok(()),
             NodeKind::If { branches, otherwise } => {
                 for branch in branches {
-                    if is_true(self.evaluate(&branch.condition, frame, nesting)?) {
-                        return self.render_body(&branch.body, frame, nesting);
+                    if is_true(self.evaluate(&branch.condition, frame, inside)?) {
+                        return self.render_body(&branch.body, frame, inside);
                     }
                 }
-                self.render_body(otherwise, frame, nesting)
+                self.render_body(otherwise, frame, inside)
             }
-            NodeKind::For(pass) => self.run_loop(pass, node.offset, frame, nesting),
-            NodeKind::Block(hole) => self.render_block(hole, frame, nesting),
-            NodeKind::Slot(hole) => self.render_slot(hole, frame, nesting),
-            NodeKind::Include { template } => self.render_template(*template, frame.scope.clone(), None, nesting),
-            NodeKind::Component(call) => self.render_component(call, frame, nesting),
+            NodeKind::For(pass) => self.run_loop(pass, node.offset, frame, inside),
+            NodeKind::Block(hole) => self.render_block(hole, frame, inside),
+            NodeKind::Slot(hole) => self.render_slot(hole, frame, inside),
+            NodeKind::Include { template } => self.render_template(*template, frame.scope.clone(), None, inside),
+            NodeKind::Component(call) => self.render_component(call, frame, inside),
         }
     }
 
@@ -171,7 +157,7 @@ impl Render<'_> {
         nesting: Nesting,
     ) -> Result<(), RenderError>
         requires { specs.FrameFits self.old.set.now frame.now }
-        requires fits { specs.LoopFits self.old.set.now frame.now pass.now }
+        requires fits { specs.FitsLoop (specs.setting_at self.old.set.now frame.now.template) pass.now }
         ensures { self.new.set ≡ self.old.set }
     {
         let list = self.evaluate(&pass.list, frame, nesting)?;
@@ -206,10 +192,10 @@ impl Render<'_> {
         nesting: Nesting,
     ) -> Result<(), RenderError>
         requires { specs.FrameFits self.old.set.now frame.now }
-        requires fits { specs.LoopFits self.old.set.now frame.now pass.now }
+        requires fits { specs.FitsLoop (specs.setting_at self.old.set.now frame.now.template) pass.now }
         ensures { self.new.set ≡ self.old.set }
     {
-        self.step(frame, offset)?;
+        self.meter.step().map_err(|kind| self.fault(frame, offset, kind))?;
         let binding = Binding { key, item: (pass.item.as_str(), item), outside: frame.scope.binding.clone() };
         let scope = Scope { names: frame.scope.names, binding: Some(Rc::new(binding)) };
         self.render_body(&pass.body, &Frame { scope, ..frame.clone() }, nesting)
@@ -219,7 +205,7 @@ impl Render<'_> {
     /// between it and the template that holds the block.
     fn render_block<'a>(&mut self, hole: &'a Hole, frame: &'a Frame<'a>, nesting: Nesting) -> Result<(), RenderError>
         requires { specs.FrameFits self.old.set.now frame.now }
-        requires fits { specs.HoleFitsIn self.old.set.now frame.now hole.now }
+        requires fits { specs.FitsHole (specs.setting_at self.old.set.now frame.now.template) hole.now }
         ensures { self.new.set ≡ self.old.set }
     {
         let set = self.set;
@@ -241,7 +227,7 @@ impl Render<'_> {
     /// stands in.
     fn render_slot<'a>(&mut self, hole: &'a Hole, frame: &'a Frame<'a>, nesting: Nesting) -> Result<(), RenderError>
         requires { specs.FrameFits self.old.set.now frame.now }
-        requires fits { specs.HoleFitsIn self.old.set.now frame.now hole.now }
+        requires fits { specs.FitsHole (specs.setting_at self.old.set.now frame.now.template) hole.now }
         ensures { self.new.set ≡ self.old.set }
     {
         if let Some(caller) = &frame.caller {
@@ -260,7 +246,7 @@ impl Render<'_> {
         nesting: Nesting,
     ) -> Result<(), RenderError>
         requires { specs.FrameFits self.old.set.now frame.now }
-        requires fits { specs.CallFits self.old.set.now frame.now call.now }
+        requires fits { specs.FitsCall (specs.setting_at self.old.set.now frame.now.template) call.now }
         ensures { self.new.set ≡ self.old.set }
     {
         let mut names = BTreeMap::new();
@@ -280,20 +266,8 @@ impl Render<'_> {
         requires { specs.IsOf self.old.set.now frame.now.template }
         ensures { self.new.set ≡ self.old.set }
     {
-        match evaluate(expression, &frame.scope, nesting, &mut self.meter) {
-            Ok(value) => Ok(value),
-            Err(Fault { offset, kind }) => Err(self.fault(frame, offset, kind)),
-        }
-    }
-
-    fn step(&mut self, frame: &Frame<'_>, offset: usize) -> Result<(), RenderError>
-        requires { specs.IsOf self.old.set.now frame.now.template }
-        ensures { self.new.set ≡ self.old.set }
-    {
-        match self.meter.step() {
-            Ok(()) => Ok(()),
-            Err(kind) => Err(self.fault(frame, offset, kind)),
-        }
+        evaluate(expression, &frame.scope, nesting, &mut self.meter)
+            .map_err(|stop: Fault| self.fault(frame, stop.offset, stop.kind))
     }
 
     /// The nesting inside of what opens at `offset`, or a `DepthLimit` there.
