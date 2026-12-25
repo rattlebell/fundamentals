@@ -4,9 +4,9 @@
 //! fields and indexes of a value.
 
 use crate::cursor::Cursor;
-use crate::error::{Expected, ParseError, ParseErrorKind};
-use crate::limits::Limits;
-use crate::tree::{Comparison, Expression, ExpressionKind, Step, StepKind};
+use crate::error::{Expected, ParseError};
+use crate::nesting::Nesting;
+use crate::tree::{Comparison, Expression, ExpressionKind, Operator, Step, StepKind};
 use crate::value::Value;
 
 /// The operators of a comparison. One that starts with another stands before it.
@@ -19,87 +19,82 @@ const COMPARISONS: [(&str, Comparison); 6] = [
     (">", Comparison::Greater),
 ];
 
-/// How many tags, parentheses, indexes, and `not` are open around a place of a template.
-#[derive(Clone, Copy)]
-pub struct Nesting {
-    open: usize,
-    max_depth: usize,
-}
-
-impl Nesting {
-    /// The nesting at the top of a template: nothing is open.
-    pub fn new(limits: Limits) -> Nesting {
-        Nesting { open: 0, max_depth: limits.max_depth() }
-    }
-
-    /// The nesting inside what opens at `offset`, or a `DepthLimit` there.
-    pub fn deeper(self, cursor: &Cursor<'_>, offset: usize) -> Result<Nesting, ParseError> {
-        if self.open >= self.max_depth {
-            return Err(cursor.fault(ParseErrorKind::DepthLimit, offset));
-        }
-        Ok(Nesting { open: self.open + 1, max_depth: self.max_depth })
-    }
-}
-
 /// Reads an expression, which is due after whitespace.
-pub fn read_expression(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError> {
-    read_chain(cursor, nesting, |cursor| cursor.take_word("or"), read_and, ExpressionKind::Or)
+pub fn read_expression(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError>
+    ensures { specs.GoesOn cursor.old cursor.new }
+{
+    read_chain(cursor, nesting, Operator::Or)
 }
 
-fn read_and(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError> {
-    read_chain(cursor, nesting, |cursor| cursor.take_word("and"), read_not, ExpressionKind::And)
-}
-
-fn read_fallback(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError> {
-    read_chain(cursor, nesting, |cursor| cursor.take_symbol("??"), read_path, ExpressionKind::Fallback)
-}
-
-/// Reads operands with one operator between them, which `join` puts together. One operand alone is
-/// answered as it is.
-fn read_chain(
-    cursor: &mut Cursor<'_>,
-    nesting: Nesting,
-    take_operator: fn(&mut Cursor<'_>) -> bool,
-    read_operand: fn(&mut Cursor<'_>, Nesting) -> Result<Expression, ParseError>,
-    join: fn(Vec<Expression>) -> ExpressionKind,
-) -> Result<Expression, ParseError> {
+/// Reads operands with `operator` between them. One operand alone is answered as it is.
+fn read_chain(cursor: &mut Cursor<'_>, nesting: Nesting, operator: Operator) -> Result<Expression, ParseError>
+    ensures { specs.GoesOn cursor.old cursor.new }
+{
     cursor.skip_whitespace();
     let offset = cursor.position();
-    let first = read_operand(cursor, nesting)?;
-    if !take_operator(cursor) {
+    let first = read_link(cursor, nesting, operator)?;
+    if !take_operator(cursor, operator) {
         return Ok(first);
     }
-    let mut operands = vec![first, read_operand(cursor, nesting)?];
-    while take_operator(cursor) {
-        operands.push(read_operand(cursor, nesting)?);
+    let mut operands = vec![first, read_link(cursor, nesting, operator)?];
+    while take_operator(cursor, operator) {
+        operands.push(read_link(cursor, nesting, operator)?);
     }
-    Ok(Expression { offset, kind: join(operands) })
+    Ok(Expression { offset, kind: ExpressionKind::Chain { operator, operands } })
 }
 
-fn read_not(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError> {
+/// Reads one operand of a chain of `operator`.
+fn read_link(cursor: &mut Cursor<'_>, nesting: Nesting, operator: Operator) -> Result<Expression, ParseError>
+    ensures { specs.GoesOn cursor.old cursor.new }
+{
+    match operator {
+        Operator::Or => read_chain(cursor, nesting, Operator::And),
+        Operator::And => read_not(cursor, nesting),
+        Operator::Fallback => read_path(cursor, nesting),
+    }
+}
+
+/// Steps over `operator` if it follows, and answers whether it did.
+fn take_operator(cursor: &mut Cursor<'_>, operator: Operator) -> bool
+    ensures { specs.Takes 1 result cursor.old cursor.new }
+{
+    match operator {
+        Operator::Or => cursor.take_word("or"),
+        Operator::And => cursor.take_word("and"),
+        Operator::Fallback => cursor.take_symbol("??"),
+    }
+}
+
+fn read_not(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError>
+    ensures { specs.GoesOn cursor.old cursor.new }
+{
     cursor.skip_whitespace();
     let offset = cursor.position();
     if !cursor.take_word("not") {
         return read_comparison(cursor, nesting);
     }
-    let operand = read_not(cursor, nesting.deeper(cursor, offset)?)?;
+    let operand = read_not(cursor, cursor.open(nesting, offset)?)?;
     Ok(Expression { offset, kind: ExpressionKind::Not(Box::new(operand)) })
 }
 
-fn read_comparison(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError> {
-    let left = read_fallback(cursor, nesting)?;
+fn read_comparison(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError>
+    ensures { specs.GoesOn cursor.old cursor.new }
+{
+    let left = read_chain(cursor, nesting, Operator::Fallback)?;
     cursor.skip_whitespace();
     let offset = cursor.position();
     for (operator, comparison) in COMPARISONS {
         if cursor.take_symbol(operator) {
-            let right = Box::new(read_fallback(cursor, nesting)?);
+            let right = Box::new(read_chain(cursor, nesting, Operator::Fallback)?);
             return Ok(Expression { offset, kind: ExpressionKind::Compare { left: Box::new(left), comparison, right } });
         }
     }
     Ok(left)
 }
 
-fn read_path(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError> {
+fn read_path(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError>
+    ensures { specs.GoesOn cursor.old cursor.new }
+{
     cursor.skip_whitespace();
     let offset = cursor.position();
     let start = read_operand(cursor, nesting)?;
@@ -114,7 +109,9 @@ fn read_path(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, Pa
 }
 
 /// Reads the next field or index of a path, or `None` where the path ends.
-fn read_step(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Option<Step>, ParseError> {
+fn read_step(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Option<Step>, ParseError>
+    ensures { specs.Takes 1 (specs.is_step result) cursor.old cursor.new }
+{
     cursor.skip_whitespace();
     let offset = cursor.position();
     if cursor.take_symbol(".") {
@@ -122,7 +119,7 @@ fn read_step(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Option<Step>, 
         return Ok(Some(Step { offset, kind: StepKind::Field(name) }));
     }
     if cursor.take_symbol("[") {
-        let index = read_expression(cursor, nesting.deeper(cursor, offset)?)?;
+        let index = read_expression(cursor, cursor.open(nesting, offset)?)?;
         cursor.read_symbol("]")?;
         return Ok(Some(Step { offset, kind: StepKind::Index(index) }));
     }
@@ -130,15 +127,17 @@ fn read_step(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Option<Step>, 
 }
 
 /// Reads a literal, a name, or an expression in parentheses.
-fn read_operand(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError> {
+fn read_operand(cursor: &mut Cursor<'_>, nesting: Nesting) -> Result<Expression, ParseError>
+    ensures { specs.GoesOn cursor.old cursor.new }
+{
     cursor.skip_whitespace();
     let offset = cursor.position();
     if cursor.take_symbol("(") {
-        let inner = read_expression(cursor, nesting.deeper(cursor, offset)?)?;
+        let inner = read_expression(cursor, cursor.open(nesting, offset)?)?;
         cursor.read_symbol(")")?;
         return Ok(inner);
     }
-    let kind = if cursor.peek() == Some(b'"') {
+    let kind = if matches!(cursor.peek(), Some(b'"')) {
         ExpressionKind::Literal(Value::Text(cursor.read_text()?))
     } else if let Some(b'-' | b'0'..=b'9') = cursor.peek() {
         ExpressionKind::Literal(Value::Number(cursor.read_number()?))

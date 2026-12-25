@@ -5,7 +5,28 @@ each value the escaping of its place; `render` writes the text as often as a pro
 is safe is refused when the set is parsed. Bad input is an `Err`, never a panic, and no function does IO: the caller
 brings the text of each template and sends the page.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- Every function is total, but for `Record::from_iter`: none panics and each ends, so a `#[total]` caller can call them.
+  `from_iter` never panics, but the pairs it is given may never end. `collect()` into a `Record` does not call it, and
+  ends where its iterator does.
+- Each `From` of `Value`, `Value::kind`, and each function of `Html`, `Limits`, and `Record`, with `collect()`, returns
+  exactly the value it names.
+- `Display` of the errors, their kinds, `Position`, and `ValueKind` writes exactly its text for a plain hole such as
+  `{}`. Of a name it quotes, the contract leaves open which characters past ASCII are escaped.
+- `==` holds exactly for the same value, equal values hash alike, and a clone is the same value. Two sets of templates
+  are compared by their names, texts, and limits alone, and hashed by them.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller. Import it from
+`Rattle.rattlebell__template.specs.Lemmas.Laws`:
+
+- After an `insert` or a `with`, `get` finds the new value under its name and what it found before under every other.
+- A collected record holds what its pairs leave, set one after the other, so of a repeated name the last value stays.
+
+Not proven: what `parse` and `render` answer, and with it how a value is escaped, which is tested; the text of `Debug`;
+any text for a hole with options such as `{:>60}`; and that the memory and the stack suffice.
 
 ## Example
 
@@ -54,8 +75,7 @@ assert_eq!(
 - `Number` is the one of `@rattlebell/json`: an integer from `i64::MIN` to `u64::MAX`, or a finite `f64` by
   `Number::from_f64`.
 - `Record`: values by name. `new`, `with(name, value)`, `insert(name, value)`, `get(name)`, and `collect()` from pairs
-  of a `String` and a `Value`, the one way that stays fast for many thousand fields; the last value of a repeated name
-  stays.
+  of a `String` and a `Value`; the last value of a repeated name stays.
 - `Html::from_trusted(text)`: HTML that is written as it is. Only the caller can say that it is safe, and it has to be
   whole, with no tag, comment, or element left open. `as_str` reads it back.
 - `ParseError { position, kind }` and `RenderError { position, kind }`, with `Display`.
@@ -159,8 +179,10 @@ What the escaping does not cover:
 ## Lawful traits
 
 `Html`, `Limits`, `ValueKind`, `Position`, and the errors with their kinds derive the lawful `Eq`, `Ord`, and `Hash`.
-`Value`, `Record`, `Templates`, and `Template` derive `Eq` and `Hash` but no `Ord`, because `Number` has none. Two sets
-are equal when they hold the same texts under the same names, in the same order and under the same limits.
+`Value`, `Record`, `Templates`, and `Template` have `Eq` and `Hash` but no `Ord`, because `Number` has none. Two sets
+are equal when they hold the same texts under the same names, in the same order and under the same limits. The package
+writes these impls of `Value`, `Record`, and `Templates` itself and proves their laws, because the compiler proves no
+derived one for types that hold each other.
 
 ## License
 

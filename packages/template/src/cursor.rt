@@ -3,15 +3,19 @@
 //! The reading position in the text of a template: the chunks it is cut into, and inside a `{{ }}` or
 //! a `{% %}` the words, the symbols, and the literals.
 
+use std::lang::rust::native::PartialEq;
+
 use rattlebell__json::Number;
 
 use crate::error::{Expected, ParseError, ParseErrorKind, Position};
+use crate::nesting::Nesting;
 
 /// The text of a template and the offset of the next byte to read.
 pub struct Cursor<'a> {
     template: &'a str,
     text: &'a str,
     position: usize,
+    ghost at_boundary: { specs.IsBoundary text.now position },
 }
 
 /// What a text is cut into. A comment is no chunk: it is skipped.
@@ -28,22 +32,32 @@ pub enum Chunk {
 
 impl<'a> Cursor<'a> {
     /// A cursor at the first byte of the `text` of `template`.
-    pub fn new(template: &'a str, text: &'a str) -> Cursor<'a> {
+    pub fn new(template: &'a str, text: &'a str) -> Cursor<'a>
+        ensures { (result.template ≡ template) × (result.text ≡ text) × (result.position ≡ 0) }
+    {
         Cursor { template, text, position: 0 }
     }
 
     /// The offset of the next byte to read, counted from 0.
-    pub fn position(&self) -> usize {
+    pub fn position(&self) -> usize
+        ensures { result ≡ self.now.position }
+    {
         self.position
     }
 
     /// The text from the offset `start` to `end`, each the start or the end of a chunk.
-    pub fn text_between(&self, start: usize, end: usize) -> &'a str {
+    pub fn text_between(&self, start: usize, end: usize) -> &'a str
+        requires { specs.IsRange self.now.text.now start end }
+        ensures { result.now ≡ specs.between self.now.text.now start end }
+    {
         &self.text[start..end]
     }
 
     /// The text from the offset `start`, the start of a chunk or a literal, to the cursor at its end.
-    pub fn text_since(&self, start: usize) -> &'a str {
+    pub fn text_since(&self, start: usize) -> &'a str
+        requires { start ≤ self.now.position × specs.IsBoundary self.now.text.now start }
+        ensures { result.now ≡ specs.between self.now.text.now start self.now.position }
+    {
         self.text_between(start, self.position)
     }
 
@@ -60,25 +74,41 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// The nesting inside of what opens at `offset`, or a `DepthLimit` there.
+    pub fn open(&self, nesting: Nesting, offset: usize) -> Result<Nesting, ParseError>
+        ensures { specs.OnOk (λ it. specs.deeper nesting ≡ Some it) result }
+    {
+        match nesting.deeper() {
+            Some(inside) => Ok(inside),
+            None => Err(self.fault(ParseErrorKind::DepthLimit, offset)),
+        }
+    }
+
     /// Steps over the next chunk, of a value and a tag over the opening alone, and answers it with its
     /// offset.
-    pub fn read_chunk(&mut self) -> Result<(usize, Chunk), ParseError> {
+    pub fn read_chunk(&mut self) -> Result<(usize, Chunk), ParseError>
+        ensures goes_on { specs.GoesOn self.old self.new }
+        ensures cuts { specs.OnOk (λ it. specs.CutsChunk self.old self.new it.0 it.1) result }
+    {
         loop {
             let start = self.position;
-            match self.opening() {
-                Some(opening) => {
-                    self.position += 2;
-                    match opening {
-                        b'{' => return Ok((start, Chunk::Value)),
-                        b'%' => return Ok((start, Chunk::Tag)),
-                        _ => self.skip_comment()?,
-                    }
+            match self.opening_at(start) {
+                Some(b'{') => {
+                    self.position = start + 2;
+                    return Ok((start, Chunk::Value));
                 }
+                Some(b'%') => {
+                    self.position = start + 2;
+                    return Ok((start, Chunk::Tag));
+                }
+                Some(_) => self.skip_comment()?,
                 None if self.peek().is_none() => return Ok((start, Chunk::End)),
                 None => {
-                    while self.peek().is_some() && self.opening().is_none() {
-                        self.position += 1;
+                    let mut end = start + 1;
+                    while self.byte_at(end).is_some() && self.opening_at(end).is_none() {
+                        end += 1;
                     }
+                    self.position = end;
                     return Ok((start, Chunk::Static));
                 }
             }
@@ -86,36 +116,53 @@ impl<'a> Cursor<'a> {
     }
 
     /// Skips spaces, tabs, line feeds, and carriage returns.
-    pub fn skip_whitespace(&mut self) {
+    pub fn skip_whitespace(&mut self)
+        ensures { specs.GoesOn self.old self.new }
+    {
         while self.peek().is_some_and(is_whitespace) {
             self.position += 1;
         }
     }
 
     /// The next byte to read, or `None` at the end of the text.
-    pub fn peek(&self) -> Option<u8> {
+    pub fn peek(&self) -> Option<u8>
+        ensures { result ≡ specs.next_byte self.now }
+        ensures is_utf8 { specs.IsUtf8 self.now.text.now }
+    {
         self.byte_at(self.position)
     }
 
     /// Whether `token` follows, after whitespace.
-    pub fn is_at(&mut self, token: &str) -> bool {
+    pub fn is_at(&mut self, token: &str) -> bool
+        ensures { specs.GoesOn self.old self.new }
+    {
         self.skip_whitespace();
-        self.text.as_bytes()[self.position..].starts_with(token.as_bytes())
+        self.text[self.position..].starts_with(token)
     }
 
     /// Steps over the symbol `symbol` if it follows, after whitespace, and answers whether it did.
-    pub fn take_symbol(&mut self, symbol: &str) -> bool {
-        let follows = self.is_at(symbol);
+    pub fn take_symbol(&mut self, symbol: &str) -> bool
+        ensures { specs.Takes (length symbol.now) result self.old self.new }
+    {
+        self.skip_whitespace();
+        let end = self.position + symbol.len();
+        let follows = match self.text.get(self.position..end) {
+            // The lawful `eq`, since `==` of this dialect states no answer.
+            Some(next) => next.eq(symbol),
+            None => false,
+        };
         if follows {
-            self.position += symbol.len();
+            self.position = end;
         }
         follows
     }
 
     /// Steps over the whole word `word` if it follows, after whitespace, and answers whether it did.
-    pub fn take_word(&mut self, word: &str) -> bool {
+    pub fn take_word(&mut self, word: &str) -> bool
+        ensures { specs.Takes (length word.now) result self.old self.new }
+    {
         self.skip_whitespace();
-        let follows = self.word() == word;
+        let follows = self.word().eq(word);
         if follows {
             self.position += word.len();
         }
@@ -123,7 +170,9 @@ impl<'a> Cursor<'a> {
     }
 
     /// Steps over `symbol`, which is due after whitespace.
-    pub fn read_symbol(&mut self, symbol: &'static str) -> Result<(), ParseError> {
+    pub fn read_symbol(&mut self, symbol: &'static str) -> Result<(), ParseError>
+        ensures { specs.GoesOn self.old self.new }
+    {
         if self.take_symbol(symbol) {
             Ok(())
         } else {
@@ -132,7 +181,9 @@ impl<'a> Cursor<'a> {
     }
 
     /// Reads a word, also one that is no name, such as the field `not` after a point.
-    pub fn read_word(&mut self) -> Result<&'a str, ParseError> {
+    pub fn read_word(&mut self) -> Result<&'a str, ParseError>
+        ensures { specs.GoesOn self.old self.new }
+    {
         self.skip_whitespace();
         let word = self.word();
         if word.is_empty() {
@@ -143,7 +194,9 @@ impl<'a> Cursor<'a> {
     }
 
     /// Reads a name, if one follows after whitespace.
-    pub fn take_name(&mut self) -> Option<&'a str> {
+    pub fn take_name(&mut self) -> Option<&'a str>
+        ensures { specs.Takes 1 (specs.is_some result) self.old self.new }
+    {
         self.skip_whitespace();
         let word = self.word();
         if word.is_empty() || is_reserved(word) {
@@ -154,7 +207,9 @@ impl<'a> Cursor<'a> {
     }
 
     /// Reads a name, which is due after whitespace.
-    pub fn read_name(&mut self) -> Result<&'a str, ParseError> {
+    pub fn read_name(&mut self) -> Result<&'a str, ParseError>
+        ensures { specs.Takes 1 (specs.is_ok result) self.old self.new }
+    {
         match self.take_name() {
             Some(name) => Ok(name),
             None => Err(self.expected(Expected::Name)),
@@ -162,7 +217,10 @@ impl<'a> Cursor<'a> {
     }
 
     /// Reads the text whose opening quote stands at the cursor, by the grammar of JSON.
-    pub fn read_text(&mut self) -> Result<String, ParseError> {
+    pub fn read_text(&mut self) -> Result<String, ParseError>
+        requires { specs.next_byte self.old ≡ Some specs.quote }
+        ensures { specs.GoesOn self.old self.new }
+    {
         let start = self.position;
         self.skip_quoted()?;
         match rattlebell__json::parse(self.text_since(start)) {
@@ -172,7 +230,9 @@ impl<'a> Cursor<'a> {
     }
 
     /// Reads the number at the cursor, by the grammar of JSON.
-    pub fn read_number(&mut self) -> Result<Number, ParseError> {
+    pub fn read_number(&mut self) -> Result<Number, ParseError>
+        ensures { specs.GoesOn self.old self.new }
+    {
         let start = self.position;
         while let Some(b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E') = self.peek() {
             self.position += 1;
@@ -184,46 +244,63 @@ impl<'a> Cursor<'a> {
     }
 
     /// Steps over a text from its opening quote at the cursor to its closing one.
-    fn skip_quoted(&mut self) -> Result<(), ParseError> {
-        self.position += 1;
+    fn skip_quoted(&mut self) -> Result<(), ParseError>
+        requires { specs.next_byte self.old ≡ Some specs.quote }
+        ensures { specs.GoesOn self.old self.new }
+    {
+        let mut end = self.position + 1;
         loop {
-            match self.peek() {
+            match self.byte_at(end) {
                 None => return Err(self.unexpected_end()),
                 Some(b'"') => {
-                    self.position += 1;
+                    self.position = end + 1;
                     return Ok(());
                 }
                 // The byte after the backslash can be the first of a longer character, whose other
                 // bytes are neither a quote nor a backslash.
-                Some(b'\\') if self.byte_at(self.position + 1).is_some() => self.position += 2,
-                Some(_) => self.position += 1,
+                Some(b'\\') if self.byte_at(end + 1).is_some() => end += 2,
+                Some(_) => end += 1,
             }
         }
     }
 
-    /// Steps over the rest of a comment, up to the first `#}`.
-    fn skip_comment(&mut self) -> Result<(), ParseError> {
-        while self.peek().is_some() {
-            if self.peek() == Some(b'#') && self.byte_at(self.position + 1) == Some(b'}') {
-                self.position += 2;
+    /// Steps over the comment whose `{#` stands at the cursor, up to the first `#}`.
+    fn skip_comment(&mut self) -> Result<(), ParseError>
+        requires { self.old.position + 2 ≤ length self.old.text.now }
+        ensures { specs.Takes 2 (specs.is_ok result) self.old self.new }
+    {
+        let mut end = self.position + 2;
+        while let Some(byte) = self.byte_at(end) {
+            if byte == b'#' && matches!(self.byte_at(end + 1), Some(b'}')) {
+                self.position = end + 2;
                 return Ok(());
             }
-            self.position += 1;
+            end += 1;
         }
         Err(self.unexpected_end())
     }
 
-    /// The byte after a `{` at the cursor when both open a value, a tag, or a comment: a `{`, a `%`, or
+    /// The byte after a `{` at `index` when both open a value, a tag, or a comment: a `{`, a `%`, or
     /// a `#`.
-    fn opening(&self) -> Option<u8> {
-        if self.peek() != Some(b'{') {
+    fn opening_at(&self, index: usize) -> Option<u8>
+        ensures { specs.Opens self.now.text.now index result }
+    {
+        if !matches!(self.byte_at(index), Some(b'{')) {
             return None;
         }
-        self.byte_at(self.position + 1).filter(|byte| matches!(byte, b'{' | b'%' | b'#'))
+        match self.byte_at(index + 1) {
+            Some(byte @ (b'{' | b'%' | b'#')) => Some(byte),
+            _ => None,
+        }
     }
 
     /// The word at the cursor, empty where none starts.
-    fn word(&self) -> &'a str {
+    fn word(&self) -> &'a str
+        ensures cut {
+            (result.now ≡ specs.between self.now.text.now self.now.position (self.now.position + length result.now))
+            × specs.IsBoundary self.now.text.now (self.now.position + length result.now)
+        }
+    {
         let mut end = self.position;
         while let Some(byte) = self.byte_at(end) {
             let is_first = end == self.position;
@@ -239,14 +316,19 @@ impl<'a> Cursor<'a> {
         self.fault(ParseErrorKind::UnexpectedEnd, self.text.len())
     }
 
-    fn byte_at(&self, index: usize) -> Option<u8> {
+    fn byte_at(&self, index: usize) -> Option<u8>
+        ensures { result ≡ specs.byte_at self.now.text.now index }
+        ensures is_utf8 { specs.IsUtf8 self.now.text.now }
+    {
         self.text.as_bytes().get(index).copied()
     }
 }
 
 /// Whether `byte` is whitespace between the words of a tag and between the blocks of a template with a
 /// layout.
-pub fn is_whitespace(byte: u8) -> bool {
+pub fn is_whitespace(byte: u8) -> bool
+    ensures { result ≡ specs.is_space byte }
+{
     matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
 }
 
