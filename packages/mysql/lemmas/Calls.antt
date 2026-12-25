@@ -1,0 +1,388 @@
+-- What holds of every connection a caller can come to, whatever it calls and whatever the server sends.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.core.specs.Numbers.FloatText use begins
+from Rattle.rattlebell__mysql.specs.Columns use parse_column
+from Rattle.rattlebell__mysql.specs.Connecting use
+    Connection, EventAnswer, Sent, check_idle, close_statement, connection_step, execute, execute_body, new_connection,
+    next_event, ping, prepare, query, quit, read_event, receive, send, start, take_next, take_payload, tls_established,
+    waits_for_tls
+from Rattle.rattlebell__mysql.specs.Exchanging use ExchangeStep, ends_command, exchange_step, is_within
+from Rattle.rattlebell__mysql.specs.Lemmas.Connecting use payload_read
+from Rattle.rattlebell__mysql.specs.Lemmas.Packets use part_taken
+from Rattle.rattlebell__mysql.specs.Lemmas.Running use by_steps
+from Rattle.rattlebell__mysql.specs.Packets use Payload, Stream, fresh_stream, next_payload, output_taken, packet_step
+from Rattle.rattlebell__mysql.specs.Lists use same_bytes
+from Rattle.rattlebell__mysql.specs.Login use LoginStep, login_step
+from Rattle.rattlebell__mysql.specs.Replies use error_header
+from Rattle.rattlebell__mysql.types use
+    Accepted, Definitions, Exchanging, Execute, ForeignStatement, Idle, LoggingIn, ParameterCount, Ping, Pong,
+    Preparation, Prepare, Query, Rows, Send, TooLarge, Wait, column-Column, connection-Phase, error-ConnectionError,
+    error-ProtocolError, error-SendError, exchange-Command, exchange-Exchange, exchange-State, limits-Limits,
+    login-Login, login-Step, options-Options, statement-Statement, value-Value
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, ltb
+from native.List use length, lengths
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- The calls that ask something of the server.
+pub data Command : Type 0 where
+  querying : (statement : List ℕ) → Command
+  preparing : (statement : List ℕ) → Command
+  executing : statement-Statement → List value-Value → Command
+  closing : statement-Statement → Command
+  pinging : Command
+
+abbrev pub sent : Command → Connection → Sent
+sent (querying statement) = query statement
+sent (preparing statement) = prepare statement
+sent (executing statement parameters) = execute statement parameters
+sent (closing statement) = close_statement statement
+sent pinging = ping
+
+-- What stands behind the first byte of a command.
+abbrev pub body : Command → List ℕ
+body (querying statement) = statement
+body (preparing statement) = statement
+body (executing statement parameters) = execute_body statement parameters
+body (closing statement) = little_endian 4 statement.id
+body pinging = []
+
+-- The calls that leave a connection, all but `quit`.
+pub data Call : Type 0 where
+  taking_output : Call
+  receiving : (bytes : List ℕ) → Call
+  reading : Call
+  establishing_tls : Call
+  sending : Command → Call
+
+abbrev pub after_call : Call → Connection → Connection
+after_call taking_output it = record it { packets = output_taken it.packets }
+after_call (receiving bytes) it = (receive bytes it).1
+after_call reading it = (next_event it).1
+after_call establishing_tls it = (tls_established it).1
+after_call (sending command) it = (sent command it).1
+
+abbrev pub after_calls : List Call → Connection → Connection
+after_calls [] it = it
+after_calls (call ∷ rest) it = after_calls rest (after_call call it)
+
+-- ---- What is kept
+
+-- Nothing kept of a payload, and no payload, is longer than the limit.
+abbrev IsWithin : (limit : ℕ) → Payload × Stream → Type 0
+IsWithin limit (read, after) =
+    (after.limit ≡ limit) × (length after.joined ≤ limit)
+      × elim read [
+        | Ok payload ↦ elim payload [ | some payload ↦ length payload ≤ limit | none ↦ Unit {0} ]
+        | Err _ ↦ Unit {0}
+      ]
+
+payload_within : (limit : ℕ) (it : Stream) → it.limit ≡ limit → length it.joined ≤ limit
+    → IsWithin limit (next_payload it)
+payload_within limit = by_steps {otherwise = Ok none} part_taken
+    (λ it found. it.limit ≡ limit → length it.joined ≤ limit → IsWithin limit found)
+    (λ it after found step later same fits. later (grind (step, same)) (grind (step, same, fits, lengths)))
+    (λ it after answer step same fits. grind (step, same, fits, lengths))
+
+-- What is kept for a call to come.
+abbrev IsKept : (limits : limits-Limits) → connection-Phase → Stream → Type 0
+IsKept limits (LoggingIn _) _ = Unit {0}
+IsKept limits Idle _ = Unit {0}
+IsKept limits (Exchanging exchange) _ =
+    (exchange.max_packet_bytes ≡ limits.max_packet_bytes) × is_within limits.max_packet_bytes exchange.state
+IsKept limits (connection-Phase.Failed _) packets = packets ≡ fresh_stream limits.max_packet_bytes
+
+abbrev IsReached : (limits : limits-Limits) → Connection → Type 0
+IsReached limits it =
+    (it.limits ≡ limits) × (it.packets.limit ≡ limits.max_packet_bytes)
+      × (length it.packets.joined ≤ limits.max_packet_bytes) × IsKept limits it.phase it.packets
+
+exchange_within : (payload : List ℕ) (it : exchange-Exchange) → is_within it.max_packet_bytes it.state
+    → elim (exchange_step payload it) [
+        | Ok (_, after) ↦
+            (after.max_packet_bytes ≡ it.max_packet_bytes) × is_within it.max_packet_bytes after.state
+        | Err _ ↦ Unit {0}
+      ]
+exchange_within payload it = at it.state refl
+  where
+    at : (state : exchange-State) → it.state ≡ state → is_within it.max_packet_bytes state
+        → elim (exchange_step payload it) [
+            | Ok (_, after) ↦
+                (after.max_packet_bytes ≡ it.max_packet_bytes) × is_within it.max_packet_bytes after.state
+            | Err _ ↦ Unit {0}
+          ]
+    at (exchange-State.Result _) is within = grind (is, within)
+    at (exchange-State.Columns protocol left columns taken) is (taken_fits, few) =
+        by_bool (begins error_header payload) (λ error. grind (is, error, taken_fits, few)) λ no_error.
+        by_bool (ltb it.max_packet_bytes (taken + 4 + length payload)) (λ long. grind only (is, no_error, long)) λ fits.
+        by_column (parse_column payload) refl no_error fits
+      where
+        by_column : (read : Result column-Column error-ProtocolError) → parse_column payload ≡ read
+            → begins error_header payload ≡ false → ltb it.max_packet_bytes (taken + 4 + length payload) ≡ false
+            → elim (exchange_step payload it) [
+                | Ok (_, after) ↦
+                    (after.max_packet_bytes ≡ it.max_packet_bytes) × is_within it.max_packet_bytes after.state
+                | Err _ ↦ Unit {0}
+              ]
+        by_column (Err _) read no_error fits = grind only (is, no_error, fits, read)
+        by_column (Ok column) read no_error fits =
+            let one_more : length (columns ++ [ column ]) ≡ length columns + 1 = grind (lengths) in
+            let few_still : 4 * length (columns ++ [ column ]) ≤ taken + 4 + length payload = omega only (one_more, few) in
+            by_bool (ltb 1 left)
+              (λ more. grind only (is, no_error, fits, read, more, few_still))
+              (λ last. grind only (is, no_error, fits, read, last, few_still))
+    at (Rows _ _) is within = grind (is, within)
+    at Pong is within = grind (is, within)
+    at Preparation is within = grind (is, within)
+    at (Definitions _ _) is within = grind (is, within)
+
+-- An error has ended the connection.
+abbrev EndsBy : EventAnswer × Connection → Type 0
+EndsBy (Ok _, _) = Unit {0}
+EndsBy (Err error, after) = after.phase ≡ connection-Phase.Failed error
+
+abbrev Keeps : (limits : limits-Limits) → EventAnswer × Connection → Type 0
+Keeps limits (answer, after) = IsReached limits after × EndsBy (answer, after)
+
+payload_keeps : (limits : limits-Limits) (payload : List ℕ) (it : Connection) → IsReached limits it
+    → Keeps limits (take_payload payload it)
+payload_keeps limits payload it (same, limit, fits, kept) = at it.phase refl
+  where
+    at_login : (login : login-Login) → it.phase ≡ LoggingIn login → (answer : LoginStep)
+        → login_step payload login ≡ answer → Keeps limits (take_payload payload it)
+    at_login login is (Err _) step = grind only (is, step, same)
+    at_login login is (Ok (Wait, _)) step = grind only (is, step, same, limit, fits)
+    at_login login is (Ok (Send _, _)) step = grind only (is, step, same, limit, fits)
+    at_login login is (Ok (login-Step.StartTls _, _)) step = grind only (is, step, same, limit, fits)
+    at_login login is (Ok (Accepted _ _, _)) step = grind only (is, step, same, limit, fits)
+
+    at_exchange : (exchange : exchange-Exchange) → it.phase ≡ Exchanging exchange → (answer : ExchangeStep)
+        → exchange_step payload exchange ≡ answer → Keeps limits (take_payload payload it)
+    at_exchange exchange is (Err _) step = grind only (is, step, same)
+    at_exchange exchange is (Ok (none, _)) step =
+        grind only (is, step, same, limit, fits, kept, exchange_within payload exchange)
+    at_exchange exchange is (Ok (some answer, _)) step = by_bool (ends_command answer.event)
+        (λ ends. grind only (is, step, same, limit, fits, ends))
+        (λ goes. grind only (is, step, same, limit, fits, goes, kept, exchange_within payload exchange))
+
+    at : (phase : connection-Phase) → it.phase ≡ phase → Keeps limits (take_payload payload it)
+    at (LoggingIn login) is = at_login login is (login_step payload login) refl
+    at Idle is = grind only (is, same)
+    at (Exchanging exchange) is = at_exchange exchange is (exchange_step payload exchange) refl
+    at (connection-Phase.Failed _) is = grind only (is, same)
+
+step_keeps : (limits : limits-Limits) (it : Connection) → IsReached limits it
+    → let (answer, after) = connection_step it in
+      IsReached limits after × elim answer [ | some answer ↦ EndsBy (answer, after) | none ↦ Unit {0} ]
+step_keeps limits it (same, limit, fits, kept) = at (waits_for_tls it) refl (take_next it) refl
+  where
+    within : IsWithin limits.max_packet_bytes (next_payload it.packets)
+    within = payload_within limits.max_packet_bytes it.packets limit fits
+
+    at : (waits : Bool) → waits_for_tls it ≡ waits → (read : Payload × Connection) → take_next it ≡ read
+        → let (answer, after) = connection_step it in
+          IsReached limits after × elim answer [ | some answer ↦ EndsBy (answer, after) | none ↦ Unit {0} ]
+    at true waiting _ _ = grind (waiting, same, limit, fits, kept)
+    at false goes (Err _, _) taken = grind (goes, taken, same)
+    at false goes (Ok none, _) taken = grind (goes, taken, same, kept, within)
+    at false goes (Ok (some payload), behind) taken =
+        let reached : IsReached limits behind = grind (goes, taken, same, kept, within) in
+        grind only (goes, taken, payload_keeps limits payload behind reached)
+
+read_keeps : (limits : limits-Limits) (it : Connection) → IsReached limits it → Keeps limits (read_event it)
+read_keeps limits = by_steps {otherwise = Ok none} payload_read
+    (λ it found. IsReached limits it → Keeps limits found)
+    (λ it after found step later reached. later (grind only (step, step_keeps limits it reached)))
+    (λ it after answer step reached. grind only (step, step_keeps limits it reached))
+
+event_keeps : (limits : limits-Limits) (it : Connection) → IsReached limits it → Keeps limits (next_event it)
+event_keeps limits it reached = at it.phase refl
+  where
+    at : (phase : connection-Phase) → it.phase ≡ phase → Keeps limits (next_event it)
+    at (LoggingIn _) is = grind only (is, read_keeps limits it reached)
+    at Idle is = grind only (is, read_keeps limits it reached)
+    at (Exchanging _) is = grind only (is, read_keeps limits it reached)
+    at (connection-Phase.Failed _) is = grind only (is, reached)
+
+tls_keeps : (limits : limits-Limits) (it : Connection) → IsReached limits it → IsReached limits (tls_established it).1
+tls_keeps limits it reached = grind (reached)
+
+-- What any command answers comes from the check that the connection is idle, or from what follows it.
+pub not_idle : (command : Command) (it : Connection) (error : error-SendError) → check_idle it ≡ Err error
+    → sent command it ≡ (Err error, it)
+not_idle (querying _) _ _ is = grind only is
+not_idle (preparing _) _ _ is = grind only is
+not_idle (executing _ _) _ _ is = grind only is
+not_idle (closing _) _ _ is = grind only is
+not_idle pinging _ _ is = grind only is
+
+send_keeps : (limits : limits-Limits) (code : ℕ) (body : List ℕ) (it : Connection) → IsReached limits it
+    → check_idle it ≡ Ok tt → IsReached limits (send code body it).1
+send_keeps limits code body it reached idle = grind (reached, idle)
+
+start_keeps : (limits : limits-Limits) (command : exchange-Command) (body : List ℕ) (it : Connection)
+    → IsReached limits it → check_idle it ≡ Ok tt → IsReached limits (start command body it).1
+start_keeps limits command body it reached idle = grind (reached, idle)
+
+command_keeps : (limits : limits-Limits) (command : Command) (it : Connection) → IsReached limits it
+    → IsReached limits (sent command it).1
+command_keeps limits command it reached = at (check_idle it) refl
+  where
+    when_idle : (command : Command) → check_idle it ≡ Ok tt → IsReached limits (sent command it).1
+    when_idle (querying statement) idle = grind only (idle, start_keeps limits Query statement it reached idle)
+    when_idle (preparing statement) idle = grind only (idle, start_keeps limits Prepare statement it reached idle)
+    when_idle (executing statement parameters) idle =
+        by_bool (same_bytes statement.nonce it.nonce)
+          (λ own. by_bool (eqb (length parameters) statement.parameter_count)
+            (λ all. grind only
+              (idle, own, all, start_keeps limits Execute (execute_body statement parameters) it reached idle))
+            (λ other. grind only (idle, own, other, reached)))
+          (λ foreign. grind only (idle, foreign, reached))
+    when_idle (closing statement) idle =
+        by_bool (same_bytes statement.nonce it.nonce)
+          (λ own. grind only (idle, own, send_keeps limits 0x19 (little_endian 4 statement.id) it reached idle))
+          (λ foreign. grind only (idle, foreign, reached))
+    when_idle pinging idle = grind only (idle, start_keeps limits Ping [] it reached idle)
+
+    at : (check : Result (Unit {0}) error-SendError) → check_idle it ≡ check → IsReached limits (sent command it).1
+    at (Ok _) idle = when_idle command idle
+    at (Err error) busy = grind only (not_idle command it error busy, reached)
+
+call_keeps : (limits : limits-Limits) (call : Call) (it : Connection) → IsReached limits it
+    → IsReached limits (after_call call it)
+call_keeps limits taking_output it reached = grind (reached)
+call_keeps limits (receiving bytes) it reached = grind (reached)
+call_keeps limits reading it reached = (event_keeps limits it reached).0
+call_keeps limits establishing_tls it reached = tls_keeps limits it reached
+call_keeps limits (sending command) it reached = command_keeps limits command it reached
+
+calls_keep : (limits : limits-Limits) (done : List Call) (it : Connection) → IsReached limits it
+    → IsReached limits (after_calls done it)
+calls_keep limits [] it reached = reached
+calls_keep limits (call ∷ rest) it reached =
+    calls_keep limits rest (after_call call it) (call_keeps limits call it reached)
+
+reached : (options : options-Options) (done : List Call)
+    → IsReached options.limits (after_calls done (new_connection options))
+reached options done =
+    calls_keep options.limits done (new_connection options) (refl, refl, omega, tt)
+
+-- ---- The limits
+
+-- What is kept of a payload, and the definitions kept while the columns and the rows of a result arrive.
+abbrev pub KeepsWithin : (limit : ℕ) → Connection → Type 0
+KeepsWithin limit it = (length it.packets.joined ≤ limit) × elim it.phase [
+  | LoggingIn _ ↦ Unit {0}
+  | Idle ↦ Unit {0}
+  | Exchanging exchange ↦ is_within limit exchange.state
+  | connection-Phase.Failed _ ↦ Unit {0}
+]
+
+pub within_limit : (options : options-Options) (done : List Call)
+    → KeepsWithin options.limits.max_packet_bytes (after_calls done (new_connection options))
+within_limit options done = at (after_calls done (new_connection options)) (reached options done)
+  where
+    at : (it : Connection) → IsReached options.limits it → KeepsWithin options.limits.max_packet_bytes it
+    at it (_, _, fits, kept) = by_phase it.phase refl
+      where
+        by_phase : (phase : connection-Phase) → it.phase ≡ phase → KeepsWithin options.limits.max_packet_bytes it
+        by_phase (LoggingIn _) is = grind only (is, fits)
+        by_phase Idle is = grind only (is, fits)
+        by_phase (Exchanging _) is = grind only (is, fits, kept)
+        by_phase (connection-Phase.Failed _) is = grind only (is, fits)
+
+-- A command that is refused leaves the connection as it was, with nothing put into its output.
+pub refused_unsent : (command : Command) (it : Connection) (error : error-SendError)
+    → (sent command it).0 ≡ Err error → (sent command it).1 ≡ it
+refused_unsent (querying _) it error refused = grind (refused)
+refused_unsent (preparing _) it error refused = grind (refused)
+refused_unsent (executing _ _) it error refused = grind (refused)
+refused_unsent (closing _) it error refused = grind (refused)
+refused_unsent pinging it error refused = grind (refused)
+
+-- One whose bytes, the first one with them, are more than the limit is refused.
+pub too_large_unsent : (command : Command) (it : Connection) → it.limits.max_packet_bytes ≤ length (body command)
+    → (error : error-SendError) × (sent command it ≡ (Err error, it))
+too_large_unsent command it long = at (check_idle it) refl
+  where
+    when_idle : (command : Command) → it.limits.max_packet_bytes ≤ length (body command) → check_idle it ≡ Ok tt
+        → (error : error-SendError) × (sent command it ≡ (Err error, it))
+    when_idle (querying _) long idle = (TooLarge it.limits.max_packet_bytes, grind only (idle, long))
+    when_idle (preparing _) long idle = (TooLarge it.limits.max_packet_bytes, grind only (idle, long))
+    when_idle (executing statement parameters) long idle =
+        by_bool (same_bytes statement.nonce it.nonce)
+          (λ own. by_bool (eqb (length parameters) statement.parameter_count)
+            (λ all. (TooLarge it.limits.max_packet_bytes, grind only (idle, long, own, all)))
+            (λ other. (ParameterCount statement.parameter_count (length parameters), grind only (idle, own, other))))
+          (λ foreign. (ForeignStatement, grind only (idle, foreign)))
+    when_idle (closing statement) long idle =
+        by_bool (same_bytes statement.nonce it.nonce)
+          (λ own. (TooLarge it.limits.max_packet_bytes, grind only (idle, long, own)))
+          (λ foreign. (ForeignStatement, grind only (idle, foreign)))
+    when_idle pinging long idle = (TooLarge it.limits.max_packet_bytes, grind only (idle, long))
+
+    at : (check : Result (Unit {0}) error-SendError) → check_idle it ≡ check
+        → (error : error-SendError) × (sent command it ≡ (Err error, it))
+    at (Ok _) idle = when_idle command long idle
+    at (Err error) busy = (error, not_idle command it error busy)
+
+-- ---- The end by an error
+
+abbrev pub HasEnded : error-ConnectionError → Connection → Type 0
+HasEnded error it =
+    (it.phase ≡ connection-Phase.Failed error) × (it.packets ≡ fresh_stream it.limits.max_packet_bytes)
+
+-- An error ends the connection, and drops every byte of both directions.
+pub error_ends : (options : options-Options) (done : List Call) (error : error-ConnectionError)
+    → let it = after_calls done (new_connection options) in
+      ((next_event it).0 ≡ Err error → HasEnded error (next_event it).1)
+        × ((tls_established it).0 ≡ Err (error-SendError.Failed error) → HasEnded error (tls_established it).1)
+error_ends options done error =
+    let it = after_calls done (new_connection options) in
+    let here = reached options done in
+    let (after, ends) = event_keeps options.limits it here in
+    ( λ is. has_ended (next_event it).1 after (ends_by (next_event it) is ends),
+      λ is. has_ended (tls_established it).1 (tls_keeps options.limits it here) (fails it is))
+  where
+    has_ended : (it : Connection) → IsReached options.limits it → it.phase ≡ connection-Phase.Failed error
+        → HasEnded error it
+    has_ended it (same, _, _, kept) is = grind only (same, kept, is)
+
+    ends_by : (read : EventAnswer × Connection) → read.0 ≡ Err error → EndsBy read
+        → read.1.phase ≡ connection-Phase.Failed error
+    ends_by (Ok _, _) is _ = absurd (grind only is)
+    ends_by (Err _, _) is ends = grind only (is, ends)
+
+    fails : (it : Connection) → (tls_established it).0 ≡ Err (error-SendError.Failed error)
+        → (tls_established it).1.phase ≡ connection-Phase.Failed error
+    fails it is = grind (is)
+
+-- It answers that error to every later call, keeps none of their bytes, and sends nothing.
+pub ended_for_good : (error : error-ConnectionError) (it : Connection) → HasEnded error it
+    → (next_event it ≡ (Err error, it))
+      × ((bytes : List ℕ) → receive bytes it ≡ (Err error, it))
+      × (tls_established it ≡ (Err (error-SendError.Failed error), it))
+      × ((command : Command) → sent command it ≡ (Err (error-SendError.Failed error), it))
+      × (quit it ≡ [])
+      × ((done : List Call) → after_calls done it ≡ it)
+ended_for_good error it (is, empty) = (
+    grind only is, λ bytes. grind only is, grind only is,
+    λ command. not_idle command it (error-SendError.Failed error) (grind only is),
+    grind only (is, empty), stays
+  )
+  where
+    one_call : (call : Call) → after_call call it ≡ it
+    one_call taking_output = grind only empty
+    one_call (receiving _) = grind only is
+    one_call reading = grind only is
+    one_call establishing_tls = grind only is
+    one_call (sending command) = grind only (not_idle command it (error-SendError.Failed error) (grind only is))
+
+    stays : (done : List Call) → after_calls done it ≡ it
+    stays [] = refl
+    stays (call ∷ rest) = ap (after_calls rest) (one_call call) ∙ stays rest
