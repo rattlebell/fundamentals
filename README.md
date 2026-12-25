@@ -97,9 +97,11 @@ the machine. On another machine, the run of CI on your pull request gives the ve
    `scripts/check-tag.sh`, which refuses a version without its section in the changelog, and runs `bell publish` in
    the package folder. No token is stored: bell publishes through the trusted publisher of the package.
 
-A package publishes after the siblings it depends on, since a publish refuses a dependency with no published version in
-its range: sha2 before hmac. Push one release tag at a time and wait for its run to end: of the runs that wait behind a
-running publish, GitHub keeps only the newest and cancels the others.
+A release of several packages goes through one pull request titled `chore(release): <summary>`, which also raises the
+range of each sibling released with them to its new version. The runs of different tags go side by side. Push a sibling
+before the packages that depend on it, sha2 before hmac, at most three tags in one push, since GitHub starts no run for
+a push of more. A publish refuses a dependency with no published version in its range, so when the job `publish` of a
+package came before its sibling was published, run that failed job again.
 
 ## What the owner sets up
 
