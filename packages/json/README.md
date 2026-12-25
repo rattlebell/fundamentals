@@ -10,7 +10,7 @@ input is an `Err`, never a panic, and no function does IO.
 
 - Every function is total: none panics and each ends, so a `#[total]` caller can call them.
 - `parse` and `parse_with` return exactly what `specs/Reading.antt` computes for the text and the limit: the value, or
-  the first fault with its kind, offset, line, and column. That spec is the grammar as a machine over the bytes.
+  the first fault with its kind, offset, line, and column. That spec is a machine over the bytes, written from the RFC.
 - `to_string` and `to_pretty_string` return exactly the text of `specs/Writing.antt`. `Display` of `Number`,
   `ErrorKind`, and `ParseError`, and `Debug` of `Number`, write exactly their text for a plain hole such as `{}`.
 - Each accessor of `Value`, `Number`, and `Object` returns exactly the part it names, `Object::iter` gives every member
@@ -20,14 +20,17 @@ input is an `Err`, never a panic, and no function does IO.
 `lemmas/` holds what follows for the proofs of a caller. Import a module from `Rattle.rattlebell__json.specs.Lemmas`:
 
 - `RoundTrip`: compact and indented text of a valid value parses back to that value, if the limit allows its depth.
-- `Valid`: a parsed value is valid and nests no deeper than the limit, and so is a value that `from`, `from_f64`, and
-  `insert` build. A valid value holds numbers within their form, and no object in it repeats a key.
+- `Valid`: a parsed value is valid and nests no deeper than the limit. A value that `from`, `from_f64`, and `insert`
+  build of valid parts is valid too. A valid value holds numbers within their form, and no object in it repeats a key.
 - `Faults`: the offset of an error lies inside the text or at its end, and its line counts the line feeds before it.
-- `Kinds`: which text gives which kind of error, and where.
+- `Kinds`: texts that give a kind of error, and where: a text that ends early, a missing value or key, content after
+  the value, a leading zero, a raw control byte, a lone surrogate, a repeated key, and a nesting past the limit. The
+  other five kinds have no law here.
 - `Members`: what a lookup finds after an `insert`.
 
-Not proven: the text that `Debug` writes for a `Value` or an `Object`, any text for a hole with options such as
-`{:>60}`, and that the memory and the stack suffice.
+Not proven: that `specs/Reading.antt` says what the RFC says, which a reader has to compare; the text that `Debug`
+writes for a `Value` or an `Object`; any text for a hole with options such as `{:>60}`; and that the memory and the
+stack suffice.
 
 ## Example
 
