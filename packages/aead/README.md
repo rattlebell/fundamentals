@@ -4,7 +4,26 @@ Authenticated encryption with associated data: ChaCha20-Poly1305 of RFC 8439, an
 SP 800-38D, behind one trait `Aead`. `seal` encrypts a message and adds a tag; `open` checks the tag and only then
 decrypts. No input aborts, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`, definitions written from
+RFC 8439, NIST SP 800-38D, and FIPS 197:
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- `seal` answers exactly the ciphertext and the tag its standard defines for the key, the nonce, the associated data,
+  and the plaintext. Over the limit of the algorithm, and only there, it answers `MessageTooLong` with the length and
+  the limit.
+- `open` answers a plaintext exactly when `seal` makes the message of that plaintext, and `OpenError` for every other
+  message.
+- `Display` of both errors writes exactly their text for a plain `{}`, and fails only when its writer does.
+
+In a contract, a state is its key. `lemmas/Laws.antt` holds what follows for the proofs of a caller: whatever `seal`
+wrote opens to its plaintext, a sealed message is 16 bytes longer than its plaintext, no two plaintexts seal to one
+message, and a message with another tag does not open. Import it from `Rattle.rattlebell__aead.specs.Lemmas.Laws`.
+
+Not proven: that the specs say what the standards say, which a reader has to compare; that nobody forges a message or
+reads one without the key; anything about timing; the text `Display` writes for a hole with options such as `{:>60}`,
+and the text `Debug` writes; and that the memory suffices.
 
 ## Example
 
