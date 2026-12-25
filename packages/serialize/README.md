@@ -5,7 +5,47 @@ enum, `#[serialize(..)]` renames, skips, and defaults its fields, and JSON, over
 format; two traits open the package for others. A value that does not fit its type is an `Err` that names the path to
 it, such as `items[3].price`. Bad input is an `Err`, never a panic, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. A simple type here is
+`bool`, an integer, a float, or `String`, and a type of parts is an `Option`, a `Box`, a `Patch`, a `Vec`, a tuple, or
+the lawful `BTreeMap<String, _>`, of simple types or of such types again.
+
+- `json::from_str`, `from_str_with`, and `from_value` return for these types exactly what `specs/Reading.antt` reads:
+  the value, or the first fault with its kind and the path to it. A text that is no JSON, repeats a key, or nests past
+  the limit gives that fault, whatever the type.
+- `json::to_string` returns for them exactly the text of `specs/Compact.antt`, or the first fault with its path, and so
+  it does for `&T`, `&str`, `&[T]`, and the lawful `HashMap`. In any format they write exactly the events of
+  `specs/Writing.antt`, if its `Sink` states what it takes.
+- Every function is total, none panics and each ends, but for the reading named below. So a `#[total]` caller can call
+  the writers for each type above and for a derived one of them, and the three readers for each type above but a tuple
+  that holds a type of parts. Its proof takes the default tactic, one line in its `proofs/Lib.antt`.
+- `is_missing` and `missing` answer exactly as described below, and the functions of `Error` and `Path` return exactly
+  the parts they name. `Display` of `Error`, `ErrorKind`, `Path`, `Kind`, and `ReadError` writes exactly its text for a
+  plain `{}`, but for a key in a path that holds characters past ASCII: the library leaves open which of these are
+  letters, so the key may stand in quotes or not, and which of them the quotes escape.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller. Import it from
+`Rattle.rattlebell__serialize.specs.Lemmas.Laws`:
+
+- What a value is written as is read as that value again, in any format, and the text of `to_string` too, if the limit
+  allows its depth. The exceptions are a `Some` or a `Patch::Value` of what is written as null, which comes back as
+  null, a member of a map that is left out, and an `f32` that is NaN.
+- What is read from a text nests no deeper than the limit.
+- Which input gives which error: a value of another kind, an integer out of range, the first element or member at fault
+  with its index or key in the path, a repeated key, and a list of another length than the tuple.
+
+Not proven:
+
+- What a derived impl writes and reads, since a macro can state no contract in the crate of its caller. A `#[total]`
+  caller cannot read a derived type.
+- That `deserialize` ends for a type of parts and what it returns there, in any format. An iterator of a `Source` may
+  be endless, so `json` reads by a way of its own. For `String` it is total, without a result.
+- That reading a tuple ends if it holds a type of parts. Its result is exact all the same.
+- What the `BTreeMap` and the `HashMap` of `std::collections` are written and read as, because the library states no
+  order and no content for them. They are total.
+- Which bits a NaN has that is written as an `f32`, the text for a hole with options such as `{:>60}`, the text `Debug`
+  writes, and that the memory and the stack suffice.
 
 ## Example
 
