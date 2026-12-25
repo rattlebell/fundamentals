@@ -62,6 +62,10 @@ pub struct Decoder {
     /// The offset in the stream of the frame answered last.
     pub(crate) last_frame_offset: u64,
     fault: Option<ProtocolError>,
+    ghost is_counted: { elements ≤ limits.max_elements },
+    ghost is_nested: { length «open» ≤ limits.max_depth },
+    ghost is_unfilled: { specs.AreUnfilled «open» },
+    ghost is_awaited: { specs.FitsIn (specs.most_bytes limits) announced },
 }
 
 /// Shows every field, and is partial as the `Debug` of `Reply` is.
@@ -148,8 +152,10 @@ enum Aggregate {
 enum Move {
     /// To the end of the bytes, which hold no more of the element.
     Waits,
-    /// Past a header, or past an attribute, which is dropped.
+    /// Past the header of a string, or past an attribute, which is dropped.
     Goes,
+    /// Past the header of an aggregate, which has still to be put on the open ones.
+    Opens(Open),
     /// To a whole element, which has still to be put where it stands.
     Holds(Reply),
     /// To the end of a push.
@@ -205,18 +211,28 @@ impl Decoder {
         read
     }
 
-    fn read_frame(&mut self) -> Result<Option<Frame>, ProtocolError> {
+    fn read_frame(&mut self) -> Result<Option<Frame>, ProtocolError>
+        ensures { specs.Runs specs.Step self.old result (specs.left result self.new) }
+        ensures progress {
+            (frame : types.decode-Frame) → result ≡ Ok (Some frame)
+            → length self.new.inbox.text < length self.old.inbox.text
+        }
+    {
+        // An aggregate may be full only between two turns, so the open ones are changed here and not in a
+        // method, which could rely on none being full.
         loop {
-            let came_to = match self.pop_full() {
+            let came_to = match pop_full(&mut self.open) {
                 Some(aggregate) => self.close(aggregate)?,
                 None => self.read_element()?,
             };
             match came_to {
                 Move::Waits => return Ok(None),
                 Move::Goes => {}
+                Move::Opens(aggregate) => self.open.push(aggregate),
                 Move::Holds(reply) => {
-                    if let Some(frame) = self.place(reply) {
-                        return Ok(Some(frame));
+                    if let Some(reply) = place(&mut self.open, reply) {
+                        self.end_frame();
+                        return Ok(Some(Frame::Reply(reply)));
                     }
                 }
                 Move::Gives(frame) => return Ok(Some(frame)),
@@ -224,16 +240,10 @@ impl Decoder {
         }
     }
 
-    /// Takes the innermost open aggregate if all its elements have arrived.
-    fn pop_full(&mut self) -> Option<Open> {
-        match self.open.last() {
-            Some(aggregate) if aggregate.items.len() == aggregate.count => self.open.pop(),
-            _ => None,
-        }
-    }
-
     /// Makes the element that `aggregate` is, which no longer counts as open and has all its elements.
-    fn close(&mut self, aggregate: Open) -> Result<Move, ProtocolError> {
+    fn close(&mut self, aggregate: Open) -> Result<Move, ProtocolError>
+        ensures { specs.Comes (specs.close aggregate self.old) self.old result self.new }
+    {
         Ok(match aggregate.kind {
             Aggregate::Array => Move::Holds(Reply::Array(aggregate.items)),
             Aggregate::Set => Move::Holds(Reply::Set(aggregate.items)),
@@ -249,29 +259,19 @@ impl Decoder {
         })
     }
 
-    /// Puts a whole element into the innermost open aggregate, or answers it as the frame it is.
-    fn place(&mut self, reply: Reply) -> Option<Frame> {
-        match self.open.last_mut() {
-            Some(aggregate) => {
-                aggregate.items.push(reply);
-                None
-            }
-            None => {
-                self.end_frame();
-                Some(Frame::Reply(reply))
-            }
-        }
-    }
-
     /// Notes that a frame ends before the bytes not read yet, so the frame after it starts there.
-    fn end_frame(&mut self) {
+    fn end_frame(&mut self)
+        ensures { self.new ≡ specs.frame_ended self.old }
+    {
         self.last_frame_offset = self.frame_offset;
         self.frame_offset = self.inbox.offset();
         self.elements = 0;
     }
 
     /// Reads the content of the string whose header is read, or else the line of the next element.
-    fn read_element(&mut self) -> Result<Move, ProtocolError> {
+    fn read_element(&mut self) -> Result<Move, ProtocolError>
+        ensures { specs.Comes (specs.read_element self.old) self.old result self.new }
+    {
         match self.announced {
             Some(announced) => self.read_content(announced),
             None => self.read_header(),
@@ -279,7 +279,9 @@ impl Decoder {
     }
 
     /// Reads the type byte and the line of the next element.
-    fn read_header(&mut self) -> Result<Move, ProtocolError> {
+    fn read_header(&mut self) -> Result<Move, ProtocolError>
+        ensures { specs.Comes (specs.read_header self.old) self.old result self.new }
+    {
         let offset = self.inbox.offset();
         let Some(&first) = self.inbox.unread().first() else { return Ok(Move::Waits) };
         let Some(element_type) = type_of(first) else {
@@ -311,7 +313,9 @@ impl Decoder {
     }
 
     /// Notes the string whose header, at `offset`, holds `length`, if the frame may grow by it.
-    fn announce(&mut self, kind: Text, length: u64, offset: u64) -> Result<Move, ProtocolError> {
+    fn announce(&mut self, kind: Text, length: u64, offset: u64) -> Result<Move, ProtocolError>
+        ensures { specs.Comes (specs.announce kind length offset self.old) self.old result self.new }
+    {
         let frame_bytes = self.read_bytes().saturating_add(length).saturating_add(2);
         // A buffer holds at most `isize::MAX` bytes, so no longer string can arrive.
         let most = self.limits.max_frame_bytes().min(isize::MAX as usize);
@@ -323,13 +327,16 @@ impl Decoder {
     }
 
     /// Reads the content of the string `announced` and the CRLF after it, once all of it has arrived.
-    fn read_content(&mut self, announced: Announced) -> Result<Move, ProtocolError> {
+    fn read_content(&mut self, announced: Announced) -> Result<Move, ProtocolError>
+        requires { self.old.announced ≡ Some announced }
+        ensures { specs.Comes (specs.read_content announced self.old) self.old result self.new }
+    {
         let length = announced.length;
         let unread = self.inbox.unread();
         if unread.len() < length + 2 {
             return Ok(Move::Waits);
         }
-        if &unread[length..length + 2] != b"\r\n" {
+        if !matches!(&unread[length..length + 2], b"\r\n") {
             let offset = self.inbox.offset().wrapping_add(length as u64);
             return Err(fault(ProtocolErrorKind::MissingTerminator, offset));
         }
@@ -349,8 +356,11 @@ impl Decoder {
         Ok(Move::Holds(reply))
     }
 
-    /// Opens the aggregate whose header, at `offset`, holds `count`, if the limits allow it.
-    fn open(&mut self, kind: Aggregate, count: u64, offset: u64) -> Result<Move, ProtocolError> {
+    /// Makes the aggregate whose header, at `offset`, holds `count`, and counts its elements, if the limits
+    /// allow it.
+    fn open(&mut self, kind: Aggregate, count: u64, offset: u64) -> Result<Move, ProtocolError>
+        ensures { specs.Comes (specs.open_aggregate kind count offset self.old) self.old result self.new }
+    {
         if matches!(kind, Aggregate::Push) && !self.open.is_empty() {
             return Err(fault(ProtocolErrorKind::NestedPush, offset));
         }
@@ -367,14 +377,38 @@ impl Decoder {
             return Err(fault(ProtocolErrorKind::ElementLimit, offset));
         };
         self.elements += count as usize;
-        self.open.push(Open { kind, count: count as usize, items: Vec::new(), offset });
-        Ok(Move::Goes)
+        Ok(Move::Opens(Open { kind, count: count as usize, items: Vec::new(), offset }))
     }
 
     /// How many bytes of the frame being read are read. The limit holds them below 2^64, so the
     /// difference is right also where the offset wrapped around inside the frame.
-    fn read_bytes(&self) -> u64 {
+    fn read_bytes(&self) -> u64
+        ensures { result ≡ specs.read_bytes self.now }
+    {
         self.inbox.offset().wrapping_sub(self.frame_offset)
+    }
+}
+
+/// Takes the innermost of the `open` aggregates if all its elements have arrived.
+fn pop_full(open: &mut Vec<Open>) -> Option<Open>
+    ensures { (result, open.new) ≡ specs.full_taken open.old }
+{
+    match open.last() {
+        Some(aggregate) if aggregate.items.len() == aggregate.count => open.pop(),
+        _ => None,
+    }
+}
+
+/// Puts a whole element into the innermost of the `open` aggregates, or gives it back if none is open.
+fn place(open: &mut Vec<Open>, reply: Reply) -> Option<Reply>
+    ensures { (result, open.new) ≡ specs.put_into reply open.old }
+{
+    match open.last_mut() {
+        Some(aggregate) => {
+            aggregate.items.push(reply);
+            None
+        }
+        None => Some(reply),
     }
 }
 
@@ -389,28 +423,27 @@ enum Element {
 }
 
 /// What an element of `element_type` says with `line`, or the kind of the fault that `line` is.
-fn read_line(element_type: Type, line: &[u8]) -> Result<Element, ProtocolErrorKind> {
-    let scalar = match element_type {
-        Type::Simple => Ok(Reply::Simple(line.to_vec())),
-        Type::Error => Ok(Reply::Error(ServerError::from_text(line))),
-        Type::Integer => parse_integer(line).map(Reply::Integer).ok_or(ProtocolErrorKind::InvalidInteger),
-        Type::Null => line.is_empty().then_some(Reply::Null).ok_or(ProtocolErrorKind::InvalidNull),
-        Type::Boolean => parse_boolean(line).map(Reply::Boolean).ok_or(ProtocolErrorKind::InvalidBoolean),
-        Type::Double => parse_double(line).map(Reply::Double).ok_or(ProtocolErrorKind::InvalidDouble),
-        Type::BigNumber => parse_big_number(line).map(Reply::BigNumber).ok_or(ProtocolErrorKind::InvalidBigNumber),
-        Type::Text(Text::Bulk) | Type::Aggregate(Aggregate::Array) if line == b"-1" => Ok(Reply::Null),
+fn read_line(element_type: Type, line: &[u8]) -> Result<Element, ProtocolErrorKind>
+    ensures { specs.Hears (specs.element_of element_type line.now) result }
+{
+    let reply = match element_type {
+        Type::Simple => Reply::Simple(line.to_vec()),
+        Type::Error => Reply::Error(ServerError::from_text(line)),
+        Type::Integer => Reply::Integer(parse_integer(line).ok_or(ProtocolErrorKind::InvalidInteger)?),
+        Type::Null if line.is_empty() => Reply::Null,
+        Type::Null => return Err(ProtocolErrorKind::InvalidNull),
+        Type::Boolean => Reply::Boolean(parse_boolean(line).ok_or(ProtocolErrorKind::InvalidBoolean)?),
+        Type::Double => Reply::Double(parse_double(line).ok_or(ProtocolErrorKind::InvalidDouble)?),
+        Type::BigNumber => Reply::BigNumber(parse_big_number(line).ok_or(ProtocolErrorKind::InvalidBigNumber)?),
+        Type::Text(Text::Bulk) | Type::Aggregate(Aggregate::Array) if matches!(line, b"-1") => Reply::Null,
         Type::Text(kind) => {
-            return parse_unsigned(line)
-                .map(|length| Element::Text(kind, length))
-                .ok_or(ProtocolErrorKind::InvalidLength);
+            return Ok(Element::Text(kind, parse_unsigned(line).ok_or(ProtocolErrorKind::InvalidLength)?));
         }
         Type::Aggregate(kind) => {
-            return parse_unsigned(line)
-                .map(|count| Element::Aggregate(kind, count))
-                .ok_or(ProtocolErrorKind::InvalidLength);
+            return Ok(Element::Aggregate(kind, parse_unsigned(line).ok_or(ProtocolErrorKind::InvalidLength)?));
         }
     };
-    scalar.map(Element::Scalar)
+    Ok(Element::Scalar(reply))
 }
 
 fn fault(kind: ProtocolErrorKind, offset: u64) -> ProtocolError
@@ -454,7 +487,9 @@ fn parse_boolean(line: &[u8]) -> Option<bool>
 }
 
 /// The digits of a big number with their sign, or `None` if `line` holds anything else.
-fn parse_big_number(line: &[u8]) -> Option<String> {
+fn parse_big_number(line: &[u8]) -> Option<String>
+    ensures { result ≡ cond (specs.are_digits (specs.without_sign line.now)) (Some line.now) None }
+{
     let digits = match line {
         [b'+' | b'-', digits @ ..] => digits,
         digits => digits,
