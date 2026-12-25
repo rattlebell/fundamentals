@@ -43,40 +43,74 @@ is_aside _ = false
 
 -- ---- The ways of a step
 
--- What a message leads to.
-pub data Led (it : Connection) (turn : Turn) : Type 0 where
+-- What the message that a step takes leads to. One of the login is named, since it is the reason of the next state.
+pub data Led (it : Connection) (message : Message) (turn : Turn) : Type 0 where
   replied : (state after : LoginState) (request : backend-AuthenticationRequest) (reply : List ℕ)
-    → it.phase ≡ Authenticating state → login_step state request ≡ Ok (Next after reply)
-    → turn ≡ goes_on (record it { phase = Authenticating after; output = it.output ++ reply }) → Led it turn
-  logged : (state : LoginState) (request : backend-AuthenticationRequest) → it.phase ≡ Authenticating state
-    → login_step state request ≡ Ok Done → turn ≡ goes_on (record it { phase = Starting }) → Led it turn
+    → message ≡ backend-BackendMessage.Authentication request → it.phase ≡ Authenticating state
+    → login_step state request ≡ Ok (Next after reply)
+    → turn ≡ goes_on (record it { phase = Authenticating after; output = it.output ++ reply }) → Led it message turn
+  logged : (state : LoginState) (request : backend-AuthenticationRequest)
+    → message ≡ backend-BackendMessage.Authentication request → it.phase ≡ Authenticating state
+    → login_step state request ≡ Ok Done → turn ≡ goes_on (record it { phase = Starting }) → Led it message turn
   keyed : (key : backend-CancelKey) → it.phase ≡ Starting → turn ≡ goes_on (record it { cancel_key = some key })
-    → Led it turn
+    → Led it message turn
   opened : (event : Event) → it.phase ≡ Starting
-    → turn ≡ gives event (record it { phase = connection-Phase.Open no_requests }) → Led it turn
+    → turn ≡ gives event (record it { phase = connection-Phase.Open no_requests }) → Led it message turn
   passed_on : (pipeline left : Pipeline) (answer event : Event) → it.phase ≡ connection-Phase.Open pipeline
     → take_answer pipeline answer ≡ (some event, left)
-    → turn ≡ gives event (record it { phase = connection-Phase.Open left }) → Led it turn
-  told : (event : Event) → is_aside event ≡ true → turn ≡ gives event it → Led it turn
-  closed : (event : Event) → turn ≡ gives event (ended Closed it) → Led it turn
-  broken : (error : error-ConnectionError) → turn ≡ fails error it → Led it turn
+    → turn ≡ gives event (record it { phase = connection-Phase.Open left }) → Led it message turn
+  told : (event : Event) → is_aside event ≡ true → turn ≡ gives event it → Led it message turn
+  closed : (event : Event) → turn ≡ gives event (ended Closed it) → Led it message turn
+  broken : (error : error-ConnectionError) → turn ≡ fails error it → Led it message turn
+
+-- What such a turn keeps of the connection, whatever the message was: only the login goes on without an answer, each
+-- event that does not end the connection leaves the bytes behind the message, and a fault leaves the reason alone.
+abbrev pub Keeps : (it : Connection) → Turn → Type 0
+Keeps it (goes_on after) =
+    (is_open it.phase ≡ false) × (is_ended after.phase ≡ false) × (after.inbox ≡ it.inbox)
+Keeps it (answers (Ok none) after) = ⊥
+Keeps it (answers (Ok (some event)) after) = is_ended after.phase ≡ false → after.inbox ≡ it.inbox
+Keeps it (answers (Err error) after) = after ≡ ended error it
+
+pub led_keeps : (it : Connection) (message : Message) (turn : Turn) → Led it message turn → Keeps it turn
+led_keeps it message turn (replied _ _ _ _ _ same _ is) = subst (Keeps it) (sym is) (grind only same, refl, refl)
+led_keeps it message turn (logged _ _ _ same _ is) = subst (Keeps it) (sym is) (grind only same, refl, refl)
+led_keeps it message turn (keyed _ same is) =
+    subst (Keeps it) (sym is) (grind only same, grind only same, refl)
+led_keeps it message turn (opened _ _ is) = subst (Keeps it) (sym is) (λ _. refl)
+led_keeps it message turn (passed_on _ _ _ _ _ _ is) = subst (Keeps it) (sym is) (λ _. refl)
+led_keeps it message turn (told _ _ is) = subst (Keeps it) (sym is) (λ _. refl)
+led_keeps it message turn (closed _ is) = subst (Keeps it) (sym is) (λ open_still. absurd (grind only open_still))
+led_keeps it message turn (broken _ is) = subst (Keeps it) (sym is) refl
+
+-- So the bytes behind the message stay, unless the turn ends the connection.
+pub led_inbox : (it : Connection) (message : Message) (turn : Turn) → Led it message turn
+    → is_ended (left_by turn).phase ≡ false → (left_by turn).inbox ≡ it.inbox
+led_inbox it message (goes_on after) led _ = (led_keeps it message (goes_on after) led).2
+led_inbox it message (answers (Ok none) after) led _ = absurd (led_keeps it message (answers (Ok none) after) led)
+led_inbox it message (answers (Ok (some event)) after) led open_still =
+    led_keeps it message (answers (Ok (some event)) after) led open_still
+led_inbox it message (answers (Err error) after) led open_still =
+    absurd (grind only (led_keeps it message (answers (Err error) after) led, open_still))
 
 abbrev fault : (tag : ℕ) → error-ProtocolErrorKind → error-ConnectionError
 fault tag kind = error-ConnectionError.Protocol (record { tag = tag; kind = kind })
 
-answer_leads : (tag : ℕ) (answer : Event) (it : Connection) (pipeline : Pipeline) (turn : Turn)
+answer_leads : (tag : ℕ) (answer : Event) (it : Connection) (pipeline : Pipeline) (message : Message) (turn : Turn)
     → it.phase ≡ connection-Phase.Open pipeline
-    → on_taken tag it (with_pipeline it (take_answer pipeline answer)) ≡ turn → Led it turn
-answer_leads tag answer it pipeline turn same is = by_taken (take_answer pipeline answer) refl
+    → on_taken tag it (with_pipeline it (take_answer pipeline answer)) ≡ turn → Led it message turn
+answer_leads tag answer it pipeline message turn same is = by_taken (take_answer pipeline answer) refl
   where
-    by_taken : (taken : Option Event × Pipeline) → take_answer pipeline answer ≡ taken → Led it turn
+    by_taken : (taken : Option Event × Pipeline) → take_answer pipeline answer ≡ taken → Led it message turn
     by_taken (none, _) taken = broken (fault tag Unexpected) (grind only (taken, is))
     by_taken (some event, left) taken = passed_on pipeline left answer event same taken (grind only (taken, is))
 
-event_leads : (tag : ℕ) (event : Event) (it : Connection) (turn : Turn) → on_event tag event it ≡ turn → Led it turn
-event_leads tag event it turn is = by_phase it.phase event refl is
+event_leads : (tag : ℕ) (event : Event) (it : Connection) (message : Message) (turn : Turn)
+    → on_event tag event it ≡ turn → Led it message turn
+event_leads tag event it message turn is = by_phase it.phase event refl is
   where
-    by_phase : (phase : Phase) (event : Event) → it.phase ≡ phase → on_event tag event it ≡ turn → Led it turn
+    by_phase : (phase : Phase) (event : Event) → it.phase ≡ phase → on_event tag event it ≡ turn
+        → Led it message turn
     by_phase (Authenticating state) (ParameterStatus name value) same is =
         broken (fault tag Unexpected) (grind only (same, is))
     by_phase phase (ParameterStatus name value) same is =
@@ -95,31 +129,34 @@ event_leads tag event it turn is = by_phase it.phase event refl is
     by_phase (connection-Phase.Open pipeline) (event-Event.Error error) same is =
         by_bool (ends_session error.severity)
           (λ ends. closed (event-Event.Error error) (grind only (same, ends, is)))
-          (λ goes. answer_leads tag (event-Event.Error error) it pipeline turn same (grind only (same, goes, is)))
+          (λ goes.
+            answer_leads tag (event-Event.Error error) it pipeline message turn same (grind only (same, goes, is)))
     by_phase (connection-Phase.Open pipeline) event same is =
-        answer_leads tag event it pipeline turn same (grind only (same, is))
+        answer_leads tag event it pipeline message turn same (grind only (same, is))
     by_phase phase event same is = broken (fault tag Unexpected) (grind only (same, is))
 
 message_leads : (tag : ℕ) (message : Message) (it : Connection) (turn : Turn) → on_message tag message it ≡ turn
-    → Led it turn
+    → Led it message turn
 message_leads tag (backend-BackendMessage.Authentication request) it turn is = by_phase it.phase refl
   where
     by_answer : (state : LoginState) (answer : Result LoginStep error-ConnectionError)
-        → it.phase ≡ Authenticating state → login_step state request ≡ answer → Led it turn
+        → it.phase ≡ Authenticating state → login_step state request ≡ answer
+        → Led it (backend-BackendMessage.Authentication request) turn
     by_answer state (Err error) same answer = broken error (grind only (same, answer, is))
     by_answer state (Ok (Next after reply)) same answer =
-        replied state after request reply same answer (grind only (same, answer, is))
-    by_answer state (Ok Done) same answer = logged state request same answer (grind only (same, answer, is))
-    by_phase : (phase : Phase) → it.phase ≡ phase → Led it turn
+        replied state after request reply refl same answer (grind only (same, answer, is))
+    by_answer state (Ok Done) same answer = logged state request refl same answer (grind only (same, answer, is))
+    by_phase : (phase : Phase) → it.phase ≡ phase → Led it (backend-BackendMessage.Authentication request) turn
     by_phase (Authenticating state) same = by_answer state (login_step state request) same refl
     by_phase phase same = broken (fault tag Unexpected) (grind only (same, is))
 message_leads tag (backend-BackendMessage.CancelKey key) it turn is = by_key it.phase it.cancel_key refl is
   where
     by_key : (phase : Phase) (known : Option backend-CancelKey) → it.phase ≡ phase
-        → on_key tag key phase known it ≡ turn → Led it turn
+        → on_key tag key phase known it ≡ turn → Led it (backend-BackendMessage.CancelKey key) turn
     by_key Starting none same is = keyed key same (sym is)
     by_key phase known same is = broken (fault tag Unexpected) (grind only is)
-message_leads tag (backend-BackendMessage.Event event) it turn is = event_leads tag event it turn is
+message_leads tag (backend-BackendMessage.Event event) it turn is =
+    event_leads tag event it (backend-BackendMessage.Event event) turn is
 
 -- The connection whose unread bytes a step reads: in the open phase no request is left to pass over.
 pub data IsReady (it : Connection) (ready : Connection) : Type 0 where
@@ -137,7 +174,7 @@ pub data Stepped (it : Connection) (turn : Turn) : Type 0 where
   awaits : (ready : Connection) → IsReady it ready → turn ≡ answers (Ok none) ready → Stepped it turn
   takes : (ready : Connection) (tag : ℕ) (message : Message) (left : List ℕ) → IsReady it ready
     → next_message it.inbox.most it.inbox.unread ≡ (Ok (some (tag, message)), left)
-    → Led (with_unread left ready) turn → Stepped it turn
+    → Led (with_unread left ready) message turn → Stepped it turn
 
 pub ready_inbox : (it ready : Connection) → IsReady it ready → ready.inbox ≡ it.inbox
 ready_inbox it ready (at_once _ same) = grind only same
@@ -171,29 +208,6 @@ stepped it turn is = by_phase it.phase refl
     by_phase (connection-Phase.Open pipeline) same = by_skipped pipeline (take_skipped pipeline) same refl
     by_phase phase same = unread_steps it it turn (at_once (grind only same) refl) (grind only (same, is))
 
--- A step that takes a message leaves the bytes behind it, unless it ends the connection.
-pub led_inbox : (it : Connection) (turn : Turn) → Led it turn → is_ended (left_by turn).phase ≡ false
-    → (left_by turn).inbox ≡ it.inbox
-led_inbox it turn (replied _ _ _ _ _ _ is) _ = grind only is
-led_inbox it turn (logged _ _ _ _ is) _ = grind only is
-led_inbox it turn (keyed _ _ is) _ = grind only is
-led_inbox it turn (opened _ _ is) _ = grind only is
-led_inbox it turn (passed_on _ _ _ _ _ _ is) _ = grind only is
-led_inbox it turn (told _ _ is) _ = grind only is
-led_inbox it turn (closed _ is) open_still = absurd (grind only (is, open_still))
-led_inbox it turn (broken _ is) open_still = absurd (grind only (is, open_still))
-
-goes_led : (it after : Connection) → Led it (goes_on after)
-    → (is_open it.phase ≡ false) × (is_ended after.phase ≡ false)
-goes_led it after (replied _ _ _ _ same _ is) = (grind only same, grind only is)
-goes_led it after (logged _ _ same _ is) = (grind only same, grind only is)
-goes_led it after (keyed _ same is) = (grind only same, grind only (same, is))
-goes_led it after (opened _ _ is) = absurd (grind only is)
-goes_led it after (passed_on _ _ _ _ _ _ is) = absurd (grind only is)
-goes_led it after (told _ _ is) = absurd (grind only is)
-goes_led it after (closed _ is) = absurd (grind only is)
-goes_led it after (broken _ is) = absurd (grind only is)
-
 -- Only a message of the login lets a step go on, and it does not end the connection.
 pub goes_in_login : (it after : Connection) → session_step it ≡ goes_on after
     → (is_open it.phase ≡ false) × (is_ended after.phase ≡ false)
@@ -204,9 +218,9 @@ goes_in_login it after is = by_way (stepped it (goes_on after) is)
     by_way (skipped _ _ _ _ _ differs) = absurd (grind only differs)
     by_way (awaits _ _ differs) = absurd (grind only differs)
     by_way (takes ready tag message left (at_once unopened _) _ led) =
-        (unopened, (goes_led (with_unread left ready) after led).1)
+        (unopened, (led_keeps (with_unread left ready) message (goes_on after) led).1)
     by_way (takes ready tag message left (none_skipped _ _ _ _ same) _ led) =
-        absurd (grind only (same, (goes_led (with_unread left ready) after led).0))
+        absurd (grind only (same, (led_keeps (with_unread left ready) message (goes_on after) led).0))
 
 -- ---- The steps of a call
 
@@ -220,8 +234,8 @@ step_takes it after is = by_way (stepped it (goes_on after) is)
     by_way (awaits _ _ differs) = absurd (grind only differs)
     by_way (takes ready tag message left is_ready read led) =
         let was = message_was it.inbox.most tag it.inbox.unread left message read in
-        let kept = led_inbox (with_unread left ready) (goes_on after) led (goes_in_login it after is).1 in
-        (grind only (was.2, lengths, kept), grind only (kept, ready_inbox it ready is_ready))
+        let kept = (led_keeps (with_unread left ready) message (goes_on after) led).2 in
+        (grind only (was.1.2, was.2, lengths, kept), grind only (kept, ready_inbox it ready is_ready))
 
 -- More steps than there are bytes change nothing.
 enough : (steps others : ℕ) (it : Connection) → waiting it < steps → waiting it < others
