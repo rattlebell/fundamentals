@@ -25,7 +25,8 @@ function does IO.
   `Connection`, and of an `Event::Body` writes for a plain `{:?}` the count of the bytes and none of them.
 
 `lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
-`Rattle.rattlebell__http_client.specs.Lemmas.Laws`:
+`Rattle.rattlebell__http_client.specs.Lemmas.Laws`. The first five speak of any calls of `receive`, `receive_end`, and
+`next_event` on one exchange:
 
 - **Any cut.** Where the bytes of a response are cut, and when `next_event` runs between them, changes no event and no
   error, the body taken byte by byte (`cut_anywhere`).
@@ -38,6 +39,8 @@ function does IO.
   `Limits`, whatever a server sends (`stays_within`).
 - **Error and end stay.** Each later call answers them again, and `None` never comes after `receive_end`
   (`error_stays`, `end_stays`, `waits_open`).
+- **Sending in between.** `send_body` and `finish_body` change only what is still to be sent, and that changes neither
+  what `next_event` answers nor what it reads (`sending_changes_no_event`).
 - **What goes out.** The chunks of a body read back as its parts joined, under limits they fit (`chunks_read_back`), and
   a body of a declared length is sent with that length or not finished (`length_is_sent`). No value of a caller splits a
   head, and `host`, `content-length`, and `transfer-encoding` come from the package alone (`request_unsplit`,
@@ -48,10 +51,12 @@ function does IO.
 - **Retries.** A request of a method that is not idempotent goes again only when it was never sent (`only_unsent`). The
   wait for a date ends at that date, and a date that has passed asks for none (`waits_until`, `past_waits_none`).
 
-Not proven: that `specs/` says what the RFCs ask, which a reader has to compare; that the work is linear in the received
-bytes, and how much memory it takes; the text that `Debug` writes for a `Headers` and for each type that holds one, so
-that it hides a credential there is tested; and any text for a hole with options such as `{:>60}`. After an error the
-contract of `next_event` says which one it is, and nothing about the received bytes, which no call answers any more.
+Not proven: that `specs/` says what the RFCs ask, which a reader has to compare; the first five laws for calls with a
+`send_body` or a `finish_body` between them, which a caller joins from the law on sending; that the work is linear in
+the received bytes, and how much memory it takes; the text that `Debug` writes for a `Headers` and for each type that
+holds one, so that it hides a credential there is tested; and any text for a hole with options such as `{:>60}`. After
+an error the contract of `next_event` says which one it is, and nothing about the received bytes, which no call answers
+any more.
 
 ## What the caller brings
 
