@@ -50,7 +50,7 @@ const PARTS: [Parts; 29] = [
 ];
 
 /// Texts the RFC refuses, each with its error.
-const REFUSED: [(&str, ParseError); 36] = [
+const REFUSED: [(&str, ParseError); 37] = [
     ("http://a b/", ParseError::InvalidByte { part: Part::Host, offset: 8, byte: b' ' }),
     ("http://a/b c", ParseError::InvalidByte { part: Part::Path, offset: 10, byte: b' ' }),
     ("http://a\\b", ParseError::InvalidByte { part: Part::Host, offset: 8, byte: b'\\' }),
@@ -61,6 +61,7 @@ const REFUSED: [(&str, ParseError); 36] = [
     (":x", ParseError::InvalidByte { part: Part::Scheme, offset: 0, byte: b':' }),
     ("1a:b", ParseError::InvalidByte { part: Part::Scheme, offset: 0, byte: b'1' }),
     ("a_b:c", ParseError::InvalidByte { part: Part::Scheme, offset: 1, byte: b'_' }),
+    ("a%20b:c", ParseError::InvalidByte { part: Part::Scheme, offset: 1, byte: b'%' }),
     ("http://%x@a/", ParseError::InvalidPercentEscape { part: Part::UserInfo, offset: 7 }),
     ("http://a[b@c/", ParseError::InvalidByte { part: Part::UserInfo, offset: 8, byte: b'[' }),
     ("http://a@b@c/", ParseError::InvalidByte { part: Part::Host, offset: 10, byte: b'@' }),
@@ -89,6 +90,37 @@ const REFUSED: [(&str, ParseError); 36] = [
     ("s://[1.2.3.4]/", ParseError::InvalidIpLiteral { offset: 4 }),
 ];
 
+/// The text between the brackets of an IP literal and its address by section 3.2.2, or `None` where
+/// the RFC takes none: each place of the `::`, the IPv4 tail, and the counts beside the right ones.
+const IPV6: [(&str, Option<[u16; 8]>); 22] = [
+    ("1:2:3:4:5:6:7:8", Some([1, 2, 3, 4, 5, 6, 7, 8])),
+    ("::", Some([0, 0, 0, 0, 0, 0, 0, 0])),
+    ("::2:3:4:5:6:7:8", Some([0, 2, 3, 4, 5, 6, 7, 8])),
+    ("1:2::7:8", Some([1, 2, 0, 0, 0, 0, 7, 8])),
+    ("1:2:3:4:5:6:7::", Some([1, 2, 3, 4, 5, 6, 7, 0])),
+    ("AbCd::00ef", Some([0xabcd, 0, 0, 0, 0, 0, 0, 0xef])),
+    ("1:2:3:4:5:6:1.2.3.4", Some([1, 2, 3, 4, 5, 6, 0x0102, 0x0304])),
+    ("::255.0.0.1", Some([0, 0, 0, 0, 0, 0, 0xff00, 1])),
+    ("1::255.0.0.1", Some([1, 0, 0, 0, 0, 0, 0xff00, 1])),
+    ("1:2:3:4:5:6:7", None),
+    ("1:2:3:4:5:6:7:8:9", None),
+    ("1:2:3:4::5:6:7:8", None),
+    ("1:2:3:4:5:6:7:1.2.3.4", None),
+    ("1.2.3.4::", None),
+    ("12345::", None),
+    (":::", None),
+    ("1:", None),
+    (":1", None),
+    ("::1:", None),
+    ("::g", None),
+    ("::1.2.3.256", None),
+    ("::01.2.3.4", None),
+];
+
+/// Texts of one octet: right ones, then with a leading zero, above 255, or with no digit.
+const OCTETS: [&str; 16] =
+    ["0", "9", "10", "99", "100", "199", "200", "249", "255", "00", "01", "256", "260", "300", "1000", ""];
+
 pub fn run() {
     for parts in PARTS {
         let url = parsed(parts.text);
@@ -104,6 +136,7 @@ pub fn run() {
     }
 
     check_hosts();
+    check_addresses_against_std();
 
     let with_password = parsed("s://user:secret@h/");
     let shown = format!("{:?}", with_password);
@@ -153,4 +186,90 @@ fn check_hosts() {
     assert_eq!(parsed("s://%41b").host(), Some(&Host::Name(String::from("%41b"))));
     assert_eq!(parsed("file:///etc").host(), Some(&Host::Name(String::new())));
     assert_eq!(parsed("mailto:a@b").host(), None);
+
+    for (inside, groups) in IPV6 {
+        let text = format!("//[{}]", inside);
+        match groups {
+            Some([a, b, c, d, e, f, g, h]) => {
+                assert_eq!(parsed(text.as_str()).host(), Some(&Host::Ipv6(Ipv6Addr::new(a, b, c, d, e, f, g, h))), "{}", text)
+            }
+            None => assert_eq!(parse(text.as_str()), Err(ParseError::InvalidIpLiteral { offset: 2 }), "{}", text),
+        }
+    }
+}
+
+/// The package reads an address with a reader of its own. It takes the texts `str::parse` takes, and
+/// gives the same addresses.
+fn check_addresses_against_std() {
+    for octet in OCTETS {
+        for text in [
+            format!("{}.2.3.4", octet),
+            format!("1.{}.3.4", octet),
+            format!("1.2.{}.4", octet),
+            format!("1.2.3.{}", octet),
+            format!("1.2.3.4.{}", octet),
+            format!("1.2.{}", octet),
+        ] {
+            check_ipv4_against_std(text.as_str());
+            check_ipv6_against_std(format!("1:2:3:4:5:6:{}", text).as_str());
+            check_ipv6_against_std(format!("::{}", text).as_str());
+        }
+    }
+
+    // Every text of up to 8 of these bytes.
+    let mut texts = vec![String::new()];
+    let mut length = 0;
+    while length < 8 {
+        let mut longer = Vec::new();
+        for text in &texts {
+            for byte in [':', '1', '.'] {
+                let mut next = text.clone();
+                next.push(byte);
+                check_ipv6_against_std(next.as_str());
+                longer.push(next);
+            }
+        }
+        texts = longer;
+        length += 1;
+    }
+
+    // Up to 9 groups, with no `::` or with one at any place, and with or without an IPv4 tail.
+    for count in 0..10 {
+        for gap in 0..11 {
+            let mut text = String::new();
+            for group in 0..count {
+                if group == gap {
+                    text.push_str("::");
+                } else if group > 0 {
+                    text.push(':');
+                }
+                text.push_str("a0");
+            }
+            if gap == count {
+                text.push_str("::");
+            }
+            check_ipv6_against_std(text.as_str());
+            if !text.as_str().ends_with(':') {
+                text.push(':');
+            }
+            text.push_str("1.2.3.4");
+            check_ipv6_against_std(text.as_str());
+        }
+    }
+}
+
+fn check_ipv4_against_std(text: &str) {
+    let host = match text.parse::<Ipv4Addr>() {
+        Ok(address) => Host::Ipv4(address),
+        Err(_) => Host::Name(String::from(text)),
+    };
+    assert_eq!(parsed(format!("//{}", text).as_str()).host(), Some(&host), "{}", text);
+}
+
+fn check_ipv6_against_std(text: &str) {
+    let host = match parse(format!("//[{}]", text).as_str()) {
+        Ok(url) => url.host().cloned(),
+        Err(_) => None,
+    };
+    assert_eq!(host, text.parse::<Ipv6Addr>().ok().map(Host::Ipv6), "{}", text);
 }
