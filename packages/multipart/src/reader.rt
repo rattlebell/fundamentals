@@ -63,7 +63,8 @@ pub struct Reader {
             × (has_overflowed ≡ true → received ≡ specs.most_body_bytes limits)
     },
     ghost fits: {
-        specs.Fits state (specs.text_in delimiter) (scanned - start) (base + scanned) (base + length buffer) received
+        specs.steps.Fits state (specs.text_in delimiter) (scanned - start) (base + scanned) (base + length buffer)
+            received
     },
 }
 
@@ -119,16 +120,14 @@ enum Progress {
 impl Reader {
     /// A reader of one form under `boundary` with the default `Limits`.
     pub fn new(boundary: &Boundary) -> Reader
-        ensures {
-            (body : List ℕ) → specs.rest result body ≡ specs.read specs.default_limits (specs.text_of boundary.now) body
-        }
+        ensures { specs.Starts specs.default_limits (specs.text_of boundary.now) result }
     {
         Reader::with_limits(boundary, Limits::default())
     }
 
     /// A reader of one form under `boundary` with the given `limits`.
     pub fn with_limits(boundary: &Boundary, limits: Limits) -> Reader
-        ensures { (body : List ℕ) → specs.rest result body ≡ specs.read limits (specs.text_of boundary.now) body }
+        ensures { specs.Starts limits (specs.text_of boundary.now) result }
     {
         Reader {
             delimiter: Delimiter::new(boundary),
@@ -149,7 +148,7 @@ impl Reader {
     /// It copies the piece, so take every event of one piece before you push the next. A fault in the
     /// piece is the `Err` of a later `next_event`.
     pub fn push(&mut self, bytes: &[u8])
-        ensures { (more : List ℕ) → specs.rest self.new more ≡ specs.rest self.old (bytes.now ++ more) }
+        ensures { specs.Pushes self.old bytes.now self.new }
     {
         self.drop_read_bytes();
         // `received` never passes `max_body_bytes`, and what is free then fits the length of `bytes`.
@@ -171,9 +170,7 @@ impl Reader {
     pub fn next_event(&mut self) -> Result<Option<Event<'_>>, ReadError>
         ensures {
             (more : List ℕ) → elim result [
-                | Ok (Some event) ↦
-                    specs.rest self.old more ≡ specs.after (specs.signals_of event) (specs.rest self.new more)
-                | Ok None ↦ specs.rest self.old more ≡ specs.rest self.new more
+                | Ok event ↦ specs.Says self.old event self.new more
                 | Err error ↦
                     (specs.rest self.old more ≡ specs.fails_with error)
                         × (specs.rest self.new more ≡ specs.fails_with error)
@@ -181,17 +178,14 @@ impl Reader {
         }
         ensures gives_all {
             elim result [
-                | Ok (Some event) ↦ ¬ (specs.signals_of event ≡ [])
-                | Ok None ↦ (specs.rest self.old []).signals ≡ []
+                | Ok event ↦ specs.GivesAll self.old event
                 | Err _ ↦ ⊤
             ]
         }
         ensures hides_no_error {
             elim result [
-                | Ok None ↦
-                    (error : types.error-ReadError)
-                      → ¬ ((more : List ℕ) → (specs.rest self.old more).ending ≡ Err error)
-                | _ ↦ ⊤
+                | Ok event ↦ specs.HidesNone self.old event
+                | Err _ ↦ ⊤
             ]
         }
     {
@@ -226,14 +220,7 @@ impl Reader {
     }
 
     fn drop_read_bytes(&mut self)
-        ensures {
-            self.new ≡ record self.old {
-                buffer = drop self.old.start self.old.buffer;
-                base = self.old.base + self.old.start;
-                scanned = self.old.scanned - self.old.start;
-                start = 0;
-            }
-        }
+        ensures { self.new ≡ specs.steps.without_read self.old }
     {
         self.buffer.drain(..self.start);
         self.base += self.start as u64;
@@ -243,13 +230,7 @@ impl Reader {
 
     /// Runs the state machine to what it finds next, or to `None` once every byte there is has been read.
     fn advance(&mut self) -> Result<Option<Found>, ReadError>
-        ensures {
-            elim result [
-                | Ok (Some found) ↦ specs.Gives self.old found self.new
-                | Ok None ↦ specs.Waits self.old self.new
-                | Err error ↦ specs.Stops self.old error self.new
-            ]
-        }
+        ensures { specs.steps.FoundBy self.old self.new result }
     {
         loop {
             let state = mem::replace(&mut self.state, State::Complete);
@@ -275,13 +256,8 @@ impl Reader {
     }
 
     fn step(&mut self, state: State) -> Result<(State, Progress), ReadError>
-        requires { specs.Ready state self.old }
-        ensures {
-            elim result [
-                | Ok (next, progress) ↦ specs.Moves state self.old next progress self.new
-                | Err error ↦ specs.Fails state self.old error
-            ]
-        }
+        requires { specs.steps.Ready state self.old }
+        ensures { specs.steps.Outcome state self.old self.new result }
     {
         match state {
             State::Preamble { matched } => Ok(self.skip_preamble(matched)),
@@ -329,7 +305,7 @@ impl Reader {
     fn scan_to_delimiter(&mut self, matched: &mut Match) -> bool
         requires idle { self.old.state ≡ Complete }
         requires { specs.matched matched.old < length (specs.delimiter (specs.text_in self.old.delimiter)) }
-        ensures { specs.Scans self.old matched.old result self.new matched.new }
+        ensures { specs.steps.Scans self.old matched.old result self.new matched.new }
     {
         match self.delimiter.find_end(matched, &self.buffer[self.scanned..]) {
             Some(length) => {
@@ -344,8 +320,8 @@ impl Reader {
     }
 
     fn skip_preamble(&mut self, matched: Match) -> (State, Progress)
-        requires { specs.Ready (Preamble matched) self.old }
-        ensures { specs.Moves (Preamble matched) self.old result.0 result.1 self.new }
+        requires { specs.steps.Ready (Preamble matched) self.old }
+        ensures { specs.steps.Moves (Preamble matched) self.old result.0 result.1 self.new }
     {
         let mut matched = matched;
         let is_found = self.scan_to_delimiter(&mut matched);
@@ -358,13 +334,8 @@ impl Reader {
 
     /// Reads what follows a boundary: `--` ends the form, and spaces, tabs, and a line end start a part.
     fn read_delimiter_line(&mut self, dashes: u64, place: LinePlace) -> Result<(State, Progress), ReadError>
-        requires { specs.Ready (DelimiterLine dashes place) self.old }
-        ensures {
-            elim result [
-                | Ok (next, progress) ↦ specs.Moves (DelimiterLine dashes place) self.old next progress self.new
-                | Err error ↦ specs.Fails (DelimiterLine dashes place) self.old error
-            ]
-        }
+        requires { specs.steps.Ready (DelimiterLine dashes place) self.old }
+        ensures { specs.steps.Outcome (DelimiterLine dashes place) self.old self.new result }
     {
         let mut place = place;
         while self.scanned < self.buffer.len() {
@@ -393,7 +364,7 @@ impl Reader {
                 | Ok next ↦
                     (self.old.part_count < specs.most_parts self.old.limits)
                         × (self.new ≡ record self.old { part_count = self.old.part_count + 1 })
-                        × (next ≡ specs.first_headers self.old.limits)
+                        × (next ≡ specs.steps.first_headers self.old.limits)
                 | Err error ↦
                     (self.old.part_count ≡ specs.most_parts self.old.limits)
                         × (error ≡ specs.error_at TooManyParts dashes)
@@ -409,13 +380,8 @@ impl Reader {
 
     /// Reads header lines up to the empty one. The line in progress stands at `start` of the buffer.
     fn read_headers(&mut self, headers: Headers, left: usize) -> Result<(State, Progress), ReadError>
-        requires { specs.Ready (Headers headers left) self.old }
-        ensures {
-            elim result [
-                | Ok (next, progress) ↦ specs.Moves (Headers headers left) self.old next progress self.new
-                | Err error ↦ specs.Fails (Headers headers left) self.old error
-            ]
-        }
+        requires { specs.steps.Ready (Headers headers left) self.old }
+        ensures { specs.steps.Outcome (Headers headers left) self.old self.new result }
     {
         let mut headers = headers;
         let mut left = left;
@@ -472,7 +438,7 @@ impl Reader {
         ensures {
             elim (specs.described headers) [
                 | Some part ↦
-                    (result ≡ Ok (specs.first_data self.old.limits, Found (Part part)))
+                    (result ≡ Ok (specs.steps.first_data self.old.limits, Found (Part part)))
                         × (self.new ≡ record self.old { start = self.old.scanned })
                 | None ↦ result ≡ Err (specs.error_at MissingDisposition (self.old.base + self.old.start))
             ]
@@ -490,13 +456,8 @@ impl Reader {
 
     /// Reads data up to the next delimiter, and holds back the bytes at the end that may start one.
     fn read_data(&mut self, left: u64, matched: Match) -> Result<(State, Progress), ReadError>
-        requires { specs.Ready (specs.in_data left matched) self.old }
-        ensures {
-            elim result [
-                | Ok (next, progress) ↦ specs.Moves (specs.in_data left matched) self.old next progress self.new
-                | Err error ↦ specs.Fails (specs.in_data left matched) self.old error
-            ]
-        }
+        requires { specs.steps.Ready (specs.steps.in_data left matched) self.old }
+        ensures { specs.steps.Outcome (specs.steps.in_data left matched) self.old self.new result }
     {
         let mut matched = matched;
         let is_found = self.scan_to_delimiter(&mut matched);
@@ -531,7 +492,7 @@ impl Reader {
         requires { to ≤ length self.now.buffer }
         ensures {
             let error = specs.error_at PartTooLarge (self.now.base + to) in
-            result ≡ cond (eqb to from) (Err error) (Ok (Failed error, Found (specs.data_found from to)))
+            result ≡ cond (eqb to from) (Err error) (Ok (Failed error, Found (specs.steps.data_found from to)))
         }
     {
         let error = self.error_at(ReadErrorKind::PartTooLarge, to);
