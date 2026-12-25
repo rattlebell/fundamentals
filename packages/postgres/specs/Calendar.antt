@@ -1,1 +1,317 @@
 -- The days and the instants of the server: a count from 2000-01-01, or an infinity at either end of its integer type.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__datetime.specs.Calendar use date_checks, day_number, days_before_year, last_day
+from Rattle.rattlebell__datetime.specs.Checks use checked
+from Rattle.rattlebell__datetime.specs.Errors use field_text
+from Rattle.rattlebell__datetime.specs.Instant use DateTime, date_time, unix_day, unix_seconds
+from Rattle.rattlebell__datetime.specs.Rfc3339 use digits_worth, fraction
+from Rattle.rattlebell__postgres.specs.Bytes use written_signed
+from Rattle.rattlebell__postgres.specs.Scalars use fixed, utf8
+from Rattle.rattlebell__postgres.specs.Texts use and_then, are_digits, cut_at, number_of, ok_or, padded
+from Rattle.rattlebell__postgres.types use date-DateError, decode_error-DecodeErrorKind
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use
+    eqb_ℤ, floor_div, leb_ℤ, magnitude, modulo, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
+from RattleLanguage.Options use only_if, ◌>>=◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- A day and its date. The year 0 is 1 BC.
+
+-- The last year that began on `day` or before it. The days are from 1970-01-01. As 400 years have 146097 days, that is
+-- the year of `guess` or one beside it.
+abbrev pub year_of : (day : ℤ) → ℤ
+year_of day =
+    let since = day +ℤ pos 719162 in
+    let guess = floor_div (since *ℤ pos 400) 146097 +ℤ pos 1 in
+    cond (leb_ℤ (days_before_year (guess +ℤ pos 1)) since) (guess +ℤ pos 1)
+      (cond (leb_ℤ (days_before_year guess) since) guess (guess -ℤ pos 1))
+
+-- The month and its day that `day`, counted from the first of `month`, falls on, `more` months later at most.
+abbrev pub month_and_day : (more : ℕ) (year : ℤ) (month day : ℕ) → ℕ × ℕ
+month_and_day zero _ month day = (month, day)
+month_and_day (suc more) year month day =
+    cond (leb day (last_day year month)) (month, day)
+      (month_and_day more year (suc month) (day - last_day year month))
+
+-- The year, the month, and the day that a day from 1970-01-01 is.
+abbrev pub civil_of : (day : ℤ) → ℤ × ℕ × ℕ
+civil_of day =
+    let year = year_of day in
+    let (month, day) = month_and_day 11 year 1 (magnitude (day -ℤ day_number year 1 1) + 1) in
+    (year, month, day)
+
+-- 2000-01-01, the day the server counts from.
+abbrev pub epoch : ℤ
+epoch = pos 10957
+
+-- What `packages/datetime` holds of a date and a time on it: the years 0 to 9999.
+abbrev pub on_date : (date : ℤ × ℕ × ℕ) (second nanosecond : ℕ) → Option DateTime
+on_date (pos year, month, day) second nanosecond =
+    only_if (leb year 9999) (date_time year month day (second / 3600) (second / 60 % 60) (second % 60) nanosecond)
+on_date (negsuc _, _, _) _ _ = none
+
+abbrev pub date_time_of : (day : ℤ) (second nanosecond : ℕ) → Option DateTime
+date_time_of day = on_date (civil_of day)
+
+-- ---- A count within a range, or an infinity
+
+-- The bytes of the binary form, the first and the last count, and the text of a count within them, with its way back.
+pub record Counted : Type 0 where
+  pub size : ℕ
+  pub first : ℤ
+  pub last : ℤ
+  pub text_of : ℤ → List ℕ
+  pub count_of : List ℕ → Result ℤ decode_error-DecodeErrorKind
+
+mod _ (counted : Counted) where
+  abbrev pub before_all : ℤ
+  before_all = pos 0 -ℤ pos (2 ^ (8 * counted.size - 1))
+
+  abbrev pub after_all : ℤ
+  after_all = pos (2 ^ (8 * counted.size - 1) - 1)
+
+  -- What the types of the code have of every value.
+  abbrev pub IsCount : ℤ → Type 0
+  IsCount count = (counted.first ≤ℤ count × count ≤ℤ counted.last) ⊎ (count ≡ before_all) ⊎ (count ≡ after_all)
+
+  abbrev pub is_finite : ℤ → Bool
+  is_finite count = leb_ℤ counted.first count && leb_ℤ count counted.last
+
+  abbrev pub in_range : ℤ → Result ℤ decode_error-DecodeErrorKind
+  in_range count = cond (is_finite count) (Ok count) (Err decode_error-DecodeErrorKind.OutOfRange)
+
+  -- What `if_finite` gives of a count, and nothing of an infinity.
+  abbrev pub when_finite : {A : Type 0} → (if_finite : Option A) → ℤ → Option A
+  when_finite if_finite count = cond (is_finite count) if_finite none
+
+  abbrev pub to_binary : ℤ → List ℕ
+  to_binary = written_signed counted.size (8 * counted.size)
+
+  abbrev pub of_binary : List ℕ → Result ℤ decode_error-DecodeErrorKind
+  of_binary text =
+      and_then (fixed counted.size text) λ text.
+      let count = signed (8 * counted.size) (of_big_endian text) in
+      cond (eqb_ℤ count before_all) (Ok before_all) (cond (eqb_ℤ count after_all) (Ok after_all) (in_range count))
+
+  abbrev pub to_text : ℤ → List ℕ
+  to_text count =
+      cond (eqb_ℤ count before_all) (bytes "-infinity")
+        (cond (eqb_ℤ count after_all) (bytes "infinity") (counted.text_of count))
+
+  abbrev pub count_in_text : List ℕ → Result ℤ decode_error-DecodeErrorKind
+  count_in_text text = and_then (counted.count_of text) in_range
+
+  abbrev pub of_text : List ℕ → Result ℤ decode_error-DecodeErrorKind
+  of_text text =
+      and_then (utf8 text) λ text.
+      cond (text_eq text (bytes "-infinity")) (Ok before_all)
+        (cond (text_eq text (bytes "infinity")) (Ok after_all) (count_in_text text))
+
+-- ---- The text of a day: `2024-02-29`, and ` BC` at the end of the whole text for a year before 1
+
+abbrev pub year_in_era : (year : ℤ) → ℕ
+year_in_era (pos zero) = 1
+year_in_era (pos (suc before)) = suc before
+year_in_era (negsuc after) = suc (suc after)
+
+abbrev pub era_text : (year : ℤ) → List ℕ
+era_text (pos zero) = bytes " BC"
+era_text (pos (suc _)) = []
+era_text (negsuc _) = bytes " BC"
+
+abbrev pub date_digits : (date : ℤ × ℕ × ℕ) → List ℕ
+date_digits (year, month, day) =
+    padded 4 (year_in_era year) ++ bytes "-" ++ padded 2 month ++ bytes "-" ++ padded 2 day
+
+-- The days are from 2000-01-01.
+abbrev pub day_digits : (day : ℤ) → List ℕ
+day_digits day = date_digits (civil_of (day +ℤ epoch))
+
+abbrev pub era_of : (day : ℤ) → List ℕ
+era_of day = era_text (civil_of (day +ℤ epoch)).0
+
+-- The text without the mark of its era, and whether that is the one before the year 1.
+abbrev pub cut_era : List ℕ → List ℕ × Bool
+cut_era text =
+    let front = length text - 3 in
+    cond (text_eq (drop front text) (bytes " BC")) (take front text, true) (text, false)
+
+abbrev pub two_digit_number : List ℕ → Option ℕ
+two_digit_number text = cond (eqb (length text) 2) (number_of text) none
+
+-- A year has four digits or more, and none is 0.
+abbrev pub year_number : List ℕ → Option ℕ
+year_number text =
+    cond (leb 4 (length text)) (number_of text) none >>= λ year. cond (eqb year 0) none (some year)
+
+abbrev pub day_fields : List ℕ → Option (ℕ × ℕ × ℕ)
+day_fields text =
+    cut_at 45 text >>= λ (year, rest).
+    cut_at 45 rest >>= λ (month, day).
+    year_number year >>= λ year.
+    two_digit_number month >>= λ month.
+    two_digit_number day >>= λ day.
+    some (year, month, day)
+
+-- The day from 2000-01-01 of a text without its era, which may stand outside the range of the server. No year beyond
+-- 32 bits is within it.
+abbrev pub read_day : (is_before_christ : Bool) → List ℕ → Result ℤ decode_error-DecodeErrorKind
+read_day is_before_christ text =
+    and_then (ok_or decode_error-DecodeErrorKind.Malformed (day_fields text)) λ (year, month, day).
+    let year' = cond is_before_christ (pos 1 -ℤ pos year) (pos year) in
+    cond (leb year (2 ^ 31 - 1))
+      (elim (checked (date_checks year' month day) tt) [
+        Ok _ ↦ Ok (day_number year' month day -ℤ epoch)
+      | Err _ ↦ Err decode_error-DecodeErrorKind.OutOfRange ])
+      (Err decode_error-DecodeErrorKind.OutOfRange)
+
+-- ---- The text of an instant, in microseconds from 2000-01-01: `2024-02-29 12:30:00.5+00`
+
+abbrev pub microseconds_of_day : ℕ
+microseconds_of_day = 86400 * 10 ^ 6
+
+abbrev pub clock_digits : (second : ℕ) → List ℕ
+clock_digits second =
+    padded 2 (second / 3600) ++ bytes ":" ++ padded 2 (second / 60 % 60) ++ bytes ":" ++ padded 2 (second % 60)
+
+-- The time of a day, in UTC.
+abbrev pub time_digits : (microsecond : ℕ) → List ℕ
+time_digits microsecond =
+    clock_digits (microsecond / 10 ^ 6) ++ fraction (microsecond % 10 ^ 6 * 1000) ++ bytes "+00"
+
+abbrev pub instant_text : (microseconds : ℤ) → List ℕ
+instant_text microseconds =
+    let day = floor_div microseconds microseconds_of_day in
+    day_digits day ++ bytes " " ++ time_digits (modulo microseconds microseconds_of_day) ++ era_of day
+
+-- What an `i64` holds of a natural number.
+abbrev pub as_signed : Option ℕ → Option ℤ
+as_signed none = none
+as_signed (some value) = some (pos value)
+
+-- One to six digits behind a second, in microseconds.
+abbrev pub read_fraction : List ℕ → Option ℕ
+read_fraction [] = none
+read_fraction (first ∷ rest) =
+    let text = first ∷ rest in
+    only_if (leb (length text) 6 && are_digits text) (digits_worth (10 ^ 5) text)
+
+abbrev pub number_below : (limit : ℕ) → List ℕ → Option ℕ
+number_below limit text = two_digit_number text >>= λ value. only_if (ltb value limit) value
+
+-- The seconds of `HH`, `HH:MM`, or `HH:MM:SS`.
+abbrev pub read_clock : List ℕ → Option ℕ
+read_clock text =
+    elim (cut_at 58 text) [
+      none ↦ number_below 24 text >>= λ hour. some (hour * 3600)
+    | some (hour, rest) ↦
+        number_below 24 hour >>= λ hour.
+        elim (cut_at 58 rest) [
+          none ↦ number_below 60 rest >>= λ minute. some (hour * 3600 + minute * 60)
+        | some (minute, second) ↦
+            number_below 60 minute >>= λ minute.
+            number_below 60 second >>= λ second.
+            some (hour * 3600 + minute * 60 + second) ] ]
+
+-- The time without its offset, and the seconds by which it is ahead of UTC.
+abbrev pub cut_offset : List ℕ → Option (List ℕ × ℤ)
+cut_offset text =
+    elim (cut_at 43 text) [
+      some (time, east) ↦ read_clock east >>= λ ahead. some (time, pos ahead)
+    | none ↦
+        cut_at 45 text >>= λ (time, west).
+        read_clock west >>= λ behind. some (time, pos 0 -ℤ pos behind) ]
+
+-- The microseconds of `HH:MM:SS`, with a fraction or without one.
+abbrev pub read_time : List ℕ → Option ℕ
+read_time text =
+    let whole = λ (clock : List ℕ). cond (eqb (length clock) 8) (read_clock clock) none in
+    elim (cut_at 46 text) [
+      none ↦ whole text >>= λ second. some (second * 10 ^ 6)
+    | some (clock, digits) ↦
+        read_fraction digits >>= λ microsecond.
+        whole clock >>= λ second. some (second * 10 ^ 6 + microsecond) ]
+
+-- The text of the day, and the microseconds from its start in UTC.
+abbrev pub instant_fields : List ℕ → Option (List ℕ × ℤ)
+instant_fields text =
+    cut_at 32 text >>= λ (day, rest).
+    cut_offset rest >>= λ (time, ahead).
+    read_time time >>= λ microsecond.
+    some (day, pos microsecond -ℤ ahead *ℤ pos (10 ^ 6))
+
+abbrev pub read_instant : List ℕ → Result ℤ decode_error-DecodeErrorKind
+read_instant text =
+    let (text, is_before_christ) = cut_era text in
+    and_then (ok_or decode_error-DecodeErrorKind.Malformed (instant_fields text)) λ (day, microseconds).
+    and_then (read_day is_before_christ day) λ day.
+    Ok (day *ℤ pos microseconds_of_day +ℤ microseconds)
+
+-- ---- The two types
+
+-- A `date`: a day from 4714-11-24 BC to 5874897-12-31.
+abbrev pub dates : Counted
+dates = record {
+  size = 4;
+  first = pos 0 -ℤ pos 2451545;
+  last = pos 2145031948;
+  text_of = λ day. day_digits day ++ era_of day;
+  count_of = λ text. let (text, is_before_christ) = cut_era text in read_day is_before_christ text;
+}
+
+-- A `timestamptz`: a microsecond from 4714-11-24 BC to 294276-12-31.
+abbrev pub instants : Counted
+instants = record {
+  size = 8;
+  first = pos 0 -ℤ pos (2451545 * microseconds_of_day);
+  last = pos (106751983 * microseconds_of_day - 1);
+  text_of = instant_text;
+  count_of = read_instant;
+}
+
+abbrev pub IsDay : ℤ → Type 0
+IsDay = IsCount dates
+
+abbrev pub IsMoment : ℤ → Type 0
+IsMoment = IsCount instants
+
+-- The `Date` of a year, a month, and a day.
+abbrev pub new_date : (year : ℤ) (month day : ℕ) → Result ℤ date-DateError
+new_date year month day =
+    elim (checked (date_checks year month day) (day_number year month day -ℤ epoch)) [
+      Ok count ↦ cond (is_finite dates count) (Ok count) (Err date-DateError.OutOfRange)
+    | Err error ↦ Err (date-DateError.Field error) ]
+
+abbrev pub year_month_day : (day : ℤ) → Option (ℤ × ℕ × ℕ)
+year_month_day day = when_finite dates (some (civil_of (day +ℤ epoch))) day
+
+abbrev pub date_to_date_time : (day : ℤ) → Option DateTime
+date_to_date_time day = when_finite dates (date_time_of (day +ℤ epoch) 0 0) day
+
+abbrev pub date_of_date_time : DateTime → ℤ
+date_of_date_time at = unix_day at -ℤ epoch
+
+abbrev pub instant_to_date_time : (microseconds : ℤ) → Option DateTime
+instant_to_date_time microseconds =
+    let microsecond = modulo microseconds microseconds_of_day in
+    let day = floor_div microseconds microseconds_of_day +ℤ epoch in
+    when_finite instants (date_time_of day (microsecond / 10 ^ 6) (microsecond % 10 ^ 6 * 1000)) microseconds
+
+-- What is left of the nanoseconds is dropped.
+abbrev pub instant_of_date_time : DateTime → ℤ
+instant_of_date_time at =
+    (unix_seconds at -ℤ epoch *ℤ pos 86400) *ℤ pos (10 ^ 6) +ℤ pos (at.nanosecond / 1000)
+
+abbrev pub shown_date_error : date-DateError → List ℕ
+shown_date_error (date-DateError.Field error) = field_text error
+shown_date_error date-DateError.OutOfRange = bytes "day outside 4714-11-24 BC to 5874897-12-31"
