@@ -1,0 +1,237 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `src/gcm.rt`: AES and GHASH as SP 800-38D joins them.
+from RattleGenerated.Prelude use ThisTarget
+mod Gcm {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.rattlebell__aead.crate.needs {𝓁} as needs
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian, of_big_endian, of_little_endian
+from Rattle.core.specs.Sequences.Array use indices
+from Rattle.rattlebell__aead.crate.closures use
+    gcm-impl-Gcm-KEY_LEN-ROUND_KEYS-encrypt_counters-closure-1-FnMut-members
+from Rattle.rattlebell__aead.crate.proofs.Authenticators use absorbed-all, addressed, regrouped
+from Rattle.rattlebell__aead.crate.proofs.Bytes use
+    Below, below-append, each_below, length-little, words-rewritten, written-read
+from Rattle.rattlebell__aead.crate.proofs.Closures use made
+from Rattle.rattlebell__aead.crate.proofs.Lists use spelled, tabulated
+from Rattle.rattlebell__aead.crate.proofs.Masks use streamed-append
+from Rattle.rattlebell__aead.crate.proofs.Words use beside
+from Rattle.rattlebell__aead.specs.Algorithms use message
+from Rattle.rattlebell__aead.specs.Bytes use at, blocks_of, bytes_of, padded, xor
+use Rattle.rattlebell__aead.specs.Aes as aes
+use Rattle.rattlebell__aead.specs.Gcm as gcm
+from Rattle.rattlebell__aead.specs.Internal.Authenticators use Running, absorbed
+from Rattle.rattlebell__aead.specs.Internal.Planes use blocks_in
+from native.Bits use bit_or_comm, bit_xor-div-two-pow, bit_xor-mod-two-pow
+from native.List use drop, get_elem?, get_or, length, length-append, replicate
+from std.List use List, [], foldl, map, zip_with, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Numbers in big-endian order
+
+length-big : (count n : ℕ) → length (big_endian count n) ≡ count
+length-big zero _ = refl
+length-big (suc count) n = ap suc (length-big count n)
+
+big-below : (count n : ℕ) → Below 256 (big_endian count n)
+big-below zero _ = tt
+big-below (suc count) n = (omega, big-below count n)
+
+big-xor : (count a b : ℕ) → big_endian count (bit_xor a b) ≡ xor (big_endian count a) (big_endian count b)
+unfolding zip_with
+big-xor zero _ _ = refl
+big-xor (suc count) a b =
+    ap₂ ◌∷◌
+      (ap (λ n. n % 256) (bit_xor-div-two-pow (8 * count) a b)
+        ∙ bit_xor-mod-two-pow 8 (a / 2 ^ (8 * count)) (b / 2 ^ (8 * count)))
+      (big-xor count a b)
+
+big-read : (n : ℕ) → n < 2 ^ 128 → of_big_endian (big_endian 16 n) ≡ n
+big-read n below = omega only below
+
+-- Two numbers of 8 bytes side by side in one of 16. The higher one counts modulo 2^64, as in the machine.
+big-beside : (high low : ℕ)
+    → low < 2 ^ 64
+    → big_endian 16 (low + high % 2 ^ 64 * 2 ^ 64) ≡ big_endian 8 high ++ big_endian 8 low
+big-beside high low below = grind only below
+
+-- ---- Blocks in the numbers of the code
+
+first_block : (numbers : List ℕ) (number : ℕ) (blocks : List (List ℕ))
+    → get_elem? numbers 0 ≡ some number
+    → blocks_in numbers ≡ blocks
+    → little_endian 16 number ≡ get_or blocks 0 []
+first_block [] _ _ never _ = absurd (grind only never)
+first_block (first ∷ rest) number blocks found is =
+    let same : first ≡ number = grind only found in
+    ap (little_endian 16) (sym same) ∙ ap (λ blocks. get_or blocks 0 []) is
+
+-- Blocks one after another, read as a stream of bytes.
+streamed : (block : ℕ → List ℕ) (numbers : List ℕ) (start : ℕ)
+    → blocks_in numbers ≡ map block (indices start (length numbers))
+    → bytes_of 16 numbers
+      ≡ map (λ place. at (block (place / 16)) (place % 16)) (indices (16 * start) (length numbers * 16))
+streamed _ [] _ _ = refl
+streamed block (number ∷ rest) start is =
+    let stream : ℕ → ℕ = λ place. at (block (place / 16)) (place % 16) in
+    let is_first : little_endian 16 number ≡ block start = ap (λ blocks. get_or blocks 0 []) is in
+    let first = tabulated stream (little_endian 16 number) (16 * start) 16 (length-little 16 number)
+          λ i inside.
+            let index : (16 * start + i) / 16 ≡ start = omega only inside in
+            let offset : (16 * start + i) % 16 ≡ i = omega only inside in
+            ap₂ (λ index offset. at (block index) offset) index offset ∙ ap (λ bytes. at bytes i) (sym is_first) in
+    let from : 16 * suc start ≡ 16 * start + 16 = omega in
+    let count : suc (length rest) * 16 ≡ 16 + length rest * 16 = omega in
+    ap₂ ◌++◌ (sym first)
+      (streamed block rest (suc start) (ap (drop 1) is)
+        ∙ ap (λ from. map stream (indices from (length rest * 16))) from)
+    ∙ sym (streamed-append {𝓁} stream (16 * start) 16 (length rest * 16))
+    ∙ ap (λ count. map stream (indices (16 * start) count)) (sym count)
+
+pub gcm-impl-Gcm-KEY_LEN-ROUND_KEYS-from_key-invariant_of-result :
+    needs.gcm-impl-Gcm-KEY_LEN-ROUND_KEYS-from_key-invariant_of-result-goal
+unfolding replicate
+gcm-impl-Gcm-KEY_LEN-ROUND_KEYS-from_key-invariant_of-result generics known =
+    let subkey = known.swap_bytes-subkey.result in
+    let block = first_block known.encrypt.result known.element-value.value _ known.element-value.is
+          known.encrypt.ensures.value in
+    let is : subkey ≡ of_big_endian (aes.cipher known.new-cipher.result (replicate 16 0)) =
+          sym (big-read subkey known.swap_bytes-subkey.range)
+          ∙ ap of_big_endian (known.swap_bytes-subkey.ensures.value.1 ∙ block) in
+    record { started = known.new.ensures.value ∙ ap (λ key. record { key = key; value = 0 }) is }
+
+-- A number under a nonce that ends in the same bytes as `n` in big-endian order, joined from words.
+joined_counter : (nonce : List ℕ) (a b c d n : ℕ)
+    → bytes_of 4 [ a, b, c ] ≡ nonce
+    → little_endian 4 d ≡ big_endian 4 (n % 2 ^ 32)
+    → bytes_of 4 [ a, b, c, d ] ≡ gcm.counter_block nonce n
+joined_counter nonce a b c d n is_nonce is_counter = ap₂ ◌++◌ is_nonce is_counter
+
+pub gcm-impl-Gcm-KEY_LEN-ROUND_KEYS-encrypt_counters-returns :
+    needs.gcm-impl-Gcm-KEY_LEN-ROUND_KEYS-encrypt_counters-returns-goal
+gcm-impl-Gcm-KEY_LEN-ROUND_KEYS-encrypt_counters-returns generics known =
+    let nonce = known.args.nonce.now in
+    let counter = known.args.counter in
+    let a = known.element-value.value in
+    let b = known.element-value-2.value in
+    let c = known.element-value-3.value in
+    let words : known.read_words-first.result ≡ [ a, b, c ] =
+          spelled _ _ known.read_words-first.range-length
+            (λ i. [ known.element-value.is i, known.element-value-2.is i, known.element-value-3.is i ]) in
+    let below = each_below 256 nonce known.ranges.nonce-items in
+    let is_nonce : bytes_of 4 [ a, b, c ] ≡ nonce =
+          ap (bytes_of 4) (sym words ∙ known.read_words-first.ensures.value)
+          ∙ words-rewritten nonce 3 known.ranges.nonce-length below in
+    let block : ℕ → List ℕ = λ step. gcm.counter_block nonce (counter + step) in
+    let each =
+          made
+            {gives = (gcm-impl-Gcm-KEY_LEN-ROUND_KEYS-encrypt_counters-closure-1-FnMut-members {𝓁} generics.KEY_LEN
+                generics.ROUND_KEYS (record { })).post}
+            {closure = record {
+              first = record { now = a };
+              second = record { now = b };
+              third = record { now = c };
+              counter = record { now = counter } }}
+            {items = indices 0 4} known.from_fn.ensures.value (λ step. of_little_endian (block step))
+            λ step result next gave.
+              let body = gave.lower in
+              let sum = body.wrapping_add.result in
+              let number : sum ≡ (counter + step) % 2 ^ 32 = omega (auto, body.wrapping_add.ensures) in
+              let bytes = joined_counter nonce a b c body.swap_bytes.result (counter + step) is_nonce
+                    (body.swap_bytes.ensures.0 ∙ ap (big_endian 4) number) in
+              (grind only (body.join_words.ensures, ap of_little_endian bytes, gave), grind only gave) in
+    let whole : (step : ℕ) → little_endian 16 (of_little_endian (block step)) ≡ block step =
+          λ step.
+            let number = (counter + step) % 2 ^ 32 in
+            let long : length (block step) ≡ 16 =
+                  omega only (length-append nonce (big_endian 4 number), known.ranges.nonce-length) in
+            ap (λ size. little_endian size (of_little_endian (block step))) (sym long)
+            ∙ written-read (block step) (below-append 256 nonce (big_endian 4 number) below (big-below 4 number)) in
+    known.encrypt.ensures.value
+    ∙ ap (λ numbers. map (aes.cipher known.fields_of-self.cipher) (blocks_in numbers)) each
+    ∙ (λ i. let block = aes.cipher (sym known.fields_of-self.is i) in
+        [ block (whole 0 i), block (whole 1 i), block (whole 2 i), block (whole 3 i) ])
+
+pub gcm-impl-Construction-for-Gcm-KEY_LEN-ROUND_KEYS-key_stream-returns :
+    needs.gcm-impl-Construction-for-Gcm-KEY_LEN-ROUND_KEYS-key_stream-returns-goal
+gcm-impl-Construction-for-Gcm-KEY_LEN-ROUND_KEYS-key_stream-returns generics known =
+    let batch = known.args.batch in
+    let first = known.wrapping_add.result in
+    let numbers = known.encrypt_counters.result in
+    let enciphered : ℕ → List ℕ =
+          λ counter. aes.cipher known.args.self.now (known.args.nonce.now ++ big_endian 4 counter) in
+    let block : ℕ → List ℕ = λ index. enciphered ((2 + index) % 2 ^ 32) in
+    let counted : (step index : ℕ) → index ≡ 4 * batch + step → enciphered ((first + step) % 2 ^ 32) ≡ block index =
+          λ step index is.
+            ap enciphered (omega (auto, known.wrapping_mul.ensures.value, known.wrapping_add.ensures.value, is)) in
+    let four : length numbers ≡ 4 = known.encrypt_counters.range-length in
+    let blocks : blocks_in numbers ≡ map block (indices (4 * batch) 4) =
+          known.encrypt_counters.ensures.value
+          ∙ (λ i. [
+              counted 0 (4 * batch) omega i,
+              counted 1 (suc (4 * batch)) omega i,
+              counted 2 (suc (suc (4 * batch))) omega i,
+              counted 3 (suc (suc (suc (4 * batch)))) omega i,
+            ]) in
+    let start : 16 * (4 * batch) ≡ 64 * batch = omega in
+    streamed block numbers (4 * batch) (blocks ∙ ap (λ count. map block (indices (4 * batch) count)) (sym four))
+    ∙ ap₂ (λ start count. map (λ place. at (block (place / 16)) (place % 16)) (indices start (count * 16))) start four
+
+pub gcm-impl-Construction-for-Gcm-KEY_LEN-ROUND_KEYS-tag-returns :
+    needs.gcm-impl-Construction-for-Gcm-KEY_LEN-ROUND_KEYS-tag-returns-goal
+gcm-impl-Construction-for-Gcm-KEY_LEN-ROUND_KEYS-tag-returns generics known =
+    let associated_data = known.args.associated_data.now in
+    let ciphertext = known.args.ciphertext.now in
+    let nonce = known.args.nonce.now in
+    let block_cipher = aes.cipher known.args.self.now in
+    let subkey = of_big_endian (block_cipher (replicate 16 0)) in
+    -- The lengths.
+    let high = length associated_data * 8 in
+    let low = length ciphertext * 8 in
+    let below : low < 2 ^ 64 = omega only known.requires in
+    let shifted : known.shl.result ≡ high % 2 ^ 64 * 2 ^ 64 = omega (auto, addressed known.target) in
+    let counted : known.mul-2.result ≡ low = omega (auto, addressed known.target) in
+    let length_bytes : ℕ → List ℕ = λ n. big_endian 8 (8 * n) in
+    let lengths : known.to_be_bytes.result ≡ length_bytes (length associated_data) ++ length_bytes (length ciphertext) =
+          known.to_be_bytes.ensures.value
+          ∙ ap (big_endian 16)
+              (known.lengths.is
+                ∙ ap₂ bit_or shifted counted
+                ∙ bit_or_comm (high % 2 ^ 64 * 2 ^ 64) low
+                ∙ beside {𝓁} 64 low (high % 2 ^ 64) below)
+          ∙ big-beside high low below
+          ∙ ap₂ (λ high low. big_endian 8 high ++ big_endian 8 low) omega omega in
+    -- The digest.
+    let text = message length_bytes associated_data ciphertext in
+    let started : Running ℕ = record { key = subkey; value = 0 } in
+    let is_started : known.clone-ghash.result ≡ started =
+          known.clone-ghash.ensures.value
+          ∙ known.invariant_of-self.started
+          ∙ ap (λ key. record { key = of_big_endian (aes.cipher key (replicate 16 0)); value = 0 })
+              (sym known.fields_of-self.is) in
+    let absorbed = known.absorb_message.ensures.value
+          ∙ ap₂ (λ running text. foldl (absorbed gcm.after_block) running (blocks_of text)) is_started
+              (ap (λ lengths. padded associated_data ++ padded ciphertext ++ lengths) lengths
+                ∙ regrouped length_bytes associated_data ciphertext)
+          ∙ absorbed-all gcm.after_block started (blocks_of text) in
+    -- The mask.
+    let mask = known.swap_bytes-mask.result in
+    let counter_block = known.element-value.value in
+    let first = first_block known.encrypt_counters.result counter_block _ known.element-value.is
+          known.encrypt_counters.ensures.value in
+    let stream = gcm.counter_stream block_cipher nonce 1 in
+    let is_mask : big_endian 16 mask ≡ map stream (indices 0 16) =
+          known.swap_bytes-mask.ensures.value.1
+          ∙ sym (tabulated stream (little_endian 16 counter_block) 0 16 (length-little 16 counter_block)
+              λ i inside.
+                let index : (0 + i) / 16 ≡ 0 = omega only inside in
+                let offset : (0 + i) % 16 ≡ i = omega only inside in
+                ap₂ (λ index offset. at (block_cipher (gcm.counter_block nonce (1 + index))) offset) index offset
+                ∙ ap (λ bytes. at bytes i) (sym first)) in
+    known.to_be_bytes-2.ensures.value
+    ∙ big-xor 16 known.finish.result mask
+    ∙ ap₂ (λ digest mask. xor (big_endian 16 digest) mask)
+        (known.finish.ensures.value ∙ ap (λ running. running.value) absorbed) is_mask
