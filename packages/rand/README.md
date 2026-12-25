@@ -24,14 +24,15 @@ modulo bias, and Fisher-Yates shuffles. Bad input is an `Err`, never a panic, an
 - `shuffle` returns a permutation: the one of Fisher and Yates with these draws.
 - Each function that draws also names the state it leaves, so the draws after it are known as well.
 - `Display` of both errors writes exactly the text of the error for a plain `{}`, and fails only when its writer does.
+  The derived `Debug` of the generator and of both errors writes exactly its text for a plain `{:?}`.
 
 `lemmas/Laws.antt` holds what follows for the proofs of a caller: the contracts of the ranges and of the shuffle each
 leave one result, two seeds never give one state, and two states never give one stream. The stream comes back to a
 state after 2^256 - 1 words and not before, and it passes every state but the all-zero one. Import it from
 `Rattle.rattlebell__rand.specs.Lemmas.Laws`.
 
-Not proven: that the values are spread evenly or look random, the text `Display` writes for a hole with options such as
-`{:>60}`, and the text `Debug` writes.
+Not proven: that the values are spread evenly or look random, and the text `Display` and `Debug` write for a hole with
+options such as `{:>60}` or `{:#?}`.
 
 ## Example
 
