@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 use std::fmt;
+use std::hash::Hasher;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use crate::error::ServerError;
@@ -11,7 +12,6 @@ use crate::number::{parse_double, parse_integer, Double};
 /// A server often answers one command in another type under RESP2 than under RESP3, such as
 /// `HGETALL` with a flat array or with a map. The variants say what was sent; the methods read both
 /// forms alike, so code that uses them does not depend on the protocol of the connection.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Reply {
     /// No value: `_`, and the null string and null array of RESP2.
     Null,
@@ -44,14 +44,171 @@ pub enum Reply {
     Map(Vec<(Reply, Reply)>),
 }
 
+// The four traits are written, with the results a derive gives. A derive of a type that holds itself in a
+// `Vec` has no proof that it ends, since `Vec` and the pair ask that of every value there is.
+
+impl Clone for Reply {
+    ghost is_clone = { specs.Equal };
+    ghost exact = { specs.always };
+
+    fn clone(&self) -> Reply {
+        match self {
+            Reply::Null => Reply::Null,
+            Reply::Simple(bytes) => Reply::Simple(bytes.clone()),
+            Reply::Bulk(bytes) => Reply::Bulk(bytes.clone()),
+            Reply::Error(error) => Reply::Error(error.clone()),
+            Reply::Integer(value) => Reply::Integer(*value),
+            Reply::Boolean(value) => Reply::Boolean(*value),
+            Reply::Double(value) => Reply::Double(*value),
+            Reply::BigNumber(digits) => Reply::BigNumber(digits.clone()),
+            Reply::Verbatim { format, text } => Reply::Verbatim { format: *format, text: text.clone() },
+            Reply::Array(items) => Reply::Array(items.clone()),
+            Reply::Set(items) => Reply::Set(items.clone()),
+            Reply::Map(pairs) => {
+                let mut copy = Vec::with_capacity(pairs.len());
+                for (key, value) in pairs {
+                    copy.push((key.clone(), value.clone()));
+                }
+                Reply::Map(copy)
+            }
+        }
+    }
+}
+
+// An operator goes through the trait of the dialect, which states no result, so `eq` is called by its name.
+
+impl PartialEq for Reply {
+    ghost eq = { specs.reply_eq };
+    ghost laws = { specs.reply_eq_laws };
+
+    fn eq(&self, other: &Reply) -> bool {
+        match (self, other) {
+            (Reply::Null, Reply::Null) => true,
+            (Reply::Simple(one), Reply::Simple(other)) => PartialEq::eq(one, other),
+            (Reply::Bulk(one), Reply::Bulk(other)) => PartialEq::eq(one, other),
+            (Reply::Error(one), Reply::Error(other)) => PartialEq::eq(one, other),
+            (Reply::Integer(one), Reply::Integer(other)) => PartialEq::eq(one, other),
+            (Reply::Boolean(one), Reply::Boolean(other)) => PartialEq::eq(one, other),
+            (Reply::Double(one), Reply::Double(other)) => PartialEq::eq(one, other),
+            (Reply::BigNumber(one), Reply::BigNumber(other)) => PartialEq::eq(one, other),
+            (Reply::Verbatim { format, text }, Reply::Verbatim { format: other_format, text: other_text }) => {
+                PartialEq::eq(format, other_format) && PartialEq::eq(text, other_text)
+            }
+            (Reply::Array(one), Reply::Array(other)) => items_eq(one, other),
+            (Reply::Set(one), Reply::Set(other)) => items_eq(one, other),
+            (Reply::Map(one), Reply::Map(other)) => pairs_eq(one, other),
+            _ => false,
+        }
+    }
+}
+
+fn items_eq(one: &[Reply], other: &[Reply]) -> bool
+    ensures { result ≡ specs.items_eq (types.reply-Reply-list-back one.now) (types.reply-Reply-list-back other.now) }
+{
+    match (one, other) {
+        ([], []) => true,
+        ([first, rest @ ..], [other_first, other_rest @ ..]) => {
+            PartialEq::eq(first, other_first) && items_eq(rest, other_rest)
+        }
+        _ => false,
+    }
+}
+
+fn pairs_eq(one: &[(Reply, Reply)], other: &[(Reply, Reply)]) -> bool
+    ensures {
+        result ≡ specs.pairs_eq (types.reply-Reply-Map-pair-list-back one.now)
+          (types.reply-Reply-Map-pair-list-back other.now)
+    }
+{
+    match (one, other) {
+        ([], []) => true,
+        ([(key, value), rest @ ..], [(other_key, other_value), other_rest @ ..]) => {
+            PartialEq::eq(key, other_key) && PartialEq::eq(value, other_value) && pairs_eq(rest, other_rest)
+        }
+        _ => false,
+    }
+}
+
+impl Eq for Reply {
+    ghost laws = { specs.reply_eq_is_equality };
+}
+
+impl Hash for Reply {
+    ghost hash = { specs.reply_hash };
+    ghost respects_eq = { specs.reply_hash_respects_eq };
+
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_usize(self.position());
+        match self {
+            Reply::Null => {}
+            Reply::Simple(bytes) | Reply::Bulk(bytes) => bytes.hash(state),
+            Reply::Error(error) => error.hash(state),
+            Reply::Integer(value) => value.hash(state),
+            Reply::Boolean(value) => value.hash(state),
+            Reply::Double(value) => value.hash(state),
+            Reply::BigNumber(digits) => digits.hash(state),
+            Reply::Verbatim { format, text } => {
+                format.hash(state);
+                text.hash(state);
+            }
+            Reply::Array(items) | Reply::Set(items) => {
+                state.write_usize(items.len());
+                for item in items {
+                    item.hash(state);
+                }
+            }
+            Reply::Map(pairs) => {
+                state.write_usize(pairs.len());
+                for (key, value) in pairs {
+                    key.hash(state);
+                    value.hash(state);
+                }
+            }
+        }
+    }
+}
+
+/// Shows the reply as a derive does. It is partial, since the builders of `std` ask of every element that
+/// its `Debug` ends.
+impl fmt::Debug for Reply {
+    #[partial]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Reply::Null => f.write_str("Null"),
+            Reply::Simple(bytes) => f.debug_tuple("Simple").field(bytes).finish(),
+            Reply::Bulk(bytes) => f.debug_tuple("Bulk").field(bytes).finish(),
+            Reply::Error(error) => f.debug_tuple("Error").field(error).finish(),
+            Reply::Integer(value) => f.debug_tuple("Integer").field(value).finish(),
+            Reply::Boolean(value) => f.debug_tuple("Boolean").field(value).finish(),
+            Reply::Double(value) => f.debug_tuple("Double").field(value).finish(),
+            Reply::BigNumber(digits) => f.debug_tuple("BigNumber").field(digits).finish(),
+            Reply::Verbatim { format, text } => {
+                f.debug_struct("Verbatim").field("format", format).field("text", text).finish()
+            }
+            Reply::Array(items) => f.debug_tuple("Array").field(items).finish(),
+            Reply::Set(items) => f.debug_tuple("Set").field(items).finish(),
+            Reply::Map(pairs) => f.debug_tuple("Map").field(pairs).finish(),
+        }
+    }
+}
+
 impl Reply {
     /// Whether the reply is null, as `GET` answers for a key that does not exist.
-    pub fn is_null(&self) -> bool {
+    pub fn is_null(&self) -> bool
+        ensures { result ≡ true ↔ self.now ≡ types.Null }
+    {
         matches!(self, Reply::Null)
     }
 
     /// The bytes of a string of any kind, or `None` for another reply.
-    pub fn as_bytes(&self) -> Option<&[u8]> {
+    pub fn as_bytes(&self) -> Option<&[u8]>
+        ensures {
+            elim result [
+              | Some bytes ↦ specs.text_of self.now ≡ Some bytes.now
+              | None ↦ specs.text_of self.now ≡ None
+            ]
+        }
+    {
         match self {
             Reply::Simple(bytes) | Reply::Bulk(bytes) | Reply::Verbatim { text: bytes, .. } => Some(bytes.as_slice()),
             _ => None,
@@ -60,7 +217,9 @@ impl Reply {
 
     /// The integer, or the integer a string writes in decimal, as a counter read by `GET` is. `None`
     /// for another reply and for a number that does not fit.
-    pub fn as_i64(&self) -> Option<i64> {
+    pub fn as_i64(&self) -> Option<i64>
+        ensures { result ≡ specs.integer_in self.now }
+    {
         match self {
             Reply::Integer(value) => Some(*value),
             _ => parse_integer(self.as_bytes()?),
@@ -69,7 +228,9 @@ impl Reply {
 
     /// The double, the double a string writes, as a score under RESP2 is, or the nearest double of an
     /// integer. `None` for another reply.
-    pub fn as_f64(&self) -> Option<f64> {
+    pub fn as_f64(&self) -> Option<f64>
+        ensures { result ≡ specs.double_in self.now }
+    {
         match self {
             Reply::Double(double) => Some(double.value()),
             Reply::Integer(value) => Some(*value as f64),
@@ -79,7 +240,9 @@ impl Reply {
 
     /// The boolean, or the integer 1 or 0 that stands for it, as `SISMEMBER` answers. `None` for
     /// another reply.
-    pub fn as_bool(&self) -> Option<bool> {
+    pub fn as_bool(&self) -> Option<bool>
+        ensures { result ≡ specs.boolean_in self.now }
+    {
         match self {
             Reply::Boolean(value) => Some(*value),
             Reply::Integer(1) => Some(true),
@@ -89,7 +252,9 @@ impl Reply {
     }
 
     /// The reply as an `Ok`, or the error it is as the `Err`. An error inside an array stays there.
-    pub fn into_result(self) -> Result<Reply, ServerError> {
+    pub fn into_result(self) -> Result<Reply, ServerError>
+        ensures { result ≡ specs.as_result self }
+    {
         match self {
             Reply::Error(error) => Err(error),
             reply => Ok(reply),
@@ -97,7 +262,9 @@ impl Reply {
     }
 
     /// The bytes of a string of any kind.
-    pub fn into_bytes(self) -> Result<Vec<u8>, ReplyError> {
+    pub fn into_bytes(self) -> Result<Vec<u8>, ReplyError>
+        ensures { result ≡ specs.bytes_in self }
+    {
         match self {
             Reply::Simple(bytes) | Reply::Bulk(bytes) | Reply::Verbatim { text: bytes, .. } => Ok(bytes),
             reply => Err(reply.unexpected("a string")),
@@ -105,7 +272,9 @@ impl Reply {
     }
 
     /// The elements of an array or of a set, in the order sent.
-    pub fn into_items(self) -> Result<Vec<Reply>, ReplyError> {
+    pub fn into_items(self) -> Result<Vec<Reply>, ReplyError>
+        ensures { result ≡ specs.items_in self }
+    {
         match self {
             Reply::Array(items) | Reply::Set(items) => Ok(items),
             reply => Err(reply.unexpected("an array")),
@@ -115,7 +284,9 @@ impl Reply {
     /// The pairs of the reply, in the order sent, from each of the forms a server gives them: a map;
     /// an array whose first item is an array, where each item holds one pair; and any other array,
     /// where the two parts of a pair follow each other.
-    pub fn into_pairs(self) -> Result<Vec<(Reply, Reply)>, ReplyError> {
+    pub fn into_pairs(self) -> Result<Vec<(Reply, Reply)>, ReplyError>
+        ensures { result ≡ specs.pairs_in self }
+    {
         const EXPECTED: &str = "pairs";
         match self {
             Reply::Map(pairs) => Ok(pairs),
@@ -136,16 +307,40 @@ impl Reply {
     }
 
     /// The `ReplyError` of a reply that is not `expected`: the error it is, or its other shape.
-    pub(crate) fn unexpected(self, expected: &'static str) -> ReplyError {
+    pub(crate) fn unexpected(self, expected: &'static str) -> ReplyError
+        ensures { result ≡ specs.unexpected expected.now self }
+    {
         match self {
             Reply::Error(error) => ReplyError::Server(error),
             _ => ReplyError::Unexpected { expected },
         }
     }
+
+    /// The position of the variant in the enum, which a derived hash writes first.
+    fn position(&self) -> usize
+        ensures { result ≡ specs.position self.now }
+    {
+        match self {
+            Reply::Null => 0,
+            Reply::Simple(_) => 1,
+            Reply::Bulk(_) => 2,
+            Reply::Error(_) => 3,
+            Reply::Integer(_) => 4,
+            Reply::Boolean(_) => 5,
+            Reply::Double(_) => 6,
+            Reply::BigNumber(_) => 7,
+            Reply::Verbatim { .. } => 8,
+            Reply::Array(_) => 9,
+            Reply::Set(_) => 10,
+            Reply::Map(_) => 11,
+        }
+    }
 }
 
 /// Each two `items` that follow each other as a pair. The caller has checked that their count is even.
-pub(crate) fn pair_up(items: Vec<Reply>) -> Vec<(Reply, Reply)> {
+pub(crate) fn pair_up(items: Vec<Reply>) -> Vec<(Reply, Reply)>
+    ensures { result ≡ specs.paired items }
+{
     let mut pairs = Vec::with_capacity(items.len() / 2);
     let mut items = items.into_iter();
     while let (Some(first), Some(second)) = (items.next(), items.next()) {
@@ -167,6 +362,8 @@ pub enum ReplyError {
 }
 
 impl fmt::Display for ReplyError {
+    ghost shows = { λ error. Some (specs.exactly (specs.shown_reply_error error)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ReplyError::Server(error) => write!(f, "{}", error),

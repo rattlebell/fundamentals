@@ -1,0 +1,131 @@
+#![dialect(Rust)]
+
+//! The bytes a decoder received and has not read yet, with their place in the stream.
+
+use std::fmt::DebugStruct;
+use std::marker::Model;
+
+/// A contract sees the bytes not read yet and the offset of the first of them, and nothing of how they
+/// are kept.
+#[derive(Clone)]
+pub(crate) struct Inbox {
+    /// The bytes received and not dropped yet. Those before `next` are read.
+    buffer: Vec<u8>,
+    next: usize,
+    /// The offset in the stream of the first byte of `buffer`.
+    buffer_offset: u64,
+    /// How many bytes after the type byte at `next` are known to hold no whole line end.
+    searched: usize,
+    ghost is_within: { next ≤ length buffer },
+    ghost is_searched: {
+        specs.AllBefore (drop (next + 1) buffer) searched specs.IsPlain × searched ≤ length (drop (next + 1) buffer)
+    },
+}
+
+impl Model for Inbox {
+    ghost Value = { specs.Unread };
+    ghost Inbox = {
+        λ buffer next buffer_offset searched.
+          record { text = drop next buffer; offset = (buffer_offset + next) % 2 ^ 64 }
+    };
+}
+
+/// Why the bytes after a type byte are no line.
+pub(crate) enum LineFault {
+    /// It is longer than it may be.
+    TooLong,
+    /// The byte at this index of the line is a CR with no LF after it, or an LF with no CR before it.
+    Broken(usize),
+}
+
+impl Inbox {
+    /// The inbox at the start of a stream.
+    pub(crate) fn new() -> Inbox
+        ensures { result ≡ specs.nothing_unread }
+    {
+        Inbox { buffer: Vec::new(), next: 0, buffer_offset: 0, searched: 0 }
+    }
+
+    /// Adds `bytes` as the next part of the stream.
+    pub(crate) fn receive(&mut self, bytes: &[u8])
+        ensures { self.new ≡ record self.old { text = self.old.text ++ bytes.now } }
+    {
+        // Once most of the buffer is read, the rest moves to one of its own size, so each byte moves a
+        // bounded number of times, and the memory of a large frame is freed after it.
+        if self.next > self.buffer.len() / 2 {
+            let offset = self.offset();
+            let unread = self.unread().to_vec();
+            *self = Inbox { buffer: unread, next: 0, buffer_offset: offset, searched: self.searched };
+        }
+        self.buffer.extend_from_slice(bytes);
+    }
+
+    /// The bytes not read yet.
+    pub(crate) fn unread(&self) -> &[u8]
+        ensures { result.now ≡ self.now.text }
+    {
+        &self.buffer[self.next..]
+    }
+
+    /// The offset in the stream of the first byte not read yet. It wraps around after 2^64 bytes.
+    pub(crate) fn offset(&self) -> u64
+        ensures { result ≡ self.now.offset }
+    {
+        self.buffer_offset.wrapping_add(self.next as u64)
+    }
+
+    /// The length of the line after the first byte not read yet, or `None` until its CRLF has arrived. A
+    /// line may have `most` bytes. A byte is looked at once, however the line is cut.
+    pub(crate) fn find_line(&mut self, most: usize) -> Result<Option<usize>, LineFault>
+        requires { 0 < length self.old.text }
+        ensures keeps { self.new ≡ self.old }
+        ensures line {
+            let text = drop 1 self.old.text in
+            elim result [
+              | Ok (Some size) ↦ specs.line_of (most + 1) text ≡ specs.whole (take size text) (drop (size + 2) text)
+                  × (size + 2 ≤ length text)
+              | Ok None ↦ specs.line_of (most + 1) text ≡ specs.short
+              | Err (types.TooLong) ↦ specs.line_of (most + 1) text ≡ specs.too_long
+              | Err (types.Broken index) ↦ specs.line_of (most + 1) text ≡ specs.broken index × (index < length text)
+            ]
+        }
+    {
+        let text = &self.buffer[self.next + 1..];
+        let mut size = self.searched;
+        loop {
+            if size > most {
+                return Err(LineFault::TooLong);
+            }
+            match (text.get(size), text.get(size + 1)) {
+                (Some(b'\r'), Some(b'\n')) => return Ok(Some(size)),
+                (None, _) | (Some(b'\r'), None) => {
+                    self.searched = size;
+                    return Ok(None);
+                }
+                (Some(b'\r' | b'\n'), _) => return Err(LineFault::Broken(size)),
+                (Some(_), _) => size += 1,
+            }
+        }
+    }
+
+    /// Goes past the next `count` bytes, which are read.
+    pub(crate) fn advance(&mut self, count: usize)
+        requires { count ≤ length self.old.text }
+        ensures {
+            self.new ≡ record { text = drop count self.old.text; offset = (self.old.offset + count) % 2 ^ 64 }
+        }
+    {
+        self.next += count;
+        self.searched = 0;
+    }
+
+    /// Adds the fields to the `Debug` of the decoder they belong to.
+    #[partial]
+    pub(crate) fn debug_fields(&self, output: &mut DebugStruct<'_, '_>) {
+        output
+            .field("buffer", &self.buffer)
+            .field("next", &self.next)
+            .field("buffer_offset", &self.buffer_offset)
+            .field("searched", &self.searched);
+    }
+}
