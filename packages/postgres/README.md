@@ -9,32 +9,45 @@ types in their text and their binary form. Bad input is an `Err`, never a panic,
 
 `bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
 
-- Every public function is total, so it neither panics nor runs for ever and a `#[total]` caller can call it, but for
-  `receive`, `next_event`, and `bind` of `Connection`, and the `Display` of `ConnectionError`, `ProtocolError`, and
-  `SendError`.
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- Each call on a `Connection` returns the one result and leaves the one state that `specs/Session.antt` gives: for a
+  request the bytes it writes and the event it waits for, or the reason why it is not sent; for `next_event` the event,
+  the end, or `None`. `specs/Messages.antt` says how each message of the server reads, `specs/Requests.antt` which bytes
+  each request writes, and `specs/Login.antt` each step of SCRAM-SHA-256.
 - `Value::decode` returns exactly the value that the bytes hold in their type and form, or the error that fits, and
   `encode` writes exactly the one text or the one binary form that `specs/Values.antt` gives the value.
-- What makes, reads, or takes apart an `Array`, a `Date`, a `Timestamptz`, a `Numeric`, or a `DataType` returns exactly
-  the result that `specs/` names, and the error that fits where there is none.
-- `Display` of `Date`, `Timestamptz`, `Numeric`, `DecodeError`, `ArrayError`, `DateError`, and `NumericError` writes
-  exactly its text for a plain `{}`, and fails only when its writer does.
+- What makes, reads, or takes apart an `Array`, a `Date`, a `Timestamptz`, a `Numeric`, a `DataType`, a `CommandTag`, or
+  a `SqlState` returns exactly the result that `specs/` names, and the error that fits where there is none. So do
+  `Options` with its `with_` functions and `read_tls_answer`.
+- Each `Display` writes exactly its text for a plain `{}`, and fails only when its writer does.
 
 `lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
 `Rattle.rattlebell__postgres.specs.Lemmas.Laws`:
 
-- The text form of a type reads back as what was written, and so does the binary form. The laws leave out an array, the
-  binary form of a float, and a float whose text does not read as that float. The library promises of each finite float
-  that it does and does not state it. A NaN has one text for all its bits, so it reads back only if its bits are those
-  the text `NaN` gives.
+- **Framing.** A message of the server is taken with exactly the bytes its length names, no part of one is taken for a
+  message, and one over the limit is refused at its length, whatever is behind it.
+- **No byte is lost.** Where the bytes of the server are cut changes no event and no state, and while the connection
+  stands, an event leaves each byte behind its messages for the next.
+- **Order.** Until the connection ends, an event closes the oldest request or leaves every one waiting, and behind an
+  error that closed a request each one up to the next `sync` closes with `Skipped`.
+- **The end.** A fault ends the connection, and every later call answers that fault.
+- **The login.** Whatever a caller does, a connection comes past its login only if no password was set, if the server
+  proved by SCRAM that it knows the password, or if the password was allowed in clear text and no channel binding was
+  set. The password itself is sent in that last case alone.
+- **Requests.** No text with a zero byte is sent, and two calls that write the same bytes had the same arguments, so no
+  argument ends early or reaches into the next. The row count of `execute` is the exception: each one above the greatest
+  `i32` is sent as that.
+- **Values.** What `encode` writes is read back as the value, in both forms, NULL and arrays among them. This has two
+  conditions: no element of a binary array is longer than 2^31 - 1 bytes, and the text of a float reads as that float.
+  The library promises the second of each finite float and does not state it. A NaN has one text for all its bits, so it
+  reads back only if its bits are those the text `NaN` gives.
 - Two texts of a finite `Numeric` give the same one exactly if they write one number with one count of digits after the
-  point.
-- `Date::new` and `year_month_day` undo each other, and so do `array` and `element` of a `DataType`.
+  point. `Date::new` and `year_month_day` undo each other, and so do `array` and `element` of a `DataType`.
 
-Not proven: what the protocol does, about which no contract says anything yet: a `Connection`, its `Options`, the login,
-the events with their `CommandTag`, `Diagnostic` with its `Severity` and `SqlState`, `read_tls_answer`, and the text of
-each error not named above. Nor that the specs say what the documentation of PostgreSQL says, which a reader has to
-compare; what `==` answers for a `Value` or an `Array`, whose floats have a comparison without a contract; the text
-`Debug` writes; any text for a hole with options such as `{:>60}`; and that the memory and the stack suffice.
+Not proven: that the specs say what the documentation of PostgreSQL and the RFCs say, which a reader has to compare;
+what `==` answers for a `Value` or an `Array`, whose floats have a comparison without a contract; the text `Debug`
+writes; any text for a hole with options such as `{:>60}`; anything about timing; and that the memory and the stack
+suffice.
 
 ## What the caller brings
 
