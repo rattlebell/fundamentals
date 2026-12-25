@@ -4,7 +4,42 @@ WebSocket of RFC 6455 for the server and the client, as a state machine without 
 values in and header values out. After it a `Connection` takes the bytes a socket received and answers the messages in
 them, and takes messages and answers the bytes to write. Bad input is an `Err`, never a panic, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- `receive` answers exactly the message, the `ReceiveError`, or the `None` that `specs/Receiving.antt` gives for the
+  bytes so far, and leaves the connection in the state and with the reply that `specs/Connections.antt` states. Unless
+  it answers an error, it takes no byte behind the message off `input`.
+- No message it answers is beyond the limits: a text or a binary message has at most `max_message_bytes`, and a control
+  message at most 125 bytes.
+- `send` writes exactly the one frame of the message, with its header in the shortest form and its payload under the
+  mask, or answers the one `SendError` that fits. `take_reply` hands out the reply that is due once, and the state it
+  leaves is one in which `send` takes that reply.
+- `ServerHandshake::read`, `check_origin`, and `accept`, and `ClientHandshake::new`, `headers`, and `finish` answer
+  exactly what `specs/Handshakes.antt` gives for the header fields, down to the error and its index. The value of
+  `Sec-WebSocket-Accept` is the base64 of the SHA-1 that the RFC defines.
+- `close_code`, `status`, and the `headers` of a `RequestError` answer what fits the error, `CloseCode::new` takes
+  exactly the codes that a frame may carry, and `Limits::default()` is 1 MiB for each limit.
+- `Display` of the errors and of `State` writes exactly their text for a plain `{}`, and fails only when its writer
+  does. A later version may word a text anew.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
+`Rattle.rattlebell__websocket.specs.Lemmas.Laws`:
+
+- A message that one side sends is received by the other as it was, and exactly the bytes of its frame are taken, if
+  the receiver stands between two messages and the message is within its limits.
+- However the bytes are cut, calls of `receive` until `None` give the same messages, the same error, and the same
+  connection.
+- A text that is no UTF-8 is refused at the first byte that no later byte can mend, and never before.
+- A mask that is put on twice is off again.
+- A server reads the handshake that a client writes, with its whole offer, and the client takes the answer of the
+  server: the first subprotocol of the offer that the server supports.
+
+Not proven: that the specs say what RFC 6455 says, which a reader has to compare; which bytes `input` still holds after
+an error; what the handshake answers for a type whose `as_ref` does not answer the same text each time; the text
+`Display` writes for a hole with options such as `{:>60}`; the text `Debug` writes; and that the memory suffices.
 
 ## What the caller brings
 
