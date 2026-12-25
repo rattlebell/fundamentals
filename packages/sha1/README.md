@@ -10,9 +10,28 @@ check against an attacker. This package is there for protocols that name SHA-1 a
 of WebSocket (RFC 6455), where the digest guards nothing. A new design takes `Sha256` of `@rattlebell/sha2`. No hash
 function here is for passwords.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
-
 The code is written for clarity first. It makes no claim about timing side channels.
+
+## What is proven
+
+`bell check` proves these claims, which the contracts state in the words of `specs/`, with SHA-1 written from the
+standard in `specs/Fips180.antt`:
+
+- Every function is total: none aborts and each ends, so a `#[total]` caller can call them.
+- `Sha1` answers exactly the digest of FIPS 180-4, which the specs call `sha1`. That holds for one call and for a
+  message in parts, however it is split, and a clone goes on from the same message as its original.
+
+Not proven: that the specs say what the standard says, which a reader has to compare, and anything about time. Past the
+length under [Limits](#limits), the specs follow the code instead of the standard.
+
+### For the proofs of a caller
+
+- `Rattle.rattlebell__sha1.specs` holds the digest `sha1` and `Sha1Took`, which says that a state is a hash in progress
+  over a message.
+- `length-sha1` of `Rattle.rattlebell__sha1.specs.Lemmas.Laws` says that a digest is 20 bytes long. A proof also sees
+  the values of `Sha1::OUTPUT_LEN` and `Sha1::BLOCK_LEN`, 20 and 64.
+- A function generic over `Digest` promises what the README of [`@rattlebell/sha2`](../sha2) says. Called with `Sha1`,
+  `hashed-is` of `Rattle.rattlebell__sha2.specs.Lemmas.Messages` reads that promise as `result ≡ sha1 message`.
 
 ## Example
 
