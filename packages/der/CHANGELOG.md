@@ -2,6 +2,12 @@
 
 What changed for a user of `rattlebell__der` in each release, the newest first.
 
+## 0.1.2
+
+### Features
+
+- prove what each read answers (#62)
+
 ## 0.1.1
 
 ### Features
