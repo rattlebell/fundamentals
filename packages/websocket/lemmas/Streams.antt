@@ -1,1 +1,753 @@
 -- The bytes of a peer read one after the other and in blocks, however they are cut.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Str use test_in
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.core.specs.Text.Utf8Error use IsLongestValid
+from Rattle.rattlebell__websocket.specs.Frames use and_then, header_of, header_size, masked
+from Rattle.rattlebell__websocket.specs.Lemmas.Headers use
+    AreBytes, control_header, header_settled, length_bound, size_bounds, size_settled, waiting_size, whole_size
+from Rattle.rattlebell__websocket.specs.Lemmas.Masking use length-masked
+from Rattle.rattlebell__websocket.specs.Lemmas.Utf8 use front_begins, longest_once, whole_after, whole_longest
+from Rattle.rattlebell__websocket.specs.Receiving use
+    Answer, Begins, IsBounded, IsChecked, IsFragmentBounded, IsFrameBounded, IsHeaderHeld, IsRead, Reads, ReadsHeader,
+    TakesPayload, WillFit, after_header, answer_of, begins_utf8, begun, expected_by, extended, fails, finished,
+    frame_of_message, gives, in_frame, is_broken, is_text, most_bytes, next, waits, with_byte
+from Rattle.rattlebell__websocket.types use
+    InvalidUtf8, frame-Expected, frame-Header, frame-MessageKind, limits-Limits, message-Message, reader-PartialFrame,
+    reader-PartialMessage, reader-Reader, receive_error-ReceiveError
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from native.Bool use leb, ltb
+from native.List use
+    drop, drop_of_length-le, length, length-append, lengths, take, take-append-drop, take-append_of_le,
+    take_of_length-le
+from native.Nat use add-zero
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Before the next byte. A reader that waits says so again when it is asked twice.
+
+-- A reader that holds nothing but the fragments before.
+abbrev pub between : limits-Limits → Option reader-PartialMessage → reader-Reader
+between limits fragmented = record { limits = limits; header = []; frame = none; fragmented = fragmented }
+
+mod _ (is_masked : Bool) where
+  frame_settled : (limits : limits-Limits) (fragmented : Option reader-PartialMessage) (frame : reader-PartialFrame)
+      (after : reader-Reader) → in_frame (between limits fragmented) frame ≡ waits after
+      → answer_of is_masked after ≡ waits after
+  frame_settled limits fragmented frame after is =
+      by_bool (is_broken frame.message) (λ broken. absurd (grind only (is, broken)))
+        λ whole. by_bool (ltb frame.received frame.header.payload_length)
+          (λ lacks.
+            let held : reader-Reader = record (between limits fragmented) { frame = some frame } in
+            let same : held ≡ after = grind only (is, whole, lacks) in
+            subst (λ it. answer_of is_masked it ≡ waits it) same (grind only (whole, lacks)))
+          λ full. by_bool frame.header.is_final (λ final. by_message whole full final (finished frame.message) refl)
+            λ more.
+              let same : between limits (some frame.message) ≡ after = grind only (is, whole, full, more) in
+              subst (λ it. answer_of is_masked it ≡ waits it) same refl
+    where
+      by_message : is_broken frame.message ≡ false → ltb frame.received frame.header.payload_length ≡ false
+          → frame.header.is_final ≡ true → (it : Result message-Message receive_error-ReceiveError)
+          → finished frame.message ≡ it → answer_of is_masked after ≡ waits after
+      by_message whole full final (Ok message) message_is =
+          absurd (grind only (is, whole, full, final, message_is))
+      by_message whole full final (Err error) message_is =
+          absurd (grind only (is, whole, full, final, message_is))
+
+  -- A frame that has begun leaves a reader that holds nothing but fragments.
+  begun_settled : (limits : limits-Limits) (fragmented : Option reader-PartialMessage) (header : frame-Header)
+      (after : reader-Reader) → after_header (between limits fragmented) header ≡ waits after
+      → answer_of is_masked after ≡ waits after
+  begun_settled limits fragmented header after is = by_kind header.kind refl fragmented refl
+    where
+      by_message : (message : reader-PartialMessage) (left : Option reader-PartialMessage)
+          → (it : Result reader-PartialFrame receive_error-ReceiveError) → frame_of_message limits header message ≡ it
+          → after_header (between limits fragmented) header
+            ≡ elim (frame_of_message limits header message) [
+              | Ok frame ↦ in_frame (between limits left) frame
+              | Err error ↦ fails error
+            ]
+          → answer_of is_masked after ≡ waits after
+      by_message message left (Ok frame) frame_is begins =
+          frame_settled limits left frame after (grind only (is, frame_is, begins))
+      by_message message left (Err error) frame_is begins = absurd (grind only (is, frame_is, begins))
+      by_kind : (kind : Option frame-MessageKind) → header.kind ≡ kind
+          → (held : Option reader-PartialMessage) → fragmented ≡ held → answer_of is_masked after ≡ waits after
+      by_kind (some kind) kind_is held held_is =
+          let message : reader-PartialMessage = record { kind = kind; payload = []; checked = 0 } in
+          by_message message fragmented (frame_of_message limits header message) refl (grind only kind_is)
+      by_kind none kind_is (some message) held_is =
+          by_message message none (frame_of_message limits header message) refl (grind only (kind_is, held_is))
+      by_kind none kind_is none held_is = absurd (grind only (is, kind_is, held_is))
+
+  settled : (limits : limits-Limits) (header : List ℕ) (frame : Option reader-PartialFrame)
+      (fragmented : Option reader-PartialMessage) (after : reader-Reader)
+      → answer_of is_masked (record { limits = limits; header = header; frame = frame; fragmented = fragmented })
+        ≡ waits after
+      → answer_of is_masked after ≡ waits after
+  settled limits header (some frame) fragmented after is = frame_settled limits fragmented frame after is
+  settled limits header none fragmented after is =
+      by_header (header_of (expected_by is_masked reader) header) refl
+    where
+      reader : reader-Reader
+      reader = record { limits = limits; header = header; frame = none; fragmented = fragmented }
+      by_header : (it : Result (Option (frame-Header × ℕ)) receive_error-ReceiveError)
+          → header_of (expected_by is_masked reader) header ≡ it → answer_of is_masked after ≡ waits after
+      by_header (Err error) header_is = absurd (grind only (is, header_is))
+      by_header (Ok none) header_is =
+          let same : reader ≡ after = grind only (is, header_is) in
+          subst (λ it. answer_of is_masked it ≡ waits it) same (grind only header_is)
+      by_header (Ok (some (whole, size))) header_is =
+          begun_settled limits fragmented whole after (grind only (is, header_is))
+
+  pub answer_settled : (reader after : reader-Reader) → answer_of is_masked reader ≡ waits after
+      → answer_of is_masked after ≡ waits after
+  answer_settled reader = settled reader.limits reader.header reader.frame reader.fragmented
+
+  -- What the bytes say once the reader has answered.
+  abbrev pub resumed : Answer → (input : List ℕ) → Answer × List ℕ
+  resumed (waits reader) input = next is_masked reader input
+  resumed answer input = (answer, input)
+
+  pub resumes : (reader : reader-Reader) (input : List ℕ)
+      → next is_masked reader input ≡ resumed (answer_of is_masked reader) input
+  resumes reader input = by_answer input (answer_of is_masked reader) refl
+    where
+      by_answer : (input : List ℕ) (it : Answer) → answer_of is_masked reader ≡ it
+          → next is_masked reader input ≡ resumed (answer_of is_masked reader) input
+      by_answer [] (waits after) is = grind only (is, answer_settled reader after is)
+      by_answer (_ ∷ _) (waits after) is = grind only (is, answer_settled reader after is)
+      by_answer [] (gives _ _) is = grind only is
+      by_answer (_ ∷ _) (gives _ _) is = grind only is
+      by_answer [] (fails _) is = grind only is
+      by_answer (_ ∷ _) (fails _) is = grind only is
+
+  -- ---- The cut law for one call.
+
+  -- A call that waits has used all its bytes, and the next one goes on where it ended.
+  pub cut_waits : (front back : List ℕ) (reader after : reader-Reader) (left : List ℕ)
+      → next is_masked reader front ≡ (waits after, left)
+      → (left ≡ []) × (next is_masked reader (front ++ back) ≡ next is_masked after back)
+  cut_waits [] back reader after left is =
+      (grind only is, resumes reader back ∙ ap (λ it. resumed it.0 back) is)
+  cut_waits (byte ∷ front) back reader after left is =
+      by_answer (answer_of is_masked reader) refl λ middle. cut_waits front back (with_byte middle byte) after left
+    where
+      by_answer : (it : Answer) → answer_of is_masked reader ≡ it
+          → ((middle : reader-Reader) → next is_masked (with_byte middle byte) front ≡ (waits after, left)
+            → (left ≡ []) × (next is_masked (with_byte middle byte) (front ++ back) ≡ next is_masked after back))
+          → (left ≡ []) × (next is_masked reader (byte ∷ front ++ back) ≡ next is_masked after back)
+      by_answer (waits middle) answer_is later =
+          let (nothing, same) = later middle (grind only (is, answer_is)) in
+          (nothing, grind only (answer_is, same))
+      by_answer (gives _ _) answer_is _ = absurd (grind only (is, answer_is))
+      by_answer (fails _) answer_is _ = absurd (grind only (is, answer_is))
+
+  -- Bytes behind a message stay unread.
+  pub cut_gives : (front back : List ℕ) (reader : reader-Reader) (message : message-Message) (after : reader-Reader)
+      (left : List ℕ) → next is_masked reader front ≡ (gives message after, left)
+      → next is_masked reader (front ++ back) ≡ (gives message after, left ++ back)
+  cut_gives [] back reader message after left is =
+      resumes reader back ∙ ap (λ it. resumed it.0 back) is ∙ grind only is
+  cut_gives (byte ∷ front) back reader message after left is =
+      by_answer (answer_of is_masked reader) refl
+        λ middle. cut_gives front back (with_byte middle byte) message after left
+    where
+      by_answer : (it : Answer) → answer_of is_masked reader ≡ it
+          → ((middle : reader-Reader) → next is_masked (with_byte middle byte) front ≡ (gives message after, left)
+            → next is_masked (with_byte middle byte) (front ++ back) ≡ (gives message after, left ++ back))
+          → next is_masked reader (byte ∷ front ++ back) ≡ (gives message after, left ++ back)
+      by_answer (waits middle) answer_is later = grind only (answer_is, later middle (grind only (is, answer_is)))
+      by_answer (gives _ _) answer_is _ = grind only (is, answer_is)
+      by_answer (fails _) answer_is _ = absurd (grind only (is, answer_is))
+
+  -- And so do bytes behind a fault.
+  pub cut_fails : (front back : List ℕ) (reader : reader-Reader) (error : receive_error-ReceiveError)
+      (left : List ℕ) → next is_masked reader front ≡ (fails error, left)
+      → next is_masked reader (front ++ back) ≡ (fails error, left ++ back)
+  cut_fails [] back reader error left is =
+      resumes reader back ∙ ap (λ it. resumed it.0 back) is ∙ grind only is
+  cut_fails (byte ∷ front) back reader error left is =
+      by_answer (answer_of is_masked reader) refl λ middle. cut_fails front back (with_byte middle byte) error left
+    where
+      by_answer : (it : Answer) → answer_of is_masked reader ≡ it
+          → ((middle : reader-Reader) → next is_masked (with_byte middle byte) front ≡ (fails error, left)
+            → next is_masked (with_byte middle byte) (front ++ back) ≡ (fails error, left ++ back))
+          → next is_masked reader (byte ∷ front ++ back) ≡ (fails error, left ++ back)
+      by_answer (waits middle) answer_is later = grind only (answer_is, later middle (grind only (is, answer_is)))
+      by_answer (gives _ _) answer_is _ = absurd (grind only (is, answer_is))
+      by_answer (fails _) answer_is _ = grind only (is, answer_is)
+
+-- ---- The payload of a frame, byte by byte and in one block.
+
+-- `after` is `before` with `bytes` more, but for what is checked of a text.
+abbrev pub Extends : (before : reader-PartialMessage) (bytes : List ℕ) (after : reader-PartialMessage) → Type 0
+Extends before bytes after =
+    (after.kind ≡ before.kind) × (after.payload ≡ before.payload ++ bytes)
+    × (is_text before.kind ≡ false → after.checked ≡ before.checked)
+
+abbrev IsSound : reader-PartialMessage → Type 0
+IsSound message = IsChecked message.kind message.payload message.checked
+
+-- What the invariant leaves open of a message is nothing.
+one_extension : (before one other : reader-PartialMessage) (bytes : List ℕ) → Extends before bytes one → IsSound one
+    → Extends before bytes other → IsSound other → one ≡ other
+one_extension before one other bytes (kind, payload, checked) sound (kind', payload', checked') sound' =
+    let same : one.checked ≡ other.checked = by_bool (is_text before.kind)
+      (λ text.
+        longest_once other.payload one.checked other.checked
+          (subst (λ it. IsLongestValid it one.checked) (payload ∙ sym payload') (sound (ap is_text kind ∙ text)))
+          (sound' (ap is_text kind' ∙ text)))
+      (λ other_kind. checked other_kind ∙ sym (checked' other_kind)) in
+    grind only (kind, kind', payload, payload', same)
+
+-- The longest whole start of a text with one byte more.
+one_more : (payload : List ℕ) (checked byte : ℕ) → IsLongestValid payload checked
+    → IsLongestValid (payload ++ [ byte ])
+      (cond (is_utf8 (drop checked (payload ++ [ byte ]))) (length (payload ++ [ byte ])) checked)
+one_more payload checked byte (fits, valid, longest) = by_bool (is_utf8 rest)
+    (λ whole.
+      subst (IsLongestValid text) (sym (ap (λ it. cond it (length text) checked) whole))
+        (whole_longest text (split ∙ whole_after (take checked payload) rest (test_in valid) ∙ whole)))
+    λ cut.
+      subst (IsLongestValid text) (sym (ap (λ it. cond it (length text) checked) cut))
+        (grind only (lengths, fits), subst IsUtf8 (sym (take-append_of_le checked payload [ byte ] fits)) valid,
+          λ longer behind inside is_whole. by_bool (leb longer (length payload))
+            (λ before.
+              longest longer behind (grind only before)
+                (subst IsUtf8 (take-append_of_le longer payload [ byte ] (grind only before)) is_whole))
+            λ last.
+              let all : take longer text ≡ text = take_of_length-le text (grind only (lengths, last)) in
+              absurd (grind only (cut, whole_after (take checked payload) rest (test_in valid), split,
+                test_in (subst IsUtf8 all is_whole))))
+  where
+    text : List ℕ
+    text = payload ++ [ byte ]
+    rest : List ℕ
+    rest = drop checked text
+    split : is_utf8 text ≡ is_utf8 (take checked payload ++ rest)
+    split =
+        ap is_utf8 (sym (take-append-drop checked text)
+          ∙ ap (λ it. it ++ rest) (take-append_of_le checked payload [ byte ] fits))
+
+extended_extends : (message : reader-PartialMessage) (byte : ℕ) → IsSound message
+    → Extends message [ byte ] (extended message byte) × IsSound (extended message byte)
+extended_extends message byte sound =
+    ((refl, refl, λ other. grind only other),
+      λ text.
+        subst (IsLongestValid (message.payload ++ [ byte ])) (grind only text)
+          (one_more message.payload message.checked byte (sound text)))
+
+-- The mask of a block begins with that of its first byte.
+one_masked : (key : Option (List ℕ)) (position byte : ℕ)
+    → (unmasked : ℕ) × (masked key position [ byte ] ≡ [ unmasked ])
+      × ((rest : List ℕ) → masked key position (byte ∷ rest) ≡ unmasked ∷ masked key (suc position) rest)
+one_masked none position byte = (byte, refl, λ _. refl)
+one_masked (some key) position byte = (_, refl, λ _. refl)
+
+-- `frame` with one byte more of its payload, as `with_byte` has it.
+abbrev one_taken : reader-PartialFrame → (byte : ℕ) → reader-PartialFrame
+one_taken frame byte = record {
+    header = frame.header;
+    received = suc frame.received;
+    message = elim (masked frame.header.masking_key frame.received [ byte ]) [
+      | [] ↦ frame.message
+      | unmasked ∷ _ ↦ extended frame.message unmasked
+    ];
+  }
+
+abbrev taken : reader-PartialFrame → (part : List ℕ) → reader-PartialFrame
+taken frame [] = frame
+taken frame (byte ∷ part) = taken (one_taken frame byte) part
+
+abbrev unmasked_part : reader-PartialFrame → (part : List ℕ) → List ℕ
+unmasked_part frame part = masked frame.header.masking_key frame.received part
+
+taken_extends : (part : List ℕ) (frame : reader-PartialFrame) → IsSound frame.message
+    → let message = (taken frame part).message in
+      (taken frame part ≡ record { header = frame.header; received = frame.received + length part; message = message })
+      × Extends frame.message (unmasked_part frame part) message × IsSound message
+taken_extends [] frame sound =
+    (ap (λ it. record { header = frame.header; received = it; message = frame.message })
+        (sym (add-zero frame.received)),
+      (refl, by_key frame.header.masking_key, λ _. refl), sound)
+  where
+    by_key : (key : Option (List ℕ)) → frame.message.payload ≡ frame.message.payload ++ masked key frame.received []
+    by_key none = sym (append-nil frame.message.payload)
+    by_key (some key) = sym (append-nil frame.message.payload)
+taken_extends (byte ∷ part) frame sound =
+    let (unmasked, alone, first) = one_masked frame.header.masking_key frame.received byte in
+    let message_is : (one_taken frame byte).message ≡ extended frame.message unmasked = grind only alone in
+    let (one, one_sound) = extended_extends frame.message unmasked sound in
+    let (is, more, more_sound) =
+      taken_extends part (one_taken frame byte) (subst IsSound (sym message_is) one_sound) in
+    let last = (taken frame (byte ∷ part)).message in
+    (is ∙ ap (λ count. record { header = frame.header; received = count; message = last }) (omega),
+      (more.0 ∙ ap (λ it. it.kind) message_is,
+        more.1 ∙ ap (λ it. it.payload ++ unmasked_part (one_taken frame byte) part) message_is
+          ∙ append_assoc frame.message.payload [ unmasked ] (unmasked_part (one_taken frame byte) part)
+          ∙ ap (λ it. frame.message.payload ++ it) (sym (first part)),
+        λ other. more.2 (ap (λ it. is_text it.kind) message_is ∙ other) ∙ ap (λ it. it.checked) message_is
+          ∙ one.2 other),
+      more_sound)
+
+one_sound : (frame : reader-PartialFrame) (byte : ℕ) → IsSound frame.message → IsSound (one_taken frame byte).message
+one_sound frame byte sound =
+    let (unmasked, alone, _) = one_masked frame.header.masking_key frame.received byte in
+    let same : extended frame.message unmasked ≡ (one_taken frame byte).message = grind only alone in
+    subst IsSound same (extended_extends frame.message unmasked sound).1
+
+-- No more bytes mend a broken text.
+unbroken : (before after : reader-PartialMessage) (bytes : List ℕ) → Extends before bytes after
+    → is_broken after ≡ false → is_broken before ≡ false
+unbroken before after bytes (kind, payload, _) whole = by_bool (is_text before.kind)
+    (λ text.
+      let start : begins_utf8 after.payload ≡ true = grind only (whole, kind, text) in
+      grind only (front_begins before.payload bytes (ap begins_utf8 (sym payload) ∙ start)))
+    λ other. grind only other
+
+mod _ (is_masked : Bool) (limits : limits-Limits) (fragmented : Option reader-PartialMessage) where
+  -- The answer while `frame` has arrived so far, and what the bytes after it say.
+  abbrev within : reader-PartialFrame → (input : List ℕ) → Answer × List ℕ
+  within frame = resumed is_masked (in_frame (between limits fragmented) frame)
+
+  one_within : (frame : reader-PartialFrame) (byte : ℕ) (input : List ℕ) → is_broken frame.message ≡ false
+      → frame.received < frame.header.payload_length → within frame (byte ∷ input) ≡ within (one_taken frame byte) input
+  one_within frame byte input whole lacks =
+      let held : reader-Reader = record (between limits fragmented) { frame = some frame } in
+      let waiting : in_frame (between limits fragmented) frame ≡ waits held = grind only (whole, lacks) in
+      let steps : next is_masked held (byte ∷ input) ≡ next is_masked (with_byte held byte) input =
+        ap (λ it. elim it [
+          | waits after ↦ next is_masked (with_byte after byte) input
+          | gives message after ↦ (gives message after, byte ∷ input)
+          | fails error ↦ (fails error, byte ∷ input)
+        ]) waiting in
+      ap (λ it. resumed is_masked it (byte ∷ input)) waiting ∙ steps ∙ resumes is_masked (with_byte held byte) input
+
+  payload_taken : (part rest : List ℕ) (frame : reader-PartialFrame) → IsSound frame.message
+      → length part ≤ frame.header.payload_length - frame.received → is_broken (taken frame part).message ≡ false
+      → within frame (part ++ rest) ≡ within (taken frame part) rest
+  payload_taken [] rest frame _ _ _ = refl
+  payload_taken (byte ∷ part) rest frame sound fits whole =
+      let (_, extends, _) = taken_extends (byte ∷ part) frame sound in
+      let before = unbroken frame.message (taken frame (byte ∷ part)).message _ extends whole in
+      one_within frame byte (part ++ rest) before (grind only fits)
+      ∙ payload_taken part rest (one_taken frame byte) (one_sound frame byte sound) (grind only fits) whole
+
+  payload_breaks : (part rest : List ℕ) (frame : reader-PartialFrame) → IsSound frame.message
+      → length part ≤ frame.header.payload_length - frame.received → is_broken (taken frame part).message ≡ true
+      → (within frame (part ++ rest)).0 ≡ fails InvalidUtf8
+  payload_breaks [] rest frame _ _ broken = grind only broken
+  payload_breaks (byte ∷ part) rest frame sound fits broken = by_bool (is_broken frame.message)
+      (λ already. grind only already)
+      λ before.
+        ap (λ it. it.0) (one_within frame byte (part ++ rest) before (grind only fits))
+        ∙ payload_breaks part rest (one_taken frame byte) (one_sound frame byte sound) (grind only fits) broken
+
+-- ---- A header, byte by byte and in one block.
+
+later_bytes : {byte : ℕ} {rest : List ℕ} → AreBytes (byte ∷ rest) → AreBytes rest
+later_bytes are_bytes i = are_bytes (suc i)
+
+dropped_bytes : (count : ℕ) (bytes : List ℕ) → AreBytes bytes → AreBytes (drop count bytes)
+dropped_bytes zero bytes are_bytes = are_bytes
+dropped_bytes (suc count) [] _ = λ i byte found. absurd (grind only found)
+dropped_bytes (suc count) (_ ∷ rest) are_bytes = dropped_bytes count rest (later_bytes are_bytes)
+
+-- A front of a header that waits for more bytes, or that lacks some of a whole one, waits too.
+waits_before : (expected : frame-Expected) (front back : List ℕ) → AreBytes back
+    → header_of expected (front ++ back) ≡ Ok none → header_of expected front ≡ Ok none
+waits_before expected front back are_bytes both = by_result (header_of expected front) refl
+  where
+    by_result : (it : Result (Option (frame-Header × ℕ)) receive_error-ReceiveError)
+        → header_of expected front ≡ it → header_of expected front ≡ Ok none
+    by_result (Ok none) is = is
+    by_result (Ok (some whole)) is =
+        absurd (grind only (is, both,
+          header_settled expected front back are_bytes (λ none_yet. grind only (is, none_yet))))
+    by_result (Err error) is =
+        absurd (grind only (is, both,
+          header_settled expected front back are_bytes (λ none_yet. grind only (is, none_yet))))
+
+short_waits : (expected : frame-Expected) (front back : List ℕ) (header : frame-Header) (size : ℕ) → AreBytes back
+    → header_of expected (front ++ back) ≡ Ok (some (header, size)) → length front < header_size front
+    → header_of expected front ≡ Ok none
+short_waits expected front back header size are_bytes both short = by_result (header_of expected front) refl
+  where
+    by_result : (it : Result (Option (frame-Header × ℕ)) receive_error-ReceiveError)
+        → header_of expected front ≡ it → header_of expected front ≡ Ok none
+    by_result (Ok none) is = is
+    by_result (Ok (some (other, other_size))) is =
+        absurd (grind only (short, whole_size expected front other other_size is))
+    by_result (Err error) is =
+        absurd (grind only (is, both,
+          header_settled expected front back are_bytes (λ none_yet. grind only (is, none_yet))))
+
+-- A whole header ends behind each front of it that waits.
+pub ends_behind : (expected : frame-Expected) (front back : List ℕ) (header : frame-Header) (size : ℕ)
+    → length front < header_size front → header_of expected (front ++ back) ≡ Ok (some (header, size))
+    → length front < size
+ends_behind expected front back header size short both =
+    let (sized, _) = whole_size expected (front ++ back) header size both in
+    by_bool (ltb (length front) 2)
+      (λ few. grind only (few, sized, size_bounds (front ++ back)))
+      λ two. grind only (short, sized, size_settled front back (grind only two))
+
+mod _ (is_masked : Bool) (limits : limits-Limits) (fragmented : Option reader-PartialMessage) where
+  abbrev holding : (header : List ℕ) → reader-Reader
+  holding header = record (between limits fragmented) { header = header }
+
+  abbrev expected : frame-Expected
+  expected = expected_by is_masked (between limits fragmented)
+
+  header_waits : (input header : List ℕ) → AreBytes input → header_of expected (header ++ input) ≡ Ok none
+      → next is_masked (holding header) input ≡ (waits (holding (header ++ input)), [])
+  header_waits [] header _ none_yet = grind only (none_yet, append-nil header)
+  header_waits (byte ∷ rest) header are_bytes none_yet =
+      let waiting = waits_before expected header (byte ∷ rest) are_bytes none_yet in
+      let same = append_assoc header [ byte ] rest in
+      let steps : next is_masked (holding header) (byte ∷ rest) ≡ next is_masked (holding (header ++ [ byte ])) rest =
+        grind only waiting in
+      steps ∙ header_waits rest (header ++ [ byte ]) (later_bytes are_bytes) (ap (header_of expected) same ∙ none_yet)
+        ∙ ap (λ it. (waits (holding it), [])) same
+
+  header_fails : (input header : List ℕ) (error : receive_error-ReceiveError) → AreBytes input
+      → header_of expected (header ++ input) ≡ Err error
+      → (next is_masked (holding header) input).0 ≡ fails error
+  header_fails [] header error _ fault = grind only (fault, append-nil header)
+  header_fails (byte ∷ rest) header error are_bytes fault =
+      by_result (header_of expected header) refl
+        (header_fails rest (header ++ [ byte ]) error (later_bytes are_bytes)
+          (ap (header_of expected) (append_assoc header [ byte ] rest) ∙ fault))
+    where
+      by_result : (it : Result (Option (frame-Header × ℕ)) receive_error-ReceiveError)
+          → header_of expected header ≡ it → (next is_masked (holding (header ++ [ byte ])) rest).0 ≡ fails error
+          → (next is_masked (holding header) (byte ∷ rest)).0 ≡ fails error
+      by_result (Ok none) waiting later =
+          let steps :
+            next is_masked (holding header) (byte ∷ rest) ≡ next is_masked (holding (header ++ [ byte ])) rest =
+              grind only waiting in
+          ap (λ it. it.0) steps ∙ later
+      by_result (Ok (some whole)) is _ =
+          absurd (grind only (is, fault,
+            header_settled expected header (byte ∷ rest) are_bytes (λ none_yet. grind only (is, none_yet))))
+      by_result (Err other) is _ =
+          grind only (is, fault,
+            header_settled expected header (byte ∷ rest) are_bytes (λ none_yet. grind only (is, none_yet)))
+
+  header_ends : (input held : List ℕ) (header : frame-Header) (size : ℕ) → AreBytes input
+      → length held < header_size held → header_of expected (held ++ input) ≡ Ok (some (header, size))
+      → next is_masked (holding held) input
+        ≡ resumed is_masked (after_header (between limits fragmented) header) (drop (size - length held) input)
+  header_ends [] held header size _ short whole =
+      absurd (grind only (short, append-nil held, whole_size expected (held ++ []) header size whole))
+  header_ends (byte ∷ rest) held header size are_bytes short whole =
+      steps
+      ∙ by_result (header_of expected (held ++ [ byte ])) refl
+        (λ short'. header_ends rest (held ++ [ byte ]) header size (later_bytes are_bytes) short' split)
+    where
+      behind : length held < size
+      behind = ends_behind expected held (byte ∷ rest) header size short whole
+      steps : next is_masked (holding held) (byte ∷ rest) ≡ next is_masked (holding (held ++ [ byte ])) rest
+      steps = grind only (short_waits expected held (byte ∷ rest) header size are_bytes whole short)
+      split : header_of expected ((held ++ [ byte ]) ++ rest) ≡ Ok (some (header, size))
+      split = ap (header_of expected) (append_assoc held [ byte ] rest) ∙ whole
+      by_result : (it : Result (Option (frame-Header × ℕ)) receive_error-ReceiveError)
+          → header_of expected (held ++ [ byte ]) ≡ it
+          → (length (held ++ [ byte ]) < header_size (held ++ [ byte ])
+            → next is_masked (holding (held ++ [ byte ])) rest
+              ≡ resumed is_masked (after_header (between limits fragmented) header)
+                (drop (size - length (held ++ [ byte ])) rest))
+          → next is_masked (holding (held ++ [ byte ])) rest
+            ≡ resumed is_masked (after_header (between limits fragmented) header)
+              (drop (size - length held) (byte ∷ rest))
+      by_result (Ok none) waiting later =
+          let still_short = waiting_size expected (held ++ [ byte ]) waiting in
+          let more = ends_behind expected (held ++ [ byte ]) rest header size still_short split in
+          let count : suc (size - length (held ++ [ byte ])) ≡ size - length held = grind only (lengths, more) in
+          later still_short
+          ∙ ap (λ it. resumed is_masked (after_header (between limits fragmented) header) (drop it (byte ∷ rest))) count
+      by_result (Ok (some (other, other_size))) is _ =
+          let same : ◌≡◌ {A = frame-Header × ℕ} (other, other_size) (header, size) =
+            grind only (is, split, header_settled expected (held ++ [ byte ]) rest (later_bytes are_bytes)
+              (λ none_yet. grind only (is, none_yet))) in
+          let inside = (whole_size expected (held ++ [ byte ]) other other_size is).1 in
+          let count : 1 ≡ size - length held = grind only (lengths, inside, ap (λ it. it.1) same, behind) in
+          let answer : answer_of is_masked (holding (held ++ [ byte ]))
+              ≡ after_header (between limits fragmented) header =
+            grind only (is, same) in
+          resumes is_masked (holding (held ++ [ byte ])) rest
+          ∙ ap (λ it. resumed is_masked it rest) answer
+          ∙ ap (λ it. resumed is_masked (after_header (between limits fragmented) header) (drop it (byte ∷ rest))) count
+      by_result (Err error) is _ =
+          absurd (grind only (is, split,header_settled expected (held ++ [ byte ]) rest (later_bytes are_bytes)
+            (λ none_yet. grind only (is, none_yet))))
+
+-- What the first `count` bytes of `input` say of a header, where `count` is all that it can still take, they say of the
+-- whole `input`.
+abbrev pub ReadsBlock : (is_masked : Bool) (before : reader-Reader) (input : List ℕ) (count : ℕ)
+    → Result (Option (frame-Header × ℕ)) receive_error-ReceiveError → Type 0
+ReadsBlock is_masked before input count it =
+    (header_of (expected_by is_masked before) (before.header ++ input) ≡ it)
+    × elim it [
+      | Err _ ↦ ⊤
+      | Ok none ↦ count ≡ length input
+      | Ok (some (header, size)) ↦ length before.header < size × size ≤ length before.header + count × IsRead header
+    ]
+
+pub block_reads : (is_masked : Bool) (before : reader-Reader) (input : List ℕ) (count : ℕ) → AreBytes input
+    → length before.header < header_size before.header → count ≤ length input
+    → (count < length input → 14 ≤ length before.header + count)
+    → (it : Result (Option (frame-Header × ℕ)) receive_error-ReceiveError)
+    → header_of (expected_by is_masked before) (before.header ++ take count input) ≡ it
+    → ReadsBlock is_masked before input count it
+block_reads is_masked before input count are_bytes short inside full it is = by_result it is
+  where
+    expected : frame-Expected
+    expected = expected_by is_masked before
+    block : List ℕ
+    block = before.header ++ take count input
+    whole : block ++ drop count input ≡ before.header ++ input
+    whole =
+        append_assoc before.header (take count input) (drop count input)
+        ∙ ap (λ it. before.header ++ it) (take-append-drop count input)
+    rest_bytes : AreBytes (drop count input)
+    rest_bytes = dropped_bytes count input are_bytes
+    settles : (header_of expected block ≡ Ok none → ⊥)
+        → header_of expected (before.header ++ input) ≡ header_of expected block
+    settles no_wait =
+        ap (header_of expected) (sym whole) ∙ header_settled expected block (drop count input) rest_bytes no_wait
+    by_result : (it : Result (Option (frame-Header × ℕ)) receive_error-ReceiveError) → header_of expected block ≡ it
+        → ReadsBlock is_masked before input count it
+    by_result (Err error) is = (settles (λ none_yet. grind only (is, none_yet)) ∙ is, tt)
+    by_result (Ok none) is =
+        let all : count ≡ length input =
+          grind only (lengths, waiting_size expected block is, size_bounds block, inside, full) in
+        (ap (λ it. header_of expected (before.header ++ it)) (sym (take_of_length-le input (omega only all))) ∙ is, all)
+    by_result (Ok (some (header, size))) is =
+        (settles (λ none_yet. grind only (is, none_yet)) ∙ is,
+          (ends_behind expected before.header (take count input) header size short is,
+            grind only (lengths, whole_size expected block header size is, inside),
+            (length_bound expected block header size is,
+              λ kind begins control. control_header expected block header size kind is begins control)))
+
+-- ---- The turns of the loop of `Reader::read`.
+
+-- A frame that has begun leaves the reader with the fragments that it does not continue.
+begun_leaves : (limits : limits-Limits) (fragmented : Option reader-PartialMessage) (header : frame-Header)
+    (frame : reader-PartialFrame) (after : reader-Reader)
+    → begun (between limits fragmented) header ≡ Ok (frame, after)
+    → (after ≡ between limits after.fragmented)
+      × (IsFragmentBounded limits fragmented → IsFragmentBounded limits after.fragmented)
+begun_leaves limits fragmented header frame after is = by_kind header.kind refl fragmented refl
+  where
+    Goal : Type 0
+    Goal =
+        (after ≡ between limits after.fragmented)
+        × (IsFragmentBounded limits fragmented → IsFragmentBounded limits after.fragmented)
+    by_message : (message : reader-PartialMessage) (left : Option reader-PartialMessage)
+        → (IsFragmentBounded limits fragmented → IsFragmentBounded limits left)
+        → and_then (frame_of_message limits header message) (λ frame. Ok (frame, between limits left))
+          ≡ begun (between limits fragmented) header
+        → (it : Result reader-PartialFrame receive_error-ReceiveError) → frame_of_message limits header message ≡ it
+        → Goal
+    by_message message left keeps begins (Ok other) frame_is =
+        let same : between limits left ≡ after = grind only (is, begins, frame_is) in
+        (sym same ∙ ap (λ it. between limits it.fragmented) same,
+          λ bounded. subst (λ it. IsFragmentBounded limits it.fragmented) same (keeps bounded))
+    by_message message left keeps begins (Err error) frame_is = absurd (grind only (is, begins, frame_is))
+    by_kind : (kind : Option frame-MessageKind) → header.kind ≡ kind
+        → (held : Option reader-PartialMessage) → fragmented ≡ held → Goal
+    by_kind (some kind) kind_is held held_is =
+        by_message (record { kind = kind; payload = []; checked = 0 }) fragmented (λ bounded. bounded)
+          (grind only kind_is) (frame_of_message limits header (record { kind = kind; payload = []; checked = 0 })) refl
+    by_kind none kind_is (some message) held_is =
+        by_message message none (λ _. tt) (grind only (kind_is, held_is)) (frame_of_message limits header message) refl
+    by_kind none kind_is none held_is = absurd (grind only (is, kind_is, held_is))
+
+-- A turn starts with `reader` and with `left` of the input. What they say is what the call was given.
+pub record TurnsFrom (is_masked : Bool) (start : reader-Reader) (input : List ℕ) (reader : reader-Reader)
+    (left : List ℕ) : Type 0 where
+  pub reads : next is_masked start input ≡ next is_masked reader left
+  pub same_limits : reader.limits ≡ start.limits
+  pub is_header_held : IsHeaderHeld reader.frame reader.header
+  pub is_bounded : IsBounded reader.limits reader.frame reader.fragmented
+
+-- Within a turn `frame` has arrived so far, which `reader` does not hold.
+pub record InFrame (is_masked : Bool) (start : reader-Reader) (input : List ℕ) (reader : reader-Reader)
+    (frame : reader-PartialFrame) (left : List ℕ) : Type 0 where
+  pub reads : next is_masked start input ≡ resumed is_masked (in_frame reader frame) left
+  pub same_limits : reader.limits ≡ start.limits
+  pub is_idle : reader ≡ between reader.limits reader.fragmented
+  pub is_bounded : IsFragmentBounded reader.limits reader.fragmented
+  pub will_fit : WillFit reader.limits frame
+
+mod _ {is_masked : Bool} {start : reader-Reader} {input : List ℕ} where
+  pub held_frame : {reader : reader-Reader} {left : List ℕ} (frame : reader-PartialFrame)
+      → TurnsFrom is_masked start input reader left → reader.frame ≡ some frame
+      → InFrame is_masked start input (record reader { frame = none }) frame left
+  held_frame {reader = reader} {left = left} frame turns is =
+      let idle : reader.header ≡ [] = subst (λ it. IsHeaderHeld it reader.header) is turns.is_header_held in
+      let (_, fits) = subst (IsFrameBounded reader.limits) is turns.is_bounded.0 in
+      let answer : answer_of is_masked reader ≡ in_frame (record reader { frame = none }) frame =
+        grind only (is, idle) in
+      record {
+        reads = turns.reads ∙ resumes is_masked reader left ∙ ap (λ it. resumed is_masked it left) answer;
+        same_limits = turns.same_limits;
+        is_idle = ap (λ it. record (between reader.limits reader.fragmented) { header = it }) idle;
+        is_bounded = turns.is_bounded.1;
+        will_fit = fits;
+      }
+
+  pub same_turn : {reader other : reader-Reader} {frame frame' : reader-PartialFrame} {left left' : List ℕ}
+      → InFrame is_masked start input reader frame left → other ≡ reader → frame' ≡ frame → left' ≡ left
+      → InFrame is_masked start input other frame' left'
+  same_turn turn reader_is frame_is left_is = rw reader_is (rw frame_is (rw left_is turn))
+
+  -- What a turn without a frame holds, as `header_of` reads it.
+  holds_header : {reader : reader-Reader} {left : List ℕ} → TurnsFrom is_masked start input reader left
+      → reader.frame ≡ none
+      → (reader ≡ holding is_masked reader.limits reader.fragmented reader.header)
+        × (length reader.header < header_size reader.header)
+  holds_header {reader = reader} turns is =
+      (ap (λ it. record reader { frame = it }) is,
+        subst (λ it. IsHeaderHeld it reader.header) is turns.is_header_held)
+
+  pub unread_header : {reader after : reader-Reader} {left rest : List ℕ} → TurnsFrom is_masked start input reader left
+      → reader.frame ≡ none → AreBytes left → ReadsHeader is_masked reader left (Ok none) after rest
+      → Reads is_masked start input (Ok none) after rest
+  unread_header {reader = reader} {after = after} {left = left} turns is are_bytes (none_yet, after_is, rest_is) =
+      let (same, _) = holds_header turns is in
+      turns.reads ∙ ap (λ it. next is_masked it left) same
+      ∙ header_waits is_masked reader.limits reader.fragmented left reader.header are_bytes none_yet
+      ∙ grind only (after_is, rest_is, is)
+
+  pub broken_header : {reader after : reader-Reader} {left rest : List ℕ} {error : receive_error-ReceiveError}
+      → TurnsFrom is_masked start input reader left → reader.frame ≡ none → AreBytes left
+      → ReadsHeader is_masked reader left (Err error) after rest → Reads is_masked start input (Err error) after rest
+  broken_header {reader = reader} {left = left} {error = error} turns is are_bytes (fault, limits) =
+      let (same, _) = holds_header turns is in
+      (ap (λ it. it.0) (turns.reads ∙ ap (λ it. next is_masked it left) same)
+        ∙ header_fails is_masked reader.limits reader.fragmented left reader.header error are_bytes fault,
+        limits ∙ turns.same_limits)
+
+  -- A whole header, before its frame has begun.
+  whole_header : {reader middle : reader-Reader} {left rest : List ℕ} {header : frame-Header}
+      → TurnsFrom is_masked start input reader left → reader.frame ≡ none → AreBytes left
+      → ReadsHeader is_masked reader left (Ok (some header)) middle rest
+      → (next is_masked start input ≡ resumed is_masked (after_header middle header) rest)
+        × (middle ≡ between reader.limits reader.fragmented)
+  whole_header {reader = reader} {middle = middle} {left = left} {header = header} turns is are_bytes
+      (size, whole, _, _, middle_is, rest_is, _) =
+      let (same, short) = holds_header turns is in
+      let idle : middle ≡ between reader.limits reader.fragmented = grind only (middle_is, is) in
+      (turns.reads ∙ ap (λ it. next is_masked it left) same
+        ∙ header_ends is_masked reader.limits reader.fragmented left reader.header header size are_bytes short whole
+        ∙ grind only (idle, rest_is), idle)
+
+  pub refused_frame : {reader middle after : reader-Reader} {left rest : List ℕ} {header : frame-Header}
+      {error : receive_error-ReceiveError} → TurnsFrom is_masked start input reader left → reader.frame ≡ none
+      → AreBytes left → ReadsHeader is_masked reader left (Ok (some header)) middle rest
+      → Begins middle header (Err error) after → Reads is_masked start input (Err error) after rest
+  refused_frame turns is are_bytes read (refused, limits) =
+      let (reads, idle) = whole_header turns is are_bytes read in
+      (grind only (reads, refused), limits ∙ ap (λ it. it.limits) idle ∙ turns.same_limits)
+
+  pub begun_frame : {reader middle after : reader-Reader} {left rest : List ℕ} {header : frame-Header}
+      {frame : reader-PartialFrame} → TurnsFrom is_masked start input reader left → reader.frame ≡ none
+      → AreBytes left → ReadsHeader is_masked reader left (Ok (some header)) middle rest
+      → Begins middle header (Ok frame) after → InFrame is_masked start input after frame rest
+  begun_frame {reader = reader} {middle = middle} {after = after} {header = header} {frame = frame}
+      turns is are_bytes read (begins, fits) =
+      let (reads, idle) = whole_header turns is are_bytes read in
+      let left_is = begun_leaves reader.limits reader.fragmented header frame after
+        (ap (λ it. begun it header) (sym idle) ∙ begins) in
+      let limits_are = ap (λ it. it.limits) left_is.0 in
+      record {
+        reads = grind only (reads, begins);
+        same_limits = limits_are ∙ turns.same_limits;
+        is_idle = left_is.0 ∙ ap (λ it. between it after.fragmented) (sym limits_are);
+        is_bounded =
+          subst (λ it. IsFragmentBounded it after.fragmented) (sym limits_are) (left_is.1 turns.is_bounded.1);
+        will_fit = subst (λ it. WillFit it frame) (ap (λ it. it.limits) idle ∙ sym limits_are) fits;
+      }
+
+  -- The block that `frame` takes of what is left, and that its bytes one after the other come to the same.
+  taken_block : {frame after : reader-PartialFrame} {left : List ℕ}
+      {result : Result ⊤ receive_error-ReceiveError} (rest : List ℕ)
+      → IsSound frame.message → IsSound after.message → TakesPayload frame left result after rest
+      → after.message ≡ (taken frame (take (frame.header.payload_length - frame.received) left)).message
+  taken_block {frame = frame} {after = after} {left = left} rest sound sound' ((_, kind, payload, checked), _) =
+      let part = take (frame.header.payload_length - frame.received) left in
+      let (_, extends', sound'') = taken_extends part frame sound in
+      one_extension frame.message after.message (taken frame part).message (unmasked_part frame part)
+        (kind, payload, checked) sound' extends' sound''
+
+  pub refused_payload : {reader : reader-Reader} {frame after : reader-PartialFrame} {left rest : List ℕ}
+      {error : receive_error-ReceiveError} (others : List ℕ) → InFrame is_masked start input reader frame left
+      → IsSound frame.message → IsSound after.message → TakesPayload frame left (Err error) after rest
+      → Reads is_masked start input (Err error) reader others
+  refused_payload {reader = reader} {frame = frame} {after = after} {left = left} {rest = rest} {error = error}
+      others turn sound sound' takes =
+      let missing = frame.header.payload_length - frame.received in
+      let same = taken_block rest sound sound' takes in
+      let (broken, error_is) : (is_broken after.message ≡ true) × (error ≡ InvalidUtf8) =
+        by_bool (is_broken after.message) (λ broken. (broken, grind only (takes.0.0, broken)))
+          (λ whole. absurd (grind only (takes.0.0, whole))) in
+      (ap (λ it. it.0)
+          (turn.reads ∙ ap (λ it. resumed is_masked (in_frame it frame) left) turn.is_idle
+            ∙ ap (within is_masked reader.limits reader.fragmented frame) (sym (take-append-drop missing left)))
+        ∙ payload_breaks is_masked reader.limits reader.fragmented (take missing left) (drop missing left) frame sound
+          (grind only lengths) (ap is_broken (sym same) ∙ broken)
+        ∙ ap fails (sym error_is),
+        turn.same_limits)
+
+  -- Unless it is refused, the turn goes on after the block. If the frame still lacks payload, nothing is left.
+  pub taken_payload : {reader : reader-Reader} {frame after : reader-PartialFrame} {left rest : List ℕ}
+      → InFrame is_masked start input reader frame left → frame.received ≤ frame.header.payload_length
+      → IsSound frame.message → IsSound after.message → TakesPayload frame left (Ok tt) after rest
+      → InFrame is_masked start input reader after rest × (is_broken after.message ≡ false)
+        × (after.received < after.header.payload_length → rest ≡ [])
+  taken_payload {reader = reader} {frame = frame} {after = after} {left = left} {rest = rest}
+      turn within_it sound sound' takes =
+      let missing = frame.header.payload_length - frame.received in
+      let part = take missing left in
+      let same = taken_block rest sound sound' takes in
+      let (after_is, rest_is) = takes.1 refl in
+      let whole : is_broken after.message ≡ false =
+        by_bool (is_broken after.message) (λ broken. absurd (grind only (takes.0.0, broken))) (λ whole. whole) in
+      let all : after ≡ taken frame part =
+        after_is
+        ∙ ap (λ it. record { header = frame.header; received = frame.received + length part; message = it }) same
+        ∙ sym (taken_extends part frame sound).0 in
+      let size : length after.message.payload ≡ length frame.message.payload + length part =
+        ap length takes.0.2 ∙ length-append frame.message.payload (unmasked_part frame part)
+        ∙ ap (λ it. length frame.message.payload + it)
+          (length-masked frame.header.masking_key frame.received part) in
+      let fits : length part ≤ missing = grind only lengths in
+      let header_is : after.header ≡ frame.header = ap (λ it. it.header) after_is in
+      let received_is : after.received ≡ frame.received + length part = ap (λ it. it.received) after_is in
+      (record {
+          reads =
+            turn.reads ∙ ap (λ it. resumed is_masked (in_frame it frame) left) turn.is_idle
+            ∙ ap (within is_masked reader.limits reader.fragmented frame) (sym (take-append-drop missing left))
+            ∙ payload_taken is_masked reader.limits reader.fragmented part (drop missing left) frame sound fits
+              (ap is_broken (sym same) ∙ whole)
+            ∙ ap (λ it. within is_masked reader.limits reader.fragmented it (drop missing left)) (sym all)
+            ∙ ap (within is_masked reader.limits reader.fragmented after) (sym rest_is)
+            ∙ ap (λ it. resumed is_masked (in_frame it after) rest) (sym turn.is_idle);
+          same_limits = turn.same_limits;
+          is_idle = turn.is_idle;
+          is_bounded = turn.is_bounded;
+          will_fit =
+            subst (λ it. length after.message.payload + (after.header.payload_length - after.received)
+                ≤ most_bytes reader.limits it) (sym takes.0.1)
+              (grind only (turn.will_fit, size, header_is, received_is, fits, within_it));
+        },
+        whole,
+        λ lacks. rest_is ∙ drop_of_length-le left (grind only (lengths, lacks, header_is, received_is)))
+
