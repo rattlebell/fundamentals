@@ -1,0 +1,318 @@
+-- `receive` called until it answers `None`, however the bytes are cut between the calls.
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Traits.Iterator use YieldsThen
+from Rattle.rattlebell__websocket.specs.Connections use
+    Receives, as_answer, is_reading, received, taken, unread
+from Rattle.rattlebell__websocket.specs.Frames use header_of
+from Rattle.rattlebell__websocket.specs.Lemmas.Streams use cut_fails, cut_gives, cut_waits
+from Rattle.rattlebell__websocket.specs.Receiving use
+    Answer, after_header, answer_of, expected_by, fails, finished, frame_of_message, gives, in_frame, is_broken, next,
+    waits, with_byte
+from Rattle.rattlebell__websocket.types use
+    CloseDue, Closed, Closing, Open, UnexpectedContinuation, connection-Connection, connection-State, frame-Header,
+    frame-MessageKind, limits-Limits, message-Message, reader-PartialFrame, reader-PartialMessage, reader-Reader,
+    receive_error-ReceiveError
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- A reader keeps its limits.
+
+mod _ (limits : limits-Limits) where
+  abbrev Keeps : Answer → Type 0
+  Keeps (waits reader) = reader.limits ≡ limits
+  Keeps (gives _ reader) = reader.limits ≡ limits
+  Keeps (fails _) = ⊤
+
+  either_keeps : (test : Bool) (one other : Answer) → Keeps one → Keeps other → Keeps (cond test one other)
+  either_keeps true _ _ keeps _ = keeps
+  either_keeps false _ _ _ keeps = keeps
+
+  in_frame_keeps : (reader : reader-Reader) (frame : reader-PartialFrame) → reader.limits ≡ limits
+      → Keeps (in_frame reader frame)
+  in_frame_keeps reader frame same =
+      either_keeps (is_broken frame.message) _ _ tt
+        (either_keeps (ltb frame.received frame.header.payload_length) _ _ same
+          (either_keeps frame.header.is_final _ _ (by_message (finished frame.message)) same))
+    where
+      by_message : (it : Result message-Message receive_error-ReceiveError)
+          → Keeps (elim it [ Ok message ↦ gives message reader | Err error ↦ fails error ])
+      by_message (Ok _) = same
+      by_message (Err _) = tt
+
+  after_header_keeps : (reader : reader-Reader) (header : frame-Header) → reader.limits ≡ limits
+      → Keeps (after_header reader header)
+  after_header_keeps reader header same = by_kind header.kind refl reader.fragmented refl
+    where
+      by_frame : (left : reader-Reader) → left.limits ≡ limits
+          → (it : Result reader-PartialFrame receive_error-ReceiveError)
+          → Keeps (elim it [ Ok frame ↦ in_frame left frame | Err error ↦ fails error ])
+      by_frame left same (Ok frame) = in_frame_keeps left frame same
+      by_frame _ _ (Err _) = tt
+      by_result : (message : reader-PartialMessage) (left : reader-Reader) → left.limits ≡ limits
+          → (it : Result reader-PartialFrame receive_error-ReceiveError)
+          → frame_of_message reader.limits header message ≡ it
+          → after_header reader header ≡ elim (frame_of_message reader.limits header message) [
+            | Ok frame ↦ in_frame left frame
+            | Err error ↦ fails error
+          ]
+          → Keeps (after_header reader header)
+      by_result message left same it is begins =
+          subst Keeps (sym (begins ∙ ap (λ it. elim it [
+              | Ok frame ↦ in_frame left frame
+              | Err error ↦ fails error
+            ]) is)) (by_frame left same it)
+      by_kind : (kind : Option frame-MessageKind) → header.kind ≡ kind → (held : Option reader-PartialMessage)
+          → reader.fragmented ≡ held → Keeps (after_header reader header)
+      by_kind (some kind) kind_is held _ =
+          let message : reader-PartialMessage = record { kind = kind; payload = []; checked = 0 } in
+          by_result message reader same (frame_of_message reader.limits header message) refl
+            (grind only kind_is)
+      by_kind none kind_is (some message) held_is =
+          by_result message (record reader { fragmented = none }) same (frame_of_message reader.limits header message)
+            refl (grind only (kind_is, held_is))
+      by_kind none kind_is none held_is =
+          let refused : fails UnexpectedContinuation ≡ after_header reader header = grind only (kind_is, held_is) in
+          subst Keeps refused tt
+
+  answer_keeps : (is_masked : Bool) (reader : reader-Reader) → reader.limits ≡ limits
+      → Keeps (answer_of is_masked reader)
+  answer_keeps is_masked reader same = by_frame reader.frame refl
+    where
+      by_header : (it : Result (Option (frame-Header × ℕ)) receive_error-ReceiveError) → Keeps (elim it [
+            | Err error ↦ fails error
+            | Ok none ↦ waits reader
+            | Ok (some (header, _)) ↦ after_header (record reader { header = [] }) header
+          ])
+      by_header (Err _) = tt
+      by_header (Ok none) = same
+      by_header (Ok (some (header, _))) = after_header_keeps (record reader { header = [] }) header same
+      by_frame : (it : Option reader-PartialFrame) → reader.frame ≡ it → Keeps (answer_of is_masked reader)
+      by_frame (some frame) is =
+          subst Keeps (grind only is) (in_frame_keeps (record reader { header = []; frame = none }) frame same)
+      by_frame none is =
+          subst Keeps (grind only is) (by_header (header_of (expected_by is_masked reader) reader.header))
+
+  next_keeps : (is_masked : Bool) (input : List ℕ) (reader : reader-Reader) → reader.limits ≡ limits
+      → Keeps (next is_masked reader input).0
+  next_keeps is_masked [] reader same = answer_keeps is_masked reader same
+  next_keeps is_masked (byte ∷ rest) reader same =
+      by_answer (answer_of is_masked reader) (answer_keeps is_masked reader same)
+        λ after keeps. next_keeps is_masked rest (with_byte after byte) (byte_keeps after after.frame refl ∙ keeps)
+    where
+      by_answer : (it : Answer) → Keeps it
+          → ((after : reader-Reader) → after.limits ≡ limits
+            → Keeps (next is_masked (with_byte after byte) rest).0)
+          → let said : Answer × List ℕ = elim it [
+              | waits after ↦ next is_masked (with_byte after byte) rest
+              | gives message after ↦ (gives message after, byte ∷ rest)
+              | fails error ↦ (fails error, byte ∷ rest)
+            ] in
+            Keeps said.0
+      by_answer (waits after) keeps later = later after keeps
+      by_answer (gives _ _) keeps _ = keeps
+      by_answer (fails _) _ _ = tt
+      byte_keeps : (after : reader-Reader) (frame : Option reader-PartialFrame) → after.frame ≡ frame
+          → (with_byte after byte).limits ≡ after.limits
+      byte_keeps after (some _) is = grind only is
+      byte_keeps after none is = grind only is
+
+-- ---- One call. A step of `Receives` is decided by what the connection answers and leaves unread.
+
+abbrev Call : (R : Type 0) → Type 0
+Call R = connection-Connection R × List ℕ
+
+mod _ {R : Type 0} (is_masked : Bool) where
+  -- Two calls that nobody can tell apart.
+  abbrev Alike : (one other : Call R) → Type 0
+  Alike one other =
+      (received is_masked one.0 one.1 ≡ received is_masked other.0 other.1)
+      × (unread is_masked one.0 one.1 ≡ unread is_masked other.0 other.1)
+
+  -- Once a connection reads no more, its input plays no part.
+  deaf : (connection : connection-Connection R) (one other : List ℕ) → is_reading connection.state ≡ false
+      → Alike (connection, one) (connection, other)
+  deaf connection one other is_deaf = (grind only is_deaf, grind only is_deaf)
+
+  -- An error ends the reading.
+  error_ends : (before after : connection-Connection R) (input : List ℕ) (error : receive_error-ReceiveError)
+      → received is_masked before input ≡ (Err error, after) → is_reading after.state ≡ false
+  error_ends before after input error is = by_bool (is_reading before.state)
+      (λ reads. by_answer (next is_masked before.reader input).0 (grind only (is, reads)))
+      (λ is_deaf. absurd (grind only (is, is_deaf)))
+    where
+      by_answer : (it : Answer) → taken before it ≡ (Err error, after) → is_reading after.state ≡ false
+      by_answer (waits _) taken_is = absurd (grind only taken_is)
+      by_answer (gives _ _) taken_is = absurd (grind only taken_is)
+      by_answer (fails fault) taken_is = by_state before.state refl (ap (λ it. it.1.state) taken_is)
+        where
+          by_state : (state : connection-State) → before.state ≡ state
+              → (taken before (fails fault)).1.state ≡ after.state → is_reading after.state ≡ false
+          by_state Open state_is ends = grind only (state_is, ends)
+          by_state Closing state_is ends = grind only (state_is, ends)
+          by_state CloseDue state_is ends = grind only (state_is, ends)
+          by_state Closed state_is ends = grind only (state_is, ends)
+
+  abbrev Item : Type 0
+  Item = Result message-Message receive_error-ReceiveError
+
+  same_item : (one other : Option Item) → as_answer one ≡ as_answer other → one ≡ other
+  same_item none none _ = refl
+  same_item none (some (Ok _)) is = absurd (grind only is)
+  same_item none (some (Err _)) is = absurd (grind only is)
+  same_item (some (Ok _)) none is = absurd (grind only is)
+  same_item (some (Ok _)) (some (Ok _)) is = grind only is
+  same_item (some (Ok _)) (some (Err _)) is = absurd (grind only is)
+  same_item (some (Err _)) none is = absurd (grind only is)
+  same_item (some (Err _)) (some (Ok _)) is = absurd (grind only is)
+  same_item (some (Err _)) (some (Err _)) is = grind only is
+
+  step_alike : (one other : Call R) (item item' : Option Item) (after after' : Call R) → Alike one other
+      → Receives is_masked one item after → Receives is_masked other item' after'
+      → (item ≡ item') × (after.0 ≡ after'.0) × Alike after after'
+  step_alike one other item item' after after' alike step step' = (same, connections, by_item item refl)
+    where
+      calls : ◌≡◌ {A = Result (Option message-Message) receive_error-ReceiveError × connection-Connection R}
+        (as_answer item, after.0) (as_answer item', after'.0)
+      calls = step.0 ∙ alike.0 ∙ sym step'.0
+      same : item ≡ item'
+      same = same_item item item' (ap (λ it. it.0) calls)
+      connections : after.0 ≡ after'.0
+      connections = ap (λ it. it.1) calls
+      by_inputs : after.1 ≡ after'.1 → Alike after after'
+      by_inputs inputs =
+          subst (λ it. Alike after (it, after'.1)) connections
+            (subst (λ it. Alike after (after.0, it)) inputs (refl, refl))
+      by_item : (it : Option Item) → item ≡ it → Alike after after'
+      by_item none is = by_inputs (grind only (step.1, step'.1, alike.1, is, same))
+      by_item (some (Ok _)) is = by_inputs (grind only (step.1, step'.1, alike.1, is, same))
+      by_item (some (Err error)) is =
+          subst (λ it. Alike after (it, after'.1)) connections
+            (deaf after.0 after.1 after'.1 (error_ends one.0 after.0 one.1 error (grind only (step.0, is))))
+
+  -- ---- Many calls.
+
+  runs_alike : (items all : List Item) (one other after after' : Call R) → Alike one other
+      → YieldsThen (Receives is_masked) one items none after → YieldsThen (Receives is_masked) other all none after'
+      → (all ≡ items) × (after'.0 ≡ after.0)
+  runs_alike [] [] one other after after' alike (next, same, ends) (next', same', ends') =
+      let (_, connections, _) =
+        step_alike next next' none none after after'
+          (subst (λ it. Alike it next') same.lower (subst (Alike one) same'.lower alike)) ends ends' in
+      (refl, sym connections)
+  runs_alike [] (other_item ∷ _) one other after after' alike (next, same, ends) (_, (next', step, _), _) =
+      let (items, _, _) =
+        step_alike next other none (some other_item) after next' (subst (λ it. Alike it other) same.lower alike)
+          ends step in
+      absurd (grind only items)
+  runs_alike (item ∷ _) [] one other after after' alike (_, (next, step, _), _) (next', same', ends') =
+      let (items, _, _) =
+        step_alike one next' (some item) none next after' (subst (Alike one) same'.lower alike) step ends' in
+      absurd (grind only items)
+  runs_alike (item ∷ items) (item' ∷ all) one other after after' alike
+      (last, (next, step, others), ends) (last', (next', step', others'), ends') =
+      let (same, _, later) = step_alike one other (some item) (some item') next next' alike step step' in
+      let (rest, connections) =
+        runs_alike items all next next' after after' later (last, others, ends) (last', others', ends') in
+      (grind only (same, rest), connections)
+
+  -- ---- The bytes of one call and of the next in a single call.
+
+  taken_from : (connection : connection-Connection R) (reader : reader-Reader)
+      → reader.limits ≡ connection.reader.limits → (it : Answer)
+      → taken (record connection { reader = reader }) it ≡ taken connection it
+  taken_from _ _ _ (waits _) = refl
+  taken_from _ _ _ (gives _ _) = refl
+  taken_from connection reader same (fails error) = by_state connection.state refl
+    where
+      by_state : (state : connection-State) → connection.state ≡ state
+          → taken (record connection { reader = reader }) (fails error) ≡ taken connection (fails error)
+      by_state Open is = grind only (is, same)
+      by_state Closing is = grind only (is, same)
+      by_state CloseDue is = grind only (is, same)
+      by_state Closed is = grind only (is, same)
+
+  waits_joined : (start middle : Call R) (back : List ℕ) → Receives is_masked start none middle
+      → Alike (start.0, start.1 ++ back) (middle.0, back)
+  waits_joined start middle back (calls, _) = by_bool (is_reading start.0.state)
+      (λ reads. by_answer reads (next is_masked start.0.reader start.1) refl)
+      (λ is_deaf.
+        let same : start.0 ≡ middle.0 = grind only (calls, is_deaf) in
+        subst (λ it. Alike (start.0, start.1 ++ back) (it, back)) same (deaf start.0 (start.1 ++ back) back is_deaf))
+    where
+      by_answer : is_reading start.0.state ≡ true → (it : Answer × List ℕ)
+          → next is_masked start.0.reader start.1 ≡ it → Alike (start.0, start.1 ++ back) (middle.0, back)
+      by_answer reads (waits after, left) is =
+          let same : record start.0 { reader = after } ≡ middle.0 = grind only (calls, reads, is) in
+          let (_, goes_on) = cut_waits is_masked start.1 back start.0.reader after left is in
+          let limits : after.limits ≡ start.0.reader.limits =
+            subst (λ it. Keeps start.0.reader.limits it.0) is
+              (next_keeps start.0.reader.limits is_masked start.1 start.0.reader refl) in
+          subst (λ it. Alike (start.0, start.1 ++ back) (it, back)) same
+            (grind only (reads, goes_on, taken_from start.0 after limits (next is_masked after back).0),
+              grind only (reads, goes_on))
+      by_answer reads (gives _ _, _) is = absurd (grind only (calls, reads, is))
+      by_answer reads (fails _, _) is = absurd (grind only (calls, reads, is))
+
+  no_none : (item : Item) → as_answer (some item) ≡ Ok none → ⊥
+  no_none (Ok _) is = grind only is
+  no_none (Err _) is = grind only is
+
+  step_joined : (start next_call : Call R) (item : Item) (back : List ℕ)
+      → Receives is_masked start (some item) next_call
+      → Receives is_masked (start.0, start.1 ++ back) (some item) (next_call.0, next_call.1 ++ back)
+  step_joined start next_call item back (calls, leaves) = by_bool (is_reading start.0.state)
+      (λ reads. by_answer reads (next is_masked start.0.reader start.1) refl)
+      (λ is_deaf. absurd (no_none item (grind only (calls, is_deaf))))
+    where
+      Goal : Type 0
+      Goal = Receives is_masked (start.0, start.1 ++ back) (some item) (next_call.0, next_call.1 ++ back)
+      by_answer : is_reading start.0.state ≡ true → (it : Answer × List ℕ)
+          → next is_masked start.0.reader start.1 ≡ it → Goal
+      by_answer reads (waits _, _) is = absurd (no_none item (grind only (calls, reads, is)))
+      by_answer reads (gives message after, left) is =
+          let joins = cut_gives is_masked start.1 back start.0.reader message after left is in
+          let item_is : item ≡ Ok message = by_item item (grind only (calls, reads, is)) in
+          (calls ∙ grind only (reads, is, joins), grind only (item_is, leaves, reads, is, joins))
+        where
+          by_item : (it : Item) → as_answer (some it) ≡ Ok (some message) → it ≡ Ok message
+          by_item (Ok _) same = grind only same
+          by_item (Err _) same = absurd (grind only same)
+      by_answer reads (fails error, left) is =
+          let joins = cut_fails is_masked start.1 back start.0.reader error left is in
+          let item_is : item ≡ Err error = by_item item (grind only (calls, reads, is)) in
+          (calls ∙ grind only (reads, is, joins), grind only item_is)
+        where
+          by_item : (it : Item) → as_answer (some it) ≡ Err error → it ≡ Err error
+          by_item (Ok _) same = absurd (grind only same)
+          by_item (Err _) same = grind only same
+
+  pub runs_joined : (items later all : List Item) (start middle after other after' : Call R) (back : List ℕ)
+      → YieldsThen (Receives is_masked) start items none middle
+      → YieldsThen (Receives is_masked) (middle.0, back) later none after
+      → Alike (start.0, start.1 ++ back) other
+      → YieldsThen (Receives is_masked) other all none after'
+      → (all ≡ items ++ later) × (after'.0 ≡ after.0)
+  runs_joined [] later all start middle after other after' back (next, same, ends) behind alike whole =
+      let (calls, leaves) =
+        waits_joined start middle back (subst (λ it. Receives is_masked it none middle) (sym same.lower) ends) in
+      runs_alike later all (middle.0, back) other after after' (sym calls ∙ alike.0, sym leaves ∙ alike.1) behind whole
+  runs_joined (item ∷ _) later [] start middle after other after' back (_, (next, step, _), _) behind alike
+      (next', same', ends') =
+      let (items, _, _) =
+        step_alike (start.0, start.1 ++ back) next' (some item) none (next.0, next.1 ++ back) after'
+          (subst (Alike (start.0, start.1 ++ back)) same'.lower alike) (step_joined start next item back step) ends' in
+      absurd (grind only items)
+  runs_joined (item ∷ items) later (item' ∷ all) start middle after other after' back
+      (last, (next, step, others), ends) behind alike (last', (next', step', others'), ends') =
+      let (same, _, alike') =
+        step_alike (start.0, start.1 ++ back) other (some item) (some item') (next.0, next.1 ++ back) next' alike
+          (step_joined start next item back step) step' in
+      let (rest, connections) =
+        runs_joined items later all next middle after next' after' back (last, others, ends) behind alike'
+          (last', others', ends') in
+      (grind only (same, rest), connections)

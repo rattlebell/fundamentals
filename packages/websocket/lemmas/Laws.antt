@@ -1,1 +1,126 @@
--- The laws a caller can rely on, with the words that only they are stated in.
+-- Laws of whole conversations. For a caller:
+--
+-- - `masked-masked`: a mask put on twice is off again.
+-- - `received_as_sent`: the peer receives a message as it was sent, and leaves the bytes behind it unread.
+-- - `cut_waits`, `cut_gives`, `cut_fails`: one call that reads on says the same as one that has all bytes at once.
+-- - `cut_anywhere`: calls until `None` give the same messages, the same error, and the same connection, however the
+--   bytes are cut.
+-- - `refused_at_once`: a text is refused before the first byte that comes too late, and not earlier.
+-- - `handshake_completes`: a server reads what a client writes, and the client takes its answer.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Traits.Iterator use YieldsThen
+from Rattle.rattlebell__base64.specs use AllBytes
+from Rattle.rattlebell__websocket.specs.Connections use
+    Fits, IsWellFormed, Receives, is_reading, is_too_long, kind_and_payload, may_send, received, sent, told, unread
+from Rattle.rattlebell__websocket.specs.Fields use is_token, required
+from Rattle.rattlebell__websocket.specs.Frames use IsMask, frame_of, has_key
+from Rattle.rattlebell__websocket.specs.Handshakes use
+    TellsKey, acceptance_fields, first_in, key_name, key_of, offer_of, request_fields, request_of, response_of
+from Rattle.rattlebell__websocket.specs.Lemmas.Calls use runs_joined
+from Rattle.rattlebell__websocket.specs.Lemmas.Completing use key_kept, offer_kept, request_read, response_read
+from Rattle.rattlebell__websocket.specs.Lemmas.RoundTrip use message_read
+from Rattle.rattlebell__websocket.specs.Lemmas.Utf8 use completed, front_begins, whole_begins
+from Rattle.rattlebell__websocket.specs.Receiving use answer_of, begins_utf8, fails, fresh_reader, is_text
+from Rattle.rattlebell__websocket.types use
+    InvalidUtf8, client_handshake-ClientHandshake, connection-Connection, message-Message, reader-PartialFrame,
+    reader-Reader, receive_error-ReceiveError
+from RattleGenerated.Prelude use Ok, Result
+from RattleLanguage.Options use all
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌
+from std.Logic use ◌↔◌, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub from Rattle.rattlebell__websocket.specs.Lemmas.Completing use written_are
+pub from Rattle.rattlebell__websocket.specs.Lemmas.Masking use masked-masked
+pub from Rattle.rattlebell__websocket.specs.Lemmas.Streams use cut_fails, cut_gives, cut_waits
+
+-- ---- A message that is sent.
+
+-- The types of Rust keep each premise on the message and the key: a `String` is UTF-8, a `Vec` has fewer than 2^63
+-- bytes, and a key has 4. The peer is between two messages, as it is after each message that this package writes, and
+-- is so again afterwards.
+pub received_as_sent : {R S : Type 0} (sender after : connection-Connection R) (peer : connection-Connection S)
+    (message : message-Message) (key : Option (List ℕ)) (frame rest : List ℕ)
+    → sent message key sender ≡ (Ok frame, after)
+    → IsWellFormed message → length (kind_and_payload message).1 < 2 ^ 63 → IsMask key → AllBytes (frame ++ rest)
+    → is_reading peer.state ≡ true → peer.reader ≡ fresh_reader peer.reader.limits → Fits peer.reader.limits message
+    → (received (has_key key) peer (frame ++ rest) ≡ (Ok (some message), told message peer))
+      × (unread (has_key key) peer (frame ++ rest) ≡ rest)
+      × ((told message peer).reader ≡ fresh_reader peer.reader.limits)
+received_as_sent sender after peer message key frame rest is sound small is_mask are_bytes reads ready fits =
+    let written = frame_of (kind_and_payload message).0 (kind_and_payload message).1 key in
+    let (short, same) : (is_too_long message ≡ false) × (written ≡ frame) =
+      by_bool (may_send sender.state message)
+        (λ may. by_bool (is_too_long message) (λ long. absurd (grind only (is, may, long)))
+          (λ short. (short, grind only (is, may, short))))
+        (λ may_not. absurd (grind only (is, may_not))) in
+    let read = message_read message key rest peer.reader.limits sound short fits small is_mask
+      (subst (λ it. AllBytes (it ++ rest)) (sym same) are_bytes) in
+    (grind only (read, same, reads, ready), grind only (read, same, reads, ready), still_ready message)
+  where
+    still_ready : (it : message-Message) → (told it peer).reader ≡ fresh_reader peer.reader.limits
+    still_ready (message-Message.Text _) = ready
+    still_ready (message-Message.Binary _) = ready
+    still_ready (message-Message.Ping _) = ready
+    still_ready (message-Message.Pong _) = ready
+    still_ready (message-Message.Close _) = grind only reads
+
+-- ---- Bytes that are cut.
+
+-- A caller hands over `front`, calls `receive` until `None`, and does the same with `back`: the items are those of
+-- both at once, and so is the connection. An item is a message, or the error that ends the reading.
+pub cut_anywhere : {R : Type 0} (is_masked : Bool) (before middle after after' : connection-Connection R)
+    (front back left rest rest' : List ℕ) (items later all : List (Result message-Message receive_error-ReceiveError))
+    → YieldsThen (Receives is_masked) (before, front) items none (middle, left)
+    → YieldsThen (Receives is_masked) (middle, back) later none (after, rest)
+    → YieldsThen (Receives is_masked) (before, front ++ back) all none (after', rest')
+    → (all ≡ items ++ later) × (after' ≡ after)
+cut_anywhere is_masked before middle after after' front back left rest rest' items later all runs behind whole =
+    runs_joined is_masked items later all (before, front) (middle, left) (after, rest) (before, front ++ back)
+      (after', rest') back runs behind (refl, refl) whole
+
+-- ---- A text that is no UTF-8.
+
+-- Before each byte the reader says what the bytes so far come to. While more of a text is due, it refuses the text
+-- just when nothing that may follow makes it whole.
+pub refused_at_once : (is_masked : Bool) (reader : reader-Reader) (frame : reader-PartialFrame)
+    → reader.frame ≡ some frame → is_text frame.message.kind ≡ true
+    → frame.received < frame.header.payload_length
+    → (answer_of is_masked reader ≡ fails InvalidUtf8)
+      ↔ ((rest : List ℕ) → is_utf8 (frame.message.payload ++ rest) ≢ true)
+refused_at_once is_masked reader frame held text due = by_bool (begins_utf8 frame.message.payload)
+    (λ begins.
+      let (rest, whole) = completed frame.message.payload begins in
+      (λ refused. absurd (grind only (refused, held, text, due, begins)), λ never. absurd (never rest whole)))
+    λ broken.
+      (λ _ rest whole. absurd (grind only (broken,
+          front_begins frame.message.payload rest (whole_begins (frame.message.payload ++ rest) whole))),
+        λ _. grind only (held, text, broken))
+
+-- ---- The handshake.
+
+-- The client offers `offer` under a fresh nonce. The server reads the key and that offer, and answers with the first
+-- subprotocol of it that is in `supported`, which the client takes. By `written_are` the fields that one side answers
+-- are those that the other reads.
+pub handshake_completes : (nonce : List ℕ) (texts offer supported : List (List ℕ))
+    → AllBytes nonce → length nonce ≡ 16 → offer_of texts ≡ Ok offer
+    → let key = key_of nonce in
+      let client : client_handshake-ClientHandshake = record { key = record { text = key }; subprotocols = offer } in
+      let chosen = first_in offer supported in
+      TellsKey true (required (request_fields client) key_name)
+      × (request_of (request_fields client) true
+        ≡ Ok (record { key = record { text = key }; subprotocols = offer; origin = none }))
+      × (response_of client 101 (acceptance_fields key chosen) ≡ Ok chosen)
+handshake_completes nonce texts offer supported are_bytes is_16 is =
+    let (same, are) = offer_kept [] texts offer is in
+    let are_tokens = subst (λ it. all is_token it ≡ true) (sym same) are in
+    let (key_is, request_is) = request_read (key_of nonce) offer (key_kept nonce) are_tokens
+      (ap offer_of same ∙ is) in
+    (subst (TellsKey true) (sym key_is) (λ _. (nonce, (are_bytes, refl), is_16), λ _. refl), request_is,
+      response_read (key_of nonce) offer supported are_tokens)
