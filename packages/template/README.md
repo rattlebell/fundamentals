@@ -25,8 +25,8 @@ brings the text of each template and sends the page.
 - After an `insert` or a `with`, `get` finds the new value under its name and what it found before under every other.
 - A collected record holds what its pairs leave, set one after the other, so of a repeated name the last value stays.
 
-Not proven: what `parse` and `render` answer, and with it how a value is escaped, which is tested; the text of `Debug`;
-any text for a hole with options such as `{:>60}`; and that the memory and the stack suffice.
+Not proven: what `parse`, `Templates::get`, and `render` answer, and with it how a value is escaped, which is tested;
+the text of `Debug`; any text for a hole with options such as `{:>60}`; and that the memory and the stack suffice.
 
 ## Example
 
@@ -173,8 +173,8 @@ What the escaping does not cover:
   loops that write nothing.
 - The set itself has no limit on its size: its parse takes time and memory in proportion to the texts.
 - A drop, a clone, a comparison, a hash, and `Debug` of a `Value` recurse once per level of its nesting, so bound the
-  nesting of a value that you build from hostile input. Those of `Templates` recurse too, no deeper than `max_depth`
-  lets a template nest.
+  nesting of a value that you build from hostile input. The drop of `Templates` recurses too, no deeper than `max_depth`
+  lets a template nest; its comparison, its hash, and its `Debug` read the names, the texts, and the limits alone.
 
 ## Lawful traits
 
