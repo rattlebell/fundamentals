@@ -1,0 +1,151 @@
+-- The TZ string of POSIX with the extension of RFC 9636, section 3.3.2: `std offset dst offset, start / time, end /
+-- time`. Each word says what the text from `index` on holds and where the rest starts, or the first fault.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from Rattle.core.specs.Numbers.Decimal use value_after
+from Rattle.core.specs.Text.Char use is_ascii_alphabetic, is_ascii_digit
+from Rattle.rattlebell__datetime.specs.Checks use checked
+from Rattle.rattlebell__timezone.specs.Offset use is_designation, is_designation_byte, local_type
+from Rattle.rattlebell__timezone.specs.Rule use IsRuleOf
+from Rattle.rattlebell__timezone.specs.Steps use run_at, then
+from Rattle.rattlebell__timezone.specs.TimeZone use Zone, zone_of
+from Rattle.rattlebell__timezone.types use
+    rule-Rule as Rule, rule-YearlyDate as YearlyDate, rule-YearlyTime as YearlyTime,
+    tz_string-TzStringError as TzStringError, tz_string-TzStringErrorKind as TzStringErrorKind
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use neg_ℤ, pos, ℤ, ◌+ℤ◌
+from native.Bool use eqb, leb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+abbrev pub tz_fault : TzStringErrorKind → (index : ℕ) → TzStringError
+tz_fault kind index = record { kind = kind; index = index; }
+
+abbrev pub is_next : (byte : ℕ) (text : List ℕ) (index : ℕ) → Bool
+is_next byte text index = elim (get_elem? text index) [ some it ↦ eqb it byte | none ↦ false ]
+
+abbrev pub is_over : (text : List ℕ) (index : ℕ) → Bool
+is_over text index = elim (get_elem? text index) [ some _ ↦ false | none ↦ true ]
+
+abbrev pub unexpected : (text : List ℕ) (index : ℕ) → TzStringError
+unexpected text index =
+    tz_fault (cond (is_over text index) TzStringErrorKind.UnexpectedEnd TzStringErrorKind.UnexpectedByte) index
+
+abbrev pub symbol : (byte : ℕ) (text : List ℕ) (index : ℕ) → Result ℕ TzStringError
+symbol byte text index = cond (is_next byte text index) (Ok (index + 1)) (Err (unexpected text index))
+
+-- One digit or more, however many.
+abbrev pub number : (least most : ℕ) (text : List ℕ) (index : ℕ) → Result (ℕ × ℕ) TzStringError
+number least most text index =
+    let digits = run_at is_ascii_digit text index in
+    let value = value_after 0 digits in
+    cond (eqb (length digits) 0) (Err (unexpected text index))
+      (checked [ (leb least value && leb value most, tz_fault TzStringErrorKind.NumberOutOfRange index) ]
+        (value, index + length digits))
+
+-- `hh`, `hh:mm`, or `hh:mm:ss`, in seconds.
+abbrev pub clock_time : (most_hours : ℕ) (text : List ℕ) (index : ℕ) → Result (ℕ × ℕ) TzStringError
+clock_time most_hours text index =
+    then (number 0 most_hours text index) λ (hours, index).
+    cond (is_next 0x3a text index)
+      (then (number 0 59 text (index + 1)) λ (minutes, index).
+        cond (is_next 0x3a text index)
+          (then (number 0 59 text (index + 1)) λ (seconds, index).
+            Ok (hours * 3600 + minutes * 60 + seconds, index))
+          (Ok (hours * 3600 + minutes * 60, index)))
+      (Ok (hours * 3600, index))
+
+-- The sign counts for all of it.
+abbrev pub signed_time : (most_hours : ℕ) (text : List ℕ) (index : ℕ) → Result (ℤ × ℕ) TzStringError
+signed_time most_hours text index =
+    let is_negative = is_next 0x2d text index in
+    let has_sign = is_negative || is_next 0x2b text index in
+    then (clock_time most_hours text (index + cond has_sign 1 0)) λ (seconds, index).
+    Ok (cond is_negative (neg_ℤ (pos seconds)) (pos seconds), index)
+
+-- The text counts an offset west of Greenwich, everything else here counts it east.
+abbrev pub offset_at : (text : List ℕ) (index : ℕ) → Result (ℤ × ℕ) TzStringError
+offset_at text index = then (signed_time 24 text index) λ (seconds, index). Ok (neg_ℤ seconds, index)
+
+abbrev pub named : (name : List ℕ) (index next : ℕ) → Result (List ℕ × ℕ) TzStringError
+named name index next =
+    checked [ (is_designation name, tz_fault TzStringErrorKind.DesignationLength index) ] (name, next)
+
+-- Letters alone, or letters, digits, `+`, and `-` between `<` and `>`.
+abbrev pub designation_at : (text : List ℕ) (index : ℕ) → Result (List ℕ × ℕ) TzStringError
+designation_at text index =
+    cond (is_next 0x3c text index)
+      (let name = run_at is_designation_byte text (index + 1) in
+        then (symbol 0x3e text (index + 1 + length name)) λ next. named name (index + 1) next)
+      (let name = run_at is_ascii_alphabetic text index in
+        cond (eqb (length name) 0) (Err (unexpected text index)) (named name index (index + length name)))
+
+abbrev pub date_at : (text : List ℕ) (index : ℕ) → Result (YearlyDate × ℕ) TzStringError
+date_at text index =
+    cond (is_next 0x4a text index)
+      (then (number 1 365 text (index + 1)) λ (day, index). Ok (YearlyDate.CommonDay day, index))
+      (cond (is_next 0x4d text index)
+        (then (number 1 12 text (index + 1)) λ (month, index).
+          then (symbol 0x2e text index) λ index.
+          then (number 1 5 text index) λ (week, index).
+          then (symbol 0x2e text index) λ index.
+          then (number 0 6 text index) λ (weekday, index).
+          Ok (YearlyDate.WeekdayOfMonth month week weekday, index))
+        (then (number 0 365 text index) λ (days, index). Ok (YearlyDate.DaysAfterNewYear days, index)))
+
+-- 02:00 where the text names no time.
+abbrev pub yearly_time_at : (text : List ℕ) (index : ℕ) → Result (YearlyTime × ℕ) TzStringError
+yearly_time_at text index =
+    then (date_at text index) λ (date, index).
+    cond (is_next 0x2f text index)
+      (then (signed_time 167 text (index + 1)) λ (seconds, index).
+        Ok (record { date = date; seconds = seconds; }, index))
+      (Ok (record { date = date; seconds = pos 7200; }, index))
+
+-- An hour ahead of standard time where the text names no offset.
+abbrev pub daylight_offset_at : (standard : ℤ) (text : List ℕ) (index : ℕ) → Result (ℤ × ℕ) TzStringError
+daylight_offset_at standard text index =
+    cond (is_over text index || is_next 0x2c text index) (Ok (standard +ℤ pos 3600, index)) (offset_at text index)
+
+-- What the whole text says, with nothing after it.
+abbrev pub described : (text : List ℕ) → Result Rule TzStringError
+described text =
+    then (designation_at text 0) λ (name, index).
+    then (offset_at text index) λ (offset, index).
+    let standard = local_type offset false name in
+    cond (is_over text index) (Ok (Rule.Fixed standard)) (
+      then (designation_at text index) λ (name, index).
+      then (daylight_offset_at offset text index) λ (ahead, index).
+      cond (is_over text index) (Err (tz_fault TzStringErrorKind.MissingDates index)) (
+        then (symbol 0x2c text index) λ index.
+        then (yearly_time_at text index) λ (start, index).
+        then (symbol 0x2c text index) λ index.
+        then (yearly_time_at text index) λ (end, index).
+        cond (is_over text index)
+          (Ok (Rule.Yearly (record {
+            standard = standard;
+            daylight = local_type ahead true name;
+            start = start;
+            end = end;
+          })))
+          (Err (unexpected text index))))
+
+-- The rule that a description comes to: that of its two dates is one local time for ever where only one has room.
+abbrev pub ComesTo : Rule → Rule → Type 0
+ComesTo (Rule.Fixed type) rule = rule ≡ Rule.Fixed type
+ComesTo (Rule.Yearly yearly) rule = IsRuleOf yearly rule
+
+abbrev pub ReadsAsRule : (text : List ℕ) → Result Rule TzStringError → Type 0
+ReadsAsRule text result =
+    elim (described text) [
+      Err error ↦ result ≡ Err error
+    | Ok description ↦ (rule : Rule) × ComesTo description rule × (result ≡ Ok rule) ]
+
+abbrev pub ReadsTzString : (text : List ℕ) → Result Zone TzStringError → Type 0
+ReadsTzString text result =
+    elim (described text) [
+      Err error ↦ result ≡ Err error
+    | Ok description ↦ (rule : Rule) × ComesTo description rule × (result ≡ Ok (zone_of rule)) ]

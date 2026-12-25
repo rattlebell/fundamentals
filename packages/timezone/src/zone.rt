@@ -4,6 +4,7 @@
 //! and local time in it.
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::marker::Model;
 
 use rattlebell__datetime::{DateTime, RangeError};
 
@@ -27,6 +28,14 @@ pub struct TimeZone {
     /// change, or `DateTime::MIN` without one.
     rule_from: DateTime,
     rule: Rule,
+    ghost in_order: { specs.IsZone (record { ended = ended; rule_from = rule_from; rule = rule; }) },
+}
+
+// A contract sees a zone as its fields, and the comments on them as the facts of `IsZone`.
+impl Model for TimeZone {
+    ghost Value = { specs.Zone };
+    ghost TimeZone = { λ ended rule_from rule. record { ended = ended; rule_from = rule_from; rule = rule; } };
+    ghost facts = { specs.IsZone };
 }
 
 /// A local time and the change that ended it, which lies after `DateTime::MIN`.
@@ -49,12 +58,17 @@ impl TimeZone {
     pub const CYCLE_SECONDS: i64 = SECONDS_PER_CYCLE;
 
     /// UTC, with the designation `UTC` and no change.
-    pub fn utc() -> TimeZone {
+    pub fn utc() -> TimeZone
+        ensures { result ≡ specs.utc }
+    {
         TimeZone::from_rule(Rule::Fixed(LocalTimeType::utc()))
     }
 
     /// The zone that follows `rule` for all time.
-    pub(crate) fn from_rule(rule: Rule) -> TimeZone {
+    pub(crate) fn from_rule(rule: Rule) -> TimeZone
+        requires { specs.IsRule rule }
+        ensures { result ≡ specs.zone_of rule }
+    {
         TimeZone { ended: Vec::new(), rule_from: DateTime::MIN, rule }
     }
 
@@ -64,50 +78,58 @@ impl TimeZone {
         first: LocalTimeType,
         transitions: Vec<Transition>,
         rule: Rule,
-    ) -> TimeZone {
-        let mut zone = TimeZone::from_rule(rule);
+    ) -> TimeZone
+        requires is_rule { specs.IsRule rule }
+        requires in_range { specs.AreInRange transitions }
+        requires in_order { specs.NeverFall transitions }
+        requires goes_on { specs.GoesOn transitions rule }
+        ensures { specs.Follows first transitions rule result }
+    {
+        let mut ended: Vec<Ended> = Vec::new();
+        let mut rule_from = DateTime::MIN;
         let mut current = first;
         for transition in transitions {
             let at = match DateTime::from_unix(transition.at, 0) {
                 Ok(at) => at,
                 Err(_) if transition.at < 0 => DateTime::MIN,
-                Err(_) => {
-                    // The rule starts after the last year, so no instant ever asks it.
-                    zone.rule = Rule::Fixed(current);
-                    return zone;
-                }
+                // The rule starts after the last year, so no instant ever asks it.
+                Err(_) => return TimeZone { ended, rule_from, rule: Rule::Fixed(current) },
             };
-            zone.rule_from = at;
+            rule_from = at;
             // Leap seconds can bring two transitions to one instant, where the later one counts.
-            if zone.ended.last().is_some_and(|ended| ended.end == at) {
-                if let Some(ended) = zone.ended.pop() {
-                    current = ended.local_type;
+            if ended.last().is_some_and(|last| last.end.eq(&at)) {
+                if let Some(last) = ended.pop() {
+                    current = last.local_type;
                 }
             }
             // A change at the first instant ends nothing.
-            if transition.local_type != current && at > DateTime::MIN {
-                zone.ended.push(Ended { local_type: current, end: at });
+            if !transition.local_type.eq(&current) && at.gt(&DateTime::MIN) {
+                ended.push(Ended { local_type: current, end: at });
             }
             current = transition.local_type;
         }
-        zone
+        TimeZone { ended, rule_from, rule }
     }
 
     /// The stretch of time around `instant` in which the zone observes one local time.
-    pub fn period_at(&self, instant: DateTime) -> Period<'_> {
-        let index = self.ended.partition_point(|ended| ended.end <= instant);
+    pub fn period_at(&self, instant: DateTime) -> Period<'_>
+        ensures { specs.IsPeriod self.now (specs.moment instant) result }
+    {
+        let index = self.ended.partition_point(|ended| ended.end.le(&instant));
         let last_change = index.checked_sub(1).map(|before| self.ended[before].end);
         if let Some(ended) = self.ended.get(index) {
             return Period { start: last_change, end: Some(ended.end), local_type: &ended.local_type };
         }
         let period = self.rule.period_at(instant.max(self.rule_from).unix_seconds());
-        let start = period.start.filter(|&start| start > self.rule_from).or(last_change);
+        let start = period.start.filter(|start| start.gt(&self.rule_from)).or(last_change);
         Period { start, ..period }
     }
 
     /// The period in which the time just before `instant` lies: at a change the one that ends there, else
     /// the one around `instant`. At `DateTime::MIN`, which has no time before it, it is the first one.
-    pub fn period_before(&self, instant: DateTime) -> Period<'_> {
+    pub fn period_before(&self, instant: DateTime) -> Period<'_>
+        ensures { specs.IsPeriod self.now (specs.before instant) result }
+    {
         self.period_at(just_before(instant))
     }
 
@@ -115,7 +137,9 @@ impl TimeZone {
     ///
     /// A reading outside the years 0000 to 9999, which only an instant of their first or last hours
     /// has, is the `RangeError`.
-    pub fn to_local(&self, instant: DateTime) -> Result<LocalDateTime, RangeError> {
+    pub fn to_local(&self, instant: DateTime) -> Result<LocalDateTime, RangeError>
+        ensures { specs.Shows self.now instant result }
+    {
         self.period_at(instant).to_local(instant)
     }
 
@@ -124,7 +148,9 @@ impl TimeZone {
     ///
     /// An instant outside the years 0000 to 9999, which only a time of their first or last hours has,
     /// is the `RangeError`.
-    pub fn instants_of(&self, local: LocalDateTime) -> Result<LocalInstants, RangeError> {
+    pub fn instants_of(&self, local: LocalDateTime) -> Result<LocalInstants, RangeError>
+        ensures { specs.Names self.now local result }
+    {
         let search = self.search(local);
         if let Some(earlier) = search.first {
             return Ok(match (search.set_back, search.last) {
@@ -147,7 +173,9 @@ impl TimeZone {
     }
 
     /// Walks over every period in which a clock could show `local`, in the order of time.
-    fn search(&self, local: LocalDateTime) -> Search<'_> {
+    fn search(&self, local: LocalDateTime) -> Search<'_>
+        ensures { specs.HasFound self.now local result }
+    {
         // The bounds of an offset bound the instants at which any clock shows the reading.
         let from = local.instant(LocalTimeType::MAX_UTC_OFFSET).unwrap_or(DateTime::MIN);
         let to = local.instant(LocalTimeType::MIN_UTC_OFFSET).unwrap_or(DateTime::MAX);
@@ -162,7 +190,7 @@ impl TimeZone {
                 Err(error) => search.outside = Some(error),
             }
             let change = match period.end {
-                Some(end) if end <= to => end,
+                Some(end) if end.le(&to) => end,
                 _ => return search,
             };
             let next = self.period_at(change);
@@ -186,12 +214,14 @@ impl TimeZone {
     /// was set from; shortly after a clock was set back, it is still the later reading from before that.
     /// At `DateTime::MIN` it is the reading at that instant. A reading outside the years 0000 to 9999 is
     /// `LocalDateTime::MIN` or `MAX`.
-    pub fn latest_local_before(&self, instant: DateTime) -> LocalDateTime {
+    pub fn latest_local_before(&self, instant: DateTime) -> LocalDateTime
+        ensures { specs.IsLatestBefore self.now instant result }
+    {
         let mut period = self.period_before(instant);
         let mut latest = period.to_local_saturating(instant);
         while let Some(start) = period.start() {
             // No clock was further than this before the period, so no earlier one can add to it.
-            if LocalDateTime::at_saturating(start, LocalTimeType::MAX_UTC_OFFSET) <= latest {
+            if LocalDateTime::at_saturating(start, LocalTimeType::MAX_UTC_OFFSET).le(&latest) {
                 break;
             }
             period = self.period_before(start);
@@ -224,7 +254,9 @@ struct Gap<'a> {
 }
 
 /// The instant a nanosecond before `instant`, or `DateTime::MIN` itself, which has none before it.
-fn just_before(instant: DateTime) -> DateTime {
+fn just_before(instant: DateTime) -> DateTime
+    ensures { specs.moment result ≡ specs.before instant }
+{
     let before = match instant.nanosecond() {
         0 => DateTime::from_unix(instant.unix_seconds() - 1, 999_999_999),
         nanosecond => DateTime::from_unix(instant.unix_seconds(), nanosecond - 1),
