@@ -2,7 +2,7 @@
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use rattlebell__der::{Element, Reader, Tag};
+use rattlebell__der::{Element, Reader, TagClass};
 
 use crate::certificate_error::{CertificateError, KnownExtension};
 use crate::distinguished_name::DistinguishedName;
@@ -25,28 +25,34 @@ impl<D, A> GeneralName<D, A> {
     /// Reads one name of the extension `extension`. `dns` and `address` make the values of their forms, with
     /// `None` for one the extension does not allow. The contents of the forms the package does not compare
     /// are not looked at.
-    pub(crate) fn read_with(
+    pub(crate) fn read_with<MakeDns: FnOnce(&str) -> Option<D>, MakeAddress: FnOnce(&[u8]) -> Option<A>>(
         reader: &mut Reader<'_>,
         extension: KnownExtension,
-        dns: impl FnOnce(&str) -> Option<D>,
-        address: impl FnOnce(&[u8]) -> Option<A>,
-    ) -> Result<GeneralName<D, A>, CertificateError> {
+        dns: MakeDns,
+        address: MakeAddress,
+    ) -> Result<GeneralName<D, A>, CertificateError>
+        ensures {
+            (dns_of : List ℕ → Option D) (address_of : List ℕ → Option A)
+            → specs.Makes (MakeDns-FnOnce.post dns) dns_of
+            → specs.Makes (MakeAddress-FnOnce.post address) address_of
+            → specs.answer_at result reader.new ≡ specs.general_name extension dns_of address_of reader.old
+        }
+    {
         if let Some(name) = reader.read_optional_field(4, DistinguishedName::read)? {
             return Ok(GeneralName::Directory(name));
         }
         let Element { tag, contents, .. } = reader.read_element()?;
-        let name = if tag == Tag::context_primitive(2) {
-            // An IA5String is ASCII, which is UTF-8.
-            let text = std::str::from_utf8(contents).ok().filter(|text| text.is_ascii());
-            text.and_then(dns).map(GeneralName::Dns)
-        } else if tag == Tag::context_primitive(7) {
-            address(contents).map(GeneralName::Address)
-        } else if [0, 3, 5].map(Tag::context_constructed).contains(&tag)
-            || [RFC822_NAME, 6, 8].map(Tag::context_primitive).contains(&tag)
-        {
-            Some(GeneralName::Other(tag.number))
-        } else {
-            None
+        let name = match (tag.class, tag.is_constructed, tag.number) {
+            (TagClass::ContextSpecific, false, 2) => {
+                // An IA5String is ASCII, which is UTF-8.
+                let text = std::str::from_utf8(contents).ok().filter(|text| text.is_ascii());
+                text.and_then(dns).map(GeneralName::Dns)
+            }
+            (TagClass::ContextSpecific, false, 7) => address(contents).map(GeneralName::Address),
+            (TagClass::ContextSpecific, true, 0 | 3 | 5) | (TagClass::ContextSpecific, false, RFC822_NAME | 6 | 8) => {
+                Some(GeneralName::Other(tag.number))
+            }
+            _ => None,
         };
         name.ok_or(CertificateError::InvalidExtension(extension))
     }

@@ -1,0 +1,155 @@
+-- Algorithms by their object identifiers and parameters (RFC 5280, 4.1.1.2).
+from Prim.Native.Nat use ℕ, ◌^◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__der.specs use
+    finish, identifier_of, integer_tag, left, null_tag, object_identifier_tag, optional, read_constructed, read_element,
+    read_value, sequence_tag, small_integer_of
+from Rattle.rattlebell__der.types use error-DerError, reader-Reader
+from Rattle.rattlebell__rsa.specs use nist_hash
+from Rattle.rattlebell__x509.specs.Reads use Parsed, and_then, field_of, is_empty, or_else, parsed, sequence_element
+from Rattle.rattlebell__x509.types use
+    Ecdsa, RsaPkcs1, RsaPss, Sha256, Sha384, Sha512, algorithm-AlgorithmIdentifier, algorithm-HashAlgorithm,
+    algorithm-SignatureAlgorithm
+from RattleGenerated.Prelude use Err, Ok, Result, ThisTarget, usize_bits
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Object identifiers, without tag and length
+
+-- 1.2.840.113549.1.1, the arc of PKCS #1 (RFC 8017, appendix C).
+abbrev pub pkcs1 : (last : ℕ) → List ℕ
+pkcs1 last = [ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, last ]
+
+abbrev pub rsa_encryption : List ℕ
+rsa_encryption = pkcs1 1
+
+abbrev pub id_mgf1 : List ℕ
+id_mgf1 = pkcs1 8
+
+abbrev pub id_rsassa_pss : List ℕ
+id_rsassa_pss = pkcs1 10
+
+-- 1.2.840.10045.4.3, ECDSA with SHA-2 (RFC 5758, 3.2).
+abbrev pub ecdsa_with_sha2 : (last : ℕ) → List ℕ
+ecdsa_with_sha2 last = [ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, last ]
+
+-- 1.3.101.112, which names the key and the signature (RFC 8410, 3).
+abbrev pub id_ed25519 : List ℕ
+id_ed25519 = [ 0x2b, 0x65, 0x70 ]
+
+-- What stands beside an identifier in a table.
+abbrev pub looked_up : {A : Type 0} → List (List ℕ × A) → (identifier : List ℕ) → Option A
+looked_up [] _ = none
+looked_up ((key, value) ∷ rest) identifier = cond (text_eq identifier key) (some value) (looked_up rest identifier)
+
+-- ---- AlgorithmIdentifier
+
+-- The reader behind an element, if there is one.
+abbrev pub behind_any : reader-Reader → Result reader-Reader error-DerError
+behind_any fields = elim (left fields) [
+  | [] ↦ Ok fields
+  | _ ∷ _ ↦ and_then (parsed (read_element fields)) λ (_, after). Ok after
+]
+
+abbrev pub algorithm_identifier : reader-Reader → Parsed algorithm-AlgorithmIdentifier error-DerError
+algorithm_identifier reader =
+    and_then (sequence_element reader) λ ((element, fields), behind).
+    and_then (parsed (read_value object_identifier_tag identifier_of fields)) λ (identifier, parameters).
+    and_then (behind_any parameters) λ rest.
+    and_then (finish rest) λ _.
+    Ok (record { encoding = element.encoding; algorithm = identifier.bytes; parameters = parameters }, behind)
+
+abbrev pub is_absent : (parameters : reader-Reader) → Bool
+is_absent parameters = is_empty (left parameters)
+
+abbrev pub is_null : (parameters : reader-Reader) → Bool
+is_null parameters = elim (optional null_tag (λ here. (Ok tt, here)) parameters).0 [
+  | Ok (some _) ↦ true
+  | _ ↦ false
+]
+
+abbrev pub is_absent_or_null : (parameters : reader-Reader) → Bool
+is_absent_or_null parameters = is_absent parameters || is_null parameters
+
+-- ---- The algorithms of signatures
+
+abbrev pub hash_algorithms : List (List ℕ × algorithm-HashAlgorithm)
+hash_algorithms = [ (nist_hash 1, Sha256), (nist_hash 2, Sha384), (nist_hash 3, Sha512) ]
+
+-- NULL and no parameters mean the same for a hash function (RFC 4055, 2.1).
+abbrev pub hash_algorithm : algorithm-AlgorithmIdentifier → Option algorithm-HashAlgorithm
+hash_algorithm identifier =
+    cond (is_absent_or_null identifier.parameters) (looked_up hash_algorithms identifier.algorithm.now) none
+
+-- PKCS #1 v1.5, where NULL and no parameters mean the same too (RFC 4055, 5).
+abbrev pub pkcs1_algorithms : List (List ℕ × algorithm-SignatureAlgorithm)
+pkcs1_algorithms = [ (pkcs1 11, RsaPkcs1 Sha256), (pkcs1 12, RsaPkcs1 Sha384), (pkcs1 13, RsaPkcs1 Sha512) ]
+
+-- The ones that take no parameters (RFC 5758, 3.2, and RFC 8410, 3).
+abbrev pub bare_algorithms : List (List ℕ × algorithm-SignatureAlgorithm)
+bare_algorithms = [
+    (ecdsa_with_sha2 2, Ecdsa Sha256),
+    (ecdsa_with_sha2 3, Ecdsa Sha384),
+    (ecdsa_with_sha2 4, Ecdsa Sha512),
+    (id_ed25519, algorithm-SignatureAlgorithm.Ed25519)
+]
+
+abbrev pub is_same_hash : (one other : algorithm-HashAlgorithm) → Bool
+is_same_hash Sha256 Sha256 = true
+is_same_hash Sha384 Sha384 = true
+is_same_hash Sha512 Sha512 = true
+is_same_hash _ _ = false
+
+-- The hash function of the mask, which has to be MGF1. Its own identifier stands in the parameters.
+abbrev pub mask_hash : Option algorithm-AlgorithmIdentifier → Result (Option algorithm-HashAlgorithm) error-DerError
+mask_hash none = Ok none
+mask_hash (some mask) =
+    cond (text_eq mask.algorithm.now id_mgf1)
+      (and_then (algorithm_identifier mask.parameters) λ (identifier, _). Ok (hash_algorithm identifier))
+      (Ok none)
+
+abbrev pub message_hash : Option algorithm-AlgorithmIdentifier → Option algorithm-HashAlgorithm
+message_hash none = none
+message_hash (some identifier) = hash_algorithm identifier
+
+-- One hash function for the message and the mask, a salt that a length counts, and the trailer 0xbc, whose number is 1.
+abbrev pub pss_with : ⦃this_target : ThisTarget⦄
+    → (hash mask : Option algorithm-HashAlgorithm) (salt_length trailer : ℕ) → Option algorithm-SignatureAlgorithm
+pss_with (some hash) (some mask) salt_length trailer =
+    cond (is_same_hash hash mask && eqb trailer 1 && ltb salt_length (2 ^ usize_bits))
+      (some (RsaPss hash salt_length)) none
+pss_with _ _ _ _ = none
+
+abbrev pub small_integer : reader-Reader → Parsed ℕ error-DerError
+small_integer reader = parsed (read_value integer_tag small_integer_of reader)
+
+-- RSASSA-PSS-params (RFC 4055, 3.1), whose fields all have a default. That of the hash functions is SHA-1.
+abbrev pub pss_parameters : ⦃this_target : ThisTarget⦄
+    → (parameters : reader-Reader) → Result (Option algorithm-SignatureAlgorithm) error-DerError
+pss_parameters parameters =
+    and_then (parsed (read_constructed sequence_tag parameters)) λ (fields, _).
+    and_then (field_of (λ error. error) 0 algorithm_identifier fields) λ (hash, behind_hash).
+    and_then (field_of (λ error. error) 1 algorithm_identifier behind_hash) λ (mask, behind_mask).
+    and_then (mask_hash mask) λ mask_hash.
+    and_then (field_of (λ error. error) 2 small_integer behind_mask) λ (salt_length, behind_salt).
+    and_then (field_of (λ error. error) 3 small_integer behind_salt) λ (trailer, behind_trailer).
+    and_then (finish behind_trailer) λ _.
+    Ok (pss_with (message_hash hash) mask_hash (or_else 20 salt_length) (or_else 1 trailer))
+
+-- The algorithm of a signature, if it is supported. Only the parameters of PSS can be malformed.
+abbrev pub signature_algorithm : ⦃this_target : ThisTarget⦄
+    → algorithm-AlgorithmIdentifier → Result (Option algorithm-SignatureAlgorithm) error-DerError
+signature_algorithm identifier =
+    let algorithm = identifier.algorithm.now in
+    cond (text_eq algorithm id_rsassa_pss) (pss_parameters identifier.parameters)
+      (Ok (cond (is_absent identifier.parameters)
+        (looked_up (pkcs1_algorithms ++ bare_algorithms) algorithm)
+        (cond (is_null identifier.parameters) (looked_up pkcs1_algorithms algorithm) none)))
+
+-- The length of a digest in bytes.
+abbrev pub digest_length : algorithm-HashAlgorithm → ℕ
+digest_length Sha256 = 32
+digest_length Sha384 = 48
+digest_length Sha512 = 64

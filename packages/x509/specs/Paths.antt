@@ -1,0 +1,397 @@
+-- Paths from the certificate of a server to an anchor (RFC 5280, 6.1), and the search for one.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__datetime.specs use checked, unix_seconds
+from Rattle.rattlebell__rsa.specs use default_limits as default_sizes
+from Rattle.rattlebell__x509.specs.Addresses use is_same_address
+from Rattle.rattlebell__x509.specs.Certificates use IsSignedBy, encoding, key_of
+from Rattle.rattlebell__x509.specs.Constraints use SubjectName, Verdict, names_check
+from Rattle.rattlebell__x509.specs.HostNames use stands_for
+from Rattle.rattlebell__x509.specs.Keys use is_admitted
+from Rattle.rattlebell__x509.specs.Reads use is_some, or_else
+from Rattle.rattlebell__x509.types use
+    Expired, ExtendedKeyUsage, InvalidSignature, KeyUsage, NameMismatch, NameNotPermitted, NotAnAuthority, NotYetValid,
+    PathTooLong, RsaKeySize, TooManyCertificates, TooManyNameComparisons, TooManySignatureChecks,
+    UnknownCriticalExtension, UnknownIssuer, UnsupportedPublicKey, UnsupportedSignatureAlgorithm,
+    certificate-Certificate, chain-Chain, chain-TrustAnchor, chain-VerifiedServer, chain_error-ChainError,
+    chain_error-ChainErrorKind, extensions-Authority, general_name-GeneralName, limits-ChainLimits, path-Step,
+    path-Work, public_key-PublicKey, server_name-Host, server_name-ServerName
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use leb_ℤ, ℤ
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, any, map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The public key of a server whose chain was verified.
+abbrev pub server_key : chain-VerifiedServer → public_key-PublicKey
+server_key server = server.public_key
+
+-- The limits that `ChainLimits::default()` gives.
+abbrev pub default_limits : limits-ChainLimits
+default_limits = record {
+  max_certificates = 8;
+  max_signature_checks = 32;
+  max_name_comparisons = 250000;
+  rsa_sizes = default_sizes
+}
+
+-- ---- Names
+
+-- The name a client asked for, as one a certificate claims.
+abbrev pub asked_name : server_name-ServerName → SubjectName
+asked_name name = elim name.host [
+  | server_name-Host.Dns host ↦ general_name-GeneralName.Dns (some (record { has_wildcard = false; name = host }))
+  | server_name-Host.Address address ↦ general_name-GeneralName.Address address
+]
+
+-- Whether a name of a certificate is the one asked for (RFC 9525, 6).
+abbrev pub is_presented : server_name-Host → SubjectName → Bool
+is_presented (server_name-Host.Dns host) (general_name-GeneralName.Dns (some pattern)) = stands_for pattern host
+is_presented (server_name-Host.Address address) (general_name-GeneralName.Address other) =
+    is_same_address address other
+is_presented _ _ = false
+
+abbrev pub alternative_names_of : certificate-Certificate → List SubjectName
+alternative_names_of certificate = or_else [] certificate.extensions.subject_alt_names
+
+-- Every name of a certificate that constraints apply to.
+abbrev pub names_of : certificate-Certificate → List SubjectName
+names_of certificate = certificate.subject_names ++ alternative_names_of certificate
+
+abbrev pub is_self_issued : certificate-Certificate → Bool
+is_self_issued certificate = text_eq certificate.issuer certificate.subject
+
+abbrev pub names_as_issuer : (certificate issuer : certificate-Certificate) → Bool
+names_as_issuer certificate issuer = text_eq certificate.issuer issuer.subject
+
+-- ---- The rules a certificate has to meet, in the order the search tests them, each with its error
+
+abbrev pub passes_if : {A : Type 0} → (A → Bool) → Option A → Bool
+passes_if _ none = true
+passes_if test (some value) = test value
+
+abbrev pub holds : {A : Type 0} → (A → Bool) → Option A → Bool
+holds _ none = false
+holds test (some value) = test value
+
+-- How many certificates count for the path length of an issuer: neither the first one nor a self-issued one.
+abbrev pub count_issued : List certificate-Certificate → ℕ
+count_issued [] = 0
+count_issued (certificate ∷ later) = cond (is_self_issued certificate) 0 1 + count_issued later
+
+abbrev pub followers : (path : List certificate-Certificate) → ℕ
+followers [] = 0
+followers (_ ∷ later) = count_issued later
+
+abbrev pub has_room : (followers : ℕ) → extensions-Authority → Bool
+has_room followers authority = passes_if (leb followers) authority.max_path_length
+
+mod _ (seconds : ℤ) (limits : limits-ChainLimits) where
+  -- Those of every certificate of a path. The signature on an anchor is not checked, so its algorithm does not matter.
+  abbrev pub certificate_rules :
+      (is_anchor : Bool) → certificate-Certificate → List (Bool × chain_error-ChainErrorKind)
+  certificate_rules is_anchor certificate =
+      let said = certificate.extensions in [
+        (leb_ℤ (unix_seconds certificate.not_before) seconds, NotYetValid),
+        (leb_ℤ seconds (unix_seconds certificate.not_after), Expired),
+        (not said.has_unknown_critical, UnknownCriticalExtension),
+        (is_some (key_of certificate), UnsupportedPublicKey),
+        (holds (is_admitted limits.rsa_sizes) (key_of certificate), RsaKeySize),
+        (is_anchor || is_some certificate.signature_algorithm, UnsupportedSignatureAlgorithm),
+        (passes_if (λ allows. allows) said.allows_server_auth, ExtendedKeyUsage)
+      ]
+
+  -- Those of the certificate of the server.
+  abbrev pub end_entity_rules :
+      server_name-ServerName → certificate-Certificate → List (Bool × chain_error-ChainErrorKind)
+  end_entity_rules name certificate =
+      certificate_rules false certificate ++ [
+        (passes_if (λ usage. usage.has_digital_signature) certificate.extensions.key_usage, KeyUsage),
+        (any (alternative_names_of certificate) (is_presented name.host), NameMismatch)
+      ]
+
+  -- Those of an issuer, the anchor too, for the certificates below it from the one of the server on.
+  abbrev pub issuer_rules : (is_anchor : Bool) → (path : List certificate-Certificate) → certificate-Certificate
+      → List (Bool × chain_error-ChainErrorKind)
+  issuer_rules is_anchor path issuer =
+      (ltb (length path) limits.max_certificates, TooManyCertificates) ∷ certificate_rules is_anchor issuer ++ [
+        (is_some issuer.extensions.authority, NotAnAuthority),
+        (passes_if (has_room (followers path)) issuer.extensions.authority, PathTooLong),
+        (passes_if (λ usage. usage.has_key_cert_sign) issuer.extensions.key_usage, KeyUsage)
+      ]
+
+abbrev pub AllHold : List (Bool × chain_error-ChainErrorKind) → Type 0
+AllHold rules = checked rules tt ≡ Ok tt
+
+-- ---- What ties a certificate to its issuer
+
+-- The issuer has a key, and it made the signature on the certificate.
+abbrev pub IsSignedByIssuer : (certificate issuer : certificate-Certificate) → Type 0
+IsSignedByIssuer certificate issuer =
+    (key : public_key-PublicKey) × (key_of issuer ≡ some key) × IsSignedBy certificate key
+
+-- The names of the certificates above the first one, but for the self-issued ones.
+abbrev pub issued_names : List certificate-Certificate → List SubjectName
+issued_names [] = []
+issued_names (certificate ∷ later) = cond (is_self_issued certificate) [] (names_of certificate) ++ issued_names later
+
+abbrev pub names_on : (path : List certificate-Certificate) → List SubjectName
+names_on [] = []
+names_on (certificate ∷ later) = names_of certificate ++ issued_names later
+
+-- Whether the constraints of an issuer permit the name asked for and the names below it, and the comparisons it takes.
+abbrev pub constraints_check :
+    (asked : SubjectName) → (path : List certificate-Certificate) → (issuer : certificate-Certificate) → Verdict
+constraints_check asked path issuer = elim issuer.extensions.name_constraints [
+  | none ↦ (true, 0)
+  | some constraints ↦ names_check constraints (asked ∷ names_on path)
+]
+
+-- ---- The state of a search
+
+-- A certificate to try as an issuer, and whether it is an anchor.
+abbrev pub Candidate : Type 0
+Candidate = (is_anchor : Bool) × certificate-Certificate
+
+-- The anchors come first.
+abbrev pub candidates_in : (anchors : List chain-TrustAnchor) (others : List certificate-Certificate) → List Candidate
+candidates_in anchors others =
+    map (λ anchor. (true, anchor.certificate)) anchors ++ map (λ other. (false, other)) others
+
+-- A certificate of the path, with the candidates for its issuer that are left to try.
+pub record Step : Type 0 where
+  pub certificate : certificate-Certificate
+  pub candidates : List Candidate
+
+abbrev pub step : certificate-Certificate → List Candidate → Step
+step certificate candidates = record { certificate = certificate; candidates = candidates }
+
+-- The path from the certificate of the server on, whose steps stand the other way round.
+abbrev pub path_of : (steps : List Step) → List certificate-Certificate
+path_of [] = []
+path_of (step ∷ below) = path_of below ++ [ step.certificate ]
+
+abbrev pub is_same_certificate : (one other : certificate-Certificate) → Bool
+is_same_certificate one other = text_eq (encoding one) (encoding other)
+
+abbrev pub stands_on : (path : List certificate-Certificate) → certificate-Certificate → Bool
+stands_on path issuer = any path λ other. is_same_certificate other issuer
+
+-- Whether the last certificate of a path names a candidate as its issuer, and the path does not have it already.
+abbrev pub is_candidate : (path : List certificate-Certificate) (last issuer : certificate-Certificate) → Bool
+is_candidate path last issuer = names_as_issuer last issuer && not (stands_on path issuer)
+
+-- The signature checks and the comparisons of names the search may still make.
+pub record Work : Type 0 where
+  pub signature_checks : ℕ
+  pub comparisons : ℕ
+
+abbrev pub IsOneCheckLess : (before after : Work) → Type 0
+IsOneCheckLess before after =
+    (before.signature_checks ≡ suc after.signature_checks) × (before.comparisons ≡ after.comparisons)
+
+-- What the check of an issuer comes to. `stops` is one of the two limits of work, which ends the search.
+pub data Outcome : Type 0 where
+  passes : Work → Outcome
+  fails : chain_error-ChainErrorKind → Work → Outcome
+  stops : chain_error-ChainErrorKind → Outcome
+
+abbrev pub after_constraints : Verdict → (left : Work) → Outcome
+after_constraints (is_permitted, count) left =
+    cond (leb count left.comparisons)
+      (let after = record left { comparisons = left.comparisons - count } in
+        cond is_permitted (passes after) (fails NameNotPermitted after))
+      (stops TooManyNameComparisons)
+
+-- The kinds in the order of the checks. The last two end a search and are compared with no other.
+abbrev pub rank : chain_error-ChainErrorKind → ℕ
+rank TooManyCertificates = 0
+rank NotYetValid = 1
+rank Expired = 2
+rank UnknownCriticalExtension = 3
+rank UnsupportedPublicKey = 4
+rank RsaKeySize = 5
+rank UnsupportedSignatureAlgorithm = 6
+rank ExtendedKeyUsage = 7
+rank NotAnAuthority = 8
+rank PathTooLong = 9
+rank KeyUsage = 10
+rank InvalidSignature = 11
+rank NameNotPermitted = 12
+rank NameMismatch = 13
+rank UnknownIssuer = 14
+rank TooManySignatureChecks = 15
+rank TooManyNameComparisons = 16
+
+abbrev pub is_further : (one other : chain_error-ChainError) → Bool
+is_further one other =
+    ltb other.depth one.depth || eqb one.depth other.depth && ltb (rank other.kind) (rank one.kind)
+
+-- The fault of the path that got further: the one with more certificates, then the one that passed more checks.
+abbrev pub further : (one other : chain_error-ChainError) → chain_error-ChainError
+further one other = cond (is_further one other) one other
+
+abbrev pub fault : (depth : ℕ) → chain_error-ChainErrorKind → chain_error-ChainError
+fault depth kind = record { depth = depth; kind = kind }
+
+abbrev pub IsAmong : {A : Type 0} → A → List A → Type 0
+IsAmong _ [] = ⊥
+IsAmong value (first ∷ later) = (value ≡ first) ⊎ IsAmong value later
+
+-- ---- The next certificate of a path, for the name asked for
+
+mod _ (asked : SubjectName) (seconds : ℤ) (limits : limits-ChainLimits) where
+  -- `issuer` can stand on top of this path, which ends in `last`.
+  pub record IsIssuer (is_anchor : Bool) (path : List certificate-Certificate)
+      (last issuer : certificate-Certificate) : Type 0 where
+    pub is_named : names_as_issuer last issuer ≡ true
+    pub meets_rules : AllHold (issuer_rules seconds limits is_anchor path issuer)
+    pub is_signer : IsSignedByIssuer last issuer
+    pub permits : (constraints_check asked path issuer).0 ≡ true
+
+  -- The check of an issuer for this path, which ends in `last`: the rules first, then the signature, then the names.
+  pub data IsChecked (is_anchor : Bool) (path : List certificate-Certificate)
+      (last issuer : certificate-Certificate) : (before : Work) → Outcome → Type 0 where
+    breaks_rule : {before : Work} {kind : chain_error-ChainErrorKind}
+        → checked (issuer_rules seconds limits is_anchor path issuer) tt ≡ Err kind
+        → IsChecked is_anchor path last issuer before (fails kind before)
+    has_no_check_left : {before : Work}
+        → AllHold (issuer_rules seconds limits is_anchor path issuer)
+        → before.signature_checks ≡ 0
+        → IsChecked is_anchor path last issuer before (stops TooManySignatureChecks)
+    is_unsigned : {before after : Work}
+        → AllHold (issuer_rules seconds limits is_anchor path issuer)
+        → IsOneCheckLess before after
+        → (IsSignedByIssuer last issuer → ⊥)
+        → IsChecked is_anchor path last issuer before (fails InvalidSignature after)
+    is_signed : {before after : Work}
+        → AllHold (issuer_rules seconds limits is_anchor path issuer)
+        → IsOneCheckLess before after
+        → IsSignedByIssuer last issuer
+        → IsChecked is_anchor path last issuer before (after_constraints (constraints_check asked path issuer) after)
+
+-- ---- Paths, and the search for one
+
+mod _ (chain : chain-Chain) (anchors : List chain-TrustAnchor) (name : server_name-ServerName) (seconds : ℤ)
+    (limits : limits-ChainLimits) where
+
+  -- The issuers on top of this path lead to an anchor, the last of them. The others are ones the server sent.
+  abbrev pub LeadsToAnchor : (path : List certificate-Certificate) (last : certificate-Certificate)
+      → (issuers : List certificate-Certificate) → Type 0
+  LeadsToAnchor _ _ [] = ⊥
+  LeadsToAnchor path last [ issuer ] =
+      IsAmong issuer (map (λ anchor. anchor.certificate) anchors)
+      × IsIssuer (asked_name name) seconds limits true path last issuer
+  LeadsToAnchor path last (issuer ∷ next ∷ later) =
+      IsAmong issuer chain.others
+      × IsIssuer (asked_name name) seconds limits false path last issuer
+      × LeadsToAnchor (path ++ [ issuer ]) issuer (next ∷ later)
+
+  -- What `verify_server_chain` promises of the certificate of the server and the issuers above it.
+  abbrev pub IsPath : (issuers : List certificate-Certificate) → Type 0
+  IsPath issuers =
+      AllHold (end_entity_rules seconds limits name chain.end_entity)
+      × LeadsToAnchor [ chain.end_entity ] chain.end_entity issuers
+
+  -- The check of an issuer for the path these steps make, whose last certificate is `last`.
+  abbrev pub Checks : (steps : List Step) (last : certificate-Certificate) → Candidate → Work → Outcome → Type 0
+  Checks steps last (is_anchor, issuer) =
+      IsChecked (asked_name name) seconds limits is_anchor (path_of steps) last issuer
+
+  -- The candidates for each issuer.
+  abbrev pub all_candidates : List Candidate
+  all_candidates = candidates_in anchors chain.others
+
+  -- The search from a path on, whose last certificate stands first in the steps: which result it comes to with this
+  -- work left and this fault as the furthest so far.
+  pub data Finds : (steps : List Step) → Work → chain_error-ChainError
+      → Result chain-VerifiedServer chain_error-ChainError → Type 0 where
+    has_none : {work : Work} {furthest : chain_error-ChainError} → Finds [] work furthest (Err furthest)
+    goes_back : {last : certificate-Certificate} {below : List Step} {work : Work} {furthest : chain_error-ChainError}
+        {result : Result chain-VerifiedServer chain_error-ChainError}
+        → Finds below work furthest result
+        → Finds (step last [] ∷ below) work furthest result
+    passes_over : {last issuer : certificate-Certificate} {is_anchor : Bool} {later : List Candidate}
+        {below : List Step} {work : Work} {furthest : chain_error-ChainError}
+        {result : Result chain-VerifiedServer chain_error-ChainError}
+        → is_candidate (path_of (step last later ∷ below)) last issuer ≡ false
+        → Finds (step last later ∷ below) work furthest result
+        → Finds (step last ((is_anchor, issuer) ∷ later) ∷ below) work furthest result
+    arrives : {last issuer : certificate-Certificate} {later : List Candidate} {below : List Step} {work after : Work}
+        {furthest : chain_error-ChainError} {server : chain-VerifiedServer}
+        → is_candidate (path_of (step last later ∷ below)) last issuer ≡ true
+        → Checks (step last later ∷ below) last (true, issuer) work (passes after)
+        → key_of chain.end_entity ≡ some (server_key server)
+        → Finds (step last ((true, issuer) ∷ later) ∷ below) work furthest (Ok server)
+    goes_up : {last issuer : certificate-Certificate} {later : List Candidate} {below : List Step} {work after : Work}
+        {furthest : chain_error-ChainError} {result : Result chain-VerifiedServer chain_error-ChainError}
+        → is_candidate (path_of (step last later ∷ below)) last issuer ≡ true
+        → Checks (step last later ∷ below) last (false, issuer) work (passes after)
+        → Finds (step issuer all_candidates ∷ step last later ∷ below) after
+            (further (fault (length below + 1) UnknownIssuer) furthest) result
+        → Finds (step last ((false, issuer) ∷ later) ∷ below) work furthest result
+    goes_on : {last issuer : certificate-Certificate} {is_anchor : Bool} {later : List Candidate} {below : List Step}
+        {work after : Work} {furthest : chain_error-ChainError} {kind : chain_error-ChainErrorKind}
+        {result : Result chain-VerifiedServer chain_error-ChainError}
+        → is_candidate (path_of (step last later ∷ below)) last issuer ≡ true
+        → Checks (step last later ∷ below) last (is_anchor, issuer) work (fails kind after)
+        → Finds (step last later ∷ below) after (further (fault (length below + 1) kind) furthest) result
+        → Finds (step last ((is_anchor, issuer) ∷ later) ∷ below) work furthest result
+    is_stopped : {last issuer : certificate-Certificate} {is_anchor : Bool} {later : List Candidate}
+        {below : List Step} {work : Work} {furthest : chain_error-ChainError} {kind : chain_error-ChainErrorKind}
+        → is_candidate (path_of (step last later ∷ below)) last issuer ≡ true
+        → Checks (step last later ∷ below) last (is_anchor, issuer) work (stops kind)
+        → Finds (step last ((is_anchor, issuer) ∷ later) ∷ below) work furthest
+            (Err (fault (length below + 1) kind))
+
+  -- What `verify_server_chain` returns. No two results fit the same arguments.
+  abbrev pub Searches : Result chain-VerifiedServer chain_error-ChainError → Type 0
+  Searches result = elim (checked (end_entity_rules seconds limits name chain.end_entity) tt) [
+    | Err kind ↦ result ≡ Err (fault 0 kind)
+    | Ok _ ↦
+        Finds [ step chain.end_entity all_candidates ]
+          (record { signature_checks = limits.max_signature_checks; comparisons = limits.max_name_comparisons })
+          (fault 0 UnknownIssuer) result
+  ]
+
+-- What only the contracts of private functions name.
+
+abbrev pub certificates_on : (path : List path-Step) → List certificate-Certificate
+certificates_on path = map (λ step. step.certificate.now) path
+
+abbrev pub last_of : List certificate-Certificate → Option certificate-Certificate
+last_of [] = none
+last_of (certificate ∷ []) = some certificate
+last_of (_ ∷ next ∷ later) = last_of (next ∷ later)
+
+abbrev pub seen_step : path-Step → Step
+seen_step it = step it.certificate.now (candidates_in it.anchors.now it.others.now)
+
+-- What taking the next candidate answers, and the step it leaves.
+abbrev pub IsTaken : (before after : Step) → Option (Bool × RefValue certificate-Certificate) → Type 0
+IsTaken before after none = (before.candidates ≡ []) × (after ≡ before)
+IsTaken before after (some (is_anchor, issuer)) =
+    before ≡ step after.certificate ((is_anchor, issuer.now) ∷ after.candidates)
+
+-- The key of a certificate that meets the rules, or the error of the first one it breaks.
+abbrev pub IsKeyUnder : (rules : List (Bool × chain_error-ChainErrorKind)) → certificate-Certificate
+    → Result (RefValue public_key-PublicKey) chain_error-ChainErrorKind → Type 0
+IsKeyUnder rules certificate (Ok key) = AllHold rules × (key_of certificate ≡ some key.now)
+IsKeyUnder rules _ (Err kind) = checked rules tt ≡ Err kind
+
+abbrev pub work_of : path-Work → Work
+work_of work = record { signature_checks = work.signature_checks; comparisons = work.comparisons.left }
+
+abbrev pub failed : chain_error-ChainErrorKind → Work → Outcome
+failed TooManySignatureChecks _ = stops TooManySignatureChecks
+failed TooManyNameComparisons _ = stops TooManyNameComparisons
+failed kind after = fails kind after
+
+abbrev pub outcome_of : Result (Unit {0}) chain_error-ChainErrorKind → (after : Work) → Outcome
+outcome_of (Ok _) after = passes after
+outcome_of (Err kind) after = failed kind after

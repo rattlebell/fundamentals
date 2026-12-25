@@ -1,0 +1,178 @@
+-- Distinguished names in the form that name constraints compare (RFC 5280, 7.1).
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Text.Char use is_ascii_graphic, to_ascii_lowercase
+from Rattle.core.specs.Traits.Cmp use
+    Equal, Greater, Less, Ordering, and_then as then_by, is_eq, list_eq, text_cmp, text_eq
+from Rattle.rattlebell__der.specs use
+    finish, identifier_of, left, object_identifier_tag, read_constructed, read_element, read_set, read_value,
+    sequence_tag
+from Rattle.rattlebell__der.types use Universal, error-DerError, reader-Element, reader-Reader, tag-TagClass
+from Rattle.rattlebell__x509.specs.Reads use Parsed, all_left, and_then, one_or_more, parsed
+from Rattle.rattlebell__x509.types use
+    Ascii, Binary, Inside, OtherText, Outside, Undecidable, constraints-Relation, distinguished_name-Attribute,
+    distinguished_name-AttributeValue, distinguished_name-DistinguishedName, distinguished_name-RelativeName
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], all, any, ◌∷◌
+
+-- ---- The value of an attribute
+
+abbrev pub is_space : ℕ → Bool
+is_space octet = eqb octet 0x20
+
+-- The words of a text between its spaces, each with one space in front of it.
+abbrev pub spaced : (is_inside : Bool) → List ℕ → List ℕ
+spaced _ [] = []
+spaced false (octet ∷ rest) =
+    cond (is_space octet) (spaced false rest) (0x20 ∷ to_ascii_lowercase octet ∷ spaced true rest)
+spaced true (octet ∷ rest) =
+    cond (is_space octet) (spaced false rest) (to_ascii_lowercase octet ∷ spaced true rest)
+
+abbrev pub without_first : List ℕ → List ℕ
+without_first [] = []
+without_first (_ ∷ rest) = rest
+
+-- What RFC 4518 leaves to compare of printable ASCII: lower case, one space between words, none at the ends.
+abbrev pub prepared : List ℕ → List ℕ
+prepared text = without_first (spaced false text)
+
+abbrev pub is_printable : ℕ → Bool
+is_printable octet = is_space octet || is_ascii_graphic octet
+
+-- The string types whose octets below 0x80 all mean ASCII: UTF8String, NumericString, PrintableString, IA5String, and
+-- VisibleString (X.680, 41).
+abbrev pub is_ascii_type : ℕ → Bool
+is_ascii_type number = eqb number 12 || eqb number 18 || eqb number 19 || eqb number 22 || eqb number 26
+
+-- The other string types: TeletexString, VideotexString, GraphicString, GeneralString, UniversalString, BMPString.
+abbrev pub is_other_string_type : ℕ → Bool
+is_other_string_type number =
+    eqb number 20 || eqb number 21 || eqb number 25 || eqb number 27 || eqb number 28 || eqb number 30
+
+abbrev pub universal_value : reader-Element → distinguished_name-AttributeValue
+universal_value element =
+    let number = element.tag.number in
+    cond (is_ascii_type number && all element.contents.now is_printable)
+      (Ascii (prepared element.contents.now))
+      (cond (is_ascii_type number || is_other_string_type number)
+        (OtherText element.encoding.now)
+        (Binary element.encoding.now))
+
+abbrev pub is_universal : tag-TagClass → Bool
+is_universal Universal = true
+is_universal _ = false
+
+abbrev pub value_of : reader-Element → distinguished_name-AttributeValue
+value_of element = cond (is_universal element.tag.class) (universal_value element) (Binary element.encoding.now)
+
+-- ---- The order of attributes, by which a level is a list and not a set
+
+abbrev pub value_cmp : (one other : distinguished_name-AttributeValue) → Ordering
+value_cmp (Ascii one) (Ascii other) = text_cmp one other
+value_cmp (Ascii _) _ = Less
+value_cmp (OtherText _) (Ascii _) = Greater
+value_cmp (OtherText one) (OtherText other) = text_cmp one other
+value_cmp (OtherText _) (Binary _) = Less
+value_cmp (Binary one) (Binary other) = text_cmp one other
+value_cmp (Binary _) _ = Greater
+
+abbrev pub attribute_cmp : (one other : distinguished_name-Attribute) → Ordering
+attribute_cmp one other = then_by (text_cmp one.kind other.kind) (value_cmp one.value other.value)
+
+abbrev pub is_after : Ordering → Bool
+is_after Greater = true
+is_after _ = false
+
+abbrev pub inserted :
+    distinguished_name-Attribute → List distinguished_name-Attribute → List distinguished_name-Attribute
+inserted attribute [] = [ attribute ]
+inserted attribute (first ∷ later) =
+    cond (is_after (attribute_cmp attribute first)) (first ∷ inserted attribute later) (attribute ∷ first ∷ later)
+
+abbrev pub in_order : List distinguished_name-Attribute → List distinguished_name-Attribute
+in_order [] = []
+in_order (attribute ∷ later) = inserted attribute (in_order later)
+
+-- ---- Reading a Name
+
+-- AttributeTypeAndValue (RFC 5280, 4.1.2.4).
+abbrev pub attribute : reader-Reader → Parsed distinguished_name-Attribute error-DerError
+attribute reader =
+    and_then (parsed (read_constructed sequence_tag reader)) λ (fields, after).
+    and_then (parsed (read_value object_identifier_tag identifier_of fields)) λ (kind, behind_kind).
+    and_then (parsed (read_element behind_kind)) λ (element, behind_element).
+    and_then (finish behind_element) λ _.
+    Ok (record { kind = kind.bytes.now; value = value_of element }, after)
+
+-- RelativeDistinguishedName: a SET OF with at least one.
+abbrev pub relative_name : reader-Reader → Parsed distinguished_name-RelativeName error-DerError
+relative_name reader =
+    and_then (parsed (read_set reader)) λ (set, after).
+    and_then (one_or_more attribute set) λ (attributes, _).
+    Ok (record { attributes = in_order attributes }, after)
+
+-- The Name whose SEQUENCE holds these levels.
+abbrev pub name_of_levels : (levels : reader-Reader) → Result distinguished_name-DistinguishedName error-DerError
+name_of_levels levels =
+    and_then (all_left relative_name levels) λ (relative_names, _). Ok (record { relative_names = relative_names })
+
+abbrev pub distinguished_name : reader-Reader → Parsed distinguished_name-DistinguishedName error-DerError
+distinguished_name reader =
+    and_then (parsed (read_constructed sequence_tag reader)) λ (levels, after).
+    and_then (name_of_levels levels) λ name. Ok (name, after)
+
+-- emailAddress, 1.2.840.113549.1.9.1 (RFC 5280, 4.1.2.6).
+abbrev pub email_address : List ℕ
+email_address = [ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01 ]
+
+abbrev pub has_email_attribute : distinguished_name-RelativeName → Bool
+has_email_attribute level = any level.attributes λ attribute. text_eq attribute.kind email_address
+
+abbrev pub has_email_address : distinguished_name-DistinguishedName → Bool
+has_email_address name = any name.relative_names has_email_attribute
+
+-- ---- How a name stands to a base (RFC 5280, 4.2.1.10 and 7.1)
+
+abbrev pub is_same_attribute : (one other : distinguished_name-Attribute) → Bool
+is_same_attribute one other = is_eq (attribute_cmp one other)
+
+abbrev pub is_other_text : distinguished_name-AttributeValue → Bool
+is_other_text (OtherText _) = true
+is_other_text _ = false
+
+abbrev pub has_same_kinds : (level base : List distinguished_name-Attribute) → Bool
+has_same_kinds [] [] = true
+has_same_kinds (one ∷ later) (other ∷ behind) = text_eq one.kind other.kind && has_same_kinds later behind
+has_same_kinds _ _ = false
+
+-- Some pair differs in a text whose sameness takes the tables of Unicode.
+abbrev pub has_open_pair : (level base : List distinguished_name-Attribute) → Bool
+has_open_pair (one ∷ later) (other ∷ behind) =
+    not (is_same_attribute one other) && (is_other_text one.value || is_other_text other.value)
+    || has_open_pair later behind
+has_open_pair _ _ = false
+
+abbrev pub level_relation : (level base : distinguished_name-RelativeName) → constraints-Relation
+level_relation level base =
+    cond (list_eq is_same_attribute level.attributes base.attributes) Inside
+      (cond (has_same_kinds level.attributes base.attributes && has_open_pair level.attributes base.attributes)
+        Undecidable
+        Outside)
+
+-- One level outside puts the name outside, and one that is undecided leaves it so.
+abbrev pub both_levels : (one other : constraints-Relation) → constraints-Relation
+both_levels Inside other = other
+both_levels Undecidable Inside = Undecidable
+both_levels Undecidable other = other
+both_levels one _ = one
+
+-- A name is within a base when it starts with its levels.
+abbrev pub levels_relation : (levels base : List distinguished_name-RelativeName) → constraints-Relation
+levels_relation _ [] = Inside
+levels_relation [] (_ ∷ _) = Outside
+levels_relation (level ∷ later) (base ∷ behind) =
+    both_levels (level_relation level base) (levels_relation later behind)
+
+abbrev pub name_relation : (name base : distinguished_name-DistinguishedName) → constraints-Relation
+name_relation name base = levels_relation name.relative_names base.relative_names

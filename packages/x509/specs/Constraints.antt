@@ -1,0 +1,203 @@
+-- The names of a certificate, and the name constraints they are held to (RFC 5280, 4.2.1.6 and 4.2.1.10).
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.rattlebell__der.specs use finish, left, read_constructed, read_element, sequence_tag
+from Rattle.rattlebell__der.types use ContextSpecific, reader-Element, reader-Reader, tag-TagClass
+from Rattle.rattlebell__x509.specs.Addresses use Address, address_of, is_in_network, network_of
+from Rattle.rattlebell__x509.specs.DistinguishedNames use distinguished_name, name_relation
+from Rattle.rattlebell__x509.specs.HostNames use host_name, host_or_none, host_pattern, is_name_within
+from Rattle.rattlebell__x509.specs.Reads use
+    Parsed, and_then, field_of, in_certificate, is_empty, one_or_more, or_else, parsed, required
+from Rattle.rattlebell__x509.types use
+    Encoding, Inside, InvalidExtension, NameNotPermitted, OtherForm, Outside, TooManyNameComparisons, Undecidable,
+    address-Network, certificate_error-CertificateError, certificate_error-KnownExtension, chain_error-ChainErrorKind,
+    constraints-NameConstraints, constraints-Relation, distinguished_name-RelativeName, dns_name-DnsName,
+    dns_name-DnsPattern, general_name-GeneralName
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], all, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- GeneralName
+
+-- A name a certificate claims. A dNSName that names no host is none.
+abbrev pub SubjectName : Type 0
+SubjectName = general_name-GeneralName (Option dns_name-DnsPattern) Address
+
+-- The base of a subtree. A dNSName without a text stands for every DNS name.
+abbrev pub Subtree : Type 0
+Subtree = general_name-GeneralName (Option dns_name-DnsName) address-Network
+
+abbrev pub is_context : tag-TagClass → Bool
+is_context ContextSpecific = true
+is_context _ = false
+
+abbrev pub mapped : {A B : Type 0} → (A → B) → Option A → Option B
+mapped _ none = none
+mapped of (some value) = some (of value)
+
+-- The forms by the number of their tag: rfc822Name 1, dNSName 2, uniformResourceIdentifier 6, iPAddress 7, and
+-- registeredID 8 are primitive; otherName 0, x400Address 3, and ediPartyName 5 hold others.
+abbrev pub primitive_form : {D A : Type 0} (dns : (List ℕ → Option D)) (address : (List ℕ → Option A))
+    → (number : ℕ) → (contents : List ℕ) → Option (general_name-GeneralName D A)
+primitive_form dns address number contents =
+    cond (eqb number 2)
+      (cond (all contents λ octet. ltb octet 128) (mapped general_name-GeneralName.Dns (dns contents)) none)
+      (cond (eqb number 7) (mapped general_name-GeneralName.Address (address contents))
+        (cond (eqb number 1 || eqb number 6 || eqb number 8) (some (general_name-GeneralName.Other number)) none))
+
+abbrev pub constructed_form : {D A : Type 0} → (number : ℕ) → Option (general_name-GeneralName D A)
+constructed_form number =
+    cond (eqb number 0 || eqb number 3 || eqb number 5) (some (general_name-GeneralName.Other number)) none
+
+abbrev pub form : {D A : Type 0} (dns : (List ℕ → Option D)) (address : (List ℕ → Option A))
+    → reader-Element → Option (general_name-GeneralName D A)
+form dns address element =
+    cond (is_context element.tag.class)
+      (cond element.tag.is_constructed (constructed_form element.tag.number)
+        (primitive_form dns address element.tag.number element.contents.now))
+      none
+
+-- directoryName [4] is explicit, since Name is a CHOICE.
+abbrev pub general_name : {D A : Type 0}
+    → certificate_error-KnownExtension
+    → (dns : (List ℕ → Option D)) (address : (List ℕ → Option A))
+    → reader-Reader → Parsed (general_name-GeneralName D A) certificate_error-CertificateError
+general_name extension dns address reader =
+    and_then (in_certificate (field_of (λ error. error) 4 distinguished_name reader)) λ (directory, after).
+    elim directory [
+      | some name ↦ Ok (general_name-GeneralName.Directory name, after)
+      | none ↦
+          and_then (in_certificate (parsed (read_element reader))) λ (element, behind).
+          and_then (required (InvalidExtension extension) (form dns address element)) λ name. Ok (name, behind)
+    ]
+
+abbrev pub subject_name : reader-Reader → Parsed SubjectName certificate_error-CertificateError
+subject_name =
+    general_name certificate_error-KnownExtension.SubjectAltName (λ text. some (host_pattern text)) address_of
+
+abbrev pub base_host : List ℕ → Option (Option dns_name-DnsName)
+base_host text = cond (is_empty text) (some none) (mapped some (host_or_none (host_name text)))
+
+-- GeneralSubtree, whose minimum is 0, which DER leaves out, and whose maximum is absent.
+abbrev pub subtree : reader-Reader → Parsed Subtree certificate_error-CertificateError
+subtree reader =
+    let extension = certificate_error-KnownExtension.NameConstraints in
+    and_then (in_certificate (parsed (read_constructed sequence_tag reader))) λ (fields, after).
+    and_then (general_name extension base_host network_of fields) λ (base, rest).
+    cond (is_empty (left rest)) (Ok (base, after)) (Err (InvalidExtension extension))
+
+-- GeneralSubtrees in the field `[number]`.
+abbrev pub subtrees : (number : ℕ) → reader-Reader → Parsed (List Subtree) certificate_error-CertificateError
+subtrees number fields =
+    and_then (field_of Encoding number (one_or_more subtree) fields) λ (list, after). Ok (or_else [] list, after)
+
+abbrev pub name_constraints : reader-Reader → Parsed constraints-NameConstraints certificate_error-CertificateError
+name_constraints value =
+    and_then (in_certificate (parsed (read_constructed sequence_tag value))) λ (fields, after).
+    and_then (subtrees 0 fields) λ (permitted, behind_permitted).
+    and_then (subtrees 1 behind_permitted) λ (excluded, behind_excluded).
+    and_then (in_certificate (finish behind_excluded)) λ _.
+    Ok (record { permitted = permitted; excluded = excluded }, after)
+
+-- ---- How a name stands to a subtree
+
+abbrev pub inside_if : Bool → constraints-Relation
+inside_if is_inside = cond is_inside Inside Outside
+
+abbrev pub relation_of : Subtree → SubjectName → constraints-Relation
+relation_of (general_name-GeneralName.Dns none) (general_name-GeneralName.Dns _) = Inside
+relation_of (general_name-GeneralName.Dns (some _)) (general_name-GeneralName.Dns none) = Undecidable
+relation_of (general_name-GeneralName.Dns (some base)) (general_name-GeneralName.Dns (some pattern)) =
+    inside_if (is_name_within pattern.name base)
+relation_of (general_name-GeneralName.Address network) (general_name-GeneralName.Address address) =
+    inside_if (is_in_network network address)
+relation_of (general_name-GeneralName.Directory base) (general_name-GeneralName.Directory name) =
+    name_relation name base
+relation_of (general_name-GeneralName.Other form) (general_name-GeneralName.Other other) =
+    cond (eqb form other) Undecidable OtherForm
+relation_of _ _ = OtherForm
+
+-- A name that is undecided counts as inside of what is excluded, and as outside of what is permitted.
+abbrev pub is_taken_out : constraints-Relation → Bool
+is_taken_out Inside = true
+is_taken_out Undecidable = true
+is_taken_out _ = false
+
+abbrev pub is_inside : constraints-Relation → Bool
+is_inside Inside = true
+is_inside _ = false
+
+abbrev pub is_other_form : constraints-Relation → Bool
+is_other_form OtherForm = true
+is_other_form _ = false
+
+-- ---- The check of a name, one subtree after another
+
+-- Whether the names pass, and the comparisons it took to tell. A comparison counts once, but one with a distinguished
+-- name once per attribute of the base.
+abbrev pub Verdict : Type 0
+Verdict = Bool × ℕ
+
+abbrev pub after_cost : (cost : ℕ) → Verdict → Verdict
+after_cost cost (passes, count) = (passes, cost + count)
+
+abbrev pub and_if : Verdict → (next : Verdict) → Verdict
+and_if (false, count) _ = (false, count)
+and_if (true, count) next = after_cost count next
+
+abbrev pub attribute_count : List distinguished_name-RelativeName → ℕ
+attribute_count [] = 0
+attribute_count (level ∷ later) = length level.attributes + attribute_count later
+
+abbrev pub comparisons_of : Subtree → ℕ
+comparisons_of (general_name-GeneralName.Directory base) =
+    cond (is_empty base.relative_names) 1 (attribute_count base.relative_names)
+comparisons_of _ = 1
+
+-- The name is in none of the excluded subtrees.
+abbrev pub excluded_check : List Subtree → SubjectName → Verdict
+excluded_check [] _ = (true, 0)
+excluded_check (subtree ∷ later) name =
+    after_cost (comparisons_of subtree)
+      (cond (is_taken_out (relation_of subtree name)) (false, 0) (excluded_check later name))
+
+-- The name is in a permitted subtree, where there are ones of its form.
+abbrev pub permitted_check : (is_concerned : Bool) → List Subtree → SubjectName → Verdict
+permitted_check is_concerned [] _ = (not is_concerned, 0)
+permitted_check is_concerned (subtree ∷ later) name =
+    let relation = relation_of subtree name in
+    after_cost (comparisons_of subtree)
+      (cond (is_inside relation) (true, 0)
+        (permitted_check (is_concerned || not (is_other_form relation)) later name))
+
+abbrev pub name_check : constraints-NameConstraints → SubjectName → Verdict
+name_check constraints name =
+    and_if (excluded_check constraints.excluded name) (permitted_check false constraints.permitted name)
+
+abbrev pub names_check : constraints-NameConstraints → List SubjectName → Verdict
+names_check _ [] = (true, 0)
+names_check constraints (name ∷ later) = and_if (name_check constraints name) (names_check constraints later)
+
+-- What only the contracts of private functions name.
+
+abbrev pub answer_of : (passes : Bool) → Result (Unit {0}) chain_error-ChainErrorKind
+answer_of passes = cond passes (Ok tt) (Err NameNotPermitted)
+
+-- What the code answers for a verdict out of a budget, and what is left of it. Where it runs out, that does not matter.
+abbrev pub IsAnswered : Verdict → (before after : ℕ) → Result (Unit {0}) chain_error-ChainErrorKind → Type 0
+IsAnswered (passes, count) before after result =
+    elim (leb count before) [
+      | true ↦ (result ≡ answer_of passes) × (after + count ≡ before)
+      | false ↦ result ≡ Err TooManyNameComparisons
+    ]
+
+-- The function that has this postcondition makes of the contents of an element what `of_contents` says.
+abbrev pub Makes {ℓ} : {T : Type 0}
+    (post : RefValue (List ℕ) → Option T → Type ℓ) → (of_contents : (List ℕ → Option T)) → Type ℓ
+Makes {T} post of_contents =
+    (contents : RefValue (List ℕ)) (answer : Option T)
+    → post contents answer → answer ≡ of_contents contents.now

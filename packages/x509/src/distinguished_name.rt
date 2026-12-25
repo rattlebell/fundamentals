@@ -4,8 +4,9 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use rattlebell__der::{DerError, Element, Reader, TagClass};
 
-use crate::constraints::Relation;
-use crate::reads::read_one_or_more;
+use crate::chain_error::ChainErrorKind;
+use crate::constraints::{ComparisonBudget, Relation};
+use crate::reads::{read_all_left, read_one_or_more};
 
 /// emailAddress, 1.2.840.113549.1.9.1.
 const EMAIL_ADDRESS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01];
@@ -45,37 +46,48 @@ enum AttributeValue {
 
 impl DistinguishedName {
     /// Reads a Name (RFC 5280, 4.1.2.4).
-    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<DistinguishedName, DerError> {
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<DistinguishedName, DerError>
+        ensures { specs.answer_at result reader.new ≡ specs.distinguished_name reader.old }
+    {
         DistinguishedName::from_levels(reader.read_sequence()?)
     }
 
     /// The Name whose SEQUENCE holds `levels`. A level without an attribute is an `Err`.
-    pub(crate) fn from_levels(mut levels: Reader<'_>) -> Result<DistinguishedName, DerError> {
-        let mut relative_names = Vec::new();
-        while !levels.is_empty() {
-            let mut attributes = read_one_or_more(&mut levels.read_set()?, Attribute::read)?;
-            attributes.sort();
-            relative_names.push(RelativeName { attributes });
-        }
-        Ok(DistinguishedName { relative_names })
+    pub(crate) fn from_levels(mut levels: Reader<'_>) -> Result<DistinguishedName, DerError>
+        ensures { result ≡ specs.name_of_levels levels }
+    {
+        Ok(DistinguishedName { relative_names: read_all_left(&mut levels, RelativeName::read)? })
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool
+        ensures { result ≡ specs.is_empty self.now.relative_names }
+    {
         self.relative_names.is_empty()
     }
 
-    /// How many attributes the name has, which bounds the work of a comparison with it.
-    pub(crate) fn attribute_count(&self) -> usize {
-        self.relative_names.iter().map(|level| level.attributes.len()).sum()
+    /// Takes from `budget` what a comparison with the name counts for: one for each of its attributes.
+    pub(crate) fn spend(&self, budget: &mut ComparisonBudget) -> Result<(), ChainErrorKind>
+        ensures {
+            specs.IsAnswered (true,specs.attribute_count self.now.relative_names) budget.old.left budget.new.left result
+        }
+    {
+        for level in &self.relative_names {
+            budget.spend(level.attributes.len())?;
+        }
+        Ok(())
     }
 
     /// Whether the name has an attribute emailAddress.
-    pub(crate) fn has_email_address(&self) -> bool {
-        self.relative_names.iter().any(|level| level.attributes.iter().any(|attribute| attribute.kind == EMAIL_ADDRESS))
+    pub(crate) fn has_email_address(&self) -> bool
+        ensures { result ≡ specs.has_email_address self.now }
+    {
+        self.relative_names.iter().any(RelativeName::has_email_address)
     }
 
     /// How the name stands to the subtree of `base`: within it when it starts with the levels of `base`.
-    pub(crate) fn relation_to(&self, base: &DistinguishedName) -> Relation {
+    pub(crate) fn relation_to(&self, base: &DistinguishedName) -> Relation
+        ensures { result ≡ specs.name_relation self.now base.now }
+    {
         if self.relative_names.len() < base.relative_names.len() {
             return Relation::Outside;
         }
@@ -92,14 +104,31 @@ impl DistinguishedName {
 }
 
 impl RelativeName {
+    fn read(levels: &mut Reader<'_>) -> Result<RelativeName, DerError>
+        ensures { specs.answer_at result levels.new ≡ specs.relative_name levels.old }
+    {
+        let mut attributes = read_one_or_more(&mut levels.read_set()?, Attribute::read)?;
+        // The library states what `sort_by` does, but not what `sort` of the dialect does.
+        attributes.sort_by(Ord::cmp);
+        Ok(RelativeName { attributes })
+    }
+
+    fn has_email_address(&self) -> bool
+        ensures { result ≡ specs.has_email_attribute self.now }
+    {
+        self.attributes.iter().any(|attribute| PartialEq::eq(attribute.kind.as_slice(), EMAIL_ADDRESS))
+    }
+
     /// `Inside` when both levels have the same attributes, and `Undecidable` when they have the same types
     /// and differ in a text whose sameness is not known.
     ///
     /// Where a level has several attributes of one type, the order may pair two that are not each other's
     /// counterpart. `Outside` holds all the same: every text whose sameness is not known then stands in a
     /// pair of equal ones, and what is left differs for certain.
-    fn relation_to(&self, other: &RelativeName) -> Relation {
-        if self == other {
+    fn relation_to(&self, other: &RelativeName) -> Relation
+        ensures { result ≡ specs.level_relation self.now other.now }
+    {
+        if PartialEq::eq(self, other) {
             return Relation::Inside;
         }
         if self.attributes.len() != other.attributes.len() {
@@ -107,10 +136,11 @@ impl RelativeName {
         }
         let mut relation = Relation::Outside;
         for (attribute, other) in self.attributes.iter().zip(&other.attributes) {
-            if attribute.kind != other.kind {
+            if !PartialEq::eq(&attribute.kind, &other.kind) {
                 return Relation::Outside;
             }
-            if attribute != other && (attribute.value.is_other_text() || other.value.is_other_text()) {
+            let has_other_text = attribute.value.is_other_text() || other.value.is_other_text();
+            if has_other_text && !PartialEq::eq(attribute, other) {
                 relation = Relation::Undecidable;
             }
         }
@@ -120,7 +150,9 @@ impl RelativeName {
 
 impl Attribute {
     /// Reads an AttributeTypeAndValue.
-    fn read(set: &mut Reader<'_>) -> Result<Attribute, DerError> {
+    fn read(set: &mut Reader<'_>) -> Result<Attribute, DerError>
+        ensures { specs.answer_at result set.new ≡ specs.attribute set.old }
+    {
         let mut fields = set.read_sequence()?;
         let kind = fields.read_object_identifier()?.as_bytes().to_vec();
         let value = AttributeValue::new(&fields.read_element()?);
@@ -130,20 +162,23 @@ impl Attribute {
 }
 
 impl AttributeValue {
-    fn is_other_text(&self) -> bool {
+    fn is_other_text(&self) -> bool
+        ensures { result ≡ specs.is_other_text self.now }
+    {
         matches!(self, AttributeValue::OtherText(_))
     }
 
-    fn new(element: &Element<'_>) -> AttributeValue {
+    fn new(element: &Element<'_>) -> AttributeValue
+        ensures { result ≡ specs.value_of element.now }
+    {
         let is_printable = element.contents.iter().all(|byte| matches!(byte, b' '..=b'~'));
-        if element.tag.class != TagClass::Universal {
-            return AttributeValue::Binary(element.encoding.to_vec());
-        }
         // The numbers of the string types (X.680, 41). UTF8String, NumericString, PrintableString,
         // IA5String, and VisibleString agree on what a byte of ASCII means.
-        match element.tag.number {
-            12 | 18 | 19 | 22 | 26 if is_printable => AttributeValue::Ascii(prepare_ascii_text(element.contents)),
-            12 | 18..=22 | 25..=28 | 30 => AttributeValue::OtherText(element.encoding.to_vec()),
+        match (element.tag.class, element.tag.number) {
+            (TagClass::Universal, 12 | 18 | 19 | 22 | 26) if is_printable => {
+                AttributeValue::Ascii(prepare_ascii_text(element.contents))
+            }
+            (TagClass::Universal, 12 | 18..=22 | 25..=28 | 30) => AttributeValue::OtherText(element.encoding.to_vec()),
             _ => AttributeValue::Binary(element.encoding.to_vec()),
         }
     }
@@ -151,13 +186,21 @@ impl AttributeValue {
 
 /// `text`, printable ASCII, with its letters in lower case, each run of spaces as one, and none at the ends:
 /// what the preparation of RFC 4518 leaves to compare of it.
-fn prepare_ascii_text(text: &[u8]) -> Vec<u8> {
+fn prepare_ascii_text(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.prepared text.now }
+{
     let mut prepared = Vec::new();
-    for word in text.split(|&byte| byte == b' ').filter(|word| !word.is_empty()) {
-        if !prepared.is_empty() {
+    let mut is_inside_word = false;
+    for &byte in text {
+        if byte == b' ' {
+            is_inside_word = false;
+            continue;
+        }
+        if !is_inside_word && !prepared.is_empty() {
             prepared.push(b' ');
         }
-        prepared.extend(word.iter().map(u8::to_ascii_lowercase));
+        prepared.push(byte.to_ascii_lowercase());
+        is_inside_word = true;
     }
     prepared
 }

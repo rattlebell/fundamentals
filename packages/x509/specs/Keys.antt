@@ -1,0 +1,206 @@
+-- Public keys, and the signatures under them.
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__der.specs use
+    bit_string_of, bit_string_tag, finish, identifier_of, integer_pair_of, object_identifier_tag, read_constructed,
+    read_value, sequence_tag
+from Rattle.rattlebell__der.types use bit_string-BitString, error-DerError, reader-Reader
+from Rattle.rattlebell__ecdsa.types use
+    UnsupportedForm, curve-Curve, key_error-KeyError, public_key-PublicKey as EcdsaKey
+from Rattle.rattlebell__ed25519.types use curve-KeyError, public_key-PublicKey as Ed25519Key
+from Rattle.rattlebell__rsa.specs use
+    SignsPkcs1V15, SignsPss, admits, bit_length, exponent_of, key_refusal, modulus_of, of_big_endian, widest_limits
+from Rattle.rattlebell__rsa.types use
+    ExponentTooLarge, ModulusSize, pkcs1_digest-impl-Pkcs1Digest-for-Sha256-DIGEST_INFO_PREFIX,
+    pkcs1_digest-impl-Pkcs1Digest-for-Sha384-DIGEST_INFO_PREFIX,
+    pkcs1_digest-impl-Pkcs1Digest-for-Sha512-DIGEST_INFO_PREFIX, public_key-KeyError, public_key-PublicKey as RsaKey,
+    size_limits-SizeLimits
+from Rattle.rattlebell__sha2.specs use sha256, sha384, sha512
+from Rattle.rattlebell__x509.specs.Algorithms use
+    algorithm_identifier, digest_length, id_ed25519, is_absent, is_null, looked_up, rsa_encryption
+from Rattle.rattlebell__x509.specs.Reads use Parsed, and_then, answer_at, in_certificate, parsed
+from Rattle.rattlebell__x509.types use
+    InvalidPublicKey, RsaPkcs1, RsaPss, Sha256, Sha384, Sha512, algorithm-AlgorithmIdentifier, algorithm-HashAlgorithm,
+    algorithm-SignatureAlgorithm, certificate_error-CertificateError, public_key-Key, public_key-KeyKind,
+    public_key-PublicKey
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+use Rattle.rattlebell__ecdsa.specs as ecdsa
+use Rattle.rattlebell__ed25519.specs as ed25519
+
+-- ---- The kinds of keys
+
+abbrev pub kind_of_curve : curve-Curve → public_key-KeyKind
+kind_of_curve curve-Curve.P256 = public_key-KeyKind.P256
+kind_of_curve curve-Curve.P384 = public_key-KeyKind.P384
+
+abbrev pub kind_of : public_key-PublicKey → public_key-KeyKind
+kind_of key = elim key.key [
+  | public_key-Key.Rsa _ ↦ public_key-KeyKind.Rsa
+  | public_key-Key.Ecdsa key ↦ kind_of_curve (ecdsa.curve key)
+  | public_key-Key.Ed25519 _ ↦ public_key-KeyKind.Ed25519
+]
+
+-- id-ecPublicKey, 1.2.840.10045.2.1 (RFC 5480, 2.1.1).
+abbrev pub id_ec_public_key : List ℕ
+id_ec_public_key = [ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 ]
+
+-- secp256r1, 1.2.840.10045.3.1.7, and secp384r1, 1.3.132.0.34 (RFC 5480, 2.1.1.1).
+abbrev pub curves : List (List ℕ × curve-Curve)
+curves = [
+    ([ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07 ], curve-Curve.P256),
+    ([ 0x2b, 0x81, 0x04, 0x00, 0x22 ], curve-Curve.P384)
+]
+
+-- The curve that parameters name, if they name one and it is supported.
+abbrev pub named_curve : (parameters : reader-Reader) → Option curve-Curve
+named_curve parameters = elim (parsed (read_value object_identifier_tag identifier_of parameters)) [
+  | Err _ ↦ none
+  | Ok (identifier, _) ↦ looked_up curves identifier.bytes.now
+]
+
+-- What a key is of, as far as the package supports it.
+pub data Form : Type 0 where
+  OfRsa : Form
+  OfCurve : curve-Curve → Form
+  OfEd25519 : Form
+  Unsupported : Form
+
+abbrev pub on_curve : Option curve-Curve → Form
+on_curve none = Unsupported
+on_curve (some curve) = OfCurve curve
+
+abbrev pub form_of : algorithm-AlgorithmIdentifier → Form
+form_of identifier =
+    let algorithm = identifier.algorithm.now in
+    let parameters = identifier.parameters in
+    cond (text_eq algorithm rsa_encryption) (cond (is_null parameters) OfRsa Unsupported)
+      (cond (text_eq algorithm id_ec_public_key) (on_curve (named_curve parameters))
+        (cond (text_eq algorithm id_ed25519) (cond (is_absent parameters) OfEd25519 Unsupported) Unsupported))
+
+-- ---- Which key a SubjectPublicKeyInfo holds
+
+-- A key, none for one that is not supported, or why it is malformed.
+abbrev pub Answer : Type 0
+Answer = Result (Option public_key-PublicKey) certificate_error-CertificateError
+
+-- What `rattlebell__rsa` makes of a modulus and an exponent within its widest limits.
+abbrev pub IsRsaKey : (modulus exponent : ℕ) → Result RsaKey public_key-KeyError → Type 0
+IsRsaKey modulus exponent (Ok key) =
+    (key_refusal widest_limits modulus exponent ≡ none)
+    × (modulus_of key ≡ modulus)
+    × (exponent_of key ≡ exponent)
+IsRsaKey modulus exponent (Err error) = key_refusal widest_limits modulus exponent ≡ some error
+
+abbrev pub rsa_answer : Result RsaKey public_key-KeyError → Answer
+rsa_answer (Ok key) = Ok (some (record { key = public_key-Key.Rsa key }))
+rsa_answer (Err ModulusSize) = Ok none
+rsa_answer (Err ExponentTooLarge) = Ok none
+rsa_answer (Err _) = Err InvalidPublicKey
+
+abbrev pub ecdsa_answer : Result EcdsaKey key_error-KeyError → Answer
+ecdsa_answer (Ok key) = Ok (some (record { key = public_key-Key.Ecdsa key }))
+ecdsa_answer (Err UnsupportedForm) = Ok none
+ecdsa_answer (Err _) = Err InvalidPublicKey
+
+abbrev pub ed25519_answer : Result Ed25519Key curve-KeyError → Answer
+ed25519_answer (Ok key) = Ok (some (record { key = public_key-Key.Ed25519 key }))
+ed25519_answer (Err _) = Err InvalidPublicKey
+
+-- Which answers the bytes of a key have. The packages of the algorithms state their keys as relations.
+abbrev pub IsAnswer : Form → (bytes : List ℕ) → Answer → Type 0
+IsAnswer Unsupported _ answer = answer ≡ Ok none
+IsAnswer OfRsa bytes answer = elim (integer_pair_of (record { now = bytes })) [
+  | Err _ ↦ answer ≡ Err InvalidPublicKey
+  | Ok (modulus, exponent) ↦
+      (key : Result RsaKey public_key-KeyError)
+      × IsRsaKey (of_big_endian modulus.now) (of_big_endian exponent.now) key
+      × (answer ≡ rsa_answer key)
+]
+IsAnswer (OfCurve curve) bytes answer =
+    (key : Result EcdsaKey key_error-KeyError) × ecdsa.Decodes curve bytes key × (answer ≡ ecdsa_answer key)
+IsAnswer OfEd25519 bytes answer = elim (eqb (length bytes) 32) [
+  | false ↦ answer ≡ Err InvalidPublicKey
+  | true ↦ (key : Result Ed25519Key curve-KeyError) × ed25519.Decodes bytes key × (answer ≡ ed25519_answer key)
+]
+
+-- A key takes whole octets.
+abbrev pub in_whole_octets : (unused : ℕ) → Answer → Answer
+in_whole_octets unused (Ok (some key)) = cond (eqb unused 0) (Ok (some key)) (Err InvalidPublicKey)
+in_whole_octets _ answer = answer
+
+-- SubjectPublicKeyInfo (RFC 5280, 4.1.2.7).
+abbrev pub key_info : reader-Reader → Parsed (algorithm-AlgorithmIdentifier × bit_string-BitString) error-DerError
+key_info reader =
+    and_then (parsed (read_constructed sequence_tag reader)) λ (fields, after).
+    and_then (algorithm_identifier fields) λ (identifier, behind_identifier).
+    and_then (parsed (read_value bit_string_tag bit_string_of behind_identifier)) λ (bits, behind_bits).
+    and_then (finish behind_bits) λ _.
+    Ok ((identifier, bits), after)
+
+abbrev pub IsKeyIn :
+    reader-Reader → Parsed (Option public_key-PublicKey) certificate_error-CertificateError → Type 0
+IsKeyIn reader result = elim (key_info reader) [
+  | Err error ↦ result ≡ in_certificate (Err error)
+  | Ok ((identifier, bits), after) ↦
+      (answer : Answer)
+      × IsAnswer (form_of identifier) bits.bytes.now answer
+      × (result ≡ answer_at (in_whole_octets bits.unused_bits answer) after)
+]
+
+-- ---- Signatures
+
+-- The hash function of FIPS 180-4.
+abbrev pub hash_of : algorithm-HashAlgorithm → List ℕ → List ℕ
+hash_of Sha256 = sha256
+hash_of Sha384 = sha384
+hash_of Sha512 = sha512
+
+-- The DER encoding of a DigestInfo that names the hash function, up to the digest (RFC 8017, 9.2).
+abbrev pub digest_info_prefix : algorithm-HashAlgorithm → List ℕ
+digest_info_prefix Sha256 = pkcs1_digest-impl-Pkcs1Digest-for-Sha256-DIGEST_INFO_PREFIX
+digest_info_prefix Sha384 = pkcs1_digest-impl-Pkcs1Digest-for-Sha384-DIGEST_INFO_PREFIX
+digest_info_prefix Sha512 = pkcs1_digest-impl-Pkcs1Digest-for-Sha512-DIGEST_INFO_PREFIX
+
+-- An algorithm for another kind of key makes no signature.
+abbrev pub Signs : algorithm-SignatureAlgorithm → public_key-Key → (message signature : List ℕ) → Type 0
+Signs (RsaPkcs1 hash) (public_key-Key.Rsa key) message signature =
+    SignsPkcs1V15 (hash_of hash) key message signature (digest_info_prefix hash)
+Signs (RsaPss hash salt_length) (public_key-Key.Rsa key) message signature =
+    SignsPss (hash_of hash) key message signature (digest_length hash) salt_length
+Signs (algorithm-SignatureAlgorithm.Ecdsa hash) (public_key-Key.Ecdsa key) message signature =
+    ecdsa.IsSignature (ecdsa.curve key) (ecdsa.point key) (hash_of hash message) signature
+Signs algorithm-SignatureAlgorithm.Ed25519 (public_key-Key.Ed25519 key) message signature =
+    ed25519.IsSignature (ed25519.encoding key) message signature
+Signs _ _ _ _ = ⊥
+
+-- `signature` is one of `message` under the key by the algorithm.
+abbrev pub IsSignature :
+    algorithm-SignatureAlgorithm → public_key-PublicKey → (message signature : List ℕ) → Type 0
+IsSignature algorithm key message signature = Signs algorithm key.key message signature
+
+-- Whether the key is no RSA key, or one whose modulus the limits admit.
+abbrev pub is_admitted : size_limits-SizeLimits → public_key-PublicKey → Bool
+is_admitted sizes key = elim key.key [
+  | public_key-Key.Rsa key ↦ admits sizes (bit_length (modulus_of key))
+  | _ ↦ true
+]
+
+-- What only the contracts of private functions name.
+
+-- The answer for a key of one of the packages, if it is supported.
+abbrev pub keyed : {K : Type 0} (kind : (K → public_key-Key))
+    → Result (Option K) certificate_error-CertificateError → Answer
+keyed kind (Ok (some key)) = Ok (some (record { key = kind key }))
+keyed _ (Ok none) = Ok none
+keyed _ (Err error) = Err error
+
+abbrev pub always_keyed : {K : Type 0} (kind : (K → public_key-Key))
+    → Result K certificate_error-CertificateError → Answer
+always_keyed kind (Ok key) = Ok (some (record { key = kind key }))
+always_keyed _ (Err error) = Err error

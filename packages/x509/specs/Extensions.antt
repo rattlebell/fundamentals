@@ -1,0 +1,155 @@
+-- The extensions of a certificate (RFC 5280, 4.2).
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__der.specs use
+    bit_string_of, bit_string_tag, boolean_of, boolean_tag, finish, identifier_of, is_bit_set, left,
+    object_identifier_tag, octet_string_tag, optional, read_constructed, read_nested, read_value, sequence_tag
+from Rattle.rattlebell__der.types use
+    bit_string-BitString, error-DerError, object_identifier-ObjectIdentifier, reader-Reader
+from Rattle.rattlebell__x509.specs.Algorithms use small_integer
+from Rattle.rattlebell__x509.specs.Constraints use SubjectName, name_constraints, subject_name
+from Rattle.rattlebell__x509.specs.Reads use Parsed, and_then, in_certificate, is_empty, one_or_more, parsed
+from Rattle.rattlebell__x509.types use
+    ExplicitDefault, InvalidExtension, RepeatedExtension, certificate_error-CertificateError,
+    certificate_error-KnownExtension, extensions-Authority, extensions-Extension, extensions-Extensions,
+    extensions-KeyUsage
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], any, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- What stands around a value
+
+-- BOOLEAN DEFAULT FALSE. One that is there is true, since DER leaves the default out (X.690, 11.5).
+abbrev pub flag : reader-Reader → Parsed Bool certificate_error-CertificateError
+flag fields =
+    and_then (in_certificate (parsed (optional boolean_tag (read_value boolean_tag boolean_of) fields)))
+      λ (value, after).
+    elim value [
+      | none ↦ Ok (false, after)
+      | some true ↦ Ok (true, after)
+      | some false ↦ Err ExplicitDefault
+    ]
+
+abbrev pub extension : reader-Reader → Parsed extensions-Extension certificate_error-CertificateError
+extension list =
+    and_then (in_certificate (parsed (read_constructed sequence_tag list))) λ (fields, after).
+    and_then (in_certificate (parsed (read_value object_identifier_tag identifier_of fields)))
+      λ (identifier, behind_identifier).
+    and_then (flag behind_identifier) λ (is_critical, behind_flag).
+    and_then (in_certificate (parsed (read_nested octet_string_tag behind_flag))) λ (value, behind_value).
+    and_then (in_certificate (finish behind_value)) λ _.
+    Ok (record { identifier = identifier.bytes; is_critical = is_critical; value = value }, after)
+
+-- ---- The values
+
+-- DER ends a BIT STRING with named bits in one that is set (X.690, 11.2.2).
+abbrev pub is_shortest : bit_string-BitString → Bool
+is_shortest bits =
+    is_empty bits.bytes.now || is_bit_set bits.bytes.now (8 * length bits.bytes.now - 1 - bits.unused_bits)
+
+-- KeyUsage (4.2.1.3): digitalSignature is bit 0, and keyCertSign bit 5.
+abbrev pub key_usage : reader-Reader → Parsed extensions-KeyUsage certificate_error-CertificateError
+key_usage value =
+    and_then (in_certificate (parsed (read_value bit_string_tag bit_string_of value))) λ (bits, after).
+    cond (is_shortest bits)
+      (Ok (record {
+          has_digital_signature = is_bit_set bits.bytes.now 0;
+          has_key_cert_sign = is_bit_set bits.bytes.now 5
+        }, after))
+      (Err (InvalidExtension certificate_error-KnownExtension.KeyUsage))
+
+-- SubjectAltName (4.2.1.6).
+abbrev pub alternative_names : reader-Reader → Parsed (List SubjectName) certificate_error-CertificateError
+alternative_names value =
+    and_then (in_certificate (parsed (read_constructed sequence_tag value))) λ (list, after).
+    and_then (one_or_more subject_name list) λ (names, _). Ok (names, after)
+
+-- BasicConstraints (4.2.1.9), and none for a certificate that is no CA.
+abbrev pub basic_constraints :
+    reader-Reader → Parsed (Option extensions-Authority) certificate_error-CertificateError
+basic_constraints value =
+    and_then (in_certificate (parsed (read_constructed sequence_tag value))) λ (fields, after).
+    and_then (flag fields) λ (is_authority, behind_flag).
+    and_then (cond (is_empty (left behind_flag)) (Ok (none, behind_flag))
+        (and_then (in_certificate (small_integer behind_flag)) λ (length, behind_it). Ok (some length, behind_it)))
+      λ (max_path_length, rest).
+    and_then (in_certificate (finish rest)) λ _.
+    Ok (cond is_authority (some (record { max_path_length = max_path_length })) none, after)
+
+-- id-kp-serverAuth, 1.3.6.1.5.5.7.3.1.
+abbrev pub server_auth : List ℕ
+server_auth = [ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 ]
+
+-- Whether ExtKeyUsageSyntax (4.2.1.12) lists serverAuth. anyExtendedKeyUsage alone does not count.
+abbrev pub lists_server_auth : reader-Reader → Parsed Bool error-DerError
+lists_server_auth value =
+    and_then (parsed (read_constructed sequence_tag value)) λ (list, after).
+    and_then (one_or_more (λ at. parsed (read_value object_identifier_tag identifier_of at)) list) λ (purposes, _).
+    Ok (any purposes (λ purpose. text_eq purpose.bytes.now server_auth), after)
+
+-- ---- The whole list
+
+abbrev pub no_extensions : extensions-Extensions
+no_extensions = record {
+  key_usage = none;
+  subject_alt_names = none;
+  authority = none;
+  name_constraints = none;
+  allows_server_auth = none;
+  has_unknown_critical = false
+}
+
+-- An extension by its number below id-ce, 2.5.29.
+abbrev pub id_ce : (number : ℕ) → List ℕ
+id_ce number = [ 0x55, 0x1d, number ]
+
+-- What a value adds to what the extensions before it say. It holds nothing else.
+abbrev pub added : {T : Type 0}
+    → (T → extensions-Extensions) → Parsed T certificate_error-CertificateError
+    → Result extensions-Extensions certificate_error-CertificateError
+added with_value read =
+    and_then read λ (value, rest). and_then (in_certificate (finish rest)) λ _. Ok (with_value value)
+
+abbrev pub with_extension : extensions-Extensions → extensions-Extension
+    → Result extensions-Extensions certificate_error-CertificateError
+with_extension said extension =
+    let identifier = extension.identifier.now in
+    let value = extension.value in
+    cond (text_eq identifier (id_ce 15)) (added (λ usage. record said { key_usage = some usage }) (key_usage value))
+      (cond (text_eq identifier (id_ce 17))
+        (added (λ names. record said { subject_alt_names = some names }) (alternative_names value))
+        (cond (text_eq identifier (id_ce 19))
+          (added (λ authority. record said { authority = authority }) (basic_constraints value))
+          (cond (text_eq identifier (id_ce 30))
+            (added (λ constraints. record said { name_constraints = some constraints }) (name_constraints value))
+            (cond (text_eq identifier (id_ce 37))
+              (added (λ allows. record said { allows_server_auth = some allows })
+                (in_certificate (lists_server_auth value)))
+              (Ok (record said { has_unknown_critical = said.has_unknown_critical || extension.is_critical }))))))
+
+abbrev pub with_all : extensions-Extensions → List extensions-Extension
+    → Result extensions-Extensions certificate_error-CertificateError
+with_all said [] = Ok said
+with_all said (extension ∷ later) = and_then (with_extension said extension) λ said. with_all said later
+
+-- Some extension stands there twice.
+abbrev pub has_repeated : List extensions-Extension → Bool
+has_repeated [] = false
+has_repeated (extension ∷ later) =
+    any later (λ other. text_eq extension.identifier.now other.identifier.now) || has_repeated later
+
+-- Extensions, a list of one or more.
+abbrev pub extensions : (list : reader-Reader) → Result extensions-Extensions certificate_error-CertificateError
+extensions list =
+    and_then (one_or_more extension list) λ (parts, _).
+    cond (has_repeated parts) (Err RepeatedExtension) (with_all no_extensions parts)
+
+-- What only the contracts of private functions name.
+
+-- What the extensions say after one more. Where the answer is an error, that does not matter.
+abbrev pub said_after : Result (Unit {0}) certificate_error-CertificateError → extensions-Extensions
+    → Result extensions-Extensions certificate_error-CertificateError
+said_after (Ok _) said = Ok said
+said_after (Err error) _ = Err error
