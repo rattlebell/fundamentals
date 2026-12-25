@@ -1,0 +1,173 @@
+-- Where a response ends and whether its connection persists, RFC 9112, sections 6.3, 7.1, and 9.3.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Text.Char use is_ascii_hexdigit
+from Rattle.rattlebell__http_client.specs.Headers use elements_of, values_of
+from Rattle.rattlebell__http_client.specs.Inbox use Unread
+from Rattle.rattlebell__http_client.specs.Syntax use is_field_text, number, same_name, trimmed
+from Rattle.rattlebell__http_client.types use
+    ConflictingContentLengths, ContentLengthWithTransferEncoding, InterimWithBody, InvalidChunk, InvalidContentLength,
+    InvalidUpgrade, UnsupportedTransferEncoding, error-ResponseError, framing-Asked, framing-AskedKind,
+    framing-Framing, head-DeclaredBody, headers-Headers, response-ResponseHead
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use all, any
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- Whether one of the elements is this name, in any case.
+abbrev pub names : (elements : List (List ℕ)) (name : List ℕ) → Bool
+names elements name = any (λ element. same_name element name) elements
+
+abbrev pub connection_says : headers-Headers → (option : List ℕ) → Bool
+connection_says headers option = names (elements_of headers (bytes "connection")) option
+
+abbrev pub asked_of : framing-AskedKind → headers-Headers → framing-Asked
+asked_of kind headers = record {
+  kind = kind;
+  offered_protocols = elements_of headers (bytes "upgrade");
+  is_last = connection_says headers (bytes "close")
+}
+
+abbrev pub has_field : headers-Headers → (name : List ℕ) → Bool
+has_field headers name = elim (values_of headers name) [ [] ↦ false | _ ∷ _ ↦ true ]
+
+abbrev pub are_chunked : (codings : List (List ℕ)) → Bool
+are_chunked (coding ∷ []) = same_name coding (bytes "chunked")
+are_chunked _ = false
+
+-- The one length that every element writes.
+abbrev pub length_of : (elements : List (List ℕ)) → Result (Option ℕ) error-ResponseError
+length_of [] = Ok none
+length_of (element ∷ rest) = elim (number 10 element) [
+  | none ↦ Err InvalidContentLength
+  | some size ↦ elim (length_of rest) [
+    | Err error ↦ Err error
+    | Ok none ↦ Ok (some size)
+    | Ok (some other) ↦ cond (eqb size other) (Ok (some size)) (Err ConflictingContentLengths)
+  ]
+]
+
+abbrev pub declared_body : headers-Headers → (is_http_1_0 : Bool) → Result head-DeclaredBody error-ResponseError
+declared_body headers is_http_1_0 =
+    cond (has_field headers (bytes "transfer-encoding"))
+      (cond (has_field headers (bytes "content-length")) (Err ContentLengthWithTransferEncoding) (
+        cond (not is_http_1_0 && are_chunked (elements_of headers (bytes "transfer-encoding")))
+          (Ok head-DeclaredBody.Chunked) (Err UnsupportedTransferEncoding)))
+      (elim (length_of (elements_of headers (bytes "content-length"))) [
+        | Err error ↦ Err error
+        | Ok none ↦ Ok head-DeclaredBody.Undeclared
+        | Ok (some size) ↦ Ok (head-DeclaredBody.Length size)
+      ])
+
+-- ---- What follows a head
+
+abbrev pub is_success : (status : ℕ) → Bool
+is_success status = leb 200 status && leb status 299
+
+abbrev pub is_interim : (status : ℕ) → Bool
+is_interim status = leb 100 status && leb status 199
+
+-- They have no body whatever their fields say.
+abbrev pub is_bodiless : (status : ℕ) → Bool
+is_bodiless status = eqb status 204 || eqb status 304
+
+abbrev pub is_tunnel : framing-AskedKind → Bool
+is_tunnel framing-AskedKind.Tunnel = true
+is_tunnel _ = false
+
+abbrev pub is_head : framing-AskedKind → Bool
+is_head framing-AskedKind.Head = true
+is_head _ = false
+
+-- A length of 0 announces no body.
+abbrev pub declares_bytes : head-DeclaredBody → Bool
+declares_bytes head-DeclaredBody.Undeclared = false
+declares_bytes (head-DeclaredBody.Length size) = not (eqb size 0)
+declares_bytes head-DeclaredBody.Chunked = true
+
+abbrev pub ends_with_connection : head-DeclaredBody → Bool
+ends_with_connection head-DeclaredBody.Undeclared = true
+ends_with_connection _ = false
+
+-- Both sides keep the connection, by what each says and by the version of the response.
+abbrev pub is_kept_open : framing-Asked → response-ResponseHead → Bool
+is_kept_open asked head =
+    let headers = head.response.headers in
+    not asked.is_last && not (connection_says headers (bytes "close"))
+      && (not head.is_http_1_0 || connection_says headers (bytes "keep-alive"))
+
+-- A 101 leads to one or more protocols, each of which the request offered, RFC 9110, section 7.8.
+abbrev pub is_offered_upgrade : framing-Asked → headers-Headers → Bool
+is_offered_upgrade asked headers = elim (named (elements_of headers (bytes "upgrade"))) [
+  | [] ↦ false
+  | protocol ∷ rest ↦ all is_offered (protocol ∷ rest)
+]
+  where
+  named : List (List ℕ) → List (List ℕ)
+  named [] = []
+  named ([] ∷ rest) = named rest
+  named ((x ∷ name) ∷ rest) = (x ∷ name) ∷ named rest
+
+  is_offered : (protocol : List ℕ) → Bool
+  is_offered = names asked.offered_protocols
+
+-- What follows the final response. A 204 that declares a body may send bytes that the next exchange would read as its
+-- response, so it ends the connection.
+abbrev pub final_framing : framing-Asked → response-ResponseHead → (declared : head-DeclaredBody) → framing-Framing
+final_framing asked head declared =
+    let status = head.response.status in
+    let body = cond (is_head asked.kind || is_bodiless status) (head-DeclaredBody.Length 0) declared in
+    framing-Framing.Final body
+      (not (ends_with_connection body) && not (eqb status 204 && declares_bytes declared) && is_kept_open asked head)
+
+abbrev pub frame : framing-Asked → response-ResponseHead → Result framing-Framing error-ResponseError
+frame asked head =
+    let status = head.response.status in
+    let headers = head.response.headers in
+    cond (is_tunnel asked.kind && is_success status) (Ok framing-Framing.HandOver) (
+      elim (declared_body headers head.is_http_1_0) [
+        | Err error ↦ Err error
+        | Ok declared ↦ cond (is_interim status)
+            (cond (declares_bytes declared) (Err InterimWithBody) (
+              cond (not (eqb status 101)) (Ok framing-Framing.Interim) (
+                cond (is_offered_upgrade asked headers) (Ok framing-Framing.HandOver) (Err InvalidUpgrade))))
+            (Ok (final_framing asked head declared))
+      ])
+
+-- ---- The line of a chunk, RFC 9112, section 7.1
+
+abbrev pub hex_digits_of : List ℕ → List ℕ × List ℕ
+hex_digits_of [] = ([], [])
+hex_digits_of (x ∷ text) =
+    cond (is_ascii_hexdigit x) (let (digits, rest) = hex_digits_of text in (x ∷ digits, rest)) ([], x ∷ text)
+
+-- Nothing, or a `;` after blanks and field text behind it. Blanks alone are none.
+abbrev pub is_extension : List ℕ → Bool
+is_extension [] = true
+is_extension (x ∷ text) = is_field_text (x ∷ text) && starts_with_semicolon (trimmed (x ∷ text))
+  where
+  starts_with_semicolon : List ℕ → Bool
+  starts_with_semicolon [] = false
+  starts_with_semicolon (x ∷ _) = eqb x 0x3b
+
+abbrev pub chunk_size : (line : List ℕ) → Result ℕ error-ResponseError
+chunk_size line =
+    let (digits, rest) = hex_digits_of line in
+    cond (is_extension rest) (elim (number 16 digits) [ none ↦ Err InvalidChunk | some size ↦ Ok size ])
+      (Err InvalidChunk)
+
+-- The CRLF behind the content of a chunk, where `none` waits for the rest of it.
+abbrev pub chunk_end_of : (text : List ℕ) → Result (Option (List ℕ)) error-ResponseError
+chunk_end_of [] = Ok none
+chunk_end_of (x ∷ []) = cond (eqb x 0x0d) (Ok none) (Err InvalidChunk)
+chunk_end_of (x ∷ y ∷ rest) = cond (eqb x 0x0d && eqb y 0x0a) (Ok (some rest)) (Err InvalidChunk)
+
+abbrev pub TakesChunkEnd : Result (Option (List ℕ)) error-ResponseError → (old : Unread)
+    → Result Bool error-ResponseError → (new : Unread) → Type 0
+TakesChunkEnd (Err error) old result new = result ≡ Err error
+TakesChunkEnd (Ok none) old result new = (result ≡ Ok false) × (new ≡ old)
+TakesChunkEnd (Ok (some rest)) old result new = (result ≡ Ok true) × (new ≡ record old { text = rest })

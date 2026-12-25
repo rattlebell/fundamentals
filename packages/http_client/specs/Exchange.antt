@@ -1,0 +1,290 @@
+-- One request, or one tunnel, and its response on one connection, as a machine over the bytes received.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.core.specs.Numbers.Writing use in_bits
+from Rattle.rattlebell__http_client.specs.Framing use asked_of, chunk_end_of, chunk_size, frame
+from Rattle.rattlebell__http_client.specs.Headers use no_headers
+from Rattle.rattlebell__http_client.specs.Inbox use Unread, nothing_unread, with_received
+from Rattle.rattlebell__http_client.specs.Requests use request_head, tunnel_head
+from Rattle.rattlebell__http_client.specs.Responses use
+    broken, line_of, new_field_reader, new_head_reader, read_fields, read_head, reads, refuses, too_long, unended,
+    waits, whole
+from Rattle.rattlebell__http_client.specs.Syntax use chunk_text, line_end
+from Rattle.rattlebell__http_client.types use
+    BodyTooLarge, BodyTooLong, BodyTooShort, ChunkEnd, ChunkLine, ChunkLineTooLong, ClosedBeforeResponse,
+    ClosedInsideResponse, Closes, Data, Ended, Failed, HandsOver, Interim, InvalidLineEnd, MustClose, Persists,
+    Reusable, TooManyInterimResponses, Trailers, UntilClose, error-ResponseError, error-SendError, exchange-Connection,
+    exchange-Event, exchange-Exchange, exchange-Reading, exchange-Sending, framing-Asked, framing-AskedKind,
+    framing-Framing, head-DeclaredBody, limits-Limits, method-Method, request-Body, request-Request,
+    response-ResponseHead, tunnel-Tunnel
+from Rattle.std.specs.Fmt use Text, exactly
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- An exchange as a contract sees it: of the inbox the bytes not read, and nothing of how they are kept.
+abbrev pub Exchange : Type 0
+Exchange = exchange-Exchange Unread
+
+abbrev pub default_limits : limits-Limits
+default_limits = record {
+  max_head_bytes = 64 * 1024;
+  max_fields = 128;
+  max_interim_responses = 16;
+  max_chunk_line_bytes = 4 * 1024;
+  max_body_bytes = 64 * 1024 * 1024
+}
+
+-- What `Debug` shows of an event. The other events show a `Response` or `Headers`, whose own `Debug` states no text.
+abbrev pub shown_event : exchange-Event → Option Text
+shown_event (exchange-Event.Body content) =
+    some (exactly (bytes "Body(" ++ of_natural (length content) ++ bytes " bytes)"))
+shown_event _ = none
+
+abbrev pub shown_connection : exchange-Connection → List ℕ
+shown_connection Reusable = bytes "Reusable"
+shown_connection MustClose = bytes "MustClose"
+shown_connection (exchange-Connection.HandedOver received) =
+    bytes "HandedOver { received: " ++ of_natural (length received) ++ bytes " bytes }"
+
+-- ---- The start
+
+abbrev pub new_exchange : framing-Asked → exchange-Sending → limits-Limits → Exchange
+new_exchange asked sending limits = record {
+  asked = asked;
+  limits = limits;
+  sending = sending;
+  inbox = nothing_unread;
+  is_closed = false;
+  reading = exchange-Reading.Head (new_head_reader limits);
+  interim_responses_left = limits.max_interim_responses;
+  body_bytes_left = limits.max_body_bytes;
+  after_end = Closes
+}
+
+abbrev pub kind_of : method-Method → framing-AskedKind
+kind_of method-Method.Head = framing-AskedKind.Head
+kind_of _ = framing-AskedKind.Other
+
+abbrev pub sent_whole : exchange-Sending
+sent_whole = exchange-Sending.Sized 0
+
+-- What is sent with the head, and what is still to be sent.
+abbrev pub sending_of : request-Body → List ℕ × exchange-Sending
+sending_of request-Body.Empty = ([], sent_whole)
+sending_of (request-Body.Whole content) = (content, sent_whole)
+sending_of (request-Body.Sized size) = ([], exchange-Sending.Sized size)
+sending_of request-Body.Chunked = ([], exchange-Sending.Chunked)
+
+abbrev pub started : request-Request → limits-Limits → Exchange × List ℕ
+started request limits =
+    let (content, sending) = sending_of request.body in
+    (new_exchange (asked_of (kind_of request.method) request.headers) sending limits, request_head request ++ content)
+
+abbrev pub connected : tunnel-Tunnel → limits-Limits → Exchange × List ℕ
+connected tunnel limits =
+    (new_exchange (asked_of framing-AskedKind.Tunnel tunnel.headers) sent_whole limits, tunnel_head tunnel)
+
+-- ---- The body of the request
+
+-- The bytes to write for a part, and what is still to be sent after it. An empty chunk would end the body, so an empty
+-- part writes none.
+abbrev pub sent : exchange-Sending → (content : List ℕ) → Result (List ℕ × exchange-Sending) error-SendError
+sent (exchange-Sending.Sized left) content =
+    cond (ltb left (length content)) (Err (BodyTooLong (length content - left)))
+      (Ok (content, exchange-Sending.Sized (left - length content)))
+sent exchange-Sending.Chunked [] = Ok ([], exchange-Sending.Chunked)
+sent exchange-Sending.Chunked (x ∷ content) =
+    Ok (chunk_text (in_bits false 4 (length (x ∷ content))) (x ∷ content), exchange-Sending.Chunked)
+
+abbrev pub sent_end : exchange-Sending → Result (List ℕ × exchange-Sending) error-SendError
+sent_end (exchange-Sending.Sized zero) = Ok ([], sent_whole)
+sent_end (exchange-Sending.Sized (suc left)) = Err (BodyTooShort (suc left))
+sent_end exchange-Sending.Chunked = Ok (bytes "0" ++ line_end ++ line_end, sent_whole)
+
+-- After an error nothing has changed.
+abbrev pub Sends : (outcome : Result (List ℕ × exchange-Sending) error-SendError) (old : Exchange)
+    → Result (List ℕ) error-SendError → (new : Exchange) → Type 0
+Sends outcome old result new = elim outcome [
+  | Err error ↦ (result ≡ Err error) × (new ≡ old)
+  | Ok (written, sending) ↦ (result ≡ Ok written) × (new ≡ record old { sending = sending })
+]
+
+-- ---- What the caller reads
+
+abbrev pub received : Exchange → (content : List ℕ) → Exchange
+received it content = record it { inbox = with_received it.inbox content }
+
+abbrev pub closed : Exchange → Exchange
+closed it = record it { is_closed = true }
+
+-- ---- One step over the received bytes
+
+pub data Turn : Type 0 where
+  goes : Exchange → Turn
+  answers : Option exchange-Event → Exchange → Turn
+  fails : error-ResponseError → Turn
+
+abbrev pub left_with : Exchange → (reading : exchange-Reading) (text : List ℕ) → Exchange
+left_with it reading text = record it { reading = reading; inbox = record it.inbox { text = text } }
+
+-- The event, or none where more bytes are due, and the exchange after it.
+abbrev pub Outcome : Type 0
+Outcome = Result (Option exchange-Event × Exchange) error-ResponseError
+
+abbrev pub settles : Outcome → Turn
+settles (Ok (event, next)) = answers event next
+settles (Err error) = fails error
+
+-- The received bytes end inside a response: more are due, unless the server closed its side.
+abbrev pub starved_outcome : Exchange → Outcome
+starved_outcome it =
+    cond it.is_closed (Err (cond it.inbox.has_received ClosedInsideResponse ClosedBeforeResponse)) (Ok (none, it))
+
+abbrev pub starved : Exchange → Turn
+starved it = settles (starved_outcome it)
+
+abbrev pub body_reading : head-DeclaredBody → exchange-Reading
+body_reading head-DeclaredBody.Undeclared = UntilClose
+body_reading (head-DeclaredBody.Length size) = Data size false
+body_reading head-DeclaredBody.Chunked = ChunkLine
+
+-- The event of a whole head, and the turn to what follows it.
+abbrev pub head_outcome : Exchange → response-ResponseHead → Outcome
+head_outcome it head = elim (frame it.asked head) [
+  | Err error ↦ Err error
+  | Ok framing-Framing.Interim ↦ cond (eqb it.interim_responses_left 0) (Err TooManyInterimResponses)
+      (Ok (some (Interim head.response), record it {
+        reading = exchange-Reading.Head (new_head_reader it.limits);
+        interim_responses_left = it.interim_responses_left - 1
+      }))
+  | Ok framing-Framing.HandOver ↦
+      Ok (some (exchange-Event.Response head.response), record it { reading = Data 0 false; after_end = HandsOver })
+  | Ok (framing-Framing.Final body persists) ↦
+      Ok (some (exchange-Event.Response head.response),
+        record it { reading = body_reading body; after_end = cond persists Persists Closes })
+]
+
+-- The bytes given, which are some, and the reading that goes on after them.
+abbrev pub gives : Exchange → (reading : exchange-Reading) (content : List ℕ) → Turn
+gives it reading content =
+    answers (some (exchange-Event.Body content)) (record (left_with it reading (drop (length content) it.inbox.text)) {
+      body_bytes_left = it.body_bytes_left - length content
+    })
+
+-- A body or a chunk beyond the limit fails before its first byte.
+abbrev pub data_turn : Exchange → (left : ℕ) (is_chunk : Bool) → Turn
+data_turn it left is_chunk =
+    cond (eqb left 0) (goes (record it { reading = cond is_chunk ChunkEnd (Ended no_headers) })) (
+      cond (ltb it.body_bytes_left left) (fails BodyTooLarge) (elim (take left it.inbox.text) [
+        | [] ↦ starved it
+        | x ∷ content ↦ gives it (Data (left - length (x ∷ content)) is_chunk) (x ∷ content)
+      ]))
+
+-- A body until close gives what the limit lets through, and fails at the byte after that.
+abbrev pub until_close_turn : Exchange → Turn
+until_close_turn it = elim (take it.body_bytes_left it.inbox.text) [
+  | x ∷ content ↦ gives it UntilClose (x ∷ content)
+  | [] ↦ elim it.inbox.text [
+    | _ ∷ _ ↦ fails BodyTooLarge
+    | [] ↦ cond it.is_closed (goes (record it { reading = Ended no_headers })) (answers none it)
+  ]
+]
+
+abbrev pub after_chunk_line : limits-Limits → (size : ℕ) → exchange-Reading
+after_chunk_line limits zero = Trailers (new_field_reader limits)
+after_chunk_line limits (suc size) = Data (suc size) true
+
+abbrev pub chunk_line_turn : Exchange → Turn
+chunk_line_turn it = elim (line_of it.limits.max_chunk_line_bytes it.inbox.text) [
+  | unended ↦ starved it
+  | too_long ↦ fails ChunkLineTooLong
+  | broken ↦ fails InvalidLineEnd
+  | whole line rest ↦ elim (chunk_size line) [
+    | Err error ↦ fails error
+    | Ok size ↦ goes (left_with it (after_chunk_line it.limits size) rest)
+  ]
+]
+
+abbrev pub chunk_end_turn : Exchange → Turn
+chunk_end_turn it = elim (chunk_end_of it.inbox.text) [
+  | Err error ↦ fails error
+  | Ok none ↦ starved it
+  | Ok (some rest) ↦ goes (left_with it ChunkLine rest)
+]
+
+abbrev pub turn : Exchange → Turn
+turn it = elim it.reading [
+  | exchange-Reading.Head reader ↦ elim (read_head reader it.inbox.text) [
+    | refuses error ↦ fails error
+    | waits reader rest ↦ starved (left_with it (exchange-Reading.Head reader) rest)
+    | reads head rest ↦ settles (head_outcome (left_with it it.reading rest) head)
+  ]
+  | Data left is_chunk ↦ data_turn it left is_chunk
+  | UntilClose ↦ until_close_turn it
+  | ChunkLine ↦ chunk_line_turn it
+  | ChunkEnd ↦ chunk_end_turn it
+  | Trailers reader ↦ elim (read_fields reader it.inbox.text) [
+    | refuses error ↦ fails error
+    | waits reader rest ↦ starved (left_with it (Trailers reader) rest)
+    | reads trailers rest ↦ goes (left_with it (Ended trailers) rest)
+  ]
+  | Ended trailers ↦ answers (some (exchange-Event.End trailers)) it
+  | Failed error ↦ fails error
+]
+
+-- ---- The next event
+
+abbrev pub run : (turns : ℕ) → Exchange → Outcome
+run zero it = Ok (none, it)
+run (suc turns) it = elim (turn it) [
+  | goes next ↦ run turns next
+  | answers event next ↦ Ok (event, next)
+  | fails error ↦ Err error
+]
+
+-- At most five turns pass: from the last byte of a chunk over its end, the line of the last chunk, and the trailers to
+-- the end of the response.
+abbrev pub next_event : Exchange → Outcome
+next_event = run 5
+
+-- What a call answers that comes to this outcome. After an error nothing says what became of the received bytes, which
+-- no call answers any more.
+abbrev pub Reaches : Outcome → (old : Exchange) → Result (Option exchange-Event) error-ResponseError
+    → (new : Exchange) → Type 0
+Reaches (Ok (event, next)) old result new = (result ≡ Ok event) × (new ≡ next)
+Reaches (Err error) old result new = (result ≡ Err error) × (new.sending ≡ old.sending)
+
+-- The same, where the exchange has failed after an error.
+abbrev pub Answers : Outcome → (old : Exchange) → Result (Option exchange-Event) error-ResponseError
+    → (new : Exchange) → Type 0
+Answers (Ok (event, next)) old result new = (result ≡ Ok event) × (new ≡ next)
+Answers (Err error) old result new =
+    (result ≡ Err error) × (new.reading ≡ Failed error) × (new.sending ≡ old.sending)
+
+-- ---- The end
+
+abbrev pub is_sent : exchange-Sending → Bool
+is_sent (exchange-Sending.Sized left) = eqb left 0
+is_sent exchange-Sending.Chunked = false
+
+abbrev pub is_ended : exchange-Reading → Bool
+is_ended (Ended _) = true
+is_ended _ = false
+
+-- A byte after the response answers no request, so whatever follows it is not to be trusted.
+abbrev pub finished : Exchange → exchange-Connection
+finished it = cond (is_sent it.sending) (cond (is_ended it.reading) after MustClose) MustClose
+  where
+  after : exchange-Connection
+  after = elim it.after_end [
+    | HandsOver ↦ exchange-Connection.HandedOver it.inbox.text
+    | Persists ↦ cond it.is_closed MustClose (elim it.inbox.text [ [] ↦ Reusable | _ ∷ _ ↦ MustClose ])
+    | Closes ↦ MustClose
+  ]

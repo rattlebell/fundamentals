@@ -1,0 +1,208 @@
+-- What a client makes of the bytes of a response head: its lines, its status line, and its fields, RFC 9112,
+-- sections 2, 4, and 5.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.core.specs.Text.Char use is_ascii_digit
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.rattlebell__http_client.specs.Headers use added, continued, new_field, no_headers
+from Rattle.rattlebell__http_client.specs.Inbox use Unread
+from Rattle.rattlebell__http_client.specs.Syntax use is_blank, is_field_text, is_token, number, trimmed
+from Rattle.rattlebell__http_client.types use
+    HeadTooLarge, InvalidFieldLine, InvalidLineEnd, InvalidStatusLine, TooManyFields, UnsupportedVersion,
+    error-ResponseError, headers-Headers, limits-Limits, response-FieldReader, response-HeadReader,
+    response-ResponseHead, response-StatusLine
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- One received line
+
+-- What a text says of its first line, of `most` bytes at most, its line end among them.
+pub data Line : Type 0 where
+  -- No LF has come, and the line may still fit.
+  unended : Line
+  too_long : Line
+  -- It ends in an LF with no CR before it, or holds another CR.
+  broken : Line
+  -- The line without its CRLF, and what follows it.
+  whole : (line rest : List ℕ) → Line
+
+-- The bytes before the first LF, and those after it.
+abbrev pub at_line_feed : List ℕ → Option (List ℕ × List ℕ)
+at_line_feed [] = none
+at_line_feed (x ∷ text) =
+    cond (eqb x 0x0a) (some ([], text))
+      (elim (at_line_feed text) [ none ↦ none | some (line, rest) ↦ some (x ∷ line, rest) ])
+
+-- The line before the one CR, which stands at its end.
+abbrev pub before_return : List ℕ → Option (List ℕ)
+before_return [] = none
+before_return (x ∷ []) = cond (eqb x 0x0d) (some []) none
+before_return (x ∷ y ∷ rest) =
+    cond (eqb x 0x0d) none (elim (before_return (y ∷ rest)) [ none ↦ none | some line ↦ some (x ∷ line) ])
+
+abbrev pub line_of : (most : ℕ) (text : List ℕ) → Line
+line_of most text = elim (at_line_feed text) [
+  | none ↦ cond (leb (length text) most) unended too_long
+  | some (line, rest) ↦ cond (ltb (length line) most)
+      (elim (before_return line) [ none ↦ broken | some line ↦ whole line rest ]) too_long
+]
+
+-- What a call answers that takes this line off the received bytes. After an error nothing says what is left of them.
+abbrev pub TakesLine : Line → (fault : error-ResponseError) (old : Unread)
+    → Result (Option (List ℕ)) error-ResponseError → (new : Unread) → Type 0
+TakesLine unended fault old result new = (result ≡ Ok none) × (new ≡ old)
+TakesLine too_long fault old result new = result ≡ Err fault
+TakesLine broken fault old result new = result ≡ Err InvalidLineEnd
+TakesLine (whole line rest) fault old result new = (result ≡ Ok (some line)) × (new ≡ record old { text = rest })
+
+abbrev pub in_ok : {A B Error : Type 0} → (A → B) → Result A Error → Result B Error
+in_ok change (Ok it) = Ok (change it)
+in_ok change (Err error) = Err error
+
+-- ---- The status line, RFC 9112, section 4
+
+abbrev pub after : (front text : List ℕ) → Option (List ℕ)
+after [] text = some text
+after (x ∷ front) [] = none
+after (x ∷ front) (y ∷ text) = cond (eqb x y) (after front text) none
+
+-- What stands before the first byte `mark`, and what stands from it on.
+abbrev pub until : (mark : ℕ) (text : List ℕ) → List ℕ × List ℕ
+until mark [] = ([], [])
+until mark (x ∷ text) = cond (eqb x mark) ([], x ∷ text) (let (front, rest) = until mark text in (x ∷ front, rest))
+
+-- Whether the version is HTTP/1.0. Every other minor version counts as 1.1.
+abbrev pub version_of : (text : List ℕ) → Option Bool
+version_of (major ∷ point ∷ minor ∷ []) =
+    cond (eqb major 0x31 && eqb point 0x2e && is_ascii_digit minor) (some (eqb minor 0x30)) none
+version_of _ = none
+
+abbrev pub is_reason : List ℕ → Bool
+is_reason [] = true
+is_reason (x ∷ text) = eqb x 0x20 && is_field_text text
+
+abbrev pub status_of : (text : List ℕ) → Option ℕ
+status_of (blank ∷ x ∷ y ∷ z ∷ reason) = elim (number 10 [ x, y, z ]) [
+  | none ↦ none
+  | some status ↦ cond (eqb blank 0x20 && leb 100 status && is_reason reason) (some status) none
+]
+status_of _ = none
+
+abbrev pub status_line : (line : List ℕ) → Result response-StatusLine error-ResponseError
+status_line line = elim (after (bytes "HTTP/") line) [
+  | none ↦ Err InvalidStatusLine
+  | some text ↦ let (version, rest) = until 0x20 text in elim (version_of version) [
+    | none ↦ Err UnsupportedVersion
+    | some is_http_1_0 ↦ elim (status_of rest) [
+      | none ↦ Err InvalidStatusLine
+      | some status ↦ Ok (record { status = status; is_http_1_0 = is_http_1_0 })
+    ]
+  ]
+]
+
+-- ---- The field lines, RFC 9112, section 5
+
+-- The name and the trimmed value. A name with whitespace before its colon is no token.
+abbrev pub field_of : (line : List ℕ) → Option (List ℕ × List ℕ)
+field_of line = let (name, text) = until 0x3a line in elim text [
+  | [] ↦ none
+  | _ ∷ value ↦ cond (is_token name && is_field_text (trimmed value)) (some (name, trimmed value)) none
+]
+
+abbrev pub is_folded : (line : List ℕ) → Bool
+is_folded [] = false
+is_folded (x ∷ _) = is_blank x
+
+abbrev pub new_field_reader : limits-Limits → response-FieldReader
+new_field_reader limits =
+    record { headers = no_headers; bytes_left = limits.max_head_bytes; fields_left = limits.max_fields }
+
+-- The reader with the field of a line, which is no empty one. A folded line goes on with the value before it,
+-- section 5.2.
+abbrev pub with_line : response-FieldReader → (line : List ℕ) → Result response-FieldReader error-ResponseError
+with_line reader line =
+    cond (is_folded line) folded_line (cond (eqb reader.fields_left 0) (Err TooManyFields) field)
+  where
+  folded_line : Result response-FieldReader error-ResponseError
+  folded_line =
+      cond (is_field_text (trimmed line)) (elim (continued reader.headers (trimmed line)) [
+        | none ↦ Err InvalidFieldLine
+        | some headers ↦ Ok (record reader { headers = headers })
+      ]) (Err InvalidFieldLine)
+
+  field : Result response-FieldReader error-ResponseError
+  field = elim (field_of line) [
+    | none ↦ Err InvalidFieldLine
+    | some (name, value) ↦ Ok (record reader {
+        headers = added reader.headers (new_field (in_lowercase name) value false);
+        fields_left = reader.fields_left - 1
+      })
+  ]
+
+-- What a reader makes of a text: it waits for more, with what it has read and the text left, or it has read the whole.
+pub data Read (Reader Value : Type 0) : Type 0 where
+  waits : Reader → (rest : List ℕ) → Read Reader Value
+  reads : Value → (rest : List ℕ) → Read Reader Value
+  refuses : error-ResponseError → Read Reader Value
+
+-- The same of a call that reads the received bytes. After a whole value nothing uses the reader again.
+abbrev pub Reads : {Reader Value : Type 0} → Read Reader Value → (old : Unread)
+    → Result (Option Value) error-ResponseError → Reader → (new : Unread) → Type 0
+Reads (waits next rest) old result reader new =
+    (result ≡ Ok none) × (reader ≡ next) × (new ≡ record old { text = rest })
+Reads (reads value rest) old result reader new = (result ≡ Ok (some value)) × (new ≡ record old { text = rest })
+Reads (refuses error) old result reader new = result ≡ Err error
+
+abbrev pub less : response-FieldReader → (line : List ℕ) → response-FieldReader
+less reader line = record reader { bytes_left = reader.bytes_left - (length line + 2) }
+
+-- The fields up to the empty line. Each line takes two bytes at least, so a `fuel` of the length of the text reads all.
+abbrev pub read_lines : (fuel : ℕ) → response-FieldReader → (text : List ℕ) → Read response-FieldReader headers-Headers
+read_lines zero reader text = waits reader text
+read_lines (suc fuel) reader text = elim (line_of reader.bytes_left text) [
+  | unended ↦ waits reader text
+  | too_long ↦ refuses HeadTooLarge
+  | broken ↦ refuses InvalidLineEnd
+  | whole [] rest ↦ reads reader.headers rest
+  | whole (x ∷ line) rest ↦ elim (with_line (less reader (x ∷ line)) (x ∷ line)) [
+    | Err error ↦ refuses error
+    | Ok next ↦ read_lines fuel next rest
+  ]
+]
+
+abbrev pub read_fields : response-FieldReader → (text : List ℕ) → Read response-FieldReader headers-Headers
+read_fields reader text = read_lines (length text) reader text
+
+abbrev pub new_head_reader : limits-Limits → response-HeadReader
+new_head_reader limits = record { status_line = none; fields = new_field_reader limits }
+
+abbrev pub read_after : response-StatusLine → response-FieldReader → (text : List ℕ)
+    → Read response-HeadReader response-ResponseHead
+read_after status fields text = elim (read_fields fields text) [
+  | refuses error ↦ refuses error
+  | waits fields rest ↦ waits (record { status_line = some status; fields = fields }) rest
+  | reads headers rest ↦ reads (record {
+      response = record { status = status.status; headers = headers };
+      is_http_1_0 = status.is_http_1_0
+    }) rest
+]
+
+abbrev pub read_head : response-HeadReader → (text : List ℕ) → Read response-HeadReader response-ResponseHead
+read_head reader text = elim reader.status_line [
+  | some status ↦ read_after status reader.fields text
+  | none ↦ elim (line_of reader.fields.bytes_left text) [
+    | unended ↦ waits reader text
+    | too_long ↦ refuses HeadTooLarge
+    | broken ↦ refuses InvalidLineEnd
+    | whole line rest ↦ elim (status_line line) [
+      | Err error ↦ refuses error
+      | Ok status ↦ read_after status (less reader.fields line) rest
+    ]
+  ]
+]

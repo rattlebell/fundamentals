@@ -3,7 +3,9 @@
 //! The date of an HTTP field (RFC 9110, section 5.6.7) in its three layouts. This module knows the
 //! layouts, the names, and the century of a two-digit year; `rattlebell__datetime` checks the fields.
 
-use rattlebell__datetime::{parse_rfc3339, DateTime};
+use std::lang::rust::native::{PartialEq, PartialOrd};
+
+use rattlebell__datetime::DateTime;
 
 use crate::syntax::parse_number;
 
@@ -16,24 +18,26 @@ const MONTH_NAMES: [&str; 12] =
 /// for any other text, and for a second of 60, which a `DateTime` does not hold.
 ///
 /// The name of the day has to be one, but it is not compared with the date, which says it already.
-pub(crate) fn parse_http_date(text: &str, now: DateTime) -> Option<DateTime> {
+pub(crate) fn parse_http_date(text: &str, now: DateTime) -> Option<DateTime>
+    ensures { result ≡ specs.http_date text.now now }
+{
     match text.split_once(", ") {
-        Some((day_name, date)) if DAY_NAMES.contains(&day_name) => {
-            Fields::read(date, "dd mmm yyyy tttttttt GMT")?.instant()
+        Some((day_name, date)) if place_of(day_name, &DAY_NAMES).is_some() => {
+            Fields::read(date, "dd mmm yyyy hh:nn:ss GMT")?.instant()
         }
-        Some((day_name, date)) if LONG_DAY_NAMES.contains(&day_name) => {
-            Fields::read(date, "dd-mmm-yy tttttttt GMT")?.instant_near(now)
+        Some((day_name, date)) if place_of(day_name, &LONG_DAY_NAMES).is_some() => {
+            Fields::read(date, "dd-mmm-yy hh:nn:ss GMT")?.instant_near(now)
         }
         Some(_) => None,
         None => {
             let (day_name, date) = text.split_once(' ')?;
-            if !DAY_NAMES.contains(&day_name) {
+            if place_of(day_name, &DAY_NAMES).is_none() {
                 return None;
             }
-            let mut fields = Fields::read(date, "mmm dd tttttttt yyyy")?;
+            let mut fields = Fields::read(date, "mmm dd hh:nn:ss yyyy")?;
             // This layout, the one of `asctime` in C, pads the day with a space before it.
-            if let Some(digit) = fields.day.strip_prefix(' ') {
-                fields.day = format!("0{}", digit);
+            if let [first @ b' ', ..] = fields.day.as_mut_slice() {
+                *first = b'0';
             }
             fields.instant()
         }
@@ -42,28 +46,39 @@ pub(crate) fn parse_http_date(text: &str, now: DateTime) -> Option<DateTime> {
 
 /// The fields of a date as written.
 struct Fields {
-    day: String,
-    month: String,
-    year: String,
-    /// `hh:mm:ss`, as RFC 3339 writes it too.
-    time: String,
+    day: Vec<u8>,
+    month: Vec<u8>,
+    year: Vec<u8>,
+    hour: Vec<u8>,
+    minute: Vec<u8>,
+    second: Vec<u8>,
 }
 
 impl Fields {
-    /// The fields of `text` where `layout` marks them by `d`, `m`, `y`, and `t`. Every other byte of the
-    /// layout stands in the text as it is.
-    fn read(text: &str, layout: &str) -> Option<Fields> {
+    /// The fields of `text` where `layout` marks them by `d`, `m`, `y`, `h`, `n` for the minute, and
+    /// `s`. Every other byte of the layout stands in the text as it is.
+    fn read(text: &str, layout: &str) -> Option<Fields>
+        ensures { result ≡ specs.fields_in layout.now text.now }
+    {
         if text.len() != layout.len() {
             return None;
         }
-        let mut fields =
-            Fields { day: String::new(), month: String::new(), year: String::new(), time: String::new() };
+        let mut fields = Fields {
+            day: Vec::new(),
+            month: Vec::new(),
+            year: Vec::new(),
+            hour: Vec::new(),
+            minute: Vec::new(),
+            second: Vec::new(),
+        };
         for (byte, mark) in text.bytes().zip(layout.bytes()) {
             match mark {
-                b'd' => fields.day.push(byte as char),
-                b'm' => fields.month.push(byte as char),
-                b'y' => fields.year.push(byte as char),
-                b't' => fields.time.push(byte as char),
+                b'd' => fields.day.push(byte),
+                b'm' => fields.month.push(byte),
+                b'y' => fields.year.push(byte),
+                b'h' => fields.hour.push(byte),
+                b'n' => fields.minute.push(byte),
+                b's' => fields.second.push(byte),
                 _ if byte == mark => {}
                 _ => return None,
             }
@@ -71,29 +86,80 @@ impl Fields {
         Some(fields)
     }
 
-    fn instant(&self) -> Option<DateTime> {
-        self.instant_in(&self.year)
+    fn instant(&self) -> Option<DateTime>
+        ensures { result ≡ specs.instant self.now }
+    {
+        self.instant_in(parse_number(&self.year, 10)?)
     }
 
     /// The instant in the latest year of these last two digits that is not more than 50 years after
     /// `now`, as RFC 9110 asks a recipient to read them.
-    fn instant_near(&self, now: DateTime) -> Option<DateTime> {
-        let last_digits = parse_number(self.year.as_bytes(), 10)? as i32;
-        let century = now.year() as i32 / 100 * 100;
-        [century + 100, century, century - 100]
-            .into_iter()
-            .filter_map(|century| self.instant_in(&format!("{:04}", century + last_digits)))
-            .find(|instant| !is_over_50_years_after(instant, &now))
+    fn instant_near(&self, now: DateTime) -> Option<DateTime>
+        ensures { result ≡ specs.instant_near now self.now }
+    {
+        let last_digits = parse_number(&self.year, 10)?;
+        let mut century = now.year() as u64 / 100 + 1;
+        for _ in 0..3 {
+            if let Some(instant) = self.instant_in((century * 100).checked_add(last_digits)?) {
+                if !is_over_50_years_after(&instant, &now) {
+                    return Some(instant);
+                }
+            }
+            century = century.checked_sub(1)?;
+        }
+        None
     }
 
-    fn instant_in(&self, year: &str) -> Option<DateTime> {
-        let month = MONTH_NAMES.iter().position(|name| *name == self.month.as_str())? + 1;
-        parse_rfc3339(&format!("{}-{:02}-{}T{}Z", year, month, self.day, self.time)).ok()
+    /// The instant of the fields in `year`, where the calendar has one.
+    fn instant_in(&self, year: u64) -> Option<DateTime>
+        ensures { result ≡ specs.instant_in year self.now }
+    {
+        let month = place_of(std::str::from_utf8(&self.month).ok()?, &MONTH_NAMES)? + 1;
+        let day = parse_number(&self.day, 10)?;
+        let hour = parse_number(&self.hour, 10)?;
+        let minute = parse_number(&self.minute, 10)?;
+        let second = parse_number(&self.second, 10)?;
+        DateTime::new(
+            u16::try_from(year).ok()?,
+            u8::try_from(month).ok()?,
+            u8::try_from(day).ok()?,
+            u8::try_from(hour).ok()?,
+            u8::try_from(minute).ok()?,
+            u8::try_from(second).ok()?,
+            0,
+        )
+        .ok()
     }
 }
 
-fn is_over_50_years_after(instant: &DateTime, now: &DateTime) -> bool {
-    let within_year = |date: &DateTime| (date.month(), date.day(), date.hour(), date.minute(), date.second());
-    let years = instant.year() as i32 - now.year() as i32;
-    years > 50 || years == 50 && within_year(instant) > within_year(now)
+/// The place of `name` among `names`.
+fn place_of(name: &str, names: &[&str]) -> Option<usize>
+    ensures { result ≡ specs.place_in name.now (specs.map_list (λ it. it.now) names.now) }
+{
+    for (place, known) in names.iter().enumerate() {
+        if PartialEq::eq(*known, name) {
+            return Some(place);
+        }
+    }
+    None
+}
+
+fn is_over_50_years_after(instant: &DateTime, now: &DateTime) -> bool
+    ensures { result ≡ specs.is_over_50_years_after instant.now now.now }
+{
+    let latest = now.year() + 50;
+    instant.year() > latest || instant.year() == latest && is_later_in_year(instant, now)
+}
+
+/// Whether `instant` stands later in its year than `now` in its own, to the second.
+fn is_later_in_year(instant: &DateTime, now: &DateTime) -> bool
+    ensures { result ≡ specs.is_later (specs.within_year instant.now) (specs.within_year now.now) }
+{
+    let within_year = |date: &DateTime| [date.month(), date.day(), date.hour(), date.minute(), date.second()];
+    for (part, other) in within_year(instant).into_iter().zip(within_year(now)) {
+        if part != other {
+            return part > other;
+        }
+    }
+    false
 }
