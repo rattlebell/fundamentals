@@ -1,0 +1,96 @@
+-- The words that the contracts of this package are written in, beside those of `Rfc8446`.
+
+pub mod Lemmas
+pub mod Rfc8446
+pub mod States
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.rattlebell__aead.specs use Algorithm
+from Rattle.rattlebell__aead.types use error-MessageTooLong
+from Rattle.rattlebell__sha2.specs use Sha256Took, Sha384Took
+use Rattle.rattlebell__tls_keys.specs.Rfc8446 as rfc
+pub from Rattle.rattlebell__tls_keys.specs.States use *
+from Rattle.rattlebell__tls_keys.types use
+    Aes128GcmSha256, Aes256GcmSha384, ChaCha20Poly1305Sha256, MessageTooLong, NotAuthentic, cipher_suite-CipherSuite,
+    error-OpenRecordError, error-SealRecordError, transcript-RunningHash, transcript-Transcript
+from RattleGenerated.Prelude use Err, Ok, Result
+from std.List use List
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+-- What RFC 8446 says of a suite.
+abbrev pub suite : cipher_suite-CipherSuite → rfc.Suite
+suite Aes128GcmSha256 = rfc.tls_aes_128_gcm_sha256
+suite Aes256GcmSha384 = rfc.tls_aes_256_gcm_sha384
+suite ChaCha20Poly1305Sha256 = rfc.tls_chacha20_poly1305_sha256
+
+-- Section 5.5: how many records one key may protect. For AES-GCM that is 2^24.5 rounded down, the largest number whose
+-- square is at most 2^49. For ChaCha20-Poly1305 the sequence number ends first, whose last value protects none.
+abbrev pub IsRecordLimit : cipher_suite-CipherSuite → (limit : ℕ) → Type 0
+IsRecordLimit ChaCha20Poly1305Sha256 limit = limit ≡ 2 ^ 64 - 1
+IsRecordLimit _ limit = limit * limit ≤ 2 ^ 49 × 2 ^ 49 < suc limit * suc limit
+
+-- A hash in progress took the bytes `message`, in however many parts.
+abbrev pub HasTaken : (message : List ℕ) → transcript-RunningHash → Type 0
+HasTaken message (transcript-RunningHash.Sha256 state) = Sha256Took message state
+HasTaken message (transcript-RunningHash.Sha384 state) = Sha384Took message state
+
+abbrev pub Took : (messages : List ℕ) → transcript-Transcript → Type 0
+Took messages transcript = HasTaken messages transcript.state
+
+-- What a contract sees of a secret of the key schedule, `MasterSecret` among them.
+pub record Secret : Type 0 where
+  pub suite : cipher_suite-CipherSuite
+  pub bytes : List ℕ
+
+-- What a contract sees of `TrafficKeys`: the traffic secret and the sequence number of the next record.
+pub record TrafficKeys : Type 0 where
+  pub secret : Secret
+  pub number : ℕ
+
+-- The keys of a traffic secret before their first record, and `keys` after one more record.
+abbrev pub fresh : (traffic_secret : Secret) → TrafficKeys
+fresh traffic_secret = record { secret = traffic_secret; number = 0; }
+
+abbrev pub after_record : (keys : TrafficKeys) → TrafficKeys
+after_record keys = record { secret = keys.secret; number = suc keys.number; }
+
+-- What the RFC makes of the plaintext of the next record of `keys`.
+abbrev pub next_record : (keys : TrafficKeys) (associated_data plaintext : List ℕ)
+    → Result (List ℕ) error-MessageTooLong
+next_record keys = rfc.seal_record (suite keys.secret.suite) keys.secret.bytes keys.number
+
+-- What `seal` answers with the keys `before`, and the keys it leaves. The last sequence number protects no record.
+abbrev pub Seals : (before : TrafficKeys) (associated_data plaintext : List ℕ) (after : TrafficKeys)
+    → Result (List ℕ) error-SealRecordError → Type 0
+Seals before associated_data plaintext after result =
+    let answer = next_record before associated_data plaintext in
+    elim result [
+    | Ok sealed ↦ before.number < 2 ^ 64 - 1 × (answer ≡ Ok sealed) × (after ≡ after_record before)
+    | Err (MessageTooLong error) ↦ before.number < 2 ^ 64 - 1 × (answer ≡ Err error) × (after ≡ before)
+    | Err error-SealRecordError.SequenceNumberEnded ↦ (before.number ≡ 2 ^ 64 - 1) × (after ≡ before)
+    ]
+
+-- What `open` answers: the plaintext that the other end seals to `sealed`, if there is one.
+abbrev pub Opens : (before : TrafficKeys) (associated_data sealed : List ℕ) (after : TrafficKeys)
+    → Result (List ℕ) error-OpenRecordError → Type 0
+Opens before associated_data sealed after result =
+    let answer = next_record before associated_data in
+    elim result [
+    | Ok plaintext ↦ before.number < 2 ^ 64 - 1 × (answer plaintext ≡ Ok sealed) × (after ≡ after_record before)
+    | Err NotAuthentic ↦
+      before.number < 2 ^ 64 - 1 × ((plaintext : List ℕ) → answer plaintext ≢ Ok sealed) × (after ≡ before)
+    | Err error-OpenRecordError.SequenceNumberEnded ↦ (before.number ≡ 2 ^ 64 - 1) × (after ≡ before)
+    ]
+
+-- The contracts of private functions alone write the words from here on, so they can change with them.
+
+-- The hash function of a hash in progress.
+abbrev pub hash_of : transcript-RunningHash → rfc.HashFunction
+hash_of (transcript-RunningHash.Sha256 _) = rfc.with_sha256
+hash_of (transcript-RunningHash.Sha384 _) = rfc.with_sha384
+
+-- What a contract sees of a `RecordCipher`.
+pub record RecordCipher : Type 0 where
+  pub algorithm : Algorithm (List ℕ)
+  pub key : List ℕ

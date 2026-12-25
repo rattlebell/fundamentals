@@ -1,12 +1,9 @@
 #![dialect(Rust)]
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::marker::Model;
 
-use rattlebell__aead::{Aead, Aes128Gcm, Aes256Gcm, ChaCha20Poly1305};
-use rattlebell__sha2::{Digest, Sha256, Sha384};
-
-use crate::schedule::{handshake_keys, HandshakeKeys};
-use crate::transcript::{RunningHash, TranscriptHash};
+ghost { use Rattle.rattlebell__tls_keys.specs.Rfc8446 as rfc };
 
 /// The records one key of AES-GCM may protect by RFC 8446, 5.5: 2^24.5, rounded down.
 const AES_GCM_MAX_RECORDS: u64 = 23_726_566;
@@ -26,34 +23,44 @@ pub enum CipherSuite {
     ChaCha20Poly1305Sha256,
 }
 
-/// The hash function of a suite, which keys of any suite can hold behind a `dyn`.
-pub(crate) trait SuiteHash: Digest + Send + Sync + 'static {}
+/// The hash function of a suite.
+#[derive(Clone, Copy)]
+pub(crate) enum HashFunction {
+    Sha256,
+    Sha384,
+}
 
-impl<H: Digest + Send + Sync + 'static> SuiteHash for H {}
+/// A clause sees the hash function of the RFC.
+impl Model for HashFunction {
+    ghost Value = { rfc.HashFunction };
+    ghost Sha256 = { rfc.with_sha256 };
+    ghost Sha384 = { rfc.with_sha384 };
+}
 
-/// The cipher of a suite with keys of `N` bytes, which keys of any suite can hold behind a `dyn`.
-pub(crate) trait SuiteCipher<const N: usize>: Aead<Key = [u8; N]> + Send + Sync + 'static {}
-
-impl<const N: usize, A: Aead<Key = [u8; N]> + Send + Sync + 'static> SuiteCipher<N> for A {}
-
-/// What a suite stands for. The functions are those of its hash function and its cipher.
+/// What a suite stands for, beside its cipher, which `RecordCipher::new` keys.
 pub(crate) struct Parts {
     code: u16,
     max_records: u64,
-    /// The hash of no message.
-    pub(crate) start_transcript: fn() -> RunningHash,
-    /// The keys of the handshake from the shared secret and the hash of the messages up to ServerHello.
-    pub(crate) handshake_keys: fn(&[u8], &TranscriptHash) -> HandshakeKeys,
+    pub(crate) hash: HashFunction,
 }
 
 impl CipherSuite {
     /// The number that names the suite in a handshake message.
-    pub fn code(self) -> u16 {
+    pub fn code(self) -> u16
+        ensures { result ≡ (specs.suite self).code }
+    {
         self.parts().code
     }
 
     /// The suite `code` names, or `None` for one this package does not have.
-    pub fn from_code(code: u16) -> Option<CipherSuite> {
+    pub fn from_code(code: u16) -> Option<CipherSuite>
+        ensures {
+            elim result [
+            | Some suite ↦ code ≡ (specs.suite suite).code
+            | None ↦ (suite : types.cipher_suite-CipherSuite) → code ≢ (specs.suite suite).code
+            ]
+        }
+    {
         [CipherSuite::Aes128GcmSha256, CipherSuite::Aes256GcmSha384, CipherSuite::ChaCha20Poly1305Sha256]
             .into_iter()
             .find(|suite| suite.code() == code)
@@ -61,32 +68,28 @@ impl CipherSuite {
 
     /// How many records one key may protect by RFC 8446, 5.5. The keys do not enforce it: update them before their
     /// `sequence_number` reaches it.
-    pub fn max_records(self) -> u64 {
+    pub fn max_records(self) -> u64
+        ensures { specs.IsRecordLimit self result }
+    {
         self.parts().max_records
     }
 
-    /// The one place that turns a suite into its hash function and its cipher.
-    pub(crate) fn parts(self) -> Parts {
+    /// The one place that turns a suite into its numbers and its hash function.
+    pub(crate) fn parts(self) -> Parts
+        ensures code { result.code ≡ (specs.suite self).code }
+        ensures max_records { specs.IsRecordLimit self result.max_records }
+        ensures hash { result.hash ≡ (specs.suite self).hash }
+    {
         match self {
-            CipherSuite::Aes128GcmSha256 => parts::<16, Sha256, Aes128Gcm>(0x1301, AES_GCM_MAX_RECORDS),
-            CipherSuite::Aes256GcmSha384 => parts::<32, Sha384, Aes256Gcm>(0x1302, AES_GCM_MAX_RECORDS),
+            CipherSuite::Aes128GcmSha256 => {
+                Parts { code: 0x1301, max_records: AES_GCM_MAX_RECORDS, hash: HashFunction::Sha256 }
+            }
+            CipherSuite::Aes256GcmSha384 => {
+                Parts { code: 0x1302, max_records: AES_GCM_MAX_RECORDS, hash: HashFunction::Sha384 }
+            }
             CipherSuite::ChaCha20Poly1305Sha256 => {
-                parts::<32, Sha256, ChaCha20Poly1305>(0x1303, CHACHA20_POLY1305_MAX_RECORDS)
+                Parts { code: 0x1303, max_records: CHACHA20_POLY1305_MAX_RECORDS, hash: HashFunction::Sha256 }
             }
         }
-    }
-}
-
-fn parts<const N: usize, H, A>(code: u16, max_records: u64) -> Parts
-where
-    H: SuiteHash,
-    A: SuiteCipher<N>,
-    RunningHash: From<H>,
-{
-    Parts {
-        code,
-        max_records,
-        start_transcript: || RunningHash::from(H::new()),
-        handshake_keys: handshake_keys::<N, H, A>,
     }
 }

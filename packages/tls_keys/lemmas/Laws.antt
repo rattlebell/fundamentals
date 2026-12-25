@@ -1,0 +1,158 @@
+-- What a caller of the keys uses beside their contracts: the two ends of a connection stay together, no nonce comes
+-- twice under one key, and each output is as long as the RFC says.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.rattlebell__aead.specs use xor
+use Rattle.rattlebell__aead.specs.Lemmas.Laws as aead
+from Rattle.rattlebell__hkdf.specs use extract
+from Rattle.rattlebell__hkdf.specs.Lemmas.Laws use length-expand
+from Rattle.rattlebell__hmac.specs.Lemmas.Laws use length-hmac
+from Rattle.rattlebell__sha2.specs.Lemmas.Digests use length-sha256, length-sha384
+from Rattle.rattlebell__tls_keys.specs use Opens, Seals, TrafficKeys, suite
+use Rattle.rattlebell__tls_keys.specs.Rfc8446 as rfc
+from Rattle.rattlebell__tls_keys.types use
+    Aes128GcmSha256, Aes256GcmSha384, ChaCha20Poly1305Sha256, NotAuthentic, cipher_suite-CipherSuite,
+    error-OpenRecordError
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bits use bit_xor_cancel_left
+from native.List use drop, get_or, length, replicate
+from std.List use List, [], zip_with, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lengths
+
+mod _ (it : cipher_suite-CipherSuite) where
+  abbrev hash : rfc.HashFunction
+  hash = (suite it).hash
+
+  -- What each suite has: digests of the length its hash function names, which is not zero.
+  digests : ((message : List ℕ) → length (hash.digest message) ≡ hash.digest_length) × (0 < hash.digest_length)
+  digests = elim it as (λ it. let hash = (suite it).hash in
+      ((message : List ℕ) → length (hash.digest message) ≡ hash.digest_length) × (0 < hash.digest_length)) [
+    | Aes128GcmSha256 ↦ (length-sha256, omega)
+    | Aes256GcmSha384 ↦ (length-sha384, omega)
+    | ChaCha20Poly1305Sha256 ↦ (length-sha256, omega)
+    ]
+
+  pub length-digest : (message : List ℕ) → length (hash.digest message) ≡ hash.digest_length
+  length-digest = digests.0
+
+  pub length-expand_label : (secret label context : List ℕ) (size : ℕ)
+      → length (rfc.expand_label hash secret label context size) ≡ size
+  unfolding rfc.expand_label
+  length-expand_label secret _ _ size =
+      length-expand hash.digest hash.block_length digests.0 secret _ digests.1 size
+
+  -- Each secret after the early one, `handshake_secret` and `master_secret` among them, is as long as a digest.
+  pub length-next_stage : (secret input : List ℕ) → length (rfc.next_stage hash secret input) ≡ hash.digest_length
+  unfolding extract
+  length-next_stage _ _ = length-hmac hash.digest hash.block_length _ _ digests.0
+
+  pub length-derive_secret : (secret label transcript_hash : List ℕ)
+      → length (rfc.derive_secret hash secret label transcript_hash) ≡ hash.digest_length
+  length-derive_secret secret label transcript_hash = length-expand_label secret label transcript_hash _
+
+  pub length-next_traffic_secret : (traffic_secret : List ℕ)
+      → length (rfc.next_traffic_secret hash traffic_secret) ≡ hash.digest_length
+  length-next_traffic_secret traffic_secret = length-expand_label traffic_secret _ _ _
+
+  -- The content of a Finished.
+  pub length-verify_data : (traffic_secret transcript_hash : List ℕ)
+      → length (rfc.verify_data hash traffic_secret transcript_hash) ≡ hash.digest_length
+  length-verify_data _ _ = length-hmac hash.digest hash.block_length _ _ digests.0
+
+  pub length-write_key : (traffic_secret : List ℕ)
+      → length (rfc.write_key (suite it) traffic_secret) ≡ (suite it).key_length
+  length-write_key traffic_secret = length-expand_label traffic_secret _ _ _
+
+  pub length-write_iv : (traffic_secret : List ℕ) → length (rfc.write_iv (suite it) traffic_secret) ≡ 12
+  length-write_iv traffic_secret = length-expand_label traffic_secret _ _ _
+
+-- ---- Records
+
+-- Opening what the other end sealed with the same keys and the same associated data gives the plaintext back, and
+-- leaves both ends at the same keys.
+pub round_trip : (before sender receiver : TrafficKeys) (associated_data plaintext sealed : List ℕ)
+    (result : Result (List ℕ) error-OpenRecordError)
+    → Seals before associated_data plaintext sender (Ok sealed)
+    → Opens before associated_data sealed receiver result
+    → (result ≡ Ok plaintext) × (receiver ≡ sender)
+round_trip before _ _ associated_data plaintext sealed (Ok opened) (_, is, after) (_, is', after') =
+    let same = aead.one_plaintext _ _ _ associated_data opened plaintext sealed is' is in
+    (ap (λ text. Ok text) same, after' ∙ sym after)
+round_trip _ _ _ _ plaintext _ (Err NotAuthentic) (_, is, _) (_, never, _) = absurd (never plaintext is)
+round_trip _ _ _ _ _ _ (Err error-OpenRecordError.SequenceNumberEnded) (below, _, _) (ended, _) = absurd omega
+
+-- A sealed record is as long as its plaintext and a tag.
+pub length-sealed : (before after : TrafficKeys) (associated_data plaintext sealed : List ℕ)
+    → Seals before associated_data plaintext after (Ok sealed)
+    → length sealed ≡ length plaintext + 16
+length-sealed before after associated_data plaintext sealed (_, is, _) =
+    aead.length-sealed _ _ _ associated_data plaintext sealed is
+
+-- ---- Nonces
+
+xor-injective : (iv one other : List ℕ)
+    → length one ≡ length iv
+    → length other ≡ length iv
+    → xor iv one ≡ xor iv other
+    → one ≡ other
+unfolding zip_with
+xor-injective [] [] [] _ _ _ = refl
+xor-injective (x ∷ iv) (y ∷ one) (z ∷ other) long long' same =
+    ap₂ ◌∷◌
+      (sym (bit_xor_cancel_left x y) ∙ ap (λ list. bit_xor x (get_or list 0 0)) same ∙ bit_xor_cancel_left x z)
+      (xor-injective iv one other omega omega (ap (drop 1) same))
+xor-injective [] (_ ∷ _) _ long _ _ = absurd omega
+xor-injective [] [] (_ ∷ _) _ long _ = absurd omega
+xor-injective (_ ∷ _) [] _ long _ _ = absurd omega
+xor-injective (_ ∷ _) (_ ∷ _) [] _ long _ = absurd omega
+
+read_back : (number : ℕ) → number < 2 ^ 64 → of_big_endian (big_endian 8 number) ≡ number
+read_back number below = omega
+
+-- Under one IV, two sequence numbers with the same nonce are one number.
+pub one_number : (iv : List ℕ) (one other : ℕ)
+    → length iv ≡ 12
+    → one < 2 ^ 64
+    → other < 2 ^ 64
+    → rfc.nonce iv one ≡ rfc.nonce iv other
+    → one ≡ other
+unfolding rfc.nonce replicate
+one_number iv one other long below below' same =
+    let padded = xor-injective iv _ _ (sym long) (sym long) same in
+    sym (read_back one below) ∙ ap (λ bytes. of_big_endian (drop 4 bytes)) padded ∙ read_back other below'
+
+-- `after` are the keys `before` once they sealed `count` more records.
+abbrev pub Sealed : (count : ℕ) (before after : TrafficKeys) → Type 0
+Sealed zero before after = after ≡ before
+Sealed (suc count) before after =
+    (between : TrafficKeys) × (associated_data : List ℕ) × (plaintext : List ℕ) × (sealed : List ℕ)
+    × Seals before associated_data plaintext between (Ok sealed)
+    × Sealed count between after
+
+-- The secret stays, and the number counts the records.
+pub counts : (count : ℕ) (before after : TrafficKeys)
+    → Sealed count before after
+    → (after.secret ≡ before.secret) × (after.number ≡ before.number + count)
+counts zero _ _ same = (ap (λ keys. keys.secret) same, ap (λ keys. keys.number) same ∙ omega)
+counts (suc count) before after (between, _, _, _, (_, _, next), rest) =
+    let (same, number) = counts count between after rest in
+    (same ∙ ap (λ keys. keys.secret) next, number ∙ ap (λ keys. keys.number + count) next ∙ omega)
+
+-- So no two of the records that one traffic secret protects have the same nonce.
+pub no_nonce_twice : (count : ℕ) (before after last : TrafficKeys) (associated_data plaintext sealed : List ℕ)
+    → Sealed (suc count) before after
+    → Seals after associated_data plaintext last (Ok sealed)
+    → let nonce : TrafficKeys → List ℕ
+            = λ keys. rfc.nonce (rfc.write_iv (suite keys.secret.suite) keys.secret.bytes) keys.number in
+      nonce before ≢ nonce after
+no_nonce_twice count before after _ _ _ _ run (below, _, _) same =
+    let (secret, number) = counts (suc count) before after run in
+    let iv = rfc.write_iv (suite before.secret.suite) before.secret.bytes in
+    let same_iv : rfc.nonce iv before.number ≡ rfc.nonce iv after.number
+        = same ∙ ap (λ secret. rfc.nonce (rfc.write_iv (suite secret.suite) secret.bytes) after.number) secret in
+    let equal = one_number iv _ _ (length-write_iv before.secret.suite before.secret.bytes) omega omega same_iv in
+    omega

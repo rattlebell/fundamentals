@@ -5,7 +5,51 @@ to 7.3, for the suites with AES-GCM and ChaCha20-Poly1305. It is a part to build
 itself: it knows no message format, takes and answers bytes, and checks no certificate. No input aborts, and no
 function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. `specs/Rfc8446.antt`
+writes the key schedule and the records from RFC 8446, over the specs of `@rattlebell/hkdf`, `@rattlebell/hmac`,
+`@rattlebell/sha2`, and `@rattlebell/aead`:
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- `HandshakeKeys::new` answers exactly the keys of the client and server handshake traffic secrets and the master secret
+  of section 7.1, for every shared secret and every transcript hash. `into_application_keys` answers exactly the keys of
+  the first two application traffic secrets of that master secret, and `update` leaves exactly those of the next traffic
+  secret of section 7.2. Each new set of keys stands at the sequence number zero.
+- `seal` answers exactly the record section 5.2 defines, with the key, the IV, and the nonce of sections 5.3 and 7.3 for
+  the sequence number. It answers `MessageTooLong` only for a plaintext over the limit of the cipher, and
+  `SequenceNumberEnded` only at the number 2^64 - 1.
+- `open` answers a plaintext exactly when the other end seals that plaintext to this record with the same associated
+  data, and `NotAuthentic` for every other record. Its end of the sequence number is that of `seal`.
+- After an `Ok` of `seal` or `open` the sequence number is one higher, and after an `Err` the keys are as they were.
+- `finished` answers exactly the verify_data of section 4.4.4, and `verify_finished` answers `Ok(())` exactly for those
+  bytes.
+- `Transcript::hash` answers exactly the digest of the messages taken, however they were cut into calls of `add`, and
+  after `restart_with_message_hash` those begin with the message_hash of section 4.4.1. The hash keeps the suite of the
+  transcript.
+- `code` answers the number of the suite in section B.4, `from_code` a suite exactly when the number is its own, and
+  `max_records` the largest number whose square is at most 2^49 for AES-GCM, and 2^64 - 1 for ChaCha20-Poly1305.
+- `Display` of each error writes exactly its text for a plain `{}`, and fails only when its writer does.
+
+Not proven: that the specs say what the standards say, which a reader has to compare; that nobody forges a record or
+reads one without the key, or guesses a secret; anything about timing; that the caller makes the keys of a connection
+once and stays below `max_records`; the text `Display` writes for a hole with options such as `{:>60}`, and the text
+`Debug` writes; and that the memory suffices.
+
+### For the proofs of a caller
+
+- `Rattle.rattlebell__tls_keys.specs` holds the words of the contracts. `suite` gives what the RFC says of a
+  `CipherSuite`: its `code`, `hash`, `algorithm`, and `key_length`. `Took messages transcript` says that a `Transcript`
+  took exactly these bytes; `Transcript::new` starts it with none, and `add` appends.
+- In a contract a `MasterSecret` is a record of its `suite` and the `bytes` of the secret, and `TrafficKeys` are the
+  `secret`, such a record too, and the `number` of the next record. `fresh secret` are the keys before their first
+  record and `after_record keys` those after one more. `Seals` and `Opens` say what `seal` and `open` answer and leave.
+- `Rattle.rattlebell__tls_keys.specs.Rfc8446` holds the definitions of the RFC, such as `derive_secret`,
+  `handshake_secret`, `master_secret`, `verify_data`, `write_key`, `write_iv`, `nonce`, and `seal_record`.
+- `Rattle.rattlebell__tls_keys.specs.Lemmas.Laws` holds what follows: `round_trip`, that opening what the other end
+  sealed gives the plaintext back and leaves both ends at the same keys; `no_nonce_twice`, that no two records of one
+  traffic secret have the same nonce; `length-sealed`, that a sealed record is 16 bytes longer than its plaintext; and
+  the lengths of the secrets, the keys, the IVs, and the content of a Finished.
 
 ## Example
 

@@ -4,7 +4,10 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use rattlebell__sha2::{Digest, Sha256, Sha384};
 
-use crate::cipher_suite::CipherSuite;
+use crate::cipher_suite::{CipherSuite, HashFunction};
+
+ghost { use Rattle.rattlebell__tls_keys.specs.Rfc8446 as rfc };
+ghost { from native.List use length };
 
 /// The type of the synthetic handshake message `message_hash`, RFC 8446, 4.
 const MESSAGE_HASH: u8 = 254;
@@ -18,27 +21,49 @@ const MESSAGE_HASH: u8 = 254;
 pub struct Transcript {
     suite: CipherSuite,
     state: RunningHash,
+    ghost fits: { specs.hash_of state ≡ (specs.suite suite).hash },
 }
 
 impl Transcript {
     /// The transcript of no message yet.
-    pub fn new(suite: CipherSuite) -> Transcript {
-        Transcript { suite, state: (suite.parts().start_transcript)() }
+    pub fn new(suite: CipherSuite) -> Transcript
+        ensures { (result.suite ≡ «suite») × specs.Took [] result }
+    {
+        Transcript { suite, state: RunningHash::new(suite.parts().hash) }
     }
 
     /// Takes the next handshake message. How the messages are cut into calls changes nothing.
-    pub fn add(&mut self, message: &[u8]) {
+    pub fn add(&mut self, message: &[u8])
+        ensures suite { self.new.suite ≡ self.old.suite }
+        ensures messages {
+            (messages : List ℕ) → specs.Took messages self.old → specs.Took (messages ++ message.now) self.new
+        }
+    {
         self.state.update(message);
     }
 
     /// The hash of every message taken so far.
-    pub fn hash(&self) -> TranscriptHash {
+    pub fn hash(&self) -> TranscriptHash
+        ensures suite { result.suite ≡ self.now.suite }
+        ensures bytes {
+            (messages : List ℕ)
+            → specs.Took messages self.now
+            → result.bytes ≡ (specs.suite self.now.suite).hash.digest messages
+        }
+    {
         TranscriptHash { suite: self.suite, bytes: self.state.digest() }
     }
 
     /// Puts the synthetic message `message_hash` in the place of what it took so far, which has to be the first
     /// ClientHello alone. Call it when the server answers with a HelloRetryRequest, and add that message after it.
-    pub fn restart_with_message_hash(&mut self) {
+    pub fn restart_with_message_hash(&mut self)
+        ensures suite { self.new.suite ≡ self.old.suite }
+        ensures messages {
+            (messages : List ℕ)
+            → specs.Took messages self.old
+            → specs.Took (rfc.message_hash (specs.suite self.old.suite).hash messages) self.new
+        }
+    {
         let digest = self.state.digest();
         *self = Transcript::new(self.suite);
         // A digest has 32 or 48 bytes, so its length stands in the last byte of the three.
@@ -53,11 +78,16 @@ impl Transcript {
 pub struct TranscriptHash {
     pub(crate) suite: CipherSuite,
     bytes: Vec<u8>,
+    ghost sized: { length bytes ≡ (specs.suite suite).hash.digest_length },
 }
 
 impl TranscriptHash {
     /// The bytes of the hash, such as for the content a CertificateVerify signs.
-    pub fn as_bytes(&self) -> &[u8] {
+    pub fn as_bytes(&self) -> &[u8]
+        ensures {
+            (result.now ≡ self.now.bytes) × (length result.now ≡ (specs.suite self.now.suite).hash.digest_length)
+        }
+    {
         &self.bytes
     }
 }
@@ -69,20 +99,23 @@ pub(crate) enum RunningHash {
     Sha384(Sha384),
 }
 
-impl From<Sha256> for RunningHash {
-    fn from(state: Sha256) -> RunningHash {
-        RunningHash::Sha256(state)
-    }
-}
-
-impl From<Sha384> for RunningHash {
-    fn from(state: Sha384) -> RunningHash {
-        RunningHash::Sha384(state)
-    }
-}
-
 impl RunningHash {
-    fn update(&mut self, data: &[u8]) {
+    /// The hash of no message.
+    fn new(hash: HashFunction) -> RunningHash
+        ensures { (specs.hash_of result ≡ «hash») × specs.HasTaken [] result }
+    {
+        match hash {
+            HashFunction::Sha256 => RunningHash::Sha256(Sha256::new()),
+            HashFunction::Sha384 => RunningHash::Sha384(Sha384::new()),
+        }
+    }
+
+    fn update(&mut self, data: &[u8])
+        ensures hash { specs.hash_of self.new ≡ specs.hash_of self.old }
+        ensures message {
+            (message : List ℕ) → specs.HasTaken message self.old → specs.HasTaken (message ++ «data».now) self.new
+        }
+    {
         match self {
             RunningHash::Sha256(state) => state.update(data),
             RunningHash::Sha384(state) => state.update(data),
@@ -90,7 +123,12 @@ impl RunningHash {
     }
 
     /// The digest of the data taken so far, which more data can follow.
-    fn digest(&self) -> Vec<u8> {
+    fn digest(&self) -> Vec<u8>
+        ensures sized { length result ≡ (specs.hash_of self.now).digest_length }
+        ensures value {
+            (message : List ℕ) → specs.HasTaken message self.now → result ≡ (specs.hash_of self.now).digest message
+        }
+    {
         match self {
             RunningHash::Sha256(state) => state.clone().finalize().to_vec(),
             RunningHash::Sha384(state) => state.clone().finalize().to_vec(),

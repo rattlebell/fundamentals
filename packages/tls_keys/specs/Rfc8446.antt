@@ -1,0 +1,113 @@
+-- The key schedule of TLS 1.3 and the protection of its records, over lists of bytes. It is written from RFC 8446 and
+-- takes nothing from `src/`. The sections named are those of the RFC.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.rattlebell__aead.specs use Algorithm, aes_gcm, chacha20_poly1305, seal, xor
+from Rattle.rattlebell__aead.types use error-MessageTooLong
+from Rattle.rattlebell__hkdf.specs use expand, extract
+from Rattle.rattlebell__hmac.specs use hmac
+from Rattle.rattlebell__sha2.specs use sha256, sha384
+from RattleGenerated.Prelude use Result
+from native.List use length, replicate
+from std.List use List, [], ◌++◌, ◌∷◌
+from text.TextBytes use bytes
+
+-- A hash function: its digest of a message, and how many bytes a block and a digest of it have.
+pub record HashFunction : Type 0 where
+  pub digest : (message : List ℕ) → List ℕ
+  pub block_length : ℕ
+  pub digest_length : ℕ
+
+abbrev pub with_sha256 : HashFunction
+with_sha256 = record { digest = sha256; block_length = 64; digest_length = 32; }
+
+abbrev pub with_sha384 : HashFunction
+with_sha384 = record { digest = sha384; block_length = 128; digest_length = 48; }
+
+-- A cipher suite of section B.4: its number, its hash function, the algorithm that protects the records, and how many
+-- bytes a key of that has.
+pub record Suite : Type 0 where
+  pub code : ℕ
+  pub hash : HashFunction
+  pub algorithm : Algorithm (List ℕ)
+  pub key_length : ℕ
+
+abbrev pub tls_aes_128_gcm_sha256 : Suite
+tls_aes_128_gcm_sha256 = record { code = 0x1301; hash = with_sha256; algorithm = aes_gcm; key_length = 16; }
+
+abbrev pub tls_aes_256_gcm_sha384 : Suite
+tls_aes_256_gcm_sha384 = record { code = 0x1302; hash = with_sha384; algorithm = aes_gcm; key_length = 32; }
+
+abbrev pub tls_chacha20_poly1305_sha256 : Suite
+tls_chacha20_poly1305_sha256 =
+  record { code = 0x1303; hash = with_sha256; algorithm = chacha20_poly1305; key_length = 32; }
+
+-- Section 3.4: a vector of at most 255 bytes stands behind its length in one byte.
+abbrev pub vector : (content : List ℕ) → List ℕ
+vector content = length content ∷ content
+
+-- Section 7.1: the structure HkdfLabel for an output of `size` bytes.
+unfoldable pub hkdf_label : (size : ℕ) (label context : List ℕ) → List ℕ
+hkdf_label size label context = big_endian 2 size ++ vector (bytes "tls13 " ++ label) ++ vector context
+
+mod _ (hash : HashFunction) where
+  -- Section 7.1: HKDF-Expand-Label.
+  unfoldable pub expand_label : (secret label context : List ℕ) (size : ℕ) → List ℕ
+  expand_label secret label context size =
+    expand hash.digest hash.block_length hash.digest_length secret (hkdf_label size label context) size
+
+  -- Section 7.1: Derive-Secret, given the hash of its messages.
+  abbrev pub derive_secret : (secret label transcript_hash : List ℕ) → List ℕ
+  derive_secret secret label transcript_hash = expand_label secret label transcript_hash hash.digest_length
+
+  -- The 0 of the figure in section 7.1: as many zeros as a digest has bytes.
+  abbrev pub zeros : List ℕ
+  zeros = replicate hash.digest_length 0
+
+  -- The way from one secret of the figure to the next: `input` comes in through HKDF-Extract.
+  abbrev pub next_stage : (secret input : List ℕ) → List ℕ
+  next_stage secret input =
+    extract hash.digest hash.block_length (derive_secret secret (bytes "derived") (hash.digest [])) input
+
+  -- The three secrets of the figure, without a pre-shared key.
+  abbrev pub early_secret : List ℕ
+  early_secret = extract hash.digest hash.block_length zeros zeros
+
+  abbrev pub handshake_secret : (shared_secret : List ℕ) → List ℕ
+  handshake_secret shared_secret = next_stage early_secret shared_secret
+
+  abbrev pub master_secret : (shared_secret : List ℕ) → List ℕ
+  master_secret shared_secret = next_stage (handshake_secret shared_secret) zeros
+
+  -- Section 7.2: application_traffic_secret_N+1.
+  abbrev pub next_traffic_secret : (traffic_secret : List ℕ) → List ℕ
+  next_traffic_secret traffic_secret = expand_label traffic_secret (bytes "traffic upd") [] hash.digest_length
+
+  -- Section 4.4.4: verify_data, the content of a Finished.
+  abbrev pub verify_data : (traffic_secret transcript_hash : List ℕ) → List ℕ
+  verify_data traffic_secret transcript_hash =
+    hmac hash.digest hash.block_length (expand_label traffic_secret (bytes "finished") [] hash.digest_length)
+      transcript_hash
+
+  -- Section 4.4.1: the message of the type 254 that stands for `message` after a HelloRetryRequest. Its length has
+  -- three bytes.
+  abbrev pub message_hash : (message : List ℕ) → List ℕ
+  message_hash message = 254 ∷ big_endian 3 hash.digest_length ++ hash.digest message
+
+-- Section 5.3: the number of the record in network byte order, padded on the left to the length of the IV, XOR the IV.
+unfoldable pub nonce : (iv : List ℕ) (number : ℕ) → List ℕ
+nonce iv number = xor iv (replicate 4 0 ++ big_endian 8 number)
+
+mod _ (suite : Suite) (traffic_secret : List ℕ) where
+  -- Section 7.3: the key and the IV of a traffic secret.
+  abbrev pub write_key : List ℕ
+  write_key = expand_label suite.hash traffic_secret (bytes "key") [] suite.key_length
+
+  abbrev pub write_iv : List ℕ
+  write_iv = expand_label suite.hash traffic_secret (bytes "iv") [] 12
+
+  -- Section 5.2: the encrypted record of the sequence number `number`, or the refusal of its cipher.
+  abbrev pub seal_record : (number : ℕ) (associated_data plaintext : List ℕ) → Result (List ℕ) error-MessageTooLong
+  seal_record number associated_data plaintext =
+    seal suite.algorithm write_key (nonce write_iv number) associated_data plaintext

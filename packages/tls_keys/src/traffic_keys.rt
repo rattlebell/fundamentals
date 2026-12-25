@@ -1,12 +1,14 @@
 #![dialect(Rust)]
 
-use rattlebell__hkdf::Hkdf;
+use rattlebell__aead::NONCE_LEN;
+use std::marker::Model;
 
-use crate::cipher_suite::{SuiteCipher, SuiteHash};
-use crate::epoch::{Epoch, KeyedEpoch};
 use crate::error::{FinishedMismatch, OpenRecordError, SealRecordError};
-use crate::label::expand_label_to_secret;
+use crate::record_cipher::RecordCipher;
+use crate::secret::Secret;
 use crate::transcript::TranscriptHash;
+
+ghost { use Rattle.rattlebell__tls_keys.specs.Rfc8446 as rfc };
 
 /// The keys of one direction of a connection: they protect its records in order and make and check its Finished.
 ///
@@ -16,32 +18,59 @@ use crate::transcript::TranscriptHash;
 /// It holds secrets, so it has no `Clone`, no `Debug`, no comparison, and no `Hash`, and no function hands out a
 /// secret, a key, or an IV.
 pub struct TrafficKeys {
-    epoch: Box<dyn Epoch + Send + Sync>,
+    /// Boxed, because the state of a cipher is large and the keys move from hand to hand.
+    epoch: Box<Epoch>,
     sequence_number: u64,
 }
 
+/// In a contract this is the traffic secret and the sequence number of the next record.
+impl Model for TrafficKeys {
+    ghost Value = { specs.TrafficKeys };
+    ghost TrafficKeys = { λ epoch sequence_number. record { secret = epoch; number = sequence_number; } };
+}
+
+/// One traffic secret with its key and its IV, RFC 8446, 7.3.
+struct Epoch {
+    secret: Secret,
+    cipher: RecordCipher,
+    iv: [u8; NONCE_LEN],
+    ghost keyed: {
+        let suite = specs.suite secret.suite in
+        cipher ≡ record { algorithm = suite.algorithm; key = rfc.write_key suite secret.bytes; }
+    },
+    ghost started: { iv ≡ rfc.write_iv (specs.suite secret.suite) secret.bytes },
+}
+
+/// A clause sees the traffic secret, which the rest comes from.
+impl Model for Epoch {
+    ghost Value = { specs.Secret };
+    ghost Epoch = { λ secret cipher iv. secret };
+}
+
 impl TrafficKeys {
-    /// The keys of the direction that `label` names, before their first record. Their traffic secret comes from the
-    /// secret of `stage` and the messages of `hash`.
-    pub(crate) fn new<const N: usize, H, A>(stage: &Hkdf<H>, label: &[u8], hash: &TranscriptHash) -> TrafficKeys
-    where
-        H: SuiteHash,
-        A: SuiteCipher<N>,
+    /// The keys of a traffic secret, before their first record.
+    pub(crate) fn new(traffic_secret: Secret) -> TrafficKeys
+        ensures { result ≡ specs.fresh traffic_secret }
     {
-        let traffic_secret = expand_label_to_secret(stage, label, hash.as_bytes());
-        TrafficKeys { epoch: Box::new(KeyedEpoch::<N, H, A>::new(&traffic_secret)), sequence_number: 0 }
+        let cipher = RecordCipher::new(&traffic_secret);
+        let iv = traffic_secret.expand_label(b"iv");
+        TrafficKeys { epoch: Box::new(Epoch { secret: traffic_secret, cipher, iv }), sequence_number: 0 }
     }
 
     /// Protects the next record: the ciphertext of `plaintext`, as long as it, and then a tag of 16 bytes.
     ///
     /// By RFC 8446, 5.2, `plaintext` is the content, its type, and the padding, and `associated_data` the header of
     /// the protected record, whose length counts the tag. After an `Err` the sequence number stands where it was.
-    pub fn seal(&mut self, associated_data: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SealRecordError> {
+    pub fn seal(&mut self, associated_data: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SealRecordError>
+        ensures { specs.Seals self.old associated_data.now plaintext.now self.new result }
+    {
         let Some(next_number) = self.sequence_number.checked_add(1) else {
             return Err(SealRecordError::SequenceNumberEnded);
         };
-        let sealed = self.epoch.seal(self.sequence_number, associated_data, plaintext);
-        let sealed = sealed.map_err(SealRecordError::MessageTooLong)?;
+        let nonce = nonce(&self.epoch.iv, self.sequence_number);
+        let sealed = self.epoch.cipher.seal(&nonce, associated_data, plaintext);
+        // A closure makes the error, because the bare constructor says nothing to a proof.
+        let sealed = sealed.map_err(|error| SealRecordError::MessageTooLong(error))?;
         self.sequence_number = next_number;
         Ok(sealed)
     }
@@ -50,11 +79,14 @@ impl TrafficKeys {
     ///
     /// After an `Err` the sequence number stands where it was. RFC 8446, 5.2 ends the connection at a record that is
     /// not authentic.
-    pub fn open(&mut self, associated_data: &[u8], sealed: &[u8]) -> Result<Vec<u8>, OpenRecordError> {
+    pub fn open(&mut self, associated_data: &[u8], sealed: &[u8]) -> Result<Vec<u8>, OpenRecordError>
+        ensures { specs.Opens self.old associated_data.now sealed.now self.new result }
+    {
         let Some(next_number) = self.sequence_number.checked_add(1) else {
             return Err(OpenRecordError::SequenceNumberEnded);
         };
-        let opened = self.epoch.open(self.sequence_number, associated_data, sealed);
+        let nonce = nonce(&self.epoch.iv, self.sequence_number);
+        let opened = self.epoch.cipher.open(&nonce, associated_data, sealed);
         let opened = opened.map_err(|_| OpenRecordError::NotAuthentic)?;
         self.sequence_number = next_number;
         Ok(opened)
@@ -62,28 +94,60 @@ impl TrafficKeys {
 
     /// How many records these keys protected since they were made or last updated. Update them before it reaches
     /// `CipherSuite::max_records`.
-    pub fn sequence_number(&self) -> u64 {
+    pub fn sequence_number(&self) -> u64
+        ensures { result ≡ self.now.number }
+    {
         self.sequence_number
     }
 
     /// The content of the Finished this direction sends after the messages of `hash`, 32 or 48 bytes. It takes the
     /// keys of the handshake.
-    pub fn finished(&self, hash: &TranscriptHash) -> Vec<u8> {
-        self.epoch.finished(hash)
+    pub fn finished(&self, hash: &TranscriptHash) -> Vec<u8>
+        ensures {
+            result
+            ≡ rfc.verify_data (specs.suite self.now.secret.suite).hash self.now.secret.bytes hash.now.bytes
+        }
+    {
+        self.epoch.secret.finished(hash.as_bytes())
     }
 
     /// `Ok(())` when `received` is the content of the Finished of this direction after the messages of `hash`.
     ///
     /// A `received` of another length than the hash is refused. For one of the right length it reads every byte and
     /// decides once at the end.
-    pub fn verify_finished(&self, hash: &TranscriptHash, received: &[u8]) -> Result<(), FinishedMismatch> {
-        self.epoch.verify_finished(hash, received).map_err(|_| FinishedMismatch)
+    pub fn verify_finished(&self, hash: &TranscriptHash, received: &[u8]) -> Result<(), FinishedMismatch>
+        ensures {
+            let secret = self.now.secret in
+            let expected = rfc.verify_data (specs.suite secret.suite).hash secret.bytes hash.now.bytes in
+            elim result [ Ok _ ↦ received.now ≡ expected | Err _ ↦ received.now ≢ expected ]
+        }
+    {
+        self.epoch.secret.verify_finished(hash.as_bytes(), received).map_err(|_| FinishedMismatch)
     }
 
     /// Replaces the keys by those of the next epoch, RFC 8446, 7.2, and starts the sequence number at zero again.
     ///
     /// The sender calls it after the record of its KeyUpdate, and the receiver once it opened that record.
-    pub fn update(&mut self) {
-        *self = TrafficKeys { epoch: self.epoch.next(), sequence_number: 0 };
+    pub fn update(&mut self)
+        ensures {
+            let secret = self.old.secret in
+            self.new ≡ specs.fresh (record {
+                suite = secret.suite;
+                bytes = rfc.next_traffic_secret (specs.suite secret.suite).hash secret.bytes;
+            })
+        }
+    {
+        *self = TrafficKeys::new(self.epoch.secret.derive(b"traffic upd", b""));
     }
+}
+
+/// The nonce of the record `number`, RFC 8446, 5.3: the IV, its last 8 bytes XOR the number.
+fn nonce(iv: &[u8; NONCE_LEN], number: u64) -> [u8; NONCE_LEN]
+    ensures { result ≡ rfc.nonce iv.now number }
+{
+    let mut nonce = *iv;
+    for (index, byte) in number.to_be_bytes().into_iter().enumerate() {
+        nonce[NONCE_LEN - 8 + index] ^= byte;
+    }
+    nonce
 }
