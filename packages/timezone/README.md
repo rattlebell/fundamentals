@@ -14,8 +14,9 @@ panic, and no function does IO.
 - `from_tzif` and `from_tzif_with` return the one result that `specs/Tzif.antt` reads in the bytes: the zone that goes
   through the transitions of the file and then follows its footer, or the first fault with its index. `from_tz_string`
   does the same for a text by `specs/TzString.antt`.
-- A zone observes one local time at each instant, that of its last transition or else of its rule in that year, and
-  `to_local` returns exactly what a clock then shows.
+- A zone observes one local time at each instant, and `to_local` returns exactly what a clock then shows. From the last
+  transition of its file on, or always where there is none, it is that of the rule, the one that the latest change of the
+  rule up to the instant began. Before, it is that of the latest transition up to the instant, or the first of the file.
 - `period_at` returns the local time at the instant, the last change at or before it, and the first one after it, with
   `None` where the years of `DateTime` hold none. `period_before` returns the same for the time just before the instant,
   or at the first instant there is for that one.
