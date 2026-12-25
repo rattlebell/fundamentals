@@ -2,6 +2,12 @@
 
 What changed for a user of `rattlebell__websocket` in each release, the newest first.
 
+## 0.1.1
+
+### Features
+
+- prove every function total and what each returns (#86)
+
 ## 0.1.0
 
 ### Features
