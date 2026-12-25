@@ -10,7 +10,7 @@ other hash function that implements the `Digest` of `@rattlebell/sha2` works too
 
 `bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. They
 hold for HMAC-SHA-224, HMAC-SHA-256, HMAC-SHA-384, and HMAC-SHA-512, with every key and every
-message:
+message up to the lengths under [Limits](#limits):
 
 - Every function is total: none aborts and each ends, so a `#[total]` caller can call them.
 - `finalize` and `mac` return exactly the tag section 2 of RFC 2104 defines for the key and the
@@ -87,6 +87,10 @@ assert_eq!(check(b"massage", &tag), Err(TagMismatch));
   channel.
 - No key is refused: the empty key and a key of any length give a tag, as RFC 2104 allows. RFC 2104
   advises a key of at least `H::OUTPUT_LEN` bytes.
+- A message has at most 2^61 - 65 bytes for SHA-224 and SHA-256, and 2^125 - 129 for SHA-384 and
+  SHA-512: FIPS 180-4 hashes one block more, which holds the key. A key has at most 2^61 - 1 and
+  2^125 - 1 bytes. Past that the length field of the hash wraps instead of aborting, and the specs of
+  `@rattlebell/sha2` follow the code instead of the standard.
 - RFC 2104 needs a hash function whose output is no longer than its block. `Digest` asks that of
   every implementation, and no contract proves it. For a longer digest of a long key, the code and
   `specs/Rfc2104.antt` cut the digest to the block, which no RFC defines.
