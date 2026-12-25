@@ -1,0 +1,119 @@
+-- What one turn of a machine says of all of them, and the ways one turn over the bytes that came can end.
+
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Traits.Iterator use Steps
+from Rattle.rattlebell__tls.specs.Codes use message_kinds, of_code
+from Rattle.rattlebell__tls.specs.Connections use Client, Takes, TakesNext
+from Rattle.rattlebell__tls.specs.Lemmas.Cases use by_option
+from Rattle.rattlebell__tls.specs.Records use
+    Answer, Content, Inbound, Next, NextRecord, Turn, next_message, received_from
+from Rattle.rattlebell__tls.specs.Running use Runs, answers, goes_on
+from Rattle.rattlebell__tls.specs.Wire use message_header
+from Rattle.rattlebell__tls.types use
+    error-TlsError, inbound-Received, messages-HandshakeMessage, record-ContentType
+from RattleGenerated.Prelude use Err, Ok, Result, ThisTarget
+from native.Bool use ltb
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+-- What each step keeps, all of them keep.
+pub runs_keep {ℓ} : {S A : Type 0} {step : Steps {0} S A} (Holds : S → Type ℓ)
+    → ((before after : S) (answer : Option A) → step before answer after → Holds before → Holds after)
+    → {before after : S} {answer : A} → Runs step before answer after → Holds before → Holds after
+runs_keep _ keeps (answers step) holds = keeps _ _ _ step holds
+runs_keep Holds keeps (goes_on step later) holds = runs_keep Holds keeps later (keeps _ _ _ step holds)
+
+-- The last step is the one that answers.
+pub last_step : {S A : Type 0} {step : Steps {0} S A} {before after : S} {answer : A} → Runs step before answer after
+    → (between : S) × step between (some answer) after
+last_step {before = before} (answers step) = (before, step)
+last_step (goes_on _ later) = last_step later
+
+-- ---- The turns of the direction from the server
+
+-- A step that changes no more than the messages that are not whole yet.
+abbrev pub ChangesMessages : (before after : Inbound) → Type 0
+ChangesMessages before after = after ≡ record before { messages = after.messages }
+
+message_changes : (before : Inbound) → ChangesMessages before (next_message before).1
+message_changes before =
+    by_option (message_header before.messages) (λ is. rw is refl) λ (code, size) is_header.
+    by_option (of_code message_kinds code) (λ is. rw (is_header, is) refl) λ kind is_kind.
+    by_bool (ltb before.max_message_len size) (λ is. rw (is_header, is_kind, is) refl)
+      (λ fits. rw (is_header, is_kind, fits) refl)
+
+says_changes : (content : Result (Option Content) error-TlsError) (behind : Inbound)
+    → ChangesMessages behind (received_from content behind).1
+says_changes (Err _) _ = refl
+says_changes (Ok none) _ = refl
+says_changes (Ok (some (record-ContentType.Handshake, []))) _ = refl
+says_changes (Ok (some (record-ContentType.Handshake, _ ∷ _))) _ = refl
+says_changes (Ok (some (record-ContentType.ChangeCipherSpec, _))) _ = refl
+says_changes (Ok (some (record-ContentType.Alert, _))) _ = refl
+says_changes (Ok (some (record-ContentType.ApplicationData, _))) _ = refl
+
+-- What holds of each record that is read, of the messages that are taken, and of one after the other, holds of whatever
+-- arrives.
+mod _ (Holds : (before after : Inbound) → Type 0)
+    (changes : (before after : Inbound) → ChangesMessages before after → Holds before after)
+    (reads : (before after : Inbound) (content : Result (Option Content) error-TlsError)
+      → NextRecord before content after → Holds before after)
+    (then : (before between after : Inbound) → Holds before between → Holds between after → Holds before after) where
+  turn_holds : (message : Result (Option messages-HandshakeMessage) error-TlsError) (before after : Inbound)
+      (answer : Option Answer) → (next_message before).0 ≡ message → Turn before answer after → Holds before after
+  turn_holds (Err _) before _ _ is turn =
+      subst (Holds before) (sym (rw is at turn).1) (changes before (next_message before).1 (message_changes before))
+  turn_holds (Ok (some _)) before _ _ is turn =
+      subst (Holds before) (sym (rw is at turn).1) (changes before (next_message before).1 (message_changes before))
+  turn_holds (Ok none) before after _ is turn =
+      let (content, behind, read, says) = rw is at turn in
+      let left = (next_message before).1 in
+      let last = (received_from content behind).1 in
+      subst (Holds before) (sym (ap (λ it. it.1) says))
+        (then before left last (changes before left (message_changes before))
+          (then left behind last (reads left behind content read) (changes behind last (says_changes content behind))))
+
+  pub next_holds : {before after : Inbound} {answer : Answer} → Next before answer after → Holds before after
+  next_holds {before = before} run = runs_keep (Holds before)
+      (λ between after answer turn holds.
+        then before between after holds (turn_holds (next_message between).0 between after answer refl turn))
+      run (changes before before refl)
+
+-- ---- The turns of the connection
+
+abbrev pub with_inbound : Client → Inbound → Client
+with_inbound client inbound = record client { inbound = inbound }
+
+mod _ ⦃this_target : ThisTarget⦄ (before after : Client) where
+  -- The turns end well once nothing more arrived whole.
+  pub turn_ends : TakesNext before (some (Ok tt)) after
+      → (inbound : Inbound) × Next before.inbound (Ok none) inbound × (after ≡ with_inbound before inbound)
+  turn_ends (Err _, _, _, (says, _)) = absurd (grind only says)
+  turn_ends (Ok none, inbound, arrives, (_, leaves)) = (inbound, arrives, leaves)
+  turn_ends (Ok (some _), _, _, (Ok _, _, says)) = absurd (grind only says)
+  turn_ends (Ok (some _), _, _, (Err _, _, says)) = absurd (grind only says)
+
+  -- Another one follows what arrived and went well.
+  pub turn_goes_on : TakesNext before none after
+      → (it : inbound-Received) × (inbound : Inbound) × Next before.inbound (Ok (some it)) inbound
+        × Takes it (with_inbound before inbound) (Ok tt) after
+  turn_goes_on (Err _, _, _, (says, _)) = absurd (grind only says)
+  turn_goes_on (Ok none, _, _, (says, _)) = absurd (grind only says)
+  turn_goes_on (Ok (some it), inbound, arrives, (Ok _, takes, _)) = (it, inbound, arrives, takes)
+  turn_goes_on (Ok (some _), _, _, (Err _, _, says)) = absurd (grind only says)
+
+  -- An error comes from what arrived, or from what the connection made of it.
+  pub turn_fails : (error : error-TlsError) → TakesNext before (some (Err error)) after
+      → ((inbound : Inbound) × Next before.inbound (Err error) inbound × (after ≡ with_inbound before inbound))
+        ⊎ ((it : inbound-Received) × (inbound : Inbound) × Next before.inbound (Ok (some it)) inbound
+          × Takes it (with_inbound before inbound) (Err error) after)
+  turn_fails error (Err other, inbound, arrives, (says, leaves)) =
+      let same : other ≡ error = grind only says in
+      inl (inbound, subst (λ it. Next before.inbound (Err it) inbound) same arrives, leaves)
+  turn_fails _ (Ok none, _, _, (says, _)) = absurd (grind only says)
+  turn_fails _ (Ok (some _), _, _, (Ok _, _, says)) = absurd (grind only says)
+  turn_fails error (Ok (some it), inbound, arrives, (Err other, takes, says)) =
+      let same : other ≡ error = grind only says in
+      inr (it, inbound, arrives, subst (λ error. Takes it (with_inbound before inbound) (Err error) after) same takes)
