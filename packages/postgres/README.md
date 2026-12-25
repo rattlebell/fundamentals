@@ -26,10 +26,10 @@ types in their text and their binary form. Bad input is an `Err`, never a panic,
 
 - **Framing.** A message of the server is taken with exactly the bytes its length names, no part of one is taken for a
   message, and one over the limit is refused at its length, whatever is behind it.
-- **No byte is lost.** Where the bytes of the server are cut changes no event and no state, and an event leaves each
-  byte behind its messages for the next.
+- **No byte is lost.** Where the bytes of the server are cut changes no event and no state, and while the connection
+  stands, an event leaves each byte behind its messages for the next.
 - **Order.** Until the connection ends, an event closes the oldest request or leaves every one waiting, and behind an
-  error each request up to the next `sync` closes with `Skipped`.
+  error that closed a request each one up to the next `sync` closes with `Skipped`.
 - **The end.** A fault ends the connection, and every later call answers that fault.
 - **The login.** Whatever a caller does, a connection comes past its login only if no password was set, if the server
   proved by SCRAM that it knows the password, or if the password was allowed in clear text and no channel binding was
@@ -39,7 +39,8 @@ types in their text and their binary form. Bad input is an `Err`, never a panic,
   `i32` is sent as that.
 - **Values.** What `encode` writes is read back as the value, in both forms, NULL and arrays among them. This has two
   conditions: no element of a binary array is longer than 2^31 - 1 bytes, and the text of a float reads as that float.
-  The library promises the second of a finite float and does not state it, and a NaN has one text for all its bits.
+  The library promises the second of each finite float and does not state it. A NaN has one text for all its bits, so it
+  reads back only if its bits are those the text `NaN` gives.
 - Two texts of a finite `Numeric` give the same one exactly if they write one number with one count of digits after the
   point. `Date::new` and `year_month_day` undo each other, and so do `array` and `element` of a `DataType`.
 
