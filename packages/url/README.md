@@ -87,14 +87,19 @@ assert_eq!(parse("http://a b/"), Err(ParseError::InvalidByte { part: Part::Host,
   for the one of its name under `src/`.
 - **A `Url` is what its text reads as.** The text of a `Url`, parsed or joined, parses back to that `Url`. The clause
   `reads_back` of `parse`, `join`, and each method hands this to the proofs of a caller.
-- **Laws a caller can cite**, in `lemmas/`:
-  - `Percent`: decoding gives back the bytes that were encoded. A `PathSegment` text fits a path and has no `/`, `?`, or
-    `#`; a `QueryComponent` text fits a query and has no `&`, `=`, `+`, or `#`.
-  - `Form`: `form_decode` gives back the pairs that `form_encode` wrote, and their text fits a query.
-  - `Url` and `Valid`: two `Url` values with one text are equal, and what each part of a `Url` holds.
-  - `Graphic`: the text of a `Url` is graphic ASCII, with no space and no line break.
-  - `Resolve` and `DotSegments`: `join` takes the scheme of the reference, else that of the base, and what section 5.2.4
-    leaves of a path has no `.` or `..` segment.
+- **Laws a caller can cite**, in `lemmas/`. These names stay; any other lemma there is a step of a proof and may change:
+  - `Percent.decoded_encoded` and `form_decoded_encoded`: decoding gives back the bytes that were encoded, also where
+    `form_decode` reads what `QueryComponent` wrote.
+  - `Percent.segment_fits` and `component_fits`: a `PathSegment` text fits a path and has no `/`, `?`, or `#`; a
+    `QueryComponent` text fits a query and has no `&`, `=`, `+`, or `#`.
+  - `Form.decoded_encoded` and `encoded_fits`: `form_decode` gives back the pairs that `form_encode` wrote, and their
+    text fits a query.
+  - `Url.shows_its_text` and `same_text`: a parsed `Url` shows the text it was read from, and two `Url` values with one
+    text are equal.
+  - `Valid.parts`: what each part of a `Url` holds.
+  - `Graphic.shown_graphic`: the text of a `Url` is graphic ASCII, with no space and no line break.
+  - `Resolve.joined_scheme`: `join` takes the scheme of the reference, else that of the base.
+  - `DotSegments.no_dots_left`: what section 5.2.4 leaves of a path has no `.` or `..` segment.
 
 What it does not show:
 
