@@ -45,7 +45,8 @@ function does IO.
 - **Redirects.** A chain that is counted by one ends within `max_redirects`. Another endpoint gets no credential, https
   leads to http only where the policy allows it, and a turn to `GET` leaves no body (`ends_within_limit`,
   `no_credential_elsewhere`, `no_silent_downgrade`, `no_content_after_turn`).
-- **Retries.** A request of a method that is not idempotent goes again only when it was never sent (`only_unsent`).
+- **Retries.** A request of a method that is not idempotent goes again only when it was never sent (`only_unsent`). The
+  wait for a date ends at that date, and a date that has passed asks for none (`waits_until`, `past_waits_none`).
 
 Not proven: that `specs/` says what the RFCs ask, which a reader has to compare; that the work is linear in the received
 bytes, and how much memory it takes; the text that `Debug` writes for a `Headers` and for each type that holds one, so
