@@ -2,10 +2,15 @@
 
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::marker::Model;
 
 use crate::bytes::Reader;
 use crate::decode_error::DecodeErrorKind;
-use crate::scalar::read_utf8;
+use crate::scalar::{is_digits, push_padded, read_utf8, split_sign};
+
+ghost { from Rattle.core.specs.Traits.Clone use Equal, always };
+ghost { from Rattle.rattlebell__postgres.types use numeric-Kind as numeric_Kind };
+ghost { from RattleIntegers.Integer use negsuc };
 
 /// The most digits before the point, as the server holds them.
 const MAX_INTEGER_DIGITS: usize = 131_072;
@@ -27,9 +32,28 @@ const NEGATIVE_INFINITY: u16 = 0xf000;
 /// `parse` and `Display` are the text form of the server. The count of digits after the point, the
 /// scale, is part of the value, so `1.10` and `1.1` differ here, while the server compares them as
 /// equal. That is why there is no `Ord`: compute with a decimal type of your choice.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Numeric {
     kind: Kind,
+    ghost in_one_form: { specs.is_numeric kind ≡ true },
+}
+
+/// In a contract a `Numeric` is its kind.
+impl Model for Numeric {
+    ghost Value = { numeric_Kind };
+    ghost Numeric = { λ kind. kind };
+    ghost facts = { λ kind. specs.is_numeric kind ≡ true };
+}
+
+// Written by hand, because the derive states no contract once a type has a `Model`: a caller would not know that a
+// clone equals its source.
+impl Clone for Numeric {
+    ghost is_clone = { Equal };
+    ghost exact = { always };
+
+    fn clone(&self) -> Self {
+        Numeric { kind: self.kind.clone() }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -65,6 +89,8 @@ pub enum NumericError {
 }
 
 impl fmt::Display for NumericError {
+    ghost shows = { λ it. Some (specs.exactly (specs.shown_numeric_error it)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             NumericError::InvalidSyntax => write!(f, "no decimal number"),
@@ -82,64 +108,36 @@ impl Numeric {
     pub const NEGATIVE_INFINITY: Numeric = Numeric { kind: Kind::NegativeInfinity };
 
     /// Reads the text form of the server, such as `-12.50`, `NaN`, or `Infinity`.
-    pub fn parse(text: &str) -> Result<Numeric, NumericError> {
+    pub fn parse(text: &str) -> Result<Numeric, NumericError>
+        ensures { result ≡ specs.numeric_of_text text.now }
+    {
         match text {
-            "NaN" => return Ok(Numeric::NAN),
-            "Infinity" => return Ok(Numeric::INFINITY),
-            "-Infinity" => return Ok(Numeric::NEGATIVE_INFINITY),
-            _ => {}
+            "NaN" => Ok(Numeric::NAN),
+            "Infinity" => Ok(Numeric::INFINITY),
+            "-Infinity" => Ok(Numeric::NEGATIVE_INFINITY),
+            _ => Ok(Numeric { kind: Kind::Finite(Decimal::parse(text)?) }),
         }
-        let unsigned = text.strip_prefix('-');
-        let (integer, fraction) = match unsigned.unwrap_or(text).split_once('.') {
-            Some((_, "")) => return Err(NumericError::InvalidSyntax),
-            Some((integer, fraction)) => (integer.as_bytes(), fraction.as_bytes()),
-            None => (unsigned.unwrap_or(text).as_bytes(), &b""[..]),
-        };
-        if integer.is_empty() || !integer.iter().chain(fraction).all(|byte| byte.is_ascii_digit()) {
-            return Err(NumericError::InvalidSyntax);
-        }
-        let zeros = integer.iter().take_while(|&&digit| digit == b'0').count();
-        let integer = &integer[zeros..];
-        if integer.len() > MAX_INTEGER_DIGITS || fraction.len() > MAX_SCALE {
-            return Err(NumericError::OutOfRange);
-        }
-
-        // The groups count from the point, so the first one of the integer may be short, and the last
-        // one of the fraction is filled with zeros.
-        let (short, whole) = integer.split_at(integer.len() % GROUP_LENGTH);
-        let mut groups = Vec::new();
-        if !short.is_empty() {
-            groups.push(group_of(short));
-        }
-        groups.extend(whole.chunks(GROUP_LENGTH).map(group_of));
-        let weight = groups.len() as i32 - 1;
-        for digits in fraction.chunks(GROUP_LENGTH) {
-            let missing = GROUP_LENGTH - digits.len();
-            groups.push(group_of(digits) * 10_u16.pow(missing as u32));
-        }
-        let decimal = Decimal { is_negative: unsigned.is_some(), groups, weight, scale: fraction.len() };
-        Ok(Numeric { kind: Kind::Finite(decimal.in_one_form()) })
     }
 
-    pub(crate) fn from_text(bytes: &[u8]) -> Result<Numeric, DecodeErrorKind> {
+    pub(crate) fn from_text(bytes: &[u8]) -> Result<Numeric, DecodeErrorKind>
+        ensures { result ≡ specs.numeric_of_bytes bytes.now }
+    {
         Numeric::parse(read_utf8(bytes)?).map_err(|error| match error {
             NumericError::InvalidSyntax => DecodeErrorKind::Malformed,
             NumericError::OutOfRange => DecodeErrorKind::OutOfRange,
         })
     }
 
-    pub(crate) fn from_binary(bytes: &[u8]) -> Result<Numeric, DecodeErrorKind> {
+    pub(crate) fn from_binary(bytes: &[u8]) -> Result<Numeric, DecodeErrorKind>
+        ensures { result ≡ specs.numeric_of_binary bytes.now }
+    {
         let mut reader = Reader::new(bytes);
         let malformed = DecodeErrorKind::Malformed;
         let count = reader.u16().ok_or(malformed)?;
         let weight = reader.i16().ok_or(malformed)?;
         let sign = reader.u16().ok_or(malformed)?;
         let scale = reader.u16().ok_or(malformed)? as usize;
-        let mut groups = Vec::new();
-        for _ in 0..count {
-            let group = reader.u16().filter(|&group| group < 10_000).ok_or(malformed)?;
-            groups.push(group);
-        }
+        let groups = read_groups(&mut reader, count).ok_or(malformed)?;
         reader.finish().ok_or(malformed)?;
 
         let is_negative = match sign {
@@ -161,7 +159,9 @@ impl Numeric {
         Ok(Numeric { kind: Kind::Finite(decimal) })
     }
 
-    pub(crate) fn to_binary(&self) -> Vec<u8> {
+    pub(crate) fn to_binary(&self) -> Vec<u8>
+        ensures { result ≡ specs.numeric_binary self.now }
+    {
         let special = |sign: u16| (0, sign, 0, &[][..]);
         let (weight, sign, scale, groups) = match &self.kind {
             Kind::NaN => special(NAN),
@@ -185,10 +185,46 @@ impl Numeric {
 }
 
 impl Decimal {
+    /// Reads digits with a minus sign or none before them, and with a point and more digits after them
+    /// or none.
+    fn parse(text: &str) -> Result<Decimal, NumericError>
+        ensures { result ≡ specs.finite_of_text text.now }
+    {
+        let (is_negative, unsigned) = split_sign(text);
+        let (integer, fraction) = match unsigned.split_once('.') {
+            Some((_, "")) => return Err(NumericError::InvalidSyntax),
+            Some(parts) => parts,
+            None => (unsigned, ""),
+        };
+        if integer.is_empty() || !is_digits(integer) || !is_digits(fraction) {
+            return Err(NumericError::InvalidSyntax);
+        }
+        let (integer, fraction) = (integer.as_bytes(), fraction.as_bytes());
+        let zeros = integer.iter().take_while(|&&digit| digit == b'0').count();
+        let integer = &integer[zeros..];
+        if integer.len() > MAX_INTEGER_DIGITS || fraction.len() > MAX_SCALE {
+            return Err(NumericError::OutOfRange);
+        }
+
+        // The groups count from the point, so the first one of the integer may be short.
+        let (short, whole) = integer.split_at(integer.len() % GROUP_LENGTH);
+        let mut groups = Vec::new();
+        if !short.is_empty() {
+            groups.push(group_of(short));
+        }
+        push_groups(&mut groups, whole);
+        let weight = groups.len() as i32 - 1;
+        push_groups(&mut groups, fraction);
+        Ok(Decimal { is_negative, groups, weight, scale: fraction.len() }.in_one_form())
+    }
+
     /// The same value and scale without a group of zeros first or last, and without a sign or a weight
     /// for zero.
-    fn in_one_form(mut self) -> Decimal {
-        while self.groups.last() == Some(&0) {
+    fn in_one_form(mut self) -> Decimal
+        requires { (length self.groups ≤ 65535) × (negsuc 32767 ≤ℤ self.weight) × (self.weight ≤ℤ pos 32767) }
+        ensures { result ≡ specs.one_form self }
+    {
+        while matches!(self.groups.last(), Some(0)) {
             self.groups.pop();
         }
         let zeros = self.groups.iter().take_while(|&&group| group == 0).count();
@@ -202,7 +238,13 @@ impl Decimal {
     }
 
     /// Whether a digit that is not 0 stands behind the last place the scale names.
-    fn has_digits_beyond_scale(&self) -> bool {
+    fn has_digits_beyond_scale(&self) -> bool
+        requires { specs.is_trimmed self.now ≡ true }
+        requires bounded {
+            (negsuc 98302 ≤ℤ self.now.weight) × (self.now.weight ≤ℤ pos 32767) × (length self.now.groups ≤ 65535)
+        }
+        ensures { result ≡ not (specs.is_within_scale self.now) }
+    {
         let Some(&last) = self.groups.last() else { return false };
         let last_power = self.weight - (self.groups.len() as i32 - 1);
         let places = if last_power < 0 { last_power.unsigned_abs() as usize * GROUP_LENGTH } else { 0 };
@@ -214,36 +256,53 @@ impl Decimal {
     }
 
     /// The group at a power of 10,000.
-    fn group(&self, power: i32) -> u16 {
-        let index = usize::try_from(self.weight - power).ok();
-        index.and_then(|index| self.groups.get(index)).copied().unwrap_or(0)
+    fn group(&self, power: i32) -> u16
+        requires { (negsuc 4096 ≤ℤ self.now.weight) × (self.now.weight ≤ℤ pos 32767) }
+        requires powers { (negsuc 32767 ≤ℤ power) × (power ≤ℤ pos 32767) }
+        ensures { result ≡ specs.group_at self.now power }
+    {
+        match usize::try_from(self.weight - power) {
+            Ok(index) => self.groups.get(index).copied().unwrap_or(0),
+            Err(_) => 0,
+        }
     }
 
-    fn to_text(&self) -> String {
+    fn to_text(&self) -> String
+        requires { specs.is_normal self.now ≡ true }
+        ensures { result ≡ specs.shown_decimal self.now }
+    {
         let mut text = String::new();
         if self.is_negative {
             text.push('-');
         }
         let first_power = self.weight.max(0);
-        text.push_str(&format!("{}", self.group(first_power)));
-        for power in (0..first_power).rev() {
-            text.push_str(&format!("{:04}", self.group(power)));
-        }
+        text.push_str(&self.group(first_power).to_string());
+        self.push_groups_below(&mut text, first_power, first_power as usize);
         if self.scale > 0 {
             text.push('.');
-            let end = text.len() + self.scale;
-            let mut power = -1;
-            while text.len() < end {
-                text.push_str(&format!("{:04}", self.group(power)));
-                power -= 1;
-            }
-            text.truncate(end);
+            let mut fraction = String::new();
+            self.push_groups_below(&mut fraction, 0, self.scale.div_ceil(GROUP_LENGTH));
+            fraction.truncate(self.scale);
+            text.push_str(&fraction);
         }
         text
+    }
+
+    /// Writes `count` groups with all of their digits, the greatest of them right below `power`.
+    fn push_groups_below(&self, text: &mut String, power: i32, count: usize)
+        requires { (negsuc 4096 ≤ℤ self.now.weight) × (self.now.weight ≤ℤ pos 32767) }
+        requires powers { (pos 0 ≤ℤ power) × (power ≤ℤ pos 32767) × (count ≤ 32767) }
+        ensures { text.new ≡ text.old ++ specs.digits_below self.now power count }
+    {
+        for index in 0..count {
+            push_padded(text, GROUP_LENGTH, self.group(power - 1 - index as i32) as u32);
+        }
     }
 }
 
 impl fmt::Display for Numeric {
+    ghost shows = { λ it. Some (specs.exactly (specs.shown_numeric it)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
             Kind::NaN => write!(f, "NaN"),
@@ -255,6 +314,34 @@ impl fmt::Display for Numeric {
 }
 
 /// The number that up to four ASCII digits write.
-fn group_of(digits: &[u8]) -> u16 {
+fn group_of(digits: &[u8]) -> u16
+    requires { (length digits.now ≤ 4) × (specs.are_digits digits.now ≡ true) }
+    ensures { result ≡ specs.value_after 0 digits.now }
+{
     digits.iter().fold(0, |group, digit| group * 10 + (digit - b'0') as u16)
+}
+
+/// Adds the groups of digits that start at the point or a whole group before it. The last one is filled with zeros.
+fn push_groups(groups: &mut Vec<u16>, digits: &[u8])
+    requires { specs.are_digits digits.now ≡ true }
+    ensures { groups.new ≡ groups.old ++ specs.groups_behind digits.now }
+{
+    for digits in digits.chunks(GROUP_LENGTH) {
+        let missing = GROUP_LENGTH - digits.len();
+        groups.push(group_of(digits) * 10_u16.pow(missing as u32));
+    }
+}
+
+/// The next `count` groups, or nothing where one of them is no digit of base 10,000.
+fn read_groups(reader: &mut Reader<'_>, count: u16) -> Option<Vec<u16>>
+    ensures { specs.Reads (specs.read_groups count reader.old) result reader.new }
+{
+    let mut groups = Vec::new();
+    for _ in 0..count {
+        match reader.u16() {
+            Some(group) if group < 10_000 => groups.push(group),
+            _ => return None,
+        }
+    }
+    Some(groups)
 }

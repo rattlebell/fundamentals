@@ -13,6 +13,8 @@ const JSONB_VERSION: u8 = 1;
 
 /// The indexes of the hyphens in the text of a `uuid`.
 const UUID_HYPHENS: [usize; 4] = [8, 13, 18, 23];
+/// The sizes of the groups of digits before each hyphen.
+const UUID_GROUPS: [usize; 4] = [8, 4, 4, 4];
 
 /// The bytes of a binary value whose type has a fixed length.
 pub(crate) fn read_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N], DecodeErrorKind>
@@ -46,7 +48,9 @@ pub(crate) fn push_padded(text: &mut String, count: usize, number: u32)
     text.push_str(&digits);
 }
 
-pub(crate) fn read_bool_text(bytes: &[u8]) -> Result<bool, DecodeErrorKind> {
+pub(crate) fn read_bool_text(bytes: &[u8]) -> Result<bool, DecodeErrorKind>
+    ensures { result ≡ specs.bool_of_text bytes.now }
+{
     match bytes {
         b"t" => Ok(true),
         b"f" => Ok(false),
@@ -54,7 +58,9 @@ pub(crate) fn read_bool_text(bytes: &[u8]) -> Result<bool, DecodeErrorKind> {
     }
 }
 
-pub(crate) fn read_bool_binary(bytes: &[u8]) -> Result<bool, DecodeErrorKind> {
+pub(crate) fn read_bool_binary(bytes: &[u8]) -> Result<bool, DecodeErrorKind>
+    ensures { result ≡ specs.bool_of_binary bytes.now }
+{
     match bytes {
         [1] => Ok(true),
         [0] => Ok(false),
@@ -62,10 +68,24 @@ pub(crate) fn read_bool_binary(bytes: &[u8]) -> Result<bool, DecodeErrorKind> {
     }
 }
 
+/// Whether a minus sign stands first, and the text behind it.
+pub(crate) fn split_sign(text: &str) -> (bool, &str)
+    ensures { (result.0 ≡ specs.is_negative text.now) × (result.1.now ≡ specs.without_minus text.now) }
+{
+    match text.strip_prefix('-') {
+        Some(size) => (true, size),
+        None => (false, text),
+    }
+}
+
 /// An integer in decimal digits, with a minus sign or none.
-pub(crate) fn read_integer_text<T: FromStr>(bytes: &[u8]) -> Result<T, DecodeErrorKind> {
+pub(crate) fn read_integer_text<T: FromStr>(bytes: &[u8]) -> Result<T, DecodeErrorKind>
+    ghost read: { List ℕ → Option T }
+    requires { specs.ParsesBy T-FromStr.from_str_gives specs.is_integer read }
+    ensures { result ≡ specs.integer_by read bytes.now }
+{
     let text = read_utf8(bytes)?;
-    let digits = text.strip_prefix('-').unwrap_or(text);
+    let (_, digits) = split_sign(text);
     if digits.is_empty() || !is_digits(digits) {
         return Err(DecodeErrorKind::Malformed);
     }
@@ -74,12 +94,20 @@ pub(crate) fn read_integer_text<T: FromStr>(bytes: &[u8]) -> Result<T, DecodeErr
 
 /// A float as the server writes it: `NaN`, `Infinity`, `-Infinity`, or a decimal with an exponent or
 /// none. `parse` takes more, such as `inf` and `+1`, so the form is checked first.
-pub(crate) fn read_float_text<T: FromStr + Copy + Into<f64>>(bytes: &[u8]) -> Result<T, DecodeErrorKind> {
+pub(crate) fn read_float_text<T: FromStr + Copy + Into<f64>>(bytes: &[u8]) -> Result<T, DecodeErrorKind>
+    ghost read: { List ℕ → Option T }
+    ghost is_beyond: { T → Bool }
+    requires parses { specs.ParsesBy T-FromStr.from_str_gives (λ _. true) read }
+    requires widens {
+        (text : List ℕ) (value : T) (wide : _)
+          → read text ≡ Some value → T-Into.into_gives value wide → specs.is_infinite wide ≡ is_beyond value
+    }
+    ensures { result ≡ specs.float_by read is_beyond bytes.now }
+{
     let text = read_utf8(bytes)?;
-    let decimal = text.strip_prefix('-').unwrap_or(text).as_bytes();
-    let is_decimal = matches!((decimal.first(), decimal.last()), (Some(b'0'..=b'9'), Some(b'0'..=b'9')))
-        && decimal.iter().all(|byte| matches!(byte, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'));
-    if !is_decimal && !matches!(text, "NaN" | "Infinity" | "-Infinity") {
+    let (_, size) = split_sign(text);
+    let is_decimal = is_decimal(size.as_bytes());
+    if !is_decimal && !is_special(text) {
         return Err(DecodeErrorKind::Malformed);
     }
     let value: T = text.parse().map_err(|_| DecodeErrorKind::Malformed)?;
@@ -91,8 +119,25 @@ pub(crate) fn read_float_text<T: FromStr + Copy + Into<f64>>(bytes: &[u8]) -> Re
     Ok(value)
 }
 
+/// Whether the bytes behind the sign are those of a decimal: a digit first and last, and between them
+/// digits, a point, and an exponent, in whatever order.
+fn is_decimal(size: &[u8]) -> bool
+    ensures { result ≡ specs.is_unsigned_decimal size.now }
+{
+    matches!((size.first(), size.last()), (Some(b'0'..=b'9'), Some(b'0'..=b'9')))
+        && size.iter().all(|byte| matches!(byte, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'))
+}
+
+fn is_special(text: &str) -> bool
+    ensures { result ≡ specs.is_special text.now }
+{
+    matches!(text, "NaN" | "Infinity" | "-Infinity")
+}
+
 /// The text of a float as the server names its special values. The language writes `inf`.
-pub(crate) fn float_text(value: f64, decimal: String) -> String {
+pub(crate) fn float_text(value: f64, decimal: String) -> String
+    ensures { result ≡ specs.named_float value decimal }
+{
     if value.is_infinite() {
         let name = if value > 0.0 { "Infinity" } else { "-Infinity" };
         return name.to_string();
@@ -102,10 +147,18 @@ pub(crate) fn float_text(value: f64, decimal: String) -> String {
 
 /// The text of a `bytea` in either form of `bytea_output`: `hex`, which starts with `\x`, or `escape`,
 /// where a backslash stands before another one or before three octal digits.
-pub(crate) fn read_bytea_text(bytes: &[u8]) -> Result<Vec<u8>, DecodeErrorKind> {
-    if let Some(digits) = bytes.strip_prefix(b"\\x") {
-        return hex::decode(read_utf8(digits)?).map_err(|_| DecodeErrorKind::Malformed);
+pub(crate) fn read_bytea_text(bytes: &[u8]) -> Result<Vec<u8>, DecodeErrorKind>
+    ensures { result ≡ specs.bytea_of_text bytes.now }
+{
+    match bytes {
+        [b'\\', b'x', digits @ ..] => read_hex(read_utf8(digits)?),
+        _ => read_escaped(bytes),
     }
+}
+
+fn read_escaped(bytes: &[u8]) -> Result<Vec<u8>, DecodeErrorKind>
+    ensures { result ≡ specs.unescaped bytes.now }
+{
     let mut value = Vec::new();
     let mut rest = bytes;
     loop {
@@ -128,36 +181,65 @@ pub(crate) fn read_bytea_text(bytes: &[u8]) -> Result<Vec<u8>, DecodeErrorKind> 
     }
 }
 
-pub(crate) fn bytea_text(value: &[u8]) -> String {
+fn read_hex(digits: &str) -> Result<Vec<u8>, DecodeErrorKind>
+    ensures { result ≡ specs.from_hex digits.now }
+{
+    hex::decode(digits).map_err(|_| DecodeErrorKind::Malformed)
+}
+
+pub(crate) fn bytea_text(value: &[u8]) -> String
+    ensures { result ≡ specs.bytea_text value.now }
+{
     format!("\\x{}", hex::encode(value))
 }
 
 /// The text of a `uuid` in the one form the server writes: 32 digits in groups of 8, 4, 4, 4, and 12.
-pub(crate) fn read_uuid_text(bytes: &[u8]) -> Result<[u8; 16], DecodeErrorKind> {
-    if bytes.len() != 36 || UUID_HYPHENS.iter().any(|&index| bytes[index] != b'-') {
+pub(crate) fn read_uuid_text(bytes: &[u8]) -> Result<[u8; 16], DecodeErrorKind>
+    ensures { result ≡ specs.uuid_of_text bytes.now }
+{
+    if bytes.len() != 36 || !UUID_HYPHENS.iter().all(|&index| matches!(bytes.get(index), Some(b'-'))) {
         return Err(DecodeErrorKind::Malformed);
     }
-    let digits = read_utf8(bytes)?.replace('-', "");
-    let value = hex::decode(&digits).map_err(|_| DecodeErrorKind::Malformed)?;
+    let mut rest = read_utf8(bytes)?;
+    let mut digits = String::new();
+    for size in UUID_GROUPS {
+        let (group, behind) = rest.split_at(size);
+        digits.push_str(group);
+        rest = &behind[1..];
+    }
+    digits.push_str(rest);
+    let value = read_hex(&digits)?;
     read_array(&value)
 }
 
-pub(crate) fn uuid_text(value: &[u8; 16]) -> String {
-    let mut text = hex::encode(value);
-    for index in UUID_HYPHENS {
-        text.insert(index, '-');
+pub(crate) fn uuid_text(value: &[u8; 16]) -> String
+    ensures { result ≡ specs.uuid_text value.now }
+{
+    let digits = hex::encode(value);
+    let mut rest = digits.as_str();
+    let mut text = String::new();
+    for size in UUID_GROUPS {
+        let (group, behind) = rest.split_at(size);
+        text.push_str(group);
+        text.push('-');
+        rest = behind;
     }
+    text.push_str(rest);
     text
 }
 
-pub(crate) fn read_jsonb_binary(bytes: &[u8]) -> Result<&str, DecodeErrorKind> {
+pub(crate) fn read_jsonb_binary(bytes: &[u8]) -> Result<&str, DecodeErrorKind>
+    ensures { specs.lent_ok result ≡ specs.jsonb_of_binary bytes.now }
+{
     match bytes {
         [JSONB_VERSION, text @ ..] => read_utf8(text),
         _ => Err(DecodeErrorKind::Malformed),
     }
 }
 
-pub(crate) fn jsonb_binary(text: &str) -> Vec<u8> {
+pub(crate) fn jsonb_binary(text: &str) -> Vec<u8>
+    ensures { result ≡ specs.jsonb_binary text.now }
+{
     let mut bytes = vec![JSONB_VERSION];
     bytes.extend_from_slice(text.as_bytes());
     bytes
