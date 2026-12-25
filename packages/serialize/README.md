@@ -25,8 +25,8 @@ the lawful `BTreeMap<String, _>`, of simple types or of such types again.
   plain `{}`, but for a key in a path that holds characters past ASCII: the library leaves open which of these are
   letters, so the key may stand in quotes or not, and which of them the quotes escape.
 
-`lemmas/Laws.antt` holds what follows for the proofs of a caller. Import it from
-`Rattle.rattlebell__serialize.specs.Lemmas.Laws`:
+`lemmas/Laws.antt` holds what follows for the proofs of a caller, and `lemmas/Example.antt` puts it to use. Import it
+from `Rattle.rattlebell__serialize.specs.Lemmas.Laws`:
 
 - What a value is written as is read as that value again, in any format, and the text of `to_string` too, if the limit
   allows its depth. The exceptions are a `Some` or a `Patch::Value` of what is written as null, which comes back as
