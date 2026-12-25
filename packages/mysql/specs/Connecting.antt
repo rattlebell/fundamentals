@@ -1,0 +1,233 @@
+-- A connection: what each call answers, the bytes it puts into the output, and the connection it leaves.
+from Prim.Native.Nat use suc, ℕ
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.core.specs.Numbers.FloatText use begins
+from Rattle.rattlebell__mysql.specs.Exchanging use command_code, ends_command, exchange_step, new_exchange
+from Rattle.rattlebell__mysql.specs.Lists use is_empty, same_bytes
+from Rattle.rattlebell__mysql.specs.Login use awaits_tls, login_over_tls, login_step, new_login, unexpected
+from Rattle.rattlebell__mysql.specs.Packets use Stream, fresh_stream, next_payload, received, written
+from Rattle.rattlebell__mysql.specs.Replies use closed_by, error_header
+from Rattle.rattlebell__mysql.specs.Running use until_answer
+from Rattle.rattlebell__mysql.specs.Values use parameter_bytes
+from Rattle.rattlebell__mysql.types use
+    Accepted, Busy, Exchanging, Execute, ForeignStatement, Idle, LoggingIn, OutOfOrder, ParameterCount, Ping,
+    PlainBytesBeforeTls, Prepare, Query, Ready, Send, TlsNotRequested, TooLarge, Wait, connection-Connection,
+    connection-Phase, error-ConnectionError, error-SendError, event-Event, event-TransactionState, exchange-Command,
+    login-Step, options-Options, statement-Statement, value-Value
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb
+from native.List use length, replicate
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- A connection as a contract sees it, its packets as the stream they stand for.
+abbrev pub Connection : Type 0
+Connection = connection-Connection Stream
+
+abbrev pub new_connection : options-Options → Connection
+new_connection options = record {
+  phase = LoggingIn (new_login options);
+  packets = fresh_stream options.limits.max_packet_bytes;
+  limits = options.limits;
+  nonce = replicate 20 0;
+  transaction = event-TransactionState.None;
+}
+
+-- The end of a connection by an error, which drops every byte of both directions.
+abbrev pub failed : error-ConnectionError → Connection → Connection
+failed error it =
+    record it { phase = connection-Phase.Failed error; packets = fresh_stream it.limits.max_packet_bytes }
+
+-- The connection behind an answer, once an error of it has ended the connection.
+abbrev pub ended : {A : Type 0} → Result A error-ConnectionError → Connection → Connection
+ended (Ok _) it = it
+ended (Err error) it = failed error it
+
+abbrev pub is_idle : Connection → Bool
+is_idle it = elim it.phase [
+  | LoggingIn _ ↦ false
+  | Idle ↦ true
+  | Exchanging _ ↦ false
+  | connection-Phase.Failed _ ↦ false
+]
+
+abbrev pub check_open : Connection → Result (Unit {0}) error-ConnectionError
+check_open it = elim it.phase [
+  | LoggingIn _ ↦ Ok tt
+  | Idle ↦ Ok tt
+  | Exchanging _ ↦ Ok tt
+  | connection-Phase.Failed error ↦ Err error
+]
+
+abbrev pub receive : (bytes : List ℕ) → Connection → Result (Unit {0}) error-ConnectionError × Connection
+receive bytes it = elim (check_open it) [
+  | Ok _ ↦ (Ok tt, record it { packets = received bytes it.packets })
+  | Err error ↦ (Err error, it)
+]
+
+-- ---- Events
+
+-- While the connection waits for the caller to start TLS, no byte may come.
+abbrev pub check_nothing_before_tls : Connection → Result (Unit {0}) error-ConnectionError
+check_nothing_before_tls it =
+    cond (is_empty it.packets.unread) (Ok tt) (Err (error-ConnectionError.Protocol PlainBytesBeforeTls))
+
+abbrev pub waits_for_tls : Connection → Bool
+waits_for_tls it = elim it.phase [
+  | LoggingIn login ↦ awaits_tls login
+  | Idle ↦ false
+  | Exchanging _ ↦ false
+  | connection-Phase.Failed _ ↦ false
+]
+
+abbrev pub follow_login : login-Step → Connection → Option event-Event × Connection
+follow_login Wait it = (none, it)
+follow_login (Send payload) it = (none, record it { packets = written payload it.packets })
+follow_login (login-Step.StartTls payload) it =
+    (some event-Event.StartTls, record it { packets = written payload it.packets })
+follow_login (Accepted greeting transaction) it = (
+    some (Ready greeting.server_version greeting.connection_id),
+    record it { nonce = greeting.nonce; transaction = transaction; phase = Idle }
+  )
+
+-- What a payload comes to for whatever waits for one.
+abbrev pub take_payload : (payload : List ℕ) → Connection
+    → Result (Option event-Event × Connection) error-ConnectionError
+take_payload payload it = elim it.phase [
+  | LoggingIn login ↦ elim (login_step payload login) [
+      | Ok (step, after) ↦ Ok (follow_login step (record it { phase = LoggingIn after }))
+      | Err error ↦ Err error
+    ]
+  | Idle ↦ cond (begins error_header payload) (Err (closed_by payload)) (Err unexpected)
+  | Exchanging exchange ↦ elim (exchange_step payload exchange) [
+      | Err error ↦ Err (error-ConnectionError.Protocol error)
+      | Ok (step, after) ↦ elim step [
+          | none ↦ Ok (none, record it { phase = Exchanging after })
+          | some step ↦ Ok (some step.event, record it {
+              phase = cond (ends_command step.event) Idle (Exchanging after);
+              transaction = elim step.transaction [ | some transaction ↦ transaction | none ↦ it.transaction ];
+            })
+        ]
+    ]
+  | connection-Phase.Failed error ↦ Err error
+]
+
+-- While idle no number is due, so none is out of order.
+abbrev pub fault_of_stream : Connection → error-ConnectionError → error-ConnectionError
+fault_of_stream it (error-ConnectionError.Protocol (OutOfOrder expected received)) =
+    cond (is_idle it) unexpected (error-ConnectionError.Protocol (OutOfOrder expected received))
+fault_of_stream _ error = error
+
+abbrev pub EventAnswer : Type 0
+EventAnswer = Result (Option event-Event) error-ConnectionError
+
+-- The next payload and what it comes to, or `none` where the server says more before that is an event.
+abbrev pub connection_step : Connection → Option EventAnswer × Connection
+connection_step it =
+    let ends_with : error-ConnectionError → Option EventAnswer × Connection =
+      λ error. (some (Err error), failed error it) in
+    cond (waits_for_tls it)
+      (elim (check_nothing_before_tls it) [ | Ok _ ↦ (some (Ok none), it) | Err error ↦ ends_with error ])
+      (let (read, packets) = next_payload it.packets in
+        elim read [
+          | Err error ↦ ends_with (fault_of_stream it error)
+          | Ok payload ↦ elim payload [
+              | none ↦ (some (Ok none), record it { packets = packets })
+              | some payload ↦ elim (take_payload payload (record it { packets = packets })) [
+                  | Err error ↦ ends_with error
+                  | Ok (event, after) ↦
+                      (elim event [ | some event ↦ some (Ok (some event)) | none ↦ none ], after)
+                ]
+            ]
+        ])
+
+-- Each payload takes the four bytes of a header, so there are never more payloads than bytes.
+abbrev pub read_event : Connection → EventAnswer × Connection
+read_event it = until_answer connection_step (Ok none) (suc (length it.packets.unread)) it
+
+abbrev pub next_event : Connection → EventAnswer × Connection
+next_event it = elim (check_open it) [ | Ok _ ↦ read_event it | Err error ↦ (Err error, it) ]
+
+-- ---- Commands
+
+-- Whether a command is taken, and the connection behind it.
+abbrev pub Sent : Type 0
+Sent = Result (Unit {0}) error-SendError × Connection
+
+abbrev pub go_on_over_tls : Connection → Sent
+go_on_over_tls it = elim it.phase [
+  | LoggingIn login ↦ let (packet, after) = login_over_tls login in elim packet [
+      | none ↦ (Err TlsNotRequested, it)
+      | some packet ↦ elim (check_nothing_before_tls it) [
+          | Ok _ ↦ (Ok tt, record it { phase = LoggingIn after; packets = written packet it.packets })
+          | Err error ↦ (Err (error-SendError.Failed error), failed error it)
+        ]
+    ]
+  | Idle ↦ (Err TlsNotRequested, it)
+  | Exchanging _ ↦ (Err TlsNotRequested, it)
+  | connection-Phase.Failed error ↦ (Err (error-SendError.Failed error), it)
+]
+
+abbrev pub check_idle : Connection → Result (Unit {0}) error-SendError
+check_idle it = elim it.phase [
+  | LoggingIn _ ↦ Err Busy
+  | Idle ↦ Ok tt
+  | Exchanging _ ↦ Err Busy
+  | connection-Phase.Failed error ↦ Err (error-SendError.Failed error)
+]
+
+abbrev pub check_own : statement-Statement → Connection → Result (Unit {0}) error-SendError
+check_own statement it = cond (same_bytes statement.nonce it.nonce) (Ok tt) (Err ForeignStatement)
+
+-- A call that goes on only where a check passes.
+abbrev pub if_passed : Result (Unit {0}) error-SendError → Connection → Sent → Sent
+if_passed (Ok _) _ sent = sent
+if_passed (Err error) it _ = (Err error, it)
+
+-- A command of this first byte, the numbers anew. The byte counts for the limit.
+abbrev pub send : (code : ℕ) (body : List ℕ) → Connection → Sent
+send code body it =
+    let limit = it.limits.max_packet_bytes in
+    cond (leb limit (length body)) (Err (TooLarge limit), it)
+      (Ok tt, record it { packets = written (code ∷ body) (record it.packets { number = 0 }) })
+
+abbrev pub start : exchange-Command → (body : List ℕ) → Connection → Sent
+start command body it =
+    let (sent, after) = send (command_code command) body it in
+    if_passed sent after (Ok tt, record after { phase = Exchanging (new_exchange command it.nonce it.limits) })
+
+abbrev pub query : (statement : List ℕ) → Connection → Sent
+query statement it = if_passed (check_idle it) it (start Query statement it)
+
+abbrev pub prepare : (statement : List ℕ) → Connection → Sent
+prepare statement it = if_passed (check_idle it) it (start Prepare statement it)
+
+-- The number of the statement, no cursor, one iteration, and the parameters.
+abbrev pub execute_body : statement-Statement → List value-Value → List ℕ
+execute_body statement parameters =
+    little_endian 4 statement.id ++ [ 0, 1, 0, 0, 0 ] ++ parameter_bytes parameters
+
+abbrev pub check_count : statement-Statement → List value-Value → Result (Unit {0}) error-SendError
+check_count statement parameters =
+    cond (eqb (length parameters) statement.parameter_count) (Ok tt)
+      (Err (ParameterCount statement.parameter_count (length parameters)))
+
+abbrev pub execute : statement-Statement → List value-Value → Connection → Sent
+execute statement parameters it =
+    if_passed (check_idle it) it
+      (if_passed (check_own statement it) it
+        (if_passed (check_count statement parameters) it (start Execute (execute_body statement parameters) it)))
+
+-- COM_STMT_CLOSE, which the server does not answer.
+abbrev pub close_statement : statement-Statement → Connection → Sent
+close_statement statement it =
+    if_passed (check_idle it) it
+      (if_passed (check_own statement it) it (send 0x19 (little_endian 4 statement.id) it))
+
+abbrev pub ping : Connection → Sent
+ping it = if_passed (check_idle it) it (start Ping [] it)
+
+-- The bytes to write before the socket is closed, COM_QUIT behind them where the connection is idle.
+abbrev pub quit : Connection → List ℕ
+quit it = cond (is_idle it) (written [ 1 ] (record it.packets { number = 0 })).output it.packets.output

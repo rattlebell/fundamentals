@@ -1,0 +1,125 @@
+-- The basic forms of the protocol: integers of a fixed width, integers and bytes with their length before them, and
+-- texts a NUL ends.
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.core.specs.Numbers.FloatText use begins
+from Rattle.rattlebell__mysql.specs.Lists use cut_at, is_empty
+from Rattle.rattlebell__mysql.specs.Text use lossy
+from Rattle.rattlebell__mysql.types use Malformed, error-ProtocolError, wire-Reader
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb
+from native.List use drop, length, take
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub Bytes : Type 0
+Bytes = RefValue (List ℕ)
+
+-- What stands at the start of some bytes, and the bytes behind it, or nothing where it does not stand there.
+abbrev pub Reading : Type 0 → Type 0
+Reading A = List ℕ → Option (A × List ℕ)
+
+abbrev pub give : {A : Type 0} → A → Reading A
+give value rest = some (value, rest)
+
+abbrev pub give_if : {A : Type 0} → Option A → Reading A
+give_if none _ = none
+give_if (some value) rest = some (value, rest)
+
+abbrev pub go_on_with : {A B : Type 0} → Option (A × List ℕ) → (A → Reading B) → Option (B × List ℕ)
+go_on_with none _ = none
+go_on_with (some (value, rest)) next = next value rest
+
+-- One reading and then another, which may depend on what the first one read.
+abbrev pub then : {A B : Type 0} → Reading A → (A → Reading B) → Reading B
+then first next bytes = go_on_with (first bytes) next
+
+-- ---- Reading
+
+abbrev pub take_bytes : (count : ℕ) → Reading Bytes
+take_bytes count bytes = cond (leb count (length bytes)) (some (record { now = take count bytes }, drop count bytes)) none
+
+abbrev pub take_array : (count : ℕ) → Reading (List ℕ)
+take_array count = then (take_bytes count) λ bytes. give bytes.now
+
+-- Its lowest byte comes first.
+abbrev pub take_number : (width : ℕ) → Reading ℕ
+take_number width = then (take_array width) λ bytes. give (of_little_endian bytes)
+
+abbrev pub take_byte : Reading ℕ
+take_byte [] = none
+take_byte (byte ∷ rest) = some (byte, rest)
+
+abbrev pub take_this : (byte : ℕ) → Reading (Unit {0})
+take_this _ [] = none
+take_this byte (first ∷ rest) = cond (eqb first byte) (some (tt, rest)) none
+
+-- The first byte is the value up to 250, or else tells the width of the value behind it. Two bytes tell none: 251
+-- stands for `NULL`, and 255 starts an ERR.
+abbrev pub length_encoded_integer : Reading ℕ
+length_encoded_integer = then take_byte λ first.
+    cond (leb first 0xfa) (give first) (
+      cond (eqb first 0xfc) (take_number 2) (
+        cond (eqb first 0xfd) (take_number 3) (
+          cond (eqb first 0xfe) (take_number 8) (λ _. none))))
+
+abbrev pub length_encoded_bytes : Reading Bytes
+length_encoded_bytes = then length_encoded_integer take_bytes
+
+-- The bytes, or `none` for a `NULL`.
+abbrev pub nullable_bytes : Reading (Option Bytes)
+nullable_bytes bytes =
+    cond (begins 0xfb bytes) (some (none, drop 1 bytes)) (then length_encoded_bytes (λ it. give (some it)) bytes)
+
+abbrev pub length_encoded_text : Reading (List ℕ)
+length_encoded_text = then length_encoded_bytes λ bytes. give (lossy bytes.now)
+
+abbrev pub nul_terminated_bytes : Reading Bytes
+nul_terminated_bytes bytes = elim (cut_at 0 bytes) [
+  | none ↦ none
+  | some (front, rest) ↦ some (record { now = front }, rest)
+]
+
+-- ---- How the code reads
+
+-- What a call answers and the state it leaves. The state behind an error is left open, since nothing goes on from it.
+abbrev pub outcome : {A Error S : Type 0} → Result A Error → S → Result (A × S) Error
+outcome (Ok value) after = Ok (value, after)
+outcome (Err error) _ = Err error
+
+abbrev pub malformed : (part : Bytes) → error-ProtocolError
+malformed part = Malformed part
+
+-- What a reader finds at the start of what is left of its packet.
+abbrev pub read : {A : Type 0} → Reading A → wire-Reader → Result (A × wire-Reader) error-ProtocolError
+read reading reader = elim (reading reader.rest.now) [
+  | none ↦ Err (malformed reader.part)
+  | some (value, rest) ↦ Ok (value, record reader { rest = record { now = rest } })
+]
+
+abbrev pub finished : wire-Reader → Result (Unit {0}) error-ProtocolError
+finished reader = cond (is_empty reader.rest.now) (Ok tt) (Err (malformed reader.part))
+
+-- What the whole payload is, which should be a `part` and hold nothing behind it.
+abbrev pub whole : {A : Type 0} (part : List ℕ) → Reading A → List ℕ → Result A error-ProtocolError
+whole part reading payload = elim (reading payload) [
+  | some (value, []) ↦ Ok value
+  | some (_, _ ∷ _) ↦ Err (malformed (record { now = part }))
+  | none ↦ Err (malformed (record { now = part }))
+]
+
+-- ---- Writing
+
+abbrev pub length_prefix : ℕ → List ℕ
+length_prefix size =
+    cond (leb size 0xfa) [ size ] (
+      cond (leb size 0xffff) (0xfc ∷ little_endian 2 size) (
+        cond (leb size 0xff_ffff) (0xfd ∷ little_endian 3 size) (0xfe ∷ little_endian 8 size)))
+
+abbrev pub length_encoded : List ℕ → List ℕ
+length_encoded bytes = length_prefix (length bytes) ++ bytes
+
+abbrev pub nul_terminated : List ℕ → List ℕ
+nul_terminated text = text ++ [ 0 ]
