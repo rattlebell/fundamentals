@@ -119,9 +119,8 @@ more than twice; `earlier` and `later` are then the first and the last instant.
   data can come later beside this one. The numbers:
   - tzdb 2026f as TZif without the unused parts (`zic -b slim`) has 598 names, which lead to 345 distinct files of
     207 069 bytes together.
-  - `bell build` takes one constant of that size. The verified build takes one of 65 536 bytes and refuses one of 131 072
-    ("no proof can be generated yet for so long a string, constant or static"). Thirteen of 16 000 bytes in one crate pass,
-    so a copy would have to be cut into pieces.
+  - `bell build` takes one constant of that size. The verified build takes it only in pieces: see "The verified build"
+    in CONTRIBUTING.md.
   - tzdb had 4, 2, 3, and 6 releases in the years 2023 to 2026. A copy in this package would tie each of them to a release
     of the code, and a program that does not update would answer with old rules and no sign of it, where the copy of the
     system is renewed with the system.

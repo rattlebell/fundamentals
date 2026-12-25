@@ -68,14 +68,34 @@ of the package says what is proven, in words a caller reads without the specs.
 CI holds every package and the test program to `bell check`, the verified build of bell. "Checking it on your machine"
 in the README says how to run it.
 
-With the bell of the image `scripts/check-verified-build.sh` runs in, which calls itself 0.7.0, the verified build
-leaves a crate undecided, and so fails, at a constant in two forms that `bell build` takes: a `const` whose value calls
-a `const fn`, and a `const` reference to a table whose rows name another `const`, such as `&[ROW]`. It accepts the same
-table without the reference, an associated constant that names another constant, and a `concat!` in a `const`. The log
-of the build shows the fault as "the codegen interfaces don't describe" a generated name, "so one is out of date, or a
-constant needs it and the crate's rule lacks `const_eval = True`". So declare such a table without the reference, and
-write out a value a `const fn` would compute and hold each entry by a test, as `packages/checksum/src/crc32.rt` does
-with `check_table_against_bit_by_bit` in `tests/src/checksum.rt`.
+The verified build leaves a crate undecided, and so fails, at each form below, all of which `bell build` takes. This
+list is their one home: code that takes its shape from one of them points here and does not name the limit itself. Each
+was measured with the bell of the image `scripts/check-verified-build.sh` runs in, which calls itself 0.7.0. The quotes
+are what the log of the build says.
+
+- **A `const` whose value calls a `const fn`**: "the codegen interfaces don't describe" a generated name, "so one is out
+  of date, or a constant needs it and the crate's rule lacks `const_eval = True`". Write the value out and hold each
+  entry by a test, as `packages/checksum/src/crc32.rt` does with `check_table_against_bit_by_bit` in
+  `tests/src/checksum.rt`.
+- **A `'static` reference to a table that is a `const`, or whose rows name one**, such as `&[ROW]` in a `const`, or
+  `&MONTHS` as what a function returns. The log says the same, of `core::str::RefStr` where the table holds texts. Only
+  a number and a table of numbers pass as that `const`. Declare the table without the reference, which a call still
+  takes as `&TABLE`, or write the rows out behind it, as `names` in `packages/cron/src/parse.rt` does.
+- **A text or a byte string over 65,536 bytes, and a table with too many entries**: "no proof can be generated yet for
+  so long a string, constant or static". A table of 8,193 texts passes; one of 16,385 texts does not, nor one of 65,537
+  numbers. Cut it into parts, as `tests/src/x25519/wycheproof.rt` does.
+- **A table of more than 8 texts with a long one among them**: "no proof can be generated yet for a constant or a static
+  with an invariant, whose value is recursive, very large or not just its fields". Texts of 8,192 bytes pass in such a
+  table and texts of 16,384 do not; up to 8 texts, each may have the 65,536 bytes. Spread them over several constants,
+  as `tests/src/x509/limbo_certificates.rt` does.
+- **A derive of a lawful trait for a type that recurs through a generic type** other than `Box`, `Vec`, and `Option`,
+  such as a `Value` that holds an `Entries<Value>`: "proofs can't derive this for a type that recurs through more than
+  `Box`, `Vec`, `Option`, arrays and pairs". Let the type hold a `Vec` of its own, as `Object` in
+  `packages/json/src/object.rt` does.
+- **`include_str!`**: "`include_str!` needs a UTF-8 file inside the folder of the crate's root", also where the file
+  stands there. Keep the text in the source, as the rows `tests/src/vectors.rt` reads.
+
+It takes an associated constant that names another constant, and a `concat!` in a `const`.
 
 ## The title of a pull request
 
