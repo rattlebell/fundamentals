@@ -6,6 +6,12 @@
 use crate::error::{ErrorKind, ParseError};
 use crate::number::Number;
 
+ghost { from Rattle.core.specs.Numbers.FloatText use begins, digits_len };
+ghost { from Rattle.rattlebell__json.types use InvalidNumber, NumberOutOfRange, UnexpectedEnd };
+ghost { from native.List use get_elem? };
+ghost { use Rattle.rattlebell__json.specs.Numerals as numerals };
+ghost { use Rattle.rattlebell__json.specs.Tokens as tokens };
+
 /// A text and the offset of the next byte to read.
 pub struct Cursor<'a> {
     text: &'a str,
@@ -94,7 +100,9 @@ impl<'a> Cursor<'a> {
     /// Reads `word`, one of `true`, `false`, and `null`, whose first letter is at the cursor.
     pub fn read_word(&mut self, word: &str) -> Result<(), ParseError>
         requires { specs.StartsToken self.old }
-        ensures { specs.Reads self.old self.new (specs.spelled self.old.position word.now (specs.rest_of self.old)) result }
+        ensures {
+            specs.Reads self.old self.new (specs.spelled self.old.position word.now (specs.rest_of self.old)) result
+        }
     {
         let rest = &self.text[self.position..];
         if !rest.starts_with(word) {
@@ -113,6 +121,8 @@ impl<'a> Cursor<'a> {
                 (specs.characters 0 (self.old.position + 1) [] (drop 1 (specs.rest_of self.old))) result
         }
     {
+        // States that the text is UTF-8, which a proof needs to cut a run out of it.
+        let _ = self.text.as_bytes();
         self.position += 1;
         let mut text = String::new();
         let mut run = self.position;
@@ -139,7 +149,16 @@ impl<'a> Cursor<'a> {
     }
 
     /// Reads the escape whose backslash is at the cursor, and answers its character.
-    fn read_escape(&mut self) -> Result<char, ParseError> {
+    fn read_escape(&mut self) -> Result<char, ParseError>
+        requires { specs.next_byte self.old ≡ Some 92 }
+        ensures {
+            specs.Reads self.old self.new
+                (elim (tokens.escape self.old.position (drop (self.old.position + 1) self.old.text.now)) [
+                  | Ok (character, len) ↦ Ok (character, self.old.position + 1 + len)
+                  | Err fault ↦ Err fault
+                ]) result
+        }
+    {
         let backslash = self.position;
         let character = match self.byte_at(backslash + 1) {
             None => return Err(self.fault(ErrorKind::UnexpectedEnd, self.text.len())),
@@ -160,14 +179,27 @@ impl<'a> Cursor<'a> {
 
     /// Reads the `\u` escape whose backslash is at the cursor, with its low half if it names a high
     /// surrogate.
-    fn read_unicode_escape(&mut self) -> Result<char, ParseError> {
+    fn read_unicode_escape(&mut self) -> Result<char, ParseError>
+        requires { self.old.position + 2 ≤ length self.old.text.now }
+        ensures {
+            specs.Reads self.old self.new
+                (elim (tokens.unicode self.old.position (drop (self.old.position + 2) self.old.text.now)) [
+                  | Ok (character, len) ↦ Ok (character, self.old.position + 1 + len)
+                  | Err fault ↦ Err fault
+                ]) result
+        }
+    {
         let backslash = self.position;
         let first = self.read_code_unit(backslash)?;
         let code = match first {
             0xd800..=0xdbff => {
                 let low_start = backslash + 6;
-                let is_escape = self.byte_at(low_start) == Some(b'\\')
-                    && self.byte_at(low_start + 1) == Some(b'u');
+                let is_escape = matches!(self.byte_at(low_start), Some(b'\\'))
+                    && matches!(self.byte_at(low_start + 1), Some(b'u'));
+                prove! {
+                    is_escape ≡ (begins 92 (drop (backslash + 6) args.self.old.text.now)
+                        && begins 117 (drop (backslash + 7) args.self.old.text.now))
+                };
                 if !is_escape {
                     return Err(self.fault(ErrorKind::LoneSurrogate, backslash));
                 }
@@ -193,7 +225,16 @@ impl<'a> Cursor<'a> {
     }
 
     /// The code unit of the four hexadecimal digits after the `\u` that starts at `backslash`.
-    fn read_code_unit(&self, backslash: usize) -> Result<u32, ParseError> {
+    fn read_code_unit(&self, backslash: usize) -> Result<u32, ParseError>
+        requires { backslash + 2 ≤ length self.now.text.now }
+        ensures {
+            result ≡ elim (tokens.code_unit 4 0 (drop (backslash + 2) self.now.text.now)) [
+              | Ok unit ↦ Ok unit
+              | Err UnexpectedEnd ↦ Err (specs.fault_in self.now.text.now (UnexpectedEnd, length self.now.text.now))
+              | Err kind ↦ Err (specs.fault_in self.now.text.now (kind, backslash))
+            ]
+        }
+    {
         let mut code = 0;
         let mut index = backslash + 2;
         while index < backslash + 6 {
@@ -218,9 +259,30 @@ impl<'a> Cursor<'a> {
         requires { specs.StartsToken self.old }
         ensures { specs.Reads self.old self.new (specs.number self.old.position (specs.rest_of self.old)) result }
     {
+        // States that the text is UTF-8, which a proof needs to cut the literal out of it.
+        let _ = self.text.as_bytes();
         let start = self.position;
-        let mut is_integer = true;
-        if self.peek() == Some(b'-') {
+        self.read_integer()?;
+        let end_of_integer = self.position;
+        self.read_fraction()?;
+        self.read_exponent()?;
+        let is_integer = self.position == end_of_integer;
+        match number_of(&self.text[start..self.position], is_integer) {
+            Ok(number) => Ok(number),
+            Err(kind) => Err(self.fault(kind, start)),
+        }
+    }
+
+    /// Reads the sign and the whole part of a number.
+    fn read_integer(&mut self) -> Result<(), ParseError>
+        ensures {
+            specs.Reads self.old self.new (elim (numerals.integer_len (specs.rest_of self.old)) [
+              | Ok len ↦ Ok (tt, self.old.position + len)
+              | Err before ↦ Err (InvalidNumber, self.old.position + before)
+            ]) result
+        }
+    {
+        if let Some(b'-') = self.peek() {
             self.position += 1;
         }
         match self.peek() {
@@ -229,46 +291,56 @@ impl<'a> Cursor<'a> {
                 if let Some(b'0'..=b'9') = self.peek() {
                     return Err(self.fault(ErrorKind::InvalidNumber, self.position));
                 }
+                Ok(())
             }
-            Some(b'1'..=b'9') => self.skip_digits(),
-            _ => return Err(self.fault(ErrorKind::InvalidNumber, self.position)),
+            _ => self.read_digits(),
         }
-        if self.peek() == Some(b'.') {
-            is_integer = false;
+    }
+
+    /// Reads a point and its digits, if a point is at the cursor.
+    fn read_fraction(&mut self) -> Result<(), ParseError>
+        ensures {
+            specs.Reads self.old self.new (elim (numerals.fraction (specs.rest_of self.old)) [
+              | Ok len ↦ Ok (tt, self.old.position + len)
+              | Err before ↦ Err (InvalidNumber, self.old.position + before)
+            ]) result
+        }
+    {
+        if let Some(b'.') = self.peek() {
             self.position += 1;
-            self.read_digits()?;
+            return self.read_digits();
         }
+        Ok(())
+    }
+
+    /// Reads an exponent with its marker and its sign, if a marker is at the cursor.
+    fn read_exponent(&mut self) -> Result<(), ParseError>
+        ensures {
+            specs.Reads self.old self.new (elim (numerals.exponent (specs.rest_of self.old)) [
+              | Ok len ↦ Ok (tt, self.old.position + len)
+              | Err before ↦ Err (InvalidNumber, self.old.position + before)
+            ]) result
+        }
+    {
         if let Some(b'e' | b'E') = self.peek() {
-            is_integer = false;
             self.position += 1;
             if let Some(b'+' | b'-') = self.peek() {
                 self.position += 1;
             }
-            self.read_digits()?;
+            return self.read_digits();
         }
-        let literal = &self.text[start..self.position];
-        if is_integer {
-            if let Ok(value) = literal.parse::<i64>() {
-                return Ok(Number::from(value));
-            }
-            if let Ok(value) = literal.parse::<u64>() {
-                return Ok(Number::from(value));
-            }
-        }
-        let value = match literal.parse::<f64>() {
-            Ok(value) => value,
-            // Not reachable: the grammar of the literal is checked above. The arm stands because
-            // rule 3 allows no panic.
-            Err(_) => return Err(self.fault(ErrorKind::InvalidNumber, start)),
-        };
-        match Number::from_f64(value) {
-            Some(number) => Ok(number),
-            None => Err(self.fault(ErrorKind::NumberOutOfRange, start)),
-        }
+        Ok(())
     }
 
-    /// Reads one digit or more, as a fraction and an exponent need.
-    fn read_digits(&mut self) -> Result<(), ParseError> {
+    /// Reads one digit or more, as each part of a number needs.
+    fn read_digits(&mut self) -> Result<(), ParseError>
+        ensures {
+            specs.Reads self.old self.new (elim (numerals.some_digits 0 (specs.rest_of self.old)) [
+              | Ok len ↦ Ok (tt, self.old.position + len)
+              | Err before ↦ Err (InvalidNumber, self.old.position + before)
+            ]) result
+        }
+    {
         match self.peek() {
             Some(b'0'..=b'9') => {
                 self.skip_digits();
@@ -278,13 +350,49 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn skip_digits(&mut self) {
+    fn skip_digits(&mut self)
+        ensures {
+            (self.new.text ≡ self.old.text)
+            × (self.new.position ≡ self.old.position + digits_len (specs.rest_of self.old))
+        }
+    {
         while let Some(b'0'..=b'9') = self.peek() {
             self.position += 1;
         }
     }
 
-    fn byte_at(&self, index: usize) -> Option<u8> {
+    fn byte_at(&self, index: usize) -> Option<u8>
+        ensures { result ≡ get_elem? self.now.text.now index }
+    {
         self.text.as_bytes().get(index).copied()
+    }
+}
+
+/// The number of a whole literal: an integer as `i64` where it fits and as `u64` beyond that, any
+/// other literal as the nearest `f64`.
+fn number_of(literal: &str, is_integer: bool) -> Result<Number, ErrorKind>
+    requires is_literal { numerals.literal_len literal.now ≡ Ok (length literal.now) }
+    requires is_whole { is_integer ≡ numerals.is_integer literal.now (length literal.now) }
+    ensures {
+        result ≡ elim (numerals.value is_integer literal.now) [ Some it ↦ Ok it | None ↦ Err NumberOutOfRange ]
+    }
+{
+    if is_integer {
+        if let Ok(value) = literal.parse::<i64>() {
+            return Ok(Number::from(value));
+        }
+        if let Ok(value) = literal.parse::<u64>() {
+            return Ok(Number::from(value));
+        }
+    }
+    let value = match literal.parse::<f64>() {
+        Ok(value) => value,
+        // Not reachable: a literal of this grammar is a float. The arm stands because rule 3
+        // allows no panic.
+        Err(_) => return Err(ErrorKind::InvalidNumber),
+    };
+    match Number::from_f64(value) {
+        Some(number) => Ok(number),
+        None => Err(ErrorKind::NumberOutOfRange),
     }
 }
