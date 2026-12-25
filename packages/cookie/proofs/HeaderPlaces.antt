@@ -1,0 +1,204 @@
+-- What the trimming and the decoding of the library say in the words of the specs, and where a pair may be cut.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Str use after_ascii, before_ascii, test_in, test_out
+from Rattle.core.specs.Lemmas.Text.Utf8 use encode_ascii, encode_length
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Lemmas.Traits.Listing use place_from
+from Rattle.core.specs.Text.Str use IsBoundary, is_utf8
+from Rattle.core.specs.Text.Str.Pattern use EndIs, IsAmong, Matcher, Strips, StripsAll, another, drop_last, nothing
+from Rattle.core.specs.Text.Utf8 use IsFirst, IsLast, IsUtf8, encode
+from Rattle.core.specs.Text.Utf8Error use IsLongestValid
+from Rattle.rattlebell__cookie.specs.Chars use is_blank
+from Rattle.rattlebell__cookie.specs.Header use
+    pair_at, pair_in, trimmed, valid_length, without_blank_end, without_blank_start
+from Rattle.rattlebell__cookie.specs.Lemmas.Reading use
+    found_at, found_within, last_piece, next_piece, pairs_at, piece_empty, piece_filled
+from native.Bool use eqb
+from native.List use
+    drop, drop_of_length-le, get_elem?, length, lengths, take, take_left, take_of_length-le
+from std.Bool use Bool, false, not, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A cut that fits never panics.
+pub fitting {ℓ κ μ} : {Fits : Type ℓ} {Bounds : Type κ} {Panics : Type μ}
+    → Fits → (Bounds → Panics) → (¬ Fits) ⊎ Bounds → Panics
+fitting fits _ (inl misfit) = absurd (misfit fits)
+fitting _ bounded (inr bounds) = bounded bounds
+
+-- ---- Trimming
+
+among_blank : (c : ℕ) → IsAmong [ 0x20, 0x09 ] c → is_blank c ≡ true
+among_blank c (zero, found) = grind only found
+among_blank c (suc zero, found) = grind only found
+among_blank c (suc (suc _), found) = absurd (grind only found)
+
+blank_among : (c : ℕ) → is_blank c ≡ true → IsAmong [ 0x20, 0x09 ] c
+blank_among c blank = by_bool (eqb c 0x20)
+  (λ is_space. (0, grind only is_space))
+  λ no_space. (1, grind only (no_space, blank))
+
+blank_ascii : (c : ℕ) → is_blank c ≡ true → c < 0x80
+blank_ascii c blank = grind only blank
+
+blank_bytes : (c : ℕ) → is_blank c ≡ true → encode c ≡ [ c ]
+blank_bytes c blank = encode_ascii (blank_ascii c blank)
+
+abbrev starts_blank : Matcher
+starts_blank = EndIs IsFirst (IsAmong [ 0x20, 0x09 ])
+
+abbrev ends_blank : Matcher
+ends_blank = EndIs IsLast (IsAmong [ 0x20, 0x09 ])
+
+start_kept : (whole text : List ℕ) → Strips starts_blank drop whole text
+    → without_blank_start whole ≡ without_blank_start text
+start_kept _ _ nothing = refl
+start_kept whole _ (another text len strips (c, rest, first, among, same)) =
+    let blank = among_blank c among in
+    let is : text ≡ c ∷ rest = first.1 ∙ ap (λ it. it ++ rest) (blank_bytes c blank) in
+    let one : len ≡ 1 = same ∙ ap length (blank_bytes c blank) in
+    start_kept whole text strips ∙ grind only (is, one, blank)
+
+start_done : (rest : List ℕ) → starts_blank rest none ⊎ starts_blank rest (some 0) → without_blank_start rest ≡ rest
+start_done _ (inr (c, _, _, _, same)) = absurd (omega only (same, encode_length c))
+start_done [] (inl _) = refl
+start_done (byte ∷ rest) (inl none_there) = by_bool (is_blank byte)
+  (λ blank. absurd (none_there byte rest
+    (grind only (blank_ascii byte blank), sym (ap (λ it. it ++ rest) (blank_bytes byte blank)))
+    (blank_among byte blank)))
+  λ filled. grind only filled
+
+end_dropped : (front : List ℕ) (c : ℕ) → is_blank c ≡ true
+    → without_blank_end (front ++ [ c ]) ≡ without_blank_end front
+end_dropped [] c blank = grind only blank
+end_dropped (byte ∷ front) c blank = rw (end_dropped front c blank) refl
+
+end_kept : (whole text : List ℕ) → Strips ends_blank drop_last whole text
+    → without_blank_end whole ≡ without_blank_end text
+end_kept _ _ nothing = refl
+end_kept whole _ (another text len strips (c, rest, last, among, same)) =
+    let blank = among_blank c among in
+    let is : text ≡ rest ++ [ c ] = last.1 ∙ ap (λ it. rest ++ it) (blank_bytes c blank) in
+    let one : len ≡ 1 = same ∙ ap length (blank_bytes c blank) in
+    let left : drop_last len text ≡ rest =
+      ap (drop_last len) is
+      ∙ ap (λ count. take count (rest ++ [ c ])) (grind only (one, lengths))
+      ∙ take_left rest [ c ] in
+    end_kept whole text strips ∙ ap without_blank_end is ∙ end_dropped rest c blank ∙ ap without_blank_end (sym left)
+
+end_done : (rest : List ℕ) → ((front : List ℕ) (last : ℕ) → rest ≡ front ++ [ last ] → is_blank last ≡ false)
+    → without_blank_end rest ≡ rest
+end_done [] _ = refl
+end_done (byte ∷ []) filled = rw (filled [] byte refl) refl
+end_done (byte ∷ next ∷ rest) filled =
+    rw (end_done (next ∷ rest) λ front last same. filled (byte ∷ front) last (ap (λ it. byte ∷ it) same)) refl
+
+none_last : (rest : List ℕ) → ends_blank rest none ⊎ ends_blank rest (some 0)
+    → (front : List ℕ) (last : ℕ) → rest ≡ front ++ [ last ] → is_blank last ≡ false
+none_last _ (inr (c, _, _, _, same)) _ _ _ = absurd (omega only (same, encode_length c))
+none_last _ (inl none_there) front last same = by_bool (is_blank last)
+  (λ blank. absurd (none_there last front
+    (grind only (blank_ascii last blank), same ∙ sym (ap (λ it. front ++ it) (blank_bytes last blank)))
+    (blank_among last blank)))
+  λ filled. filled
+
+pub trims : (text middle rest : List ℕ) → StripsAll starts_blank drop text middle
+    → StripsAll ends_blank drop_last middle rest → rest ≡ trimmed text
+trims text middle rest (starts, no_start) (ends, no_end) =
+    let is_middle = start_kept text middle starts ∙ start_done middle no_start in
+    let is_rest = end_kept middle rest ends ∙ end_done rest (none_last rest no_end) in
+    sym (ap without_blank_end is_middle ∙ is_rest)
+
+-- ---- UTF-8
+
+valid_longest : (most len : ℕ) (text : List ℕ) → len ≤ most → IsUtf8 (take len text)
+    → ((longer : ℕ) → len < longer → longer ≤ most → ¬ (IsUtf8 (take longer text)))
+    → valid_length most text ≡ len
+valid_longest zero len text within _ _ = omega
+valid_longest (suc most) len text within valid longest =
+    by_test (is_utf8 (take (suc most) text)) refl λ below.
+      valid_longest most len text (omega only below) valid λ longer more inside. longest longer more (omega only inside)
+  where
+    which : (len < suc most) ⊎ (len ≡ suc most)
+    which = grind only within
+
+    by_test : (is_valid : Bool) → is_utf8 (take (suc most) text) ≡ is_valid
+        → (len < suc most → valid_length most text ≡ len) → valid_length (suc most) text ≡ len
+    by_test true is_valid _ = elim which [
+      | inl below ↦ absurd (longest (suc most) below omega (test_out (take (suc most) text) is_valid))
+      | inr same ↦ grind only (is_valid, same)
+    ]
+    by_test false not_valid shorter = elim which [
+      | inl below ↦ grind only (not_valid, shorter below)
+      | inr same ↦ absurd (grind only (not_valid, test_in (subst (λ it. IsUtf8 (take it text)) same valid)))
+    ]
+
+pub valid_up_to : (text : List ℕ) (len : ℕ) → IsLongestValid text len → valid_length (length text) text ≡ len
+valid_up_to text len (within, valid, longest) = valid_longest (length text) len text within valid longest
+
+pub not_utf8 : (text : List ℕ) → ¬ (IsUtf8 text) → is_utf8 text ≡ false
+not_utf8 text refused = by_bool (is_utf8 text) (λ valid. absurd (refused (test_out text valid))) λ invalid. invalid
+
+-- The `=` is one whole character, so the text may be cut in front of it and behind it.
+pub cut_at_equals : (text : List ℕ) (place : ℕ) → IsUtf8 text → place_from 0 text (eqb 0x3d) ≡ some place
+    → IsBoundary text place × IsBoundary text (place + 1)
+cut_at_equals text place valid found =
+    let (index, byte, is_place, is_there, is_equals) = found_at (eqb 0x3d) 0 text place found in
+    let same : index ≡ place = omega only is_place in
+    let small : byte < 0x80 = grind only is_equals in
+    let there : get_elem? text place ≡ some byte = subst (λ it. get_elem? text it ≡ some byte) same is_there in
+    (before_ascii text place byte there small,
+      subst (IsBoundary text) omega (after_ascii text place byte (test_in valid) there small))
+
+-- ---- Pieces, where a search that finds nothing gives the length
+
+abbrev pub place_or : (default : ℕ) → Option ℕ → ℕ
+place_or default none = default
+place_or _ (some place) = place
+
+pub piece_and_rest : (place : ℕ) (text : List ℕ) (size : ℕ)
+    → size ≡ place_or (length text) (place_from 0 text (eqb 0x3b))
+    → (pairs_at place text ≡ pair_in place (take size text) ++ pairs_at (place + size + 1) (drop (size + 1) text))
+      × size ≤ length text
+piece_and_rest place text size is_size = by_end (place_from 0 text (eqb 0x3b)) refl
+  where
+    by_end : (end : Option ℕ) → place_from 0 text (eqb 0x3b) ≡ end
+        → (pairs_at place text ≡ pair_in place (take size text) ++ pairs_at (place + size + 1) (drop (size + 1) text))
+          × size ≤ length text
+    by_end none no_end =
+        let whole : size ≡ length text = grind only (is_size, no_end) in
+        let all_taken : take size text ≡ text = take_of_length-le text {i = size} (omega only whole) in
+        let none_left : drop (size + 1) text ≡ [] = drop_of_length-le text {i = size + 1} (omega only whole) in
+        (rw (all_taken, none_left)
+          (last_piece place text no_end ∙ sym (append-nil (pair_in place text))), omega only whole)
+    by_end (some end) is_end =
+        let same : end ≡ size = grind only (is_size, is_end) in
+        let found = is_end ∙ ap some same in
+        let behind : suc size ≡ size + 1 = omega in
+        let further : place + suc size ≡ place + size + 1 = omega in
+        (next_piece place text size found
+          ∙ ap (λ rest. pair_in place (take size text) ++ rest)
+            (ap (λ at. pairs_at at (drop (suc size) text)) further
+              ∙ ap (λ count. pairs_at (place + size + 1) (drop count text)) behind),
+          omega only (found_within (eqb 0x3b) text size found))
+
+pub piece_read : (place : ℕ) (piece : List ℕ) (blanks : ℕ)
+    → blanks ≡ place_or (length piece) (place_from 0 piece (λ byte. not (is_blank byte)))
+    → (blanks < length piece → pair_in place piece ≡ [ pair_at (place + blanks) (drop blanks piece) ])
+      × (length piece ≤ blanks → pair_in place piece ≡ [])
+piece_read place piece blanks is_blanks = by_place (place_from 0 piece (λ byte. not (is_blank byte))) refl
+  where
+    by_place : (found : Option ℕ) → place_from 0 piece (λ byte. not (is_blank byte)) ≡ found
+        → (blanks < length piece → pair_in place piece ≡ [ pair_at (place + blanks) (drop blanks piece) ])
+          × (length piece ≤ blanks → pair_in place piece ≡ [])
+    by_place none all_blank =
+        (λ inside. absurd (grind only (is_blanks, all_blank, inside)), λ _. piece_empty 0 place piece all_blank)
+    by_place (some first) is_first =
+        let same : first ≡ 0 + blanks = grind only (is_blanks, is_first) in
+        let found = is_first ∙ ap some same in
+        (λ _. piece_filled 0 place piece blanks found,
+          λ outside. absurd
+            (omega only (outside, found_within (λ byte. not (is_blank byte)) piece (0 + blanks) found)))

@@ -1,0 +1,441 @@
+-- What the pairs of a `Cookie` header hold, and that what a browser sends back reads as what was set.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Lemmas.Text.Str use test_ascii
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Lemmas.Traits.Listing use place_from
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.core.specs.Sequences.Array use All
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.rattlebell__cookie.specs.Chars use is_between, is_blank, is_refused_control, is_token
+from Rattle.rattlebell__cookie.specs.Checks use fault_at
+from Rattle.rattlebell__cookie.specs.Header use
+    Read, error_at, name_size, pair_at, pair_checks, pair_in, pairs_from, pairs_of, trimmed, valid_length,
+    value_named, without_blank_end, without_blank_start
+from Rattle.rattlebell__cookie.specs.Lemmas.Taken use
+    Pass, both_pass, is_value_byte, no_fault, taken_name, taken_value
+from Rattle.rattlebell__cookie.specs.SetCookie use Cookie, IsTaken
+from Rattle.rattlebell__cookie.specs.Written use behind_semicolons
+from Rattle.rattlebell__cookie.types use ControlCharacter, InvalidUtf8, MissingName, header-PairError
+from Rattle.rattlebell__datetime.specs use checked
+from RattleGenerated.Prelude use Err, Ok
+from RattleLanguage.Options use all
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, length, length-append, lengths, take, take_left
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.List use List, [], append-nil, map, map-map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The byte found at a place, which counts from `start`, passes the test.
+pub found_at : (test : ℕ → Bool) (start : ℕ) (text : List ℕ) (place : ℕ) → place_from start text test ≡ some place
+    → (index : ℕ) × (byte : ℕ) × (place ≡ start + index) × (get_elem? text index ≡ some byte) × (test byte ≡ true)
+found_at _ _ [] _ found = absurd (grind only found)
+found_at test start (byte ∷ rest) place found = by_bool (test byte)
+  (λ passes. (0, byte, grind only (passes, found), refl, passes))
+  λ fails.
+    let (index, other, is_place, is_there, passes) = found_at test (start + 1) rest place (grind only (fails, found)) in
+    (suc index, other, omega only is_place, is_there, passes)
+
+pub found_within : (test : ℕ → Bool) (text : List ℕ) (place : ℕ) → place_from 0 text test ≡ some place
+    → place < length text
+found_within test text place found =
+    let (index, _, is_place, is_there, _) = found_at test 0 text place found in
+    omega only (is_place, at_bound text index is_there)
+
+-- ---- A piece between two semicolons
+
+pub piece_filled : (start place : ℕ) (piece : List ℕ) (blanks : ℕ)
+    → place_from start piece (λ byte. not (is_blank byte)) ≡ some (start + blanks)
+    → pair_in place piece ≡ [ pair_at (place + blanks) (drop blanks piece) ]
+piece_filled _ _ [] _ found = absurd (grind only found)
+piece_filled start place (byte ∷ rest) blanks found = by_bool (is_blank byte)
+  (λ blank.
+    let further : place_from (start + 1) rest (λ byte. not (is_blank byte)) ≡ some (start + blanks) =
+      grind only (blank, found) in
+    let (index, _, is_place, _, _) = found_at (λ byte. not (is_blank byte)) (start + 1) rest (start + blanks) further in
+    let is_next : blanks ≡ suc index = omega only is_place in
+    let same_place : suc place + index ≡ place + suc index = omega in
+    let later = piece_filled (start + 1) (suc place) rest index (further ∙ ap some is_place) in
+    subst (λ count. pair_in place (byte ∷ rest) ≡ [ pair_at (place + count) (drop count (byte ∷ rest)) ]) (sym is_next)
+      (rw blank (later ∙ ap (λ at. [ pair_at at (drop index rest) ]) same_place)))
+  λ filled.
+    let first : blanks ≡ 0 = grind only (filled, found) in
+    let same_place : place ≡ place + 0 = omega in
+    subst (λ count. pair_in place (byte ∷ rest) ≡ [ pair_at (place + count) (drop count (byte ∷ rest)) ]) (sym first)
+      (rw filled (ap (λ at. [ pair_at at (byte ∷ rest) ]) same_place))
+
+pub piece_empty : (start place : ℕ) (piece : List ℕ) → place_from start piece (λ byte. not (is_blank byte)) ≡ none
+    → pair_in place piece ≡ []
+piece_empty _ _ [] _ = refl
+piece_empty start place (byte ∷ rest) none_there = by_bool (is_blank byte)
+  (λ blank. rw blank (piece_empty (start + 1) (suc place) rest (grind only (blank, none_there))))
+  λ filled. absurd (grind only (filled, none_there))
+
+-- ---- The pieces of a header
+
+-- The pairs of `text`, whose first byte is at `place` of the header.
+abbrev pub pairs_at : (place : ℕ) (text : List ℕ) → List Read
+pairs_at place text = pairs_from (suc (length text)) place text
+
+-- Fuel beyond the length of the text changes nothing.
+pub same_fuel : (one other place : ℕ) (text : List ℕ) → length text < one → length text < other
+    → pairs_from one place text ≡ pairs_from other place text
+same_fuel zero _ _ _ short _ = absurd (omega only short)
+same_fuel (suc _) zero _ _ _ short = absurd (omega only short)
+same_fuel (suc one) (suc other) place text enough suffices =
+    by_place (place_from 0 text (eqb 0x3b)) refl λ size. same_fuel one other (place + suc size) (drop (suc size) text)
+  where
+    by_place : (end : Option ℕ) → place_from 0 text (eqb 0x3b) ≡ end
+        → ((size : ℕ) → length (drop (suc size) text) < one → length (drop (suc size) text) < other
+          → pairs_from one (place + suc size) (drop (suc size) text)
+            ≡ pairs_from other (place + suc size) (drop (suc size) text))
+        → pairs_from (suc one) place text ≡ pairs_from (suc other) place text
+    by_place none no_end _ = rw no_end refl
+    by_place (some size) is_end later =
+        let inside = found_within (eqb 0x3b) text size is_end in
+        let shorter : suc (length (drop (suc size) text)) ≤ length text = grind only (lengths, inside) in
+        rw is_end (ap (λ rest. pair_in place (take size text) ++ rest)
+          (later size (omega only (shorter, enough)) (omega only (shorter, suffices))))
+
+-- The pairs of a text are that of its first piece and those of the text behind the semicolon.
+pub next_piece : (place : ℕ) (text : List ℕ) (size : ℕ) → place_from 0 text (eqb 0x3b) ≡ some size
+    → pairs_at place text ≡ pair_in place (take size text) ++ pairs_at (place + suc size) (drop (suc size) text)
+next_piece place text size is_end =
+    let inside = found_within (eqb 0x3b) text size is_end in
+    let rest = drop (suc size) text in
+    let shorter : length rest < length text = grind only (lengths, inside) in
+    rw is_end (ap (λ rest. pair_in place (take size text) ++ rest)
+      (same_fuel (length text) (suc (length rest)) (place + suc size) rest shorter omega))
+
+pub last_piece : (place : ℕ) (text : List ℕ) → place_from 0 text (eqb 0x3b) ≡ none
+    → pairs_at place text ≡ pair_in place text
+last_piece place text no_end = rw no_end refl
+
+piece_gives : (place : ℕ) (piece : List ℕ) → length (pair_in place piece) ≤ 1
+piece_gives _ [] = omega
+piece_gives place (byte ∷ rest) = grind only (piece_gives (suc place) rest)
+
+-- Each unit of fuel gives one pair or none.
+pub few_pairs : (fuel place : ℕ) (text : List ℕ) → length (pairs_from fuel place text) ≤ fuel
+few_pairs zero _ _ = omega
+few_pairs (suc fuel) place text =
+    by_place (place_from 0 text (eqb 0x3b)) refl λ size. few_pairs fuel (place + suc size) (drop (suc size) text)
+  where
+    by_place : (end : Option ℕ) → place_from 0 text (eqb 0x3b) ≡ end
+        → ((size : ℕ) → length (pairs_from fuel (place + suc size) (drop (suc size) text)) ≤ fuel)
+        → length (pairs_from (suc fuel) place text) ≤ suc fuel
+    by_place none no_end _ = rw no_end (omega only (piece_gives place text))
+    by_place (some size) is_end later =
+        rw (is_end, length-append) (omega only (piece_gives place (take size text), later size))
+
+-- ---- What a pair that is read holds
+
+abbrev pub HasNoControl : List ℕ → Type 0
+HasNoControl text = all (λ byte. not (is_refused_control byte)) text ≡ true
+
+-- A pair that is read has a name, and no control character but the tab in its name or its value.
+abbrev pub IsSound : Read → Type 0
+IsSound (Ok (name, value)) = 0 < length name × HasNoControl name × HasNoControl value
+IsSound (Err _) = Unit {0}
+
+none_holds : (test : ℕ → Bool) (start : ℕ) (text : List ℕ) → place_from start text test ≡ none
+    → all (λ byte. not (test byte)) text ≡ true
+none_holds _ _ [] _ = refl
+none_holds test start (byte ∷ rest) none_there = by_bool (test byte)
+  (λ passes. absurd (grind only (passes, none_there)))
+  λ fails. rw fails (none_holds test (start + 1) rest (grind only (fails, none_there)))
+
+mod _ (test : ℕ → Bool) where
+  all_taken : (count : ℕ) (text : List ℕ) → all test text ≡ true → all test (take count text) ≡ true
+  all_taken zero _ _ = refl
+  all_taken (suc _) [] _ = refl
+  all_taken (suc count) (byte ∷ rest) every = grind only (every, all_taken count rest)
+
+  all_dropped : (count : ℕ) (text : List ℕ) → all test text ≡ true → all test (drop count text) ≡ true
+  all_dropped zero _ every = every
+  all_dropped (suc _) [] _ = refl
+  all_dropped (suc count) (byte ∷ rest) every = all_dropped count rest (grind only every)
+
+  all_behind_start : (text : List ℕ) → all test text ≡ true → all test (without_blank_start text) ≡ true
+  all_behind_start [] _ = refl
+  all_behind_start (byte ∷ rest) every = by_bool (is_blank byte)
+    (λ blank. rw blank (all_behind_start rest (grind only every)))
+    λ filled. rw filled every
+
+  all_before_end : (text : List ℕ) → all test text ≡ true → all test (without_blank_end text) ≡ true
+  all_before_end [] _ = refl
+  all_before_end (byte ∷ rest) every =
+      by_kept (without_blank_end rest) refl (all_before_end rest (grind only every))
+    where
+      by_kept : (kept : List ℕ) → without_blank_end rest ≡ kept → all test (without_blank_end rest) ≡ true
+          → all test (without_blank_end (byte ∷ rest)) ≡ true
+      by_kept [] is_kept _ = rw is_kept (by_bool (is_blank byte) (λ blank. rw blank refl) λ filled.
+        rw filled (grind only every))
+      by_kept (next ∷ kept) is_kept later = rw is_kept (grind only (every, is_kept, later))
+
+  all_trimmed : (text : List ℕ) → all test text ≡ true → all test (trimmed text) ≡ true
+  all_trimmed text every = all_before_end (without_blank_start text) (all_behind_start text every)
+
+-- A first byte that is no blank stays.
+trimmed_some : (byte : ℕ) (rest : List ℕ) → is_blank byte ≡ false → 0 < length (trimmed (byte ∷ rest))
+trimmed_some byte rest filled = rw filled (by_kept (without_blank_end rest) refl)
+  where
+    by_kept : (kept : List ℕ) → without_blank_end rest ≡ kept → 0 < length (without_blank_end (byte ∷ rest))
+    by_kept [] is_kept = rw (is_kept, filled) omega
+    by_kept (_ ∷ _) is_kept = rw is_kept omega
+
+passed_all : {A Error : Type 0} (checks : List (Bool × Error)) (value given : A) → checked checks value ≡ Ok given
+    → Pass checks × (value ≡ given)
+passed_all [] _ _ same = (refl, grind only same)
+passed_all ((true, _) ∷ rest) value given same = passed_all rest value given same
+passed_all ((false, _) ∷ _) _ _ same = absurd (grind only same)
+
+-- A pair starts behind the blanks of its piece.
+pub pair_sound : (place byte : ℕ) (rest : List ℕ) → is_blank byte ≡ false → IsSound (pair_at place (byte ∷ rest))
+pair_sound place byte rest filled = by_read (pair_at place text) refl
+  where
+    text : List ℕ
+    text = byte ∷ rest
+    fault : ℕ → header-PairError
+    fault index = error_at ControlCharacter (place + index)
+    named : List (Bool × header-PairError)
+    named = [ (ltb 0 (name_size text), error_at MissingName place) ]
+    controlled : List (Bool × header-PairError)
+    controlled = fault_at fault (place_from 0 text is_refused_control)
+    decoded : List (Bool × header-PairError)
+    decoded = [ (is_utf8 text, error_at InvalidUtf8 (place + valid_length (length text) text)) ]
+
+    by_size : (size : ℕ) → ltb 0 size ≡ true → 0 < length (trimmed (take size text))
+    by_size zero some_name = absurd (grind only some_name)
+    by_size (suc size) _ = trimmed_some byte (take size rest) filled
+
+    by_read : (read : Read) → pair_at place text ≡ read → IsSound read
+    by_read (Err _) _ = tt
+    by_read (Ok (name, value)) is_read =
+        let (passed, is_pair) = passed_all (pair_checks place text)
+          (trimmed (take (name_size text) text), trimmed (drop (suc (name_size text)) text)) (name, value) is_read in
+        let (has_name, others) = both_pass named (controlled ++ decoded) passed in
+        let no_control = none_holds is_refused_control 0 text
+          (no_fault fault (place_from 0 text is_refused_control) (both_pass controlled decoded others).0) in
+        let test : ℕ → Bool = λ byte. not (is_refused_control byte) in
+        (subst (λ it. 0 < length it) (ap (λ it. it.0) is_pair) (by_size (name_size text) (grind only has_name)),
+          subst HasNoControl (ap (λ it. it.0) is_pair)
+            (all_trimmed test (take (name_size text) text) (all_taken test (name_size text) text no_control)),
+          subst HasNoControl (ap (λ it. it.1) is_pair)
+            (all_trimmed test (drop (suc (name_size text)) text)
+              (all_dropped test (suc (name_size text)) text no_control)))
+
+all_both : {A : Type 0} (Holds : A → Type 0) (front back : List A) → All Holds front → All Holds back
+    → All Holds (front ++ back)
+all_both _ [] _ _ second index = second index
+all_both _ (_ ∷ _) _ first _ zero = first 0
+all_both Holds (_ ∷ front) back first second (suc index) =
+    all_both Holds front back (λ at. first (suc at)) second index
+
+none_sound : All IsSound []
+none_sound _ _ found = absurd (grind only found)
+
+piece_sound : (place : ℕ) (piece : List ℕ) → All IsSound (pair_in place piece)
+piece_sound _ [] = none_sound
+piece_sound place (byte ∷ rest) = by_bool (is_blank byte)
+  (λ blank. rw blank (piece_sound (suc place) rest))
+  λ filled. rw filled (one (pair_at place (byte ∷ rest)) (pair_sound place byte rest filled))
+  where
+    one : (read : Read) → IsSound read → All IsSound [ read ]
+    one read sound zero other found = subst IsSound (grind only found) sound
+    one _ _ (suc _) _ found = absurd (grind only found)
+
+each_sound : (fuel place : ℕ) (text : List ℕ) → All IsSound (pairs_from fuel place text)
+each_sound zero _ _ = none_sound
+each_sound (suc fuel) place text =
+    by_place (place_from 0 text (eqb 0x3b)) refl λ size. each_sound fuel (place + suc size) (drop (suc size) text)
+  where
+    by_place : (end : Option ℕ) → place_from 0 text (eqb 0x3b) ≡ end
+        → ((size : ℕ) → All IsSound (pairs_from fuel (place + suc size) (drop (suc size) text)))
+        → All IsSound (pairs_from (suc fuel) place text)
+    by_place none no_end _ = rw no_end (piece_sound place text)
+    by_place (some size) is_end later =
+        let piece = take size text in
+        rw is_end (all_both IsSound (pair_in place piece) _ (piece_sound place piece) (later size))
+
+-- Whatever a header holds, each pair read from it has a name, and no control character but the tab.
+pub pairs_sound : (header : List ℕ) → All IsSound (pairs_of header)
+pairs_sound header = each_sound (suc (length header)) 0 header
+
+-- ---- What a browser sends back
+
+-- A name and its value, as a browser sends the pair of a cookie.
+abbrev pub sent_pair : List ℕ × List ℕ → List ℕ
+sent_pair (name, value) = name ++ 0x3d ∷ value
+
+-- The value of a `Cookie` header with these pairs: each as `name=value`, joined with `; `.
+abbrev pub sent : List (List ℕ × List ℕ) → List ℕ
+sent [] = []
+sent (pair ∷ rest) = sent_pair pair ++ behind_semicolons (map sent_pair rest)
+
+-- What the checks of a `SetCookie` leave of a name and a value.
+abbrev pub IsSendable : List ℕ × List ℕ → Type 0
+IsSendable (name, value) = 0 < length name × (all is_token name ≡ true) × (all is_value_byte value ≡ true)
+
+-- A visible ASCII byte that is no semicolon.
+abbrev is_plain : ℕ → Bool
+is_plain byte = is_between 0x21 0x3a byte || is_between 0x3c 0x7e byte
+
+token_plain : (byte : ℕ) → is_token byte ≡ true → (is_plain byte ≡ true) × (not (eqb 0x3d byte) ≡ true)
+token_plain byte token = grind only token
+
+value_plain : (byte : ℕ) → is_value_byte byte ≡ true → is_plain byte ≡ true
+value_plain byte taken = grind only taken
+
+each_weaker : (one other : ℕ → Bool) → ((byte : ℕ) → one byte ≡ true → other byte ≡ true)
+    → (text : List ℕ) → all one text ≡ true → all other text ≡ true
+each_weaker _ _ _ [] _ = refl
+each_weaker one other weaker (byte ∷ rest) every =
+    grind only (weaker byte (grind only every), each_weaker one other weaker rest (grind only every))
+
+each_append : (test : ℕ → Bool) (front back : List ℕ) → all test front ≡ true → all test back ≡ true
+    → all test (front ++ back) ≡ true
+each_append _ [] _ _ second = second
+each_append test (byte ∷ front) back first second =
+    grind only (first, each_append test front back (grind only first) second)
+
+none_there : (test : ℕ → Bool) (start : ℕ) (text : List ℕ) → all (λ byte. not (test byte)) text ≡ true
+    → place_from start text test ≡ none
+none_there _ _ [] _ = refl
+none_there test start (byte ∷ rest) every =
+    grind only (every, none_there test (start + 1) rest (grind only every))
+
+first_behind : (test : ℕ → Bool) (start : ℕ) (front : List ℕ) (byte : ℕ) (back : List ℕ)
+    → all (λ byte. not (test byte)) front ≡ true → test byte ≡ true
+    → place_from start (front ++ byte ∷ back) test ≡ some (start + length front)
+first_behind _ start [] byte back _ passes = rw passes (ap some omega)
+first_behind test start (other ∷ front) byte back every passes =
+    grind only (every, first_behind test (start + 1) front byte back (grind only every) passes)
+
+drop_past : (front : List ℕ) (byte : ℕ) (back : List ℕ) → drop (suc (length front)) (front ++ byte ∷ back) ≡ back
+drop_past [] _ _ = refl
+drop_past (_ ∷ front) byte back = drop_past front byte back
+
+plain_text : (text : List ℕ) → all is_plain text ≡ true → is_utf8 text ≡ true
+plain_text [] _ = refl
+plain_text (byte ∷ rest) every =
+    test_ascii byte rest (grind only every) ∙ plain_text rest (grind only every)
+
+start_plain : (text : List ℕ) → all is_plain text ≡ true → without_blank_start text ≡ text
+start_plain [] _ = refl
+start_plain (byte ∷ rest) every =
+    let filled : is_blank byte ≡ false = grind only every in rw filled refl
+
+end_plain : (text : List ℕ) → all is_plain text ≡ true → without_blank_end text ≡ text
+end_plain [] _ = refl
+end_plain (byte ∷ []) every =
+    let filled : is_blank byte ≡ false = grind only every in rw filled refl
+end_plain (byte ∷ next ∷ rest) every = rw (end_plain (next ∷ rest) (grind only every)) refl
+
+trimmed_plain : (text : List ℕ) → all is_plain text ≡ true → trimmed text ≡ text
+trimmed_plain text every = ap without_blank_end (start_plain text every) ∙ end_plain text every
+
+pair_passes : (place : ℕ) (text : List ℕ) (size : ℕ) → place_from 0 text (eqb 0x3d) ≡ some size → 0 < size
+    → place_from 0 text is_refused_control ≡ none → is_utf8 text ≡ true
+    → pair_at place text ≡ Ok (trimmed (take size text), trimmed (drop (suc size) text))
+pair_passes place text size is_size some_name no_control is_text =
+    grind only (is_size, some_name, no_control, is_text)
+
+mod _ (name value : List ℕ) (sendable : IsSendable (name, value)) where
+  abbrev text : List ℕ
+  text = sent_pair (name, value)
+
+  name_plain : all is_plain name ≡ true
+  name_plain = each_weaker is_token is_plain (λ byte token. (token_plain byte token).0) name sendable.1
+
+  its_value_plain : all is_plain value ≡ true
+  its_value_plain = each_weaker is_value_byte is_plain value_plain value sendable.2
+
+  pair_plain : all is_plain text ≡ true
+  pair_plain = each_append is_plain name (0x3d ∷ value) name_plain (grind only its_value_plain)
+
+  sent_reads : (place : ℕ) → pair_at place text ≡ Ok (name, value)
+  sent_reads place =
+      let no_equals = each_weaker is_token (λ byte. not (eqb 0x3d byte)) (λ byte token. (token_plain byte token).1) name
+        sendable.1 in
+      let no_control = none_there is_refused_control 0 text
+        (each_weaker is_plain (λ byte. not (is_refused_control byte)) (λ byte plain. grind only plain) text
+          pair_plain) in
+      let is_size : place_from 0 text (eqb 0x3d) ≡ some (length name) =
+        first_behind (eqb 0x3d) 0 name 0x3d value no_equals refl ∙ ap some omega in
+      pair_passes place text (length name) is_size sendable.0 no_control (plain_text text pair_plain)
+      ∙ ap (λ it. Ok (it, trimmed (drop (suc (length name)) text)))
+        (ap trimmed (take_left name (0x3d ∷ value)) ∙ trimmed_plain name name_plain)
+      ∙ ap (λ it. Ok (name, it)) (ap trimmed (drop_past name 0x3d value) ∙ trimmed_plain value its_value_plain)
+
+  no_semicolon : all (λ byte. not (eqb 0x3b byte)) text ≡ true
+  no_semicolon =
+      each_weaker is_plain (λ byte. not (eqb 0x3b byte)) (λ byte plain. grind only plain) text pair_plain
+
+piece_reads : (place : ℕ) (pair : List ℕ × List ℕ) → IsSendable pair → pair_in place (sent_pair pair) ≡ [ Ok pair ]
+piece_reads _ ([], _) sendable = absurd (omega only sendable.0)
+piece_reads place (byte ∷ name, value) sendable =
+    let filled : is_blank byte ≡ false = grind only (name_plain (byte ∷ name) value sendable) in
+    rw filled (ap (λ it. [ it ]) (sent_reads (byte ∷ name) value sendable place))
+
+-- A piece and the pairs sent behind it, each of which starts with the blank that follows its semicolon.
+sent_behind : (place : ℕ) (front : List ℕ) (pairs : List (List ℕ × List ℕ))
+    → all (λ byte. not (eqb 0x3b byte)) front ≡ true → All IsSendable pairs
+    → pairs_at place (front ++ behind_semicolons (map sent_pair pairs))
+      ≡ pair_in place front ++ map (λ pair. Ok pair) pairs
+sent_behind place front [] no_end _ =
+    ap (pairs_at place) (append-nil front)
+    ∙ last_piece place front (none_there (eqb 0x3b) 0 front no_end)
+    ∙ sym (append-nil (pair_in place front))
+sent_behind place front (pair ∷ rest) no_end sendable =
+    let first = sendable 0 pair refl in
+    let others = behind_semicolons (map sent_pair rest) in
+    let next = 0x20 ∷ sent_pair pair in
+    let size = length front in
+    let is_size : place_from 0 (front ++ 0x3b ∷ (next ++ others)) (eqb 0x3b) ≡ some size =
+      first_behind (eqb 0x3b) 0 front 0x3b (next ++ others) no_end refl ∙ ap some omega in
+    let further = sent_behind (place + suc size) next rest (no_semicolon pair.0 pair.1 first)
+      (λ index. sendable (suc index)) in
+    next_piece place (front ++ 0x3b ∷ (next ++ others)) size is_size
+    ∙ ap (λ it. pair_in place it ++ pairs_at (place + suc size) (drop (suc size) (front ++ 0x3b ∷ (next ++ others))))
+      (take_left front (0x3b ∷ (next ++ others)))
+    ∙ ap (λ it. pair_in place front ++ it)
+      (ap (pairs_at (place + suc size)) (drop_past front 0x3b (next ++ others))
+        ∙ further
+        ∙ ap (λ it. it ++ map (λ pair. Ok pair) rest) (piece_reads (suc (place + suc size)) pair first))
+
+-- What a browser sends back reads as the names and values that it holds, in their order.
+pub sent_back : (pairs : List (List ℕ × List ℕ)) → All IsSendable pairs
+    → pairs_of (sent pairs) ≡ map (λ pair. Ok pair) pairs
+sent_back [] _ = refl
+sent_back (pair ∷ rest) sendable =
+    let first = sendable 0 pair refl in
+    sent_behind 0 (sent_pair pair) rest (no_semicolon pair.0 pair.1 first) (λ index. sendable (suc index))
+    ∙ ap (λ it. it ++ map (λ pair. Ok pair) rest) (piece_reads 0 pair first)
+
+-- The first cookie that is sent is found by its name.
+pub first_found : (name value : List ℕ) (rest : List (List ℕ × List ℕ)) → All IsSendable ((name, value) ∷ rest)
+    → value_named name (pairs_of (sent ((name, value) ∷ rest))) ≡ some value
+first_found name value rest sendable =
+    ap (value_named name) (sent_back ((name, value) ∷ rest) sendable) ∙ rw ((text_eq-eq name name).1 refl) refl
+
+abbrev pub named_value : Cookie → List ℕ × List ℕ
+named_value cookie = (cookie.name, cookie.value)
+
+taken_sendable : (cookies : List Cookie) → All IsTaken cookies → All IsSendable (map named_value cookies)
+taken_sendable [] _ _ _ found = absurd (grind only found)
+taken_sendable (cookie ∷ _) taken zero pair found =
+    let (some_name, tokens) = taken_name cookie (taken 0 cookie refl) in
+    let same : named_value cookie ≡ pair = grind only found in
+    subst IsSendable same (some_name, tokens, taken_value cookie (taken 0 cookie refl))
+taken_sendable (_ ∷ rest) taken (suc index) pair found =
+    taken_sendable rest (λ at. taken (suc at)) index pair found
+
+-- The cookies that this package writes come back as they were set.
+pub cookies_come_back : (cookies : List Cookie) → All IsTaken cookies
+    → pairs_of (sent (map named_value cookies)) ≡ map (λ cookie. Ok (named_value cookie)) cookies
+cookies_come_back cookies taken =
+    sent_back (map named_value cookies) (taken_sendable cookies taken)
+    ∙ map-map (λ pair. Ok pair) named_value cookies
