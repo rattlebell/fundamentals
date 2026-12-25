@@ -5,7 +5,40 @@ TZif file of RFC 9636, versions 1 to 4, from a TZ string such as `CET-1CEST,M3.5
 answers the instant it names, the gap that skips it, or the two instants of an overlap. Bad input is an `Err`, never a
 panic, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them. No input makes one read
+  outside its bytes.
+- `from_tzif` and `from_tzif_with` return the one result that `specs/Tzif.antt` reads in the bytes: the zone that goes
+  through the transitions of the file and then follows its footer, or the first fault with its index. `from_tz_string`
+  does the same for a text by `specs/TzString.antt`.
+- A zone observes one local time at each instant, that of its last transition or else of its rule in that year, and
+  `to_local` returns exactly what a clock then shows.
+- `period_at` and `period_before` return the local time and the last change at or before the instant and the first one
+  after it, or `None` where the years of `DateTime` hold none.
+- `instants_of` returns `One` only for the single instant that shows the time, `Overlap` with the first and the last of
+  them, `Gap` with the change that skips the time and the instants under the offsets of its two sides, and an error only
+  where the time lies outside the years.
+- `latest_local_before` returns the time just after the latest reading before the instant, so every reading before it is
+  earlier.
+- Every offset lies within `MIN_UTC_OFFSET` and `MAX_UTC_OFFSET`, every designation has its form, and every
+  `LocalDateTime` holds a date of the calendar and a time of the day.
+- Each accessor returns exactly the part it names. `Display` of `LocalDateTime` and of each error writes exactly its text
+  for a plain `{}`, and fails only when its writer does.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller, to import from
+`Rattle.rattlebell__timezone.specs.Lemmas.Laws`:
+
+- Each of these functions has one right result for each input, its error included.
+- Throughout a period the zone observes one local time, and after its last transition the same one again 400 years later.
+- `instants_of` finds an instant again by its local time, alone or within an overlap.
+- A zone is its rule, the instant from which that decides, and what it observes before.
+
+Not proven: that `specs/` says what RFC 9636 and POSIX ask, which a reader has to compare; the bounds on work and memory
+below; the text `Display` writes for a hole with options such as `{:>30}`, and the text `Debug` writes; and which times
+`LocalDateTime::MIN` and `LocalDateTime::MAX` are, since a proof knows no value of a constant that names another.
 
 ## Example
 
