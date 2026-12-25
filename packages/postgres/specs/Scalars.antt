@@ -1,12 +1,30 @@
 -- The two forms of the types whose value is a type of the language, as they are written and as they are read.
-from Prim.Native.Nat use ℕ
-from Rattle.core.specs.Text.Str use is_utf8
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.core.specs.Numbers.Decimal use minus, value_after
+pub from Rattle.core.specs.Numbers.F64.Plain use is_infinite
+from Rattle.core.specs.Numbers.FloatDigits use text as shortest_text
+from Rattle.core.specs.Text.Char use digit_value, is_ascii_digit, is_ascii_hexdigit, is_within
+from Rattle.core.specs.Text.Str use in_lowercase, is_utf8
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__hex.specs use encoded
+from Rattle.rattlebell__postgres.specs.Texts use and_then, are_digits, ok_or
 from Rattle.rattlebell__postgres.types use decode_error-DecodeErrorKind
 from RattleGenerated.Prelude use Err, Ok, Result
-from native.Bool use eqb
-from native.List use length
-from std.Bool use cond
-from std.List use List
+from RattleIeee.Bits use to_bits
+from RattleIeee.Float use Float, Format, is_sign_negative
+from RattleIntegers.Integer use neg_ℤ, pos, ℤ
+from RattleLanguage.Options use all, only_if
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌↔◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+abbrev pub malformed : {A : Type 0} → Result A decode_error-DecodeErrorKind
+malformed = Err decode_error-DecodeErrorKind.Malformed
 
 -- The bytes of a value whose type has a fixed length.
 abbrev pub fixed : (size : ℕ) → List ℕ → Result (List ℕ) decode_error-DecodeErrorKind
@@ -14,3 +32,185 @@ fixed size bytes = cond (eqb (length bytes) size) (Ok bytes) (Err decode_error-D
 
 abbrev pub utf8 : List ℕ → Result (List ℕ) decode_error-DecodeErrorKind
 utf8 bytes = cond (is_utf8 bytes) (Ok bytes) (Err decode_error-DecodeErrorKind.InvalidUtf8)
+
+abbrev pub repeated : (symbol count : ℕ) → List ℕ
+repeated _ zero = []
+repeated symbol (suc count) = symbol ∷ repeated symbol count
+
+-- ---- `bool`
+
+abbrev pub bool_text : Bool → List ℕ
+bool_text value = cond value (bytes "t") (bytes "f")
+
+abbrev pub bool_of_text : List ℕ → Result Bool decode_error-DecodeErrorKind
+bool_of_text text = cond (text_eq text (bytes "t")) (Ok true) (cond (text_eq text (bytes "f")) (Ok false) malformed)
+
+abbrev pub bool_binary : Bool → List ℕ
+bool_binary value = [ cond value 1 0 ]
+
+abbrev pub bool_of_binary : List ℕ → Result Bool decode_error-DecodeErrorKind
+bool_of_binary text = cond (text_eq text [ 1 ]) (Ok true) (cond (text_eq text [ 0 ]) (Ok false) malformed)
+
+-- What the `parse` of a type gives for the texts of a form is what `read` says of them.
+abbrev pub ParsesBy : {A Error : Type 0} → (gives : List ℕ → Result A Error → Type 0) → (is_form : List ℕ → Bool)
+    → (read : List ℕ → Option A) → Type 0
+ParsesBy {A} {Error} gives is_form read =
+    (text : List ℕ) (result : Result A Error)
+    → is_form text ≡ true → gives text result → (value : A) → result ≡ Ok value ↔ read text ≡ some value
+
+-- ---- Integers
+
+abbrev pub is_negative : List ℕ → Bool
+is_negative [] = false
+is_negative (first ∷ _) = eqb first minus
+
+abbrev pub without_minus : List ℕ → List ℕ
+without_minus text = cond (is_negative text) (drop 1 text) text
+
+-- Digits alone, at least one.
+abbrev pub is_whole : List ℕ → Bool
+is_whole text = ltb 0 (length text) && are_digits text
+
+abbrev pub is_integer : List ℕ → Bool
+is_integer text = is_whole (without_minus text)
+
+-- The integer such a text writes, if a signed type of so many bits holds it.
+abbrev pub integer_in : (bits : ℕ) → List ℕ → Option ℤ
+integer_in bits text =
+    let size = value_after 0 (without_minus text) in
+    cond (is_negative text) (only_if (leb size (2 ^ (bits - 1))) (neg_ℤ (pos size)))
+      (only_if (ltb size (2 ^ (bits - 1))) (pos size))
+
+-- `read` says which integer a text of that form writes, or that its type holds none.
+abbrev pub integer_by : {A : Type 0} → (read : List ℕ → Option A) → List ℕ → Result A decode_error-DecodeErrorKind
+integer_by read bytes = and_then (utf8 bytes) λ text.
+    cond (is_integer text) (ok_or decode_error-DecodeErrorKind.OutOfRange (read text)) malformed
+
+abbrev pub integer_of_text : (bits : ℕ) → List ℕ → Result ℤ decode_error-DecodeErrorKind
+integer_of_text bits = integer_by (integer_in bits)
+
+-- ---- Floats
+
+abbrev pub is_digit_first : List ℕ → Bool
+is_digit_first [] = false
+is_digit_first (first ∷ _) = is_ascii_digit first
+
+abbrev pub is_digit_last : List ℕ → Bool
+is_digit_last [] = false
+is_digit_last (last ∷ []) = is_ascii_digit last
+is_digit_last (_ ∷ next ∷ rest) = is_digit_last (next ∷ rest)
+
+-- A digit, `.`, `e`, `E`, `+`, or `-`.
+abbrev pub is_decimal_byte : ℕ → Bool
+is_decimal_byte byte = is_ascii_digit byte || eqb byte 46 || eqb byte 101 || eqb byte 69 || eqb byte 43 || eqb byte 45
+
+abbrev pub is_unsigned_decimal : List ℕ → Bool
+is_unsigned_decimal size = (is_digit_first size && is_digit_last size) && all is_decimal_byte size
+
+abbrev pub is_decimal : List ℕ → Bool
+is_decimal text = is_unsigned_decimal (without_minus text)
+
+abbrev pub is_special : List ℕ → Bool
+is_special text = text_eq text (bytes "NaN") || text_eq text (bytes "Infinity") || text_eq text (bytes "-Infinity")
+
+-- `read` says which float a text writes. An infinity stands for a decimal beyond the range.
+abbrev pub float_by : {A : Type 0} → (read : List ℕ → Option A) → (is_beyond : A → Bool) → List ℕ
+    → Result A decode_error-DecodeErrorKind
+float_by read is_beyond bytes = and_then (utf8 bytes) λ text.
+    cond (is_decimal text || is_special text)
+      (and_then (ok_or decode_error-DecodeErrorKind.Malformed (read text)) λ value.
+        cond (is_decimal text && is_beyond value) (Err decode_error-DecodeErrorKind.OutOfRange) (Ok value))
+      malformed
+
+-- The text of a float whose finite values are written as `decimal`.
+abbrev pub named_float : Float → (decimal : List ℕ) → List ℕ
+named_float value decimal =
+    cond (is_infinite value) (cond (is_sign_negative value) (bytes "-Infinity") (bytes "Infinity")) decimal
+
+abbrev pub float_text : Format → Float → List ℕ
+float_text format value = named_float value (shortest_text format (to_bits format value))
+
+-- ---- `bytea`
+
+-- The bytes that a text of digits writes, two digits each.
+abbrev pub read_off : List ℕ → List ℕ
+read_off [] = []
+read_off (_ ∷ []) = []
+read_off (high ∷ low ∷ rest) = (digit_value high * 16 + digit_value low) ∷ read_off rest
+
+-- The bytes whose hexadecimal text this is, in either case of its letters. `encoded` of `packages/hex` decides.
+abbrev pub from_hex : List ℕ → Result (List ℕ) decode_error-DecodeErrorKind
+from_hex text =
+    cond (all is_ascii_hexdigit text && text_eq (encoded false (read_off text)) (in_lowercase text))
+      (Ok (read_off text)) malformed
+
+abbrev pub is_octal : (byte : ℕ) → Bool
+is_octal = is_within 48 55
+
+abbrev pub is_octal_byte : (high middle low : ℕ) → Bool
+is_octal_byte high middle low = is_within 48 51 high && is_octal middle && is_octal low
+
+abbrev pub with_byte : (byte : ℕ) → Result (List ℕ) decode_error-DecodeErrorKind
+    → Result (List ℕ) decode_error-DecodeErrorKind
+with_byte byte read = and_then read λ bytes. Ok (byte ∷ bytes)
+
+-- The form `escape`: a backslash stands before another one or before three octal digits, and each other byte for
+-- itself.
+abbrev mutual
+  pub unescaped : List ℕ → Result (List ℕ) decode_error-DecodeErrorKind
+  unescaped [] = Ok []
+  unescaped (byte ∷ rest) = cond (eqb byte 92) (after_backslash rest) (with_byte byte (unescaped rest))
+
+  pub after_backslash : List ℕ → Result (List ℕ) decode_error-DecodeErrorKind
+  after_backslash [] = malformed
+  after_backslash (high ∷ rest) = cond (eqb high 92) (with_byte 92 (unescaped rest)) (after_octal high rest)
+
+  pub after_octal : (high : ℕ) → List ℕ → Result (List ℕ) decode_error-DecodeErrorKind
+  after_octal _ [] = malformed
+  after_octal _ (_ ∷ []) = malformed
+  after_octal high (middle ∷ low ∷ rest) =
+      cond (is_octal_byte high middle low)
+        (with_byte ((high - 48) * 64 + (middle - 48) * 8 + (low - 48)) (unescaped rest)) malformed
+
+abbrev pub bytea_text : List ℕ → List ℕ
+bytea_text value = bytes "\\x" ++ encoded false value
+
+abbrev pub bytea_of_text : List ℕ → Result (List ℕ) decode_error-DecodeErrorKind
+bytea_of_text text =
+    cond (text_eq (take 2 text) (bytes "\\x")) (and_then (utf8 (drop 2 text)) from_hex) (unescaped text)
+
+-- ---- `uuid`
+
+-- A text in groups of these sizes, a hyphen behind each, and then the rest.
+abbrev pub grouped : (sizes : List ℕ) → List ℕ → List ℕ
+grouped [] digits = digits
+grouped (size ∷ sizes) digits = take size digits ++ 45 ∷ grouped sizes (drop size digits)
+
+-- Such a text without the byte behind each group.
+abbrev pub ungrouped : (sizes : List ℕ) → List ℕ → List ℕ
+ungrouped [] text = text
+ungrouped (size ∷ sizes) text = take size text ++ ungrouped sizes (drop (size + 1) text)
+
+-- The sizes of the groups of a `uuid` before the last one, of 12 digits.
+abbrev pub uuid_groups : List ℕ
+uuid_groups = [ 8, 4, 4, 4 ]
+
+abbrev pub has_hyphen : List ℕ → (at : ℕ) → Bool
+has_hyphen text at = elim (get_elem? text at) [ some byte ↦ eqb byte 45 | none ↦ false ]
+
+abbrev pub uuid_text : List ℕ → List ℕ
+uuid_text value = grouped uuid_groups (encoded false value)
+
+abbrev pub uuid_of_text : List ℕ → Result (List ℕ) decode_error-DecodeErrorKind
+uuid_of_text text =
+    cond (eqb (length text) 36 && all (has_hyphen text) [ 8, 13, 18, 23 ])
+      (and_then (utf8 text) λ text. and_then (from_hex (ungrouped uuid_groups text)) (fixed 16)) malformed
+
+-- ---- `jsonb`, whose binary form starts with its version
+
+abbrev pub jsonb_binary : List ℕ → List ℕ
+jsonb_binary text = 1 ∷ text
+
+abbrev pub jsonb_of_binary : List ℕ → Result (List ℕ) decode_error-DecodeErrorKind
+jsonb_of_binary [] = malformed
+jsonb_of_binary (version ∷ text) = cond (eqb version 1) (utf8 text) malformed

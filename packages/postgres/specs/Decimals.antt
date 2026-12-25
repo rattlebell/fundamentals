@@ -1,1 +1,251 @@
 -- The decimals of a `numeric`, in groups of four digits, and their text and binary form.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.core.specs.Numbers.Decimal use of_natural, value_after
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__postgres.specs.Bytes use
+    Read, fully_read, read_into, read_signed, read_then, read_unsigned, written_signed
+from Rattle.rattlebell__postgres.specs.Scalars use is_negative, is_whole, malformed, repeated, utf8, without_minus
+from Rattle.rattlebell__postgres.specs.Texts use and_then, are_digits, cut_at, ok_or, padded
+from Rattle.rattlebell__postgres.types use
+    decode_error-DecodeErrorKind, numeric-Decimal, numeric-Kind, numeric-NumericError
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, neg_ℤ, negative_part, negsuc, pos, positive_part, ℤ, ◌-ℤ◌
+from RattleLanguage.Options use all, bind, only_if
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+abbrev pub is_empty : List ℕ → Bool
+is_empty [] = true
+is_empty (_ ∷ _) = false
+
+-- ---- One form for each number and scale
+
+-- A digit of base 10,000.
+abbrev pub is_group : ℕ → Bool
+is_group group = ltb group 10000
+
+abbrev pub without_first : (symbol : ℕ) → List ℕ → List ℕ
+without_first _ [] = []
+without_first symbol (first ∷ rest) = cond (eqb first symbol) (without_first symbol rest) (first ∷ rest)
+
+abbrev pub count_first : (symbol : ℕ) → List ℕ → ℕ
+count_first _ [] = 0
+count_first symbol (first ∷ rest) = cond (eqb first symbol) (suc (count_first symbol rest)) 0
+
+abbrev pub before_zeros : (first : ℕ) → List ℕ → List ℕ
+before_zeros first [] = cond (eqb first 0) [] [ first ]
+before_zeros first (next ∷ rest) = first ∷ next ∷ rest
+
+-- Without the zeros at the end.
+abbrev pub without_last : List ℕ → List ℕ
+without_last [] = []
+without_last (first ∷ rest) = before_zeros first (without_last rest)
+
+-- The same number and scale without a group of zeros first or last, and zero without a sign or a weight.
+abbrev pub one_form : numeric-Decimal → numeric-Decimal
+one_form decimal =
+    let kept = without_last decimal.groups in
+    let groups = without_first 0 kept in
+    cond (is_empty groups)
+      (record { is_negative = false; groups = []; weight = pos 0; scale = decimal.scale })
+      (record {
+        is_negative = decimal.is_negative;
+        groups = groups;
+        weight = decimal.weight -ℤ pos (count_first 0 kept);
+        scale = decimal.scale;
+      })
+
+abbrev pub first_of : List ℕ → ℕ
+first_of [] = 0
+first_of (first ∷ _) = first
+
+abbrev pub last_of : List ℕ → ℕ
+last_of [] = 0
+last_of (last ∷ []) = last
+last_of (_ ∷ next ∷ rest) = last_of (next ∷ rest)
+
+-- The places behind the point that the groups reach.
+abbrev pub places : numeric-Decimal → ℕ
+places decimal = 4 * negative_part (decimal.weight -ℤ (pos (length decimal.groups) -ℤ pos 1))
+
+-- No digit but zeros stands behind the last place that the scale names.
+abbrev pub is_within_scale : numeric-Decimal → Bool
+is_within_scale decimal = eqb (last_of decimal.groups % 10 ^ (places decimal - decimal.scale)) 0
+
+abbrev pub is_plain_zero : numeric-Decimal → Bool
+is_plain_zero decimal =
+    is_empty decimal.groups && cond decimal.is_negative false true && eqb_ℤ decimal.weight (pos 0)
+
+-- What the one form of digits of base 10,000 is.
+abbrev pub is_trimmed : numeric-Decimal → Bool
+is_trimmed decimal =
+    all is_group decimal.groups
+      && (is_plain_zero decimal || (ltb 0 (first_of decimal.groups) && ltb 0 (last_of decimal.groups)))
+
+-- What a `Numeric` holds of its decimal: the one form, within the limits of the server.
+abbrev pub is_normal : numeric-Decimal → Bool
+is_normal decimal =
+    is_trimmed decimal
+      && (leb_ℤ decimal.weight (pos 32767) && leb decimal.scale 16383)
+      && is_within_scale decimal
+
+abbrev pub is_numeric : numeric-Kind → Bool
+is_numeric (numeric-Kind.Finite decimal) = is_normal decimal
+is_numeric _ = true
+
+-- ---- Text
+
+-- The groups of the digits behind a point, the last one filled with zeros.
+abbrev pub groups_behind : List ℕ → List ℕ
+groups_behind [] = []
+groups_behind (a ∷ []) = [ value_after 0 [ a ] * 1000 ]
+groups_behind (a ∷ b ∷ []) = [ value_after 0 [ a, b ] * 100 ]
+groups_behind (a ∷ b ∷ c ∷ []) = [ value_after 0 [ a, b, c ] * 10 ]
+groups_behind (a ∷ b ∷ c ∷ d ∷ rest) = value_after 0 [ a, b, c, d ] ∷ groups_behind rest
+
+-- Digits with zeros in front, so many that the groups before a point take four each.
+abbrev pub filled : List ℕ → List ℕ
+filled digits = repeated 48 ((4 - length digits % 4) % 4) ++ digits
+
+abbrev pub decimal_of : (is_negative : Bool) (whole fraction : List ℕ) → numeric-Decimal
+decimal_of is_negative whole fraction = record {
+  is_negative = is_negative;
+  groups = groups_behind (filled whole) ++ groups_behind fraction;
+  weight = pos (length (groups_behind (filled whole))) -ℤ pos 1;
+  scale = length fraction;
+}
+
+-- The digits before the point and behind it, where one stands on each side.
+abbrev pub around_point : (text : List ℕ) → Option (List ℕ × List ℕ) → Option (List ℕ × List ℕ)
+around_point text none = some (text, [])
+around_point _ (some (_, [])) = none
+around_point _ (some (whole, first ∷ rest)) = some (whole, first ∷ rest)
+
+abbrev pub decimal_parts : (text : List ℕ) → Option (List ℕ × List ℕ)
+decimal_parts text = bind (around_point text (cut_at 46 text)) λ parts.
+    only_if (is_whole parts.0 && are_digits parts.1) parts
+
+abbrev pub within_limits : (whole fraction : List ℕ) → Bool
+within_limits whole fraction = leb (length whole) 131072 && leb (length fraction) 16383
+
+abbrev pub finite_of_text : List ℕ → Result numeric-Decimal numeric-NumericError
+finite_of_text text = and_then (ok_or numeric-NumericError.InvalidSyntax (decimal_parts (without_minus text))) λ parts.
+    let whole = without_first 48 parts.0 in
+    cond (within_limits whole parts.1)
+      (Ok (one_form (decimal_of (is_negative text) whole parts.1))) (Err numeric-NumericError.OutOfRange)
+
+abbrev pub numeric_of_text : List ℕ → Result numeric-Kind numeric-NumericError
+numeric_of_text text =
+    cond (text_eq text (bytes "NaN")) (Ok numeric-Kind.NaN)
+      (cond (text_eq text (bytes "Infinity")) (Ok numeric-Kind.Infinity)
+        (cond (text_eq text (bytes "-Infinity")) (Ok numeric-Kind.NegativeInfinity)
+          (and_then (finite_of_text text) λ decimal. Ok (numeric-Kind.Finite decimal))))
+
+-- The number that a text writes, as the integer of all its digits, and its scale.
+abbrev pub written_number : List ℕ → Option (ℤ × ℕ)
+written_number text = bind (decimal_parts (without_minus text)) λ parts.
+    let number = value_after 0 (parts.0 ++ parts.1) in
+    some (cond (is_negative text) (neg_ℤ (pos number)) (pos number), length parts.1)
+
+abbrev pub decode_kind : numeric-NumericError → decode_error-DecodeErrorKind
+decode_kind numeric-NumericError.InvalidSyntax = decode_error-DecodeErrorKind.Malformed
+decode_kind numeric-NumericError.OutOfRange = decode_error-DecodeErrorKind.OutOfRange
+
+abbrev pub with_kind : {A : Type 0} → Result A numeric-NumericError → Result A decode_error-DecodeErrorKind
+with_kind (Ok value) = Ok value
+with_kind (Err error) = Err (decode_kind error)
+
+abbrev pub numeric_of_bytes : List ℕ → Result numeric-Kind decode_error-DecodeErrorKind
+numeric_of_bytes text = and_then (utf8 text) λ text. with_kind (numeric_of_text text)
+
+-- The group at a power of 10,000.
+abbrev pub group_at : numeric-Decimal → (power : ℤ) → ℕ
+group_at decimal power = elim (decimal.weight -ℤ power) [ pos index ↦ get_or decimal.groups index 0 | negsuc _ ↦ 0 ]
+
+-- All digits of so many groups, the greatest of them right below a power.
+abbrev pub digits_below : numeric-Decimal → (power : ℤ) → (count : ℕ) → List ℕ
+digits_below _ _ zero = []
+digits_below decimal power (suc count) =
+    padded 4 (group_at decimal (power -ℤ pos 1)) ++ digits_below decimal (power -ℤ pos 1) count
+
+abbrev pub shown_decimal : numeric-Decimal → List ℕ
+shown_decimal decimal =
+    let first = positive_part decimal.weight in
+    cond decimal.is_negative [ 45 ] [] ++ of_natural (group_at decimal (pos first))
+      ++ digits_below decimal (pos first) first
+      ++ cond (eqb decimal.scale 0) []
+        (46 ∷ take decimal.scale (digits_below decimal (pos 0) ((decimal.scale + 3) / 4)))
+
+abbrev pub shown_numeric : numeric-Kind → List ℕ
+shown_numeric numeric-Kind.NaN = bytes "NaN"
+shown_numeric numeric-Kind.Infinity = bytes "Infinity"
+shown_numeric numeric-Kind.NegativeInfinity = bytes "-Infinity"
+shown_numeric (numeric-Kind.Finite decimal) = shown_decimal decimal
+
+abbrev pub shown_numeric_error : numeric-NumericError → List ℕ
+shown_numeric_error numeric-NumericError.InvalidSyntax = bytes "no decimal number"
+shown_numeric_error numeric-NumericError.OutOfRange = bytes "more digits than a numeric holds"
+
+-- ---- The binary form: the count of the groups, the weight, the sign, and the scale in two bytes each, then the
+-- groups
+
+abbrev pub header : (count : ℕ) (weight : ℤ) (sign scale : ℕ) → List ℕ
+header count weight sign scale =
+    big_endian 2 count ++ written_signed 2 16 weight ++ big_endian 2 sign ++ big_endian 2 scale
+
+abbrev pub written_groups : List ℕ → List ℕ
+written_groups [] = []
+written_groups (group ∷ groups) = big_endian 2 group ++ written_groups groups
+
+abbrev pub numeric_binary : numeric-Kind → List ℕ
+numeric_binary numeric-Kind.NaN = header 0 (pos 0) 0xc000 0
+numeric_binary numeric-Kind.Infinity = header 0 (pos 0) 0xd000 0
+numeric_binary numeric-Kind.NegativeInfinity = header 0 (pos 0) 0xf000 0
+numeric_binary (numeric-Kind.Finite decimal) =
+    header (length decimal.groups) decimal.weight (cond decimal.is_negative 0x4000 0) decimal.scale
+      ++ written_groups decimal.groups
+
+abbrev pub read_groups : (count : ℕ) → List ℕ → Read (List ℕ)
+read_groups zero text = some ([], text)
+read_groups (suc count) text = read_then (read_unsigned 2 text) λ group rest.
+    cond (is_group group) (read_into (read_groups count rest) λ groups. group ∷ groups) none
+
+-- The weight, the sign, the scale, and the groups.
+abbrev pub read_fields : List ℕ → Read (ℤ × ℕ × ℕ × List ℕ)
+read_fields text =
+    read_then (read_unsigned 2 text) λ count rest.
+    read_then (read_signed 2 16 rest) λ weight rest.
+    read_then (read_unsigned 2 rest) λ sign rest.
+    read_then (read_unsigned 2 rest) λ scale rest.
+    read_into (read_groups count rest) λ groups. (weight, sign, scale, groups)
+
+abbrev pub finite_of_fields : (is_negative : Bool) (weight : ℤ) (scale : ℕ) (groups : List ℕ)
+    → Result numeric-Kind decode_error-DecodeErrorKind
+finite_of_fields is_negative weight scale groups =
+    let decimal = one_form (record { is_negative = is_negative; groups = groups; weight = weight; scale = scale }) in
+    cond (leb scale 16383) (cond (is_within_scale decimal) (Ok (numeric-Kind.Finite decimal)) malformed)
+      (Err decode_error-DecodeErrorKind.OutOfRange)
+
+-- The signs that name the values that are no number.
+abbrev pub special_of : (sign : ℕ) → Result numeric-Kind decode_error-DecodeErrorKind
+special_of sign =
+    cond (eqb sign 0xc000) (Ok numeric-Kind.NaN)
+      (cond (eqb sign 0xd000) (Ok numeric-Kind.Infinity)
+        (cond (eqb sign 0xf000) (Ok numeric-Kind.NegativeInfinity) malformed))
+
+abbrev pub numeric_of_fields : (weight : ℤ) (sign scale : ℕ) (groups : List ℕ)
+    → Result numeric-Kind decode_error-DecodeErrorKind
+numeric_of_fields weight sign scale groups =
+    cond (eqb sign 0) (finite_of_fields false weight scale groups)
+      (cond (eqb sign 0x4000) (finite_of_fields true weight scale groups)
+        (cond (is_empty groups) (special_of sign) malformed))
+
+abbrev pub numeric_of_binary : List ℕ → Result numeric-Kind decode_error-DecodeErrorKind
+numeric_of_binary text =
+    let fields = ok_or decode_error-DecodeErrorKind.Malformed (fully_read (read_fields text)) in
+    and_then fields λ (weight, sign, scale, groups). numeric_of_fields weight sign scale groups
