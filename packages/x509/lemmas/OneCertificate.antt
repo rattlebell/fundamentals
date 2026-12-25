@@ -1,1 +1,197 @@
 -- The bytes of a certificate say one thing.
+from Prim.Native.Nat use ℕ
+from Rattle.rattlebell__der.specs use integer_pair_of
+from Rattle.rattlebell__der.types use bit_string-BitString, error-DerError, reader-Reader
+from Rattle.rattlebell__ecdsa.specs.Lemmas.Laws use decoded_once as ecdsa_once
+from Rattle.rattlebell__ed25519.specs use Decodes, encoding, point
+from Rattle.rattlebell__ed25519.specs.Lemmas.Laws use decoded_once as ed25519_once
+from Rattle.rattlebell__ed25519.types use curve-KeyError, public_key-PublicKey as Ed25519Key
+from Rattle.rattlebell__rsa.specs use exponent_of, modulus_of, of_big_endian
+from Rattle.rattlebell__rsa.types use public_key-KeyError, public_key-PublicKey as RsaKey
+from Rattle.rattlebell__x509.specs.Algorithms use signature_algorithm
+from Rattle.rattlebell__x509.specs.Certificates use IsCertificate, IsConcluded, before_key, said_by, with_key
+from Rattle.rattlebell__x509.specs.Keys use
+    Answer, Form, IsAnswer, IsKeyIn, IsRsaKey, OfCurve, OfEd25519, OfRsa, Unsupported, ecdsa_answer, ed25519_answer,
+    form_of, in_whole_octets, key_info, rsa_answer
+from Rattle.rattlebell__x509.specs.Reads use Parsed, and_then, answer_at, in_certificate
+from Rattle.rattlebell__x509.types use
+    InvalidPublicKey, algorithm-AlgorithmIdentifier, algorithm-SignatureAlgorithm, certificate-Certificate,
+    certificate-Claims as Claims, certificate-Envelope as Envelope, certificate_error-CertificateError,
+    extensions-Extensions, public_key-Key, public_key-PublicKey
+from RattleGenerated.Prelude use Err, Ok, Result, ThisTarget, ⊤
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- What two results have in common
+
+-- One key, as far as the packages of the algorithms tie it down: an RSA key by its two numbers, an Ed25519 key by its
+-- encoding and its point, an ECDSA key as a whole.
+abbrev pub AreOneKey : (first second : public_key-Key) → Type 0
+AreOneKey (public_key-Key.Rsa first) (public_key-Key.Rsa second) =
+    (modulus_of first ≡ modulus_of second) × (exponent_of first ≡ exponent_of second)
+AreOneKey (public_key-Key.Ecdsa first) (public_key-Key.Ecdsa second) = first ≡ second
+AreOneKey (public_key-Key.Ed25519 first) (public_key-Key.Ed25519 second) =
+    (encoding first ≡ encoding second) × (point first ≡ point second)
+AreOneKey _ _ = ⊥
+
+-- One key, or none twice.
+abbrev pub HoldOneKey : (first second : Option public_key-PublicKey) → Type 0
+HoldOneKey none none = ⊤
+HoldOneKey (some first) (some second) = AreOneKey first.key second.key
+HoldOneKey _ _ = ⊥
+
+-- The same error, or two certificates that hold one key and are equal in every other field.
+abbrev pub AreOneCertificate :
+    (first second : Result certificate-Certificate certificate_error-CertificateError) → Type 0
+AreOneCertificate (Ok first) (Ok second) =
+    (record first { public_key = second.public_key } ≡ second) × HoldOneKey first.public_key second.public_key
+AreOneCertificate (Err first) (Err second) = first ≡ second
+AreOneCertificate _ _ = ⊥
+
+-- ---- The key
+
+abbrev AreOneAnswer : (first second : Answer) → Type 0
+AreOneAnswer (Ok first) (Ok second) = HoldOneKey first second
+AreOneAnswer (Err first) (Err second) = first ≡ second
+AreOneAnswer _ _ = ⊥
+
+with_itself : (answer : Answer) → AreOneAnswer answer answer
+with_itself (Err _) = refl
+with_itself (Ok none) = tt
+with_itself (Ok (some (record { key = public_key-Key.Rsa _ }))) = (refl, refl)
+with_itself (Ok (some (record { key = public_key-Key.Ecdsa _ }))) = refl
+with_itself (Ok (some (record { key = public_key-Key.Ed25519 _ }))) = (refl, refl)
+
+equal_answers : (first second : Answer) → first ≡ second → AreOneAnswer first second
+equal_answers first second is = rw is (with_itself second)
+
+-- Whether the numbers are refused, and why, follows from them alone, so no key is malformed for one result only.
+rsa_once : (modulus exponent : ℕ) (first second : Result RsaKey public_key-KeyError)
+    → IsRsaKey modulus exponent first
+    → IsRsaKey modulus exponent second
+    → AreOneAnswer (rsa_answer first) (rsa_answer second)
+rsa_once _ _ (Ok _) (Ok _) (_, first_n, first_e) (_, second_n, second_e) =
+    (first_n ∙ sym second_n, first_e ∙ sym second_e)
+rsa_once _ _ (Ok _) (Err _) (fits, _, _) refused = absurd (grind only (sym fits ∙ refused))
+rsa_once _ _ (Err _) (Ok _) refused (fits, _, _) = absurd (grind only (sym fits ∙ refused))
+rsa_once _ _ (Err first) (Err second) is_first is_second =
+    let one : first ≡ second = grind only (sym is_first ∙ is_second) in
+    equal_answers (rsa_answer (Err first)) (rsa_answer (Err second)) (λ i. rsa_answer (Err (one i)))
+
+ed25519_key_once : (bytes : List ℕ) (first second : Result Ed25519Key curve-KeyError)
+    → Decodes bytes first
+    → Decodes bytes second
+    → AreOneAnswer (ed25519_answer first) (ed25519_answer second)
+ed25519_key_once bytes (Ok first) (Ok second) is_first is_second =
+    ed25519_once bytes (Ok first) (Ok second) is_first is_second
+ed25519_key_once bytes (Ok first) (Err second) is_first is_second =
+    absurd (ed25519_once bytes (Ok first) (Err second) is_first is_second)
+ed25519_key_once bytes (Err first) (Ok second) is_first is_second =
+    absurd (ed25519_once bytes (Err first) (Ok second) is_first is_second)
+ed25519_key_once _ (Err _) (Err _) _ _ = refl
+
+answered_once : (form : Form) (bytes : List ℕ) (first second : Answer)
+    → IsAnswer form bytes first
+    → IsAnswer form bytes second
+    → AreOneAnswer first second
+answered_once Unsupported _ first second is_first is_second = equal_answers first second (is_first ∙ sym is_second)
+answered_once OfRsa bytes first second is_first is_second = go (integer_pair_of (record { now = bytes })) refl where
+  go : (numbers : Result (RefValue (List ℕ) × RefValue (List ℕ)) error-DerError)
+      → integer_pair_of (record { now = bytes }) ≡ numbers
+      → AreOneAnswer first second
+  go (Err _) are = equal_answers first second ((rw are at is_first) ∙ sym (rw are at is_second))
+  go (Ok (modulus, exponent)) are =
+      let (first_key, first_from, first_is) = rw are at is_first in
+      let (second_key, second_from, second_is) = rw are at is_second in
+      rw (first_is, second_is)
+        (rsa_once (of_big_endian modulus.now) (of_big_endian exponent.now) first_key second_key first_from second_from)
+answered_once (OfCurve curve) bytes first second is_first is_second =
+    let (first_key, first_from, first_is) = is_first in
+    let (second_key, second_from, second_is) = is_second in
+    let one = ecdsa_once curve bytes first_key second_key first_from second_from in
+    equal_answers first second (first_is ∙ ap ecdsa_answer one ∙ sym second_is)
+answered_once OfEd25519 bytes first second is_first is_second = go (eqb (length bytes) 32) refl where
+  go : (is_long : Bool) → eqb (length bytes) 32 ≡ is_long → AreOneAnswer first second
+  go false is = equal_answers first second ((rw is at is_first) ∙ sym (rw is at is_second))
+  go true is =
+      let (first_key, first_from, first_is) = rw is at is_first in
+      let (second_key, second_from, second_is) = rw is at is_second in
+      rw (first_is, second_is) (ed25519_key_once bytes first_key second_key first_from second_from)
+
+in_octets_once : (unused : ℕ) (first second : Answer)
+    → AreOneAnswer first second
+    → AreOneAnswer (in_whole_octets unused first) (in_whole_octets unused second)
+in_octets_once unused (Ok (some first)) (Ok (some second)) one =
+    elim (eqb unused 0) as (λ are_whole.
+      AreOneAnswer (cond are_whole (Ok (some first)) (Err InvalidPublicKey))
+        (cond are_whole (Ok (some second)) (Err InvalidPublicKey)))
+      [ | true ↦ one | false ↦ refl ]
+in_octets_once _ (Ok none) (Ok none) _ = tt
+in_octets_once _ (Err _) (Err _) one = one
+in_octets_once _ (Ok (some _)) (Ok none) one = absurd one
+in_octets_once _ (Ok none) (Ok (some _)) one = absurd one
+in_octets_once _ (Ok _) (Err _) one = absurd one
+in_octets_once _ (Err _) (Ok _) one = absurd one
+
+-- ---- The certificate
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  concluded_once : (bytes : List ℕ) (envelope : Envelope) (claims : Claims) (after : reader-Reader)
+      (first second : Answer)
+      → AreOneAnswer first second
+      → AreOneCertificate (and_then (answer_at first after) (with_key bytes envelope claims))
+        (and_then (answer_at second after) (with_key bytes envelope claims))
+  concluded_once bytes envelope claims after (Ok first) (Ok second) one =
+      go (said_by after) refl (in_certificate (signature_algorithm envelope.algorithm)) refl where
+    go : (said : Result extensions-Extensions certificate_error-CertificateError) → said_by after ≡ said
+        → (algorithm : Result (Option algorithm-SignatureAlgorithm) certificate_error-CertificateError)
+        → in_certificate (signature_algorithm envelope.algorithm) ≡ algorithm
+        → AreOneCertificate (with_key bytes envelope claims (first, after))
+          (with_key bytes envelope claims (second, after))
+    go (Err _) is_said _ _ = rw is_said refl
+    go (Ok _) is_said (Err _) is_algorithm = rw (is_said, is_algorithm) refl
+    go (Ok _) is_said (Ok _) is_algorithm = rw (is_said, is_algorithm) (refl, one)
+  concluded_once _ _ _ _ (Err _) (Err _) one = λ i. one i
+  concluded_once _ _ _ _ (Ok _) (Err _) one = absurd one
+  concluded_once _ _ _ _ (Err _) (Ok _) one = absurd one
+
+  -- Two results for the same bytes are the same error or one certificate, up to what the contracts of the packages of
+  -- the algorithms leave open of a key.
+  pub one_certificate : (bytes : RefValue (List ℕ))
+      (first second : Result certificate-Certificate certificate_error-CertificateError)
+      → IsCertificate bytes first
+      → IsCertificate bytes second
+      → AreOneCertificate first second
+  one_certificate bytes first second = go (before_key bytes) where
+    from_keys : (envelope : Envelope) (claims : Claims) (at_key : reader-Reader)
+        (first second : Parsed (Option public_key-PublicKey) certificate_error-CertificateError)
+        (info : Parsed (algorithm-AlgorithmIdentifier × bit_string-BitString) error-DerError)
+        → key_info at_key ≡ info
+        → IsKeyIn at_key first
+        → IsKeyIn at_key second
+        → AreOneCertificate (and_then first (with_key bytes.now envelope claims))
+          (and_then second (with_key bytes.now envelope claims))
+    from_keys envelope claims at_key first second (Err _) is_info is_first is_second =
+        rw (rw is_info at is_first, rw is_info at is_second) refl
+    from_keys envelope claims at_key first second (Ok ((identifier, bits), after)) is_info is_first is_second =
+        let (first_answer, first_from, first_is) = rw is_info at is_first in
+        let (second_answer, second_from, second_is) = rw is_info at is_second in
+        rw (first_is, second_is)
+          (concluded_once bytes.now envelope claims after
+            (in_whole_octets bits.unused_bits first_answer) (in_whole_octets bits.unused_bits second_answer)
+            (in_octets_once bits.unused_bits first_answer second_answer
+              (answered_once (form_of identifier) bits.bytes.now first_answer second_answer first_from second_from)))
+
+    go : (found : Parsed (Envelope × Claims) certificate_error-CertificateError)
+        → IsConcluded bytes.now found first
+        → IsConcluded bytes.now found second
+        → AreOneCertificate first second
+    go (Err _) is_first is_second = rw (is_first, is_second) refl
+    go (Ok ((envelope, claims), at_key)) (first_key, first_in, is_first) (second_key, second_in, is_second) =
+        rw (is_first, is_second)
+          (from_keys envelope claims at_key first_key second_key (key_info at_key) refl first_in second_in)
