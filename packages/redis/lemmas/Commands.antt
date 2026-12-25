@@ -1,0 +1,143 @@
+-- The bytes of a command hold its parts and nothing else, whatever bytes the parts are of.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Numbers.Decimal use few_digits, is_numeral
+from Rattle.core.specs.Numbers.Decimal use AreDigits, digits_within, of_natural, value_after
+from Rattle.core.specs.Sequences.Slice.Nested use flattened
+from Rattle.rattlebell__redis.specs.Decoding use Decoder, Reads, most_bytes
+from Rattle.rattlebell__redis.specs.Lemmas.Numbers use written_natural
+from Rattle.rattlebell__redis.specs.Lemmas.RoundTrip use StartsFrame, frame_round
+from Rattle.rattlebell__redis.specs.Spelling use
+    Says, SpellAll, SpellsFrame, as_aggregate, as_reply, as_string, no_items, one_more
+from Rattle.rattlebell__redis.specs.Wire use
+    Element, Line, aggregate, element_of, line, line_of, sent, sent_part, string, type_of, whole
+from Rattle.rattlebell__redis.types use
+    decode-Aggregate, decode-Frame, decode-Text, decode-Type, limits-Limits, reply-Reply,
+    reply-Reply-list-back
+from RattleGenerated.Prelude use Ok, ThisTarget
+from native.List use drop, drop_left, length, lengths, take, take_left
+from std.List use List, [], append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+few_within : (fuel n : ℕ) → length (digits_within fuel n) ≤ suc fuel
+few_within zero n = grind
+few_within (suc fuel) n = grind (few_within fuel (n / 10), lengths)
+
+at_most_twenty : (n : ℕ) → n < 2 ^ 64 → length (of_natural n) ≤ 20
+at_most_twenty n small = grind only (few_digits 19 n (grind only small), few_within 19 n)
+
+digits_end : (room : ℕ) (digits rest : List ℕ) → AreDigits digits → length digits < room
+    → line_of room (digits ++ 13 ∷ 10 ∷ rest) ≡ whole digits rest
+digits_end zero _ _ _ fits = absurd (grind only fits)
+digits_end (suc room) [] rest _ _ = refl
+digits_end (suc room) (byte ∷ digits) rest (is_digit, others) fits =
+    grind (is_digit, digits_end room digits rest others (grind only fits))
+
+abbrev held_by : Line → List ℕ
+held_by (whole held _) = held
+held_by _ = []
+
+abbrev left_by : Line → List ℕ
+left_by (whole _ rest) = rest
+left_by _ = []
+
+number_once : (one other : ℕ) (rest rest' : List ℕ)
+    → of_natural one ++ 13 ∷ 10 ∷ rest ≡ of_natural other ++ 13 ∷ 10 ∷ rest'
+    → (one ≡ other) × (rest ≡ rest')
+number_once one other rest rest' same =
+    let room : ℕ = suc (length (of_natural one) + length (of_natural other)) in
+    let read : whole (of_natural one) rest ≡ whole (of_natural other) rest' =
+      sym (digits_end room (of_natural one) rest (is_numeral one).1 (grind))
+        ∙ ap (line_of room) same
+        ∙ digits_end room (of_natural other) rest' (is_numeral other).1 (grind) in
+    (sym (is_numeral one).2 ∙ ap (λ it. value_after 0 (held_by it)) read ∙ (is_numeral other).2, ap left_by read)
+
+part_shown : (part rest : List ℕ)
+    → sent_part part ++ rest ≡ 36 ∷ (of_natural (length part) ++ 13 ∷ 10 ∷ (part ++ 13 ∷ 10 ∷ rest))
+part_shown part rest = grind (append_assoc)
+
+part_once : (one other rest rest' : List ℕ) → sent_part one ++ rest ≡ sent_part other ++ rest'
+    → (one ≡ other) × (rest ≡ rest')
+part_once one other rest rest' same =
+    let shown = sym (part_shown one rest) ∙ same ∙ part_shown other rest' in
+    let (size, left) =
+      number_once (length one) (length other) (one ++ 13 ∷ 10 ∷ rest) (other ++ 13 ∷ 10 ∷ rest')
+        (ap (drop 1) shown) in
+    (sym (take_left one (13 ∷ 10 ∷ rest)) ∙ (λ i. take (size i) (left i)) ∙ take_left other (13 ∷ 10 ∷ rest'),
+      ap (drop 2) (sym (drop_left one (13 ∷ 10 ∷ rest)) ∙ (λ i. drop (size i) (left i))
+        ∙ drop_left other (13 ∷ 10 ∷ rest')))
+
+parts_once : (one other : List (List ℕ)) (rest rest' : List ℕ) → length one ≡ length other
+    → flattened (map sent_part one) ++ rest ≡ flattened (map sent_part other) ++ rest'
+    → (one ≡ other) × (rest ≡ rest')
+parts_once [] [] _ _ _ same = (refl, same)
+parts_once [] (_ ∷ _) _ _ size _ = absurd (grind only size)
+parts_once (_ ∷ _) [] _ _ size _ = absurd (grind only size)
+parts_once (first ∷ one) (first' ∷ other) rest rest' size same =
+    let (part, left) = part_once first first' (flattened (map sent_part one) ++ rest)
+      (flattened (map sent_part other) ++ rest') (grind (same, append_assoc)) in
+    let (parts, after) = parts_once one other rest rest' (grind only size) left in
+    ((λ i. part i ∷ parts i), after)
+
+-- Bytes that start with a command start with no other, whatever follows either, so none ends early or starts another.
+pub command_once : (one other : List (List ℕ)) (rest rest' : List ℕ) → sent one ++ rest ≡ sent other ++ rest'
+    → (one ≡ other) × (rest ≡ rest')
+command_once one other rest rest' same =
+    let shown : (parts : List (List ℕ)) (rest : List ℕ)
+        → sent parts ++ rest
+          ≡ 42 ∷ (of_natural (length parts) ++ 13 ∷ 10 ∷ (flattened (map sent_part parts) ++ rest)) =
+      λ parts rest. grind (append_assoc) in
+    let (size, left) =
+      number_once (length one) (length other) (flattened (map sent_part one) ++ rest)
+        (flattened (map sent_part other) ++ rest') (ap (drop 1) (sym (shown one rest) ∙ same ∙ shown other rest')) in
+    parts_once one other rest rest' size left
+
+-- The array of these parts, each a bulk string.
+abbrev pub as_array : (parts : List (List ℕ)) → reply-Reply
+as_array parts = reply-Reply.Array (reply-Reply-list-back (map reply-Reply.Bulk parts))
+
+abbrev pub AreShort : (parts : List (List ℕ)) → Type 0
+AreShort [] = Unit {0}
+AreShort (part ∷ rest) = (length part < 2 ^ 64) × AreShort rest
+
+mod _ (limits : limits-Limits) (long_enough : 20 ≤ limits.max_line_bytes) where
+  says_number : (type_byte n : ℕ) (type : decode-Type) (element : Element) → n < 2 ^ 64
+      → type_of type_byte ≡ some type → element_of type (of_natural n) ≡ element
+      → Says limits (line type_byte (of_natural n)) element
+  says_number type_byte n type element small is_type is =
+      (type_byte, type, of_natural n, [], refl, is_type,
+        digits_end (limits.max_line_bytes + 1) (of_natural n) [] (is_numeral n).1
+          (grind only (long_enough, at_most_twenty n small)),
+        is)
+
+  parts_spelled : (parts : List (List ℕ)) → AreShort parts
+      → SpellAll limits 1 (length parts) 0 (flattened (map sent_part parts)) (map reply-Reply.Bulk parts)
+  parts_spelled [] _ = no_items
+  parts_spelled (part ∷ parts) (small, others) =
+      one_more
+        (as_string (says_number 36 (length part) (decode-Type.Text decode-Text.Bulk)
+          (string decode-Text.Bulk (length part)) small refl (grind (written_natural (length part) small))) refl)
+        (parts_spelled parts others)
+
+  -- A command is written as the array of its parts. Their count and their lengths are those of a `Vec`, so they are
+  -- below 2^64.
+  pub command_spelled : (parts : List (List ℕ)) → 0 < limits.max_depth → length parts < 2 ^ 64 → AreShort parts
+      → SpellsFrame limits (length parts) (sent parts) (decode-Frame.Reply (as_array parts))
+  command_spelled parts deep few small =
+      grind (as_reply (as_aggregate
+        (says_number 42 (length parts) (decode-Type.Aggregate decode-Aggregate.Array)
+          (aggregate decode-Aggregate.Array (length parts)) few refl (grind (written_natural (length parts) few)))
+        deep (parts_spelled parts small) refl))
+
+-- A reader that is at the start of a frame and whose limits leave room reads the parts of the command, and stands
+-- where the bytes after it start.
+pub command_read : ⦃this_target : ThisTarget⦄ (it : Decoder) (parts : List (List ℕ)) (rest : List ℕ)
+    → StartsFrame it → it.inbox.text ≡ sent parts ++ rest
+    → 20 ≤ it.limits.max_line_bytes → 0 < it.limits.max_depth
+    → length parts < 2 ^ 64 → AreShort parts
+    → length parts ≤ it.limits.max_elements → length (sent parts) ≤ most_bytes it.limits
+    → (after : Decoder) × Reads it (Ok (some (decode-Frame.Reply (as_array parts)))) after
+      × (after.inbox.text ≡ rest) × StartsFrame after × (after.limits ≡ it.limits)
+command_read it parts rest starts at long_enough deep few small fits short_enough =
+    frame_round it (sent parts) rest (length parts) (decode-Frame.Reply (as_array parts)) starts at
+      (command_spelled it.limits long_enough parts deep few small) fits short_enough

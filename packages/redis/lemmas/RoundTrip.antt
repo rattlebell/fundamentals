@@ -1,0 +1,501 @@
+-- A frame that is written within the limits is read as itself, and takes exactly its bytes.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.rattlebell__redis.specs.Decoding use
+    Answer, Decoder, Moves, Reads, ReadsAfter, Step, close, frame_ended, fresh_decoder, gives, goes, heard, holds,
+    innermost, is_push, most_bytes, next_move, placed, read_bytes, read_element, received
+from Rattle.rattlebell__redis.specs.Lemmas.Decoding use by_innermost, innermost_pushed
+from Rattle.rattlebell__redis.specs.Lemmas.Lines use extended, line_extended
+from Rattle.rattlebell__redis.specs.Running use Runs, answers, goes_on
+from Rattle.rattlebell__redis.specs.Spelling use
+    IsWhole, Says, SpellAll, Spells, SpellsAttribute, SpellsFrame, after_attribute, as_aggregate, as_push, as_reply,
+    as_string, attribute, attribute_first, in_line, no_items, one_more
+from Rattle.rattlebell__redis.specs.Wire use
+    Element, aggregate, failure, gathered, invalid, line_break, line_of, parts, scalar, string, text_of_kind, whole
+from Rattle.rattlebell__redis.types use
+    decode-Aggregate, decode-Frame, decode-Open, decode-Text, limits-Limits, reply-Reply
+from RattleGenerated.Prelude use Ok, ThisTarget, usize_bits
+from RattleStatements.ThisTarget use usize_bits_cases
+from native.Bool use leb, ltb
+from native.List use drop, drop-drop, drop_left, length, length-append, lengths, take, take_left
+from std.Bool use false, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub with_items : (last : decode-Open) → List reply-Reply → decode-Open
+with_items last items = record last { items = last.items ++ items }
+
+pub read_more : (start offset count : ℕ) → start < 2 ^ 64 → offset < 2 ^ 64
+    → (offset + 2 ^ 64 - start) % 2 ^ 64 + count < 2 ^ 64
+    → ((offset + count) % 2 ^ 64 + 2 ^ 64 - start) % 2 ^ 64 ≡ (offset + 2 ^ 64 - start) % 2 ^ 64 + count
+read_more start offset count small small' fits = grind (small, small', fits)
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  most_is_small : 2 ^ (usize_bits - 1) - 1 < 2 ^ 64
+  most_is_small = elim usize_bits_cases [
+    | inl is ↦ subst (λ bits. 2 ^ (bits - 1) - 1 < 2 ^ 64) (sym is) (grind)
+    | inr is ↦ subst (λ bits. 2 ^ (bits - 1) - 1 < 2 ^ 64) (sym is) (grind)
+  ]
+
+  pub most_fits : (limits : limits-Limits) → (most_bytes limits ≤ limits.max_frame_bytes) × (most_bytes limits < 2 ^ 64)
+  most_fits limits = by_bool (leb limits.max_frame_bytes (2 ^ (usize_bits - 1) - 1))
+      (λ e. (grind only e, grind only (e, most_is_small)))
+      (λ e. (grind only e, grind only (e, most_is_small)))
+
+  -- The innermost aggregate, if there is one, waits for an element.
+  abbrev HasRoom : List decode-Open → Type 0
+  HasRoom opens = elim (innermost opens) [ some (_, last) ↦ length last.items < last.count | none ↦ Unit {0} ]
+
+  room_reads : (it : Decoder) → HasRoom it.«open» → next_move it ≡ read_element it
+  room_reads it room = by_innermost it.«open»
+      (λ is. grind only is.0)
+      (λ around last is.
+        let fewer : length last.items < last.count =
+          subst (λ it. elim it [ some (_, last) ↦ length last.items < last.count | none ↦ Unit {0} ]) is room in
+        grind only (is, fewer))
+
+  -- `it` with `count` bytes more read, before `rest`.
+  abbrev passed : (count : ℕ) (rest : List ℕ) → Decoder → Decoder
+  passed count rest it = record it {
+      inbox = record { text = rest; offset = (it.inbox.offset + count) % 2 ^ 64 };
+    }
+
+  header_read : (it : Decoder) (written rest : List ℕ) (element : Element)
+      → Says it.limits written element → it.inbox.text ≡ written ++ rest → it.announced ≡ none → HasRoom it.«open»
+      → read_bytes it + length written ≤ it.limits.max_frame_bytes
+      → next_move it ≡ heard element it.inbox.offset (passed (length written) rest it)
+  header_read it written rest element (type_byte, type, held, _, is, typed, ends, says) at due room fits =
+      let size : length written ≡ length held + 3 = grind (lengths, is) in
+      let text : it.inbox.text ≡ type_byte ∷ (held ++ line_break) ++ rest = at ∙ ap (λ it. it ++ rest) is in
+      let line : line_of (it.limits.max_line_bytes + 1) ((held ++ line_break) ++ rest) ≡ whole held rest =
+        line_extended _ (held ++ line_break) rest (λ e. grind only (e, ends)) ∙ ap (extended rest) ends in
+      let left : drop (length held + 3) it.inbox.text ≡ rest =
+        ap (drop (length held + 3)) at ∙ ap (λ count. drop count (written ++ rest)) (sym size)
+          ∙ drop_left written rest in
+      room_reads it room ∙ grind only (due, text, typed, line, size, left, says, fits)
+
+  content_read : (it : Decoder) (content rest : List ℕ) (kind : decode-Text) (offset : ℕ)
+      → it.inbox.text ≡ (content ++ line_break) ++ rest
+      → it.announced ≡ some (record { kind = kind; length = length content; offset = offset }) → HasRoom it.«open»
+      → next_move it
+        ≡ heard (text_of_kind kind content) offset (record (passed (length content + 2) rest it) { announced = none })
+  content_read it content rest kind offset at due room =
+      let text : it.inbox.text ≡ content ++ 13 ∷ 10 ∷ rest = at ∙ append_assoc content line_break rest in
+      let taken : take (length content) it.inbox.text ≡ content =
+        ap (take (length content)) text ∙ take_left content (13 ∷ 10 ∷ rest) in
+      let after : drop (length content) it.inbox.text ≡ 13 ∷ 10 ∷ rest =
+        ap (drop (length content)) text ∙ drop_left content (13 ∷ 10 ∷ rest) in
+      let left : drop (length content + 2) it.inbox.text ≡ rest =
+        sym (drop-drop 2 (length content) it.inbox.text) ∙ ap (drop 2) after in
+      let enough : length content + 2 ≤ length it.inbox.text = grind (lengths, text) in
+      room_reads it room ∙ grind only (due, taken, after, left, enough)
+
+  -- `it` with `count` bytes more read, before `rest`, and `elements` more announced.
+  abbrev advanced : (count elements : ℕ) (rest : List ℕ) → Decoder → Decoder
+  advanced count elements rest it = record (passed count rest it) { elements = it.elements + elements }
+
+  none_more : (count : ℕ) (rest : List ℕ) (it : Decoder) → passed count rest it ≡ advanced count 0 rest it
+  none_more count rest it = grind
+
+mod _ ⦃this_target : ThisTarget⦄ (limits : limits-Limits) where
+  -- `it` stands before `written` and `rest`, with `depth` aggregates open, and the limits leave room for `written`.
+  record Stands (depth elements : ℕ) (written rest : List ℕ) (it : Decoder) : Type 0 where
+    limited : it.limits ≡ limits
+    at : it.inbox.text ≡ written ++ rest
+    nothing_due : it.announced ≡ none
+    is_deep : length it.«open» ≡ depth
+    fits : read_bytes it + length written ≤ most_bytes it.limits
+    is_counted : it.elements + elements ≤ it.limits.max_elements
+    is_offset : it.inbox.offset < 2 ^ 64
+    starts : it.frame_offset < 2 ^ 64
+
+  bytes_passed : (count : ℕ) (rest : List ℕ) (it : Decoder) → it.frame_offset < 2 ^ 64 → it.inbox.offset < 2 ^ 64
+      → read_bytes it + count ≤ most_bytes it.limits → read_bytes (passed count rest it) ≡ read_bytes it + count
+  bytes_passed count rest it starts is_offset fits =
+      read_more it.frame_offset it.inbox.offset count starts is_offset (grind only (fits, (most_fits it.limits).1))
+
+  -- After the first part of what is written, it stands before the second.
+  stands_after : (depth elements more : ℕ) (one two rest : List ℕ) (it : Decoder)
+      → Stands depth (elements + more) (one ++ two) rest it
+      → Stands depth more two rest (advanced (length one) elements (two ++ rest) it)
+  stands_after depth elements more one two rest it stands =
+      let sizes : length (one ++ two) ≡ length one + length two = grind (lengths) in
+      let fits : read_bytes it + length one ≤ most_bytes it.limits = grind only (stands.fits, sizes) in
+      let bytes = bytes_passed (length one) (two ++ rest) it stands.starts stands.is_offset fits in
+      record {
+        limited = stands.limited;
+        at = refl;
+        nothing_due = stands.nothing_due;
+        is_deep = stands.is_deep;
+        fits = grind only (stands.fits, sizes, bytes);
+        is_counted = grind only (stands.is_counted);
+        is_offset = grind;
+        starts = stands.starts;
+      }
+
+  advanced_twice : (one two elements more : ℕ) (between rest : List ℕ) (it : Decoder)
+      → advanced two more rest (advanced one elements between it) ≡ advanced (one + two) (elements + more) rest it
+  advanced_twice one two elements more between rest it = grind
+
+  -- What `answer` and `after` a run comes to that goes on after a step.
+  abbrev Continues : Option Answer × Decoder → (answer : Answer) → (after : Decoder) → Type 0
+  Continues (some given, next) answer after = (given ≡ answer) × (next ≡ after)
+  Continues (none, next) answer after = Runs Step next answer after
+
+  continued : (it : Decoder) (came : Option Answer × Decoder) (answer : Answer) (after : Decoder)
+      → Step it came.0 came.1 → Continues came answer after → Runs Step it answer after
+  continued it (some given, next) answer after step (same, same') =
+      answers (subst (λ next. Step it (some answer) next) same' (subst (λ given. Step it (some given) next) same step))
+  continued it (none, next) answer after step rest = goes_on step rest
+
+  whole_moves : (element : Element) (reply : reply-Reply) (offset : ℕ) (it before : Decoder)
+      → IsWhole element reply
+      → Moves (heard element offset it) before ((placed reply it).0) ((placed reply it).1)
+  whole_moves (scalar _) reply offset it before is = ap (λ reply. placed reply it) is
+  whole_moves (failure written) reply offset it before (error, decoded, is) =
+      (error, decoded, ap (λ reply. placed reply it) is)
+  whole_moves (string _ _) _ _ _ _ never = absurd never
+  whole_moves (aggregate _ _) _ _ _ _ never = absurd never
+  whole_moves (invalid _) _ _ _ _ never = absurd never
+
+  goes_to : (it next : Decoder) {answer : Answer} {after : Decoder}
+      → next_move it ≡ goes next → Runs Step next answer after → Runs Step it answer after
+  goes_to it next is rest = goes_on (subst (λ move. Moves move it none next) (sym is) (refl, refl)) rest
+
+  holds_to : (it next : Decoder) (reply : reply-Reply) {answer : Answer} {after : Decoder}
+      → next_move it ≡ holds reply next → Continues (placed reply next) answer after → Runs Step it answer after
+  holds_to it next reply {answer = answer} {after = after} is rest =
+      continued it (placed reply next) answer after
+        (subst (λ move. Moves move it ((placed reply next).0) ((placed reply next).1)) (sym is) refl) rest
+
+  gives_to : (it next after : Decoder) (frame : decode-Frame)
+      → next_move it ≡ gives frame next → next ≡ after → Runs Step it (Ok (some frame)) after
+  gives_to it next after frame is same =
+      answers (subst (λ move. Moves move it (some (Ok (some frame))) after) (sym is) (refl, sym same))
+
+  whole_to : (it next : Decoder) (element : Element) (offset : ℕ) (reply : reply-Reply)
+      {answer : Answer} {after : Decoder}
+      → next_move it ≡ heard element offset next → IsWhole element reply
+      → Continues (placed reply next) answer after → Runs Step it answer after
+  whole_to it next element offset reply {answer = answer} {after = after} is says rest =
+      continued it (placed reply next) answer after
+        (subst (λ move. Moves move it ((placed reply next).0) ((placed reply next).1)) (sym is)
+          (whole_moves element reply offset next it says)) rest
+
+  not_push : (kind : decode-Aggregate) (items : List reply-Reply) (reply : reply-Reply)
+      → gathered kind items ≡ some reply → is_push kind ≡ false
+  not_push decode-Aggregate.Array _ _ _ = refl
+  not_push decode-Aggregate.Set _ _ _ = refl
+  not_push decode-Aggregate.Map _ _ _ = refl
+  not_push decode-Aggregate.Push _ _ is = absurd (grind only is)
+  not_push decode-Aggregate.Attribute _ _ _ = refl
+
+  close_whole : (kind : decode-Aggregate) (count offset : ℕ) (items : List reply-Reply) (reply : reply-Reply)
+      (it : Decoder) → gathered kind items ≡ some reply
+      → close (record { kind = kind; count = count; items = items; offset = offset }) it ≡ holds reply it
+  close_whole decode-Aggregate.Array _ _ _ _ _ is = grind only is
+  close_whole decode-Aggregate.Set _ _ _ _ _ is = grind only is
+  close_whole decode-Aggregate.Map _ _ _ _ _ is = grind only is
+  close_whole decode-Aggregate.Push _ _ _ _ _ is = absurd (grind only is)
+  close_whole decode-Aggregate.Attribute _ _ _ _ _ is = absurd (grind only is)
+
+  abbrev opened_at : decode-Aggregate → (count offset : ℕ) → List reply-Reply → decode-Open
+  opened_at kind count offset items = record { kind = kind; count = count; items = items; offset = offset }
+
+  abbrev with_open : List decode-Open → Decoder → Decoder
+  with_open opens it = record it { «open» = opens }
+
+  aggregate_opens : (it : Decoder) {depth count elements : ℕ} (header written rest : List ℕ) (kind : decode-Aggregate)
+      → Says limits header (aggregate kind count) → depth < limits.max_depth
+      → Stands depth (parts kind count + elements) (header ++ written) rest it → HasRoom it.«open»
+      → (is_push kind && ltb 0 (length it.«open»)) ≡ false
+      → next_move it
+        ≡ goes (with_open (it.«open» ++ [ opened_at kind (parts kind count) it.inbox.offset [] ])
+          (advanced (length header) (parts kind count) (written ++ rest) it))
+  aggregate_opens it {count = count} header written rest kind says shallow stands room alone =
+      let sizes : length (header ++ written) ≡ length header + length written = grind (lengths) in
+      let small = (most_fits it.limits).0 in
+      header_read it header (written ++ rest) (aggregate kind count)
+          (subst (λ limits. Says limits header (aggregate kind count)) (sym stands.limited) says)
+          (stands.at ∙ append_assoc header written rest) stands.nothing_due room
+          (grind only (stands.fits, sizes, small))
+        ∙ grind only (alone, shallow, stands.limited, stands.is_deep, stands.is_counted)
+
+  full_closes : (it : Decoder) (around : List decode-Open) (last : decode-Open)
+      → length last.items ≡ last.count
+      → next_move (with_open (around ++ [ last ]) it) ≡ close last (with_open around it)
+  full_closes it around last full = grind only (innermost_pushed around last, full)
+
+  stands_first : (depth elements more : ℕ) (one two rest : List ℕ) (it : Decoder)
+      → Stands depth (elements + more) (one ++ two) rest it → Stands depth elements one (two ++ rest) it
+  stands_first depth elements more one two rest it stands =
+      let sizes : length (one ++ two) ≡ length one + length two = grind (lengths) in
+      record {
+        limited = stands.limited;
+        at = stands.at ∙ append_assoc one two rest;
+        nothing_due = stands.nothing_due;
+        is_deep = stands.is_deep;
+        fits = grind only (stands.fits, sizes);
+        is_counted = grind only (stands.is_counted);
+        is_offset = stands.is_offset;
+        starts = stands.starts;
+      }
+
+  stands_with : (depth deep elements : ℕ) (written rest : List ℕ) (it : Decoder) (opens : List decode-Open)
+      → length opens ≡ deep → Stands depth elements written rest it
+      → Stands deep elements written rest (with_open opens it)
+  stands_with depth deep elements written rest it opens is stands = record {
+      limited = stands.limited;
+      at = stands.at;
+      nothing_due = stands.nothing_due;
+      is_deep = is;
+      fits = stands.fits;
+      is_counted = stands.is_counted;
+      is_offset = stands.is_offset;
+      starts = stands.starts;
+    }
+
+  advanced_both : (one two : List ℕ) (elements more : ℕ) (between rest : List ℕ) (it : Decoder)
+      → advanced (length two) more rest (advanced (length one) elements between it)
+        ≡ advanced (length (one ++ two)) (elements + more) rest it
+  advanced_both one two elements more between rest it =
+      advanced_twice (length one) (length two) elements more between rest it
+        ∙ ap (λ count. advanced count (elements + more) rest it) (sym (length-append one two))
+
+  room_in : (opens around : List decode-Open) (last : decode-Open)
+      → innermost opens ≡ some (around, last) → length last.items < last.count → HasRoom opens
+  room_in opens around last is fewer = rw is fewer
+
+  items_count : {limits : limits-Limits} {depth count elements : ℕ} {written : List ℕ} {items : List reply-Reply}
+      → SpellAll limits depth count elements written items → length items ≡ count
+  items_count no_items = refl
+  items_count (one_more _ others) = ap suc (items_count others)
+
+  -- An aggregate opens, takes its items as `reads` says, and closes in `last`.
+  aggregate_read : (it : Decoder) {depth count elements : ℕ} {header written : List ℕ} (kind : decode-Aggregate)
+      {items : List reply-Reply} (rest : List ℕ) (answer : Answer) (after : Decoder)
+      → Says limits header (aggregate kind count) → depth < limits.max_depth
+      → SpellAll limits (suc depth) (parts kind count) elements written items
+      → Stands depth (parts kind count + elements) (header ++ written) rest it → HasRoom it.«open»
+      → (is_push kind && ltb 0 (length it.«open»)) ≡ false
+      → (reads : (inside : Decoder) (last : decode-Open)
+          → Stands (suc depth) elements written rest inside
+          → inside.«open» ≡ it.«open» ++ [ last ] → length last.items + parts kind count ≡ last.count
+          → Runs Step
+              (with_open (it.«open» ++ [ with_items last items ]) (advanced (length written) elements rest inside))
+              answer after
+          → Runs Step inside answer after)
+      → ((last : Decoder)
+          → next_move last ≡ close (opened_at kind (parts kind count) it.inbox.offset items)
+              (advanced (length (header ++ written)) (parts kind count + elements) rest it)
+          → Runs Step last answer after)
+      → Runs Step it answer after
+  aggregate_read it {depth = depth} {count = count} {elements = elements} {header = header} {written = written} kind
+      {items = items} rest answer after says shallow spelled stands room alone reads next =
+      let opened = opened_at kind (parts kind count) it.inbox.offset [] in
+      let mid = advanced (length header) (parts kind count) (written ++ rest) it in
+      let inside = with_open (it.«open» ++ [ opened ]) mid in
+      let ends = advanced (length written) elements rest mid in
+      goes_to it inside (aggregate_opens it header written rest kind says shallow stands room alone)
+        (reads inside opened
+          (stands_with depth (suc depth) elements written rest mid (it.«open» ++ [ opened ])
+            (grind (lengths, stands.is_deep))
+            (stands_after depth (parts kind count) elements header written rest it stands))
+          refl (omega)
+          (next (with_open (it.«open» ++ [ with_items opened items ]) ends)
+            (full_closes ends it.«open» (with_items opened items) (items_count spelled)
+              ∙ ap (close (with_items opened items))
+                  (advanced_both header written (parts kind count) elements (written ++ rest) rest it))))
+
+  mutual
+    reply_read : (it : Decoder) {depth elements : ℕ} {written : List ℕ} {reply : reply-Reply} (rest : List ℕ)
+        (answer : Answer) (after : Decoder)
+        → Spells limits depth elements written reply → Stands depth elements written rest it → HasRoom it.«open»
+        → Continues (placed reply (advanced (length written) elements rest it)) answer after
+        → Runs Step it answer after
+    reply_read it {written = written} {reply = reply} rest answer after (in_line {element = element} says is)
+        stands room next =
+        whole_to it (passed (length written) rest it) element it.inbox.offset reply
+          (header_read it written rest element
+            (subst (λ limits. Says limits written element) (sym stands.limited) says) stands.at stands.nothing_due room
+            (grind only (stands.fits, (most_fits it.limits).0)))
+          is (subst (λ it. Continues (placed reply it) answer after) (sym (none_more (length written) rest it)) next)
+    reply_read it {depth = depth} {reply = reply} rest answer after
+        (as_string {header = header} {content = content} {kind = kind} says is) stands room next =
+        let tail = content ++ line_break in
+        let spelled : header ++ content ++ line_break ≡ header ++ tail = append_assoc header content line_break in
+        let stands' : Stands depth (0 + 0) (header ++ tail) rest it =
+          subst (λ written. Stands depth 0 written rest it) spelled stands in
+        let first = stands_first depth 0 0 header tail rest it stands' in
+        let second = stands_after depth 0 0 header tail rest it stands' in
+        let mid : Decoder = passed (length header) (tail ++ rest) it in
+        let size : length tail ≡ length content + 2 = grind (lengths) in
+        let same : advanced (length header) 0 (tail ++ rest) it ≡ mid =
+          sym (none_more (length header) (tail ++ rest) it) in
+        let fits : read_bytes mid + length tail ≤ most_bytes it.limits =
+          subst (λ it. read_bytes it + length tail ≤ most_bytes it.limits) same second.fits in
+        let due : Decoder = record mid {
+            announced = some (record { kind = kind; length = length content; offset = it.inbox.offset });
+          } in
+        let announces : next_move it ≡ goes due =
+          header_read it header (tail ++ rest) (string kind (length content))
+              (subst (λ limits. Says limits header (string kind (length content))) (sym stands.limited) says) first.at
+              stands.nothing_due room (grind only (first.fits, (most_fits it.limits).0))
+            ∙ grind only (fits, size) in
+        let ends : Decoder = record (passed (length content + 2) rest due) { announced = none } in
+        let landed : advanced (length tail) 0 rest (advanced (length header) 0 (tail ++ rest) it) ≡ ends =
+          grind (size, stands.nothing_due) in
+        goes_to it due announces
+          (whole_to due ends (text_of_kind kind content) it.inbox.offset reply
+            (content_read due content rest kind it.inbox.offset refl refl room) is
+            (subst (λ it. Continues (placed reply it) answer after)
+              (ap (λ written. advanced (length written) 0 rest it) spelled
+                ∙ sym (advanced_both header tail 0 0 (tail ++ rest) rest it) ∙ landed) next))
+    reply_read it {depth = depth} {reply = reply} rest answer after
+        (as_aggregate {count = count} {elements = elements} {header = header} {written = written} {kind = kind}
+          {items = items} says shallow spelled whole_one) stands room next =
+        let ends = advanced (length (header ++ written)) (parts kind count + elements) rest it in
+        aggregate_read it kind rest answer after says shallow spelled stands room
+          (grind only (not_push kind items reply whole_one))
+          (λ inside last. items_read inside rest it.«open» last answer after spelled)
+          (λ last closes.
+            holds_to last ends reply
+              (closes ∙ close_whole kind (parts kind count) it.inbox.offset items reply ends whole_one) next)
+    reply_read it {depth = depth} {reply = reply} rest answer after
+        (after_attribute {elements = elements} {more = more} {attribute = dropped} {written = written} spelled others)
+        stands room next =
+        let mid = advanced (length dropped) elements (written ++ rest) it in
+        attribute_read it (written ++ rest) answer after spelled
+          (stands_first depth elements more dropped written rest it stands) room
+          (reply_read mid rest answer after others
+            (stands_after depth elements more dropped written rest it stands) room
+            (subst (λ it. Continues (placed reply it) answer after)
+              (sym (advanced_both dropped written elements more (written ++ rest) rest it)) next))
+
+    items_read : (it : Decoder) {depth count elements : ℕ} {written : List ℕ} {items : List reply-Reply} (rest : List ℕ)
+        (around : List decode-Open) (last : decode-Open) (answer : Answer) (after : Decoder)
+        → SpellAll limits depth count elements written items → Stands depth elements written rest it
+        → it.«open» ≡ around ++ [ last ] → length last.items + count ≡ last.count
+        → Runs Step (with_open (around ++ [ with_items last items ]) (advanced (length written) elements rest it))
+          answer after
+        → Runs Step it answer after
+    items_read it rest around last answer after no_items stands is _ next =
+        subst (λ it. Runs Step it answer after)
+          (grind (is, stands.at, stands.is_offset, append-nil last.items)) next
+    items_read it {depth = depth} rest around last answer after
+        (one_more {count = count} {elements = elements} {more = more} {written = written} {others = others}
+          {item = item} {items = items} spelled spelled_others) stands is counted next =
+        let mid = advanced (length written) elements (others ++ rest) it in
+        let more_items = with_items last [ item ] in
+        let inner : innermost it.«open» ≡ some (around, last) = ap innermost is ∙ innermost_pushed around last in
+        reply_read it (others ++ rest) answer after spelled
+          (stands_first depth elements more written others rest it stands)
+          (room_in it.«open» around last inner (grind only counted))
+          (rw inner
+            (items_read (with_open (around ++ [ more_items ]) mid) rest around more_items answer after spelled_others
+              (stands_with depth depth more others rest mid (around ++ [ more_items ])
+                (grind (lengths, stands.is_deep, is))
+                (stands_after depth elements more written others rest it stands))
+              refl (grind (lengths, counted))
+              (subst (λ it. Runs Step it answer after)
+                (sym (λ i. with_open (around ++ [ record last { items = append_assoc last.items [ item ] items i } ])
+                  (advanced_both written others elements more (others ++ rest) rest it i))) next)))
+
+    attribute_read : (it : Decoder) {depth elements : ℕ} {written : List ℕ} (rest : List ℕ)
+        (answer : Answer) (after : Decoder)
+        → SpellsAttribute limits depth elements written → Stands depth elements written rest it → HasRoom it.«open»
+        → Runs Step (advanced (length written) elements rest it) answer after
+        → Runs Step it answer after
+    attribute_read it {depth = depth} rest answer after
+        (attribute {count = count} {elements = elements} {header = header} {written = written} {items = items}
+          says shallow spelled) stands room next =
+        aggregate_read it decode-Aggregate.Attribute rest answer after says shallow spelled stands room refl
+          (λ inside last. items_read inside rest it.«open» last answer after spelled)
+          (λ last closes. goes_to last _ closes next)
+
+  frame_read : (it : Decoder) {elements : ℕ} {written : List ℕ} {frame : decode-Frame} (rest : List ℕ)
+      → SpellsFrame limits elements written frame → Stands 0 elements written rest it → it.«open» ≡ []
+      → Runs Step it (Ok (some frame)) (frame_ended (passed (length written) rest it))
+  frame_read it rest (as_reply spelled) stands nothing_open =
+      reply_read it rest _ _ spelled stands (rw nothing_open tt) (rw nothing_open (refl, refl))
+  frame_read it rest
+      (as_push {count = count} {elements = elements} {header = header} {written = written} {kind = named}
+        {items = items} {others = others} says shallow spelled is) stands nothing_open =
+      let gone = frame_ended (passed (length (header ++ written)) rest it) in
+      aggregate_read it decode-Aggregate.Push rest _ _ says shallow spelled stands (rw nothing_open tt)
+        (grind only nothing_open) (λ inside last. items_read inside rest it.«open» last _ _ spelled)
+        (λ last closes. gives_to last gone gone (decode-Frame.Push named others) (closes ∙ grind only is) refl)
+  frame_read it rest
+      (attribute_first {elements = elements} {more = more} {written = dropped} {others = written} {frame = frame}
+        spelled others) stands nothing_open =
+      let mid = advanced (length dropped) elements (written ++ rest) it in
+      attribute_read it (written ++ rest) _ _ spelled (stands_first 0 elements more dropped written rest it stands)
+        (rw nothing_open tt)
+        (subst (λ after. Runs Step mid (Ok (some frame)) after)
+          (ap frame_ended (advanced_both dropped written elements more (written ++ rest) rest it))
+          (frame_read mid rest others (stands_after 0 elements more dropped written rest it stands) nothing_open))
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  -- A decoder that met no fault reads by its steps.
+  pub reads_by : (it : Decoder) {answer : Answer} {after : Decoder}
+      → it.fault ≡ none → Runs Step it answer after → Reads it answer after
+  reads_by it {answer = answer} {after = after} is run =
+      subst (λ fault. ReadsAfter fault it answer after) (sym is) run
+
+  pub runs_of : (it : Decoder) {answer : Answer} {after : Decoder}
+      → it.fault ≡ none → Reads it answer after → Runs Step it answer after
+  runs_of it {answer = answer} {after = after} is reads =
+      subst (λ fault. ReadsAfter fault it answer after) is reads
+
+  -- It stands between two frames.
+  pub record StartsFrame (it : Decoder) : Type 0 where
+    pub no_fault : it.fault ≡ none
+    pub nothing_due : it.announced ≡ none
+    pub nothing_open : it.«open» ≡ []
+    pub none_counted : it.elements ≡ 0
+    pub starts_here : it.frame_offset ≡ it.inbox.offset
+    pub is_offset : it.inbox.offset < 2 ^ 64
+
+  -- A frame that is written within the limits is read as itself, and exactly its bytes are taken.
+  pub frame_round : (it : Decoder) (bytes rest : List ℕ) (elements : ℕ) (frame : decode-Frame)
+      → StartsFrame it → it.inbox.text ≡ bytes ++ rest
+      → SpellsFrame it.limits elements bytes frame
+      → elements ≤ it.limits.max_elements → length bytes ≤ most_bytes it.limits
+      → (after : Decoder) × Reads it (Ok (some frame)) after × (after.inbox.text ≡ rest) × StartsFrame after
+        × (after.limits ≡ it.limits)
+  frame_round it bytes rest elements frame starts at spelled few short_enough =
+      let nothing_read : read_bytes it ≡ 0 = grind (starts.starts_here, starts.is_offset) in
+      let stands : Stands it.limits 0 elements bytes rest it = record {
+          limited = refl;
+          at = at;
+          nothing_due = starts.nothing_due;
+          is_deep = grind only (starts.nothing_open);
+          fits = grind only (nothing_read, short_enough);
+          is_counted = grind only (starts.none_counted, few);
+          is_offset = starts.is_offset;
+          starts = grind only (starts.starts_here, starts.is_offset);
+        } in
+      (frame_ended (passed (length bytes) rest it),
+        reads_by it starts.no_fault (frame_read it.limits it rest spelled stands starts.nothing_open),
+        refl,
+        record {
+          no_fault = starts.no_fault;
+          nothing_due = starts.nothing_due;
+          nothing_open = starts.nothing_open;
+          none_counted = refl;
+          starts_here = refl;
+          is_offset = grind;
+        },
+        refl)
+
+  pub fresh_starts : (limits : limits-Limits) (bytes : List ℕ) → StartsFrame ((received bytes (fresh_decoder limits)).1)
+  fresh_starts limits bytes = record {
+      no_fault = refl;
+      nothing_due = refl;
+      nothing_open = refl;
+      none_counted = refl;
+      starts_here = refl;
+      is_offset = grind;
+    }

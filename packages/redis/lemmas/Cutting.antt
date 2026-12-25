@@ -1,0 +1,338 @@
+-- Where the bytes of a stream are cut does not matter to a decoder.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.rattlebell__redis.specs.Decoding use
+    Answer, Decoder, Move, Moves, Reads, Step, close, fails, gives, goes, heard, holds, holds_error, is_line_break,
+    is_push, most_bytes, next_move, past, placed, read_bytes, read_content, read_element, read_header, received, waits
+from Rattle.rattlebell__redis.specs.Lemmas.Decoding use by_innermost, reads_once
+from Rattle.rattlebell__redis.specs.Lemmas.Lines use line_extended
+from Rattle.rattlebell__redis.specs.Lemmas.RoundTrip use reads_by, runs_of
+from Rattle.rattlebell__redis.specs.Lemmas.Turns use HasGone, kept, line_is, move_next, next_of
+from Rattle.rattlebell__redis.specs.Running use Runs, answers, goes_on
+from Rattle.rattlebell__redis.specs.Wire use
+    Element, Line, aggregate, broken, element_of, failure, invalid, line_of, parts, scalar, short, string, text_of_kind,
+    too_long, type_of, whole
+from Rattle.rattlebell__redis.types use
+    decode-Announced, decode-Frame, decode-Open, decode-Type, error-ProtocolError, reply-Reply
+from RattleGenerated.Prelude use Err, Ok, ThisTarget
+from native.Bool use eqb, leb, ltb
+from native.List use drop, drop-append_of_le, length, lengths, take, take-append_of_le
+from std.Bool use false, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ ⦃this_target : ThisTarget⦄ (more : List ℕ) where
+  abbrev with_more : Decoder → Decoder
+  with_more it = record it { inbox = record it.inbox { text = it.inbox.text ++ more } }
+
+  abbrev more_move : Move → Move
+  more_move (goes next) = goes (with_more next)
+  more_move (holds reply next) = holds reply (with_more next)
+  more_move (holds_error written next) = holds_error written (with_more next)
+  more_move (gives frame next) = gives frame (with_more next)
+  more_move move = move
+
+  -- A decoder that met a fault holds no bytes, whatever followed.
+  abbrev answered_more : Option Answer → Decoder → Decoder
+  answered_more (some (Err _)) after = after
+  answered_more _ after = with_more after
+
+  past_more : (count : ℕ) (it : Decoder) → count ≤ length it.inbox.text
+      → past count (with_more it) ≡ with_more (past count it)
+  past_more count it inside =
+      ap (λ text. record (past count it) { inbox = record (past count it).inbox { text = text } })
+        (drop-append_of_le count it.inbox.text more inside)
+
+  heard_more : (element : Element) (offset : ℕ) (it : Decoder)
+      → heard element offset (with_more it) ≡ more_move (heard element offset it)
+  heard_more (scalar _) offset it = refl
+  heard_more (failure _) offset it = refl
+  heard_more (string kind size) offset it = by_bool (leb (read_bytes it + size + 2) (most_bytes it.limits))
+      (λ fits. grind only fits) (λ long. grind only long)
+  heard_more (aggregate kind count) offset it =
+      by_bool (is_push kind && ltb 0 (length it.«open»)) (λ e. grind only e) (λ e.
+        by_bool (leb it.limits.max_depth (length it.«open»)) (λ deep. grind only (e, deep)) (λ room.
+          by_bool (ltb it.limits.max_elements (it.elements + parts kind count))
+            (λ many. grind only (e, room, many)) (λ few. grind only (e, room, few))))
+  heard_more (invalid _) offset it = refl
+
+  header_more : (it : Decoder) → (read_header it ≡ waits → ⊥)
+      → read_header (with_more it) ≡ more_move (read_header it)
+  header_more it no_wait = with_text it.inbox.text refl
+    where
+      with_line : (type_byte : ℕ) (text : List ℕ) (type : decode-Type) (line : Line)
+          → it.inbox.text ≡ type_byte ∷ text → type_of type_byte ≡ some type
+          → line_of (it.limits.max_line_bytes + 1) text ≡ line
+          → read_header (with_more it) ≡ more_move (read_header it)
+      with_line type_byte text type short e t l = absurd (no_wait (grind only (e, t, l)))
+      with_line type_byte text type too_long e t l =
+          let longer_line = line_extended (it.limits.max_line_bytes + 1) text more (λ s. grind only (s, l)) in
+          grind only (e, t, l, longer_line)
+      with_line type_byte text type (broken _) e t l =
+          let longer_line = line_extended (it.limits.max_line_bytes + 1) text more (λ s. grind only (s, l)) in
+          grind only (e, t, l, longer_line)
+      with_line type_byte text type (whole held rest) e t l =
+          let longer_line = line_extended (it.limits.max_line_bytes + 1) text more (λ s. grind only (s, l)) in
+          let size = length held + 3 in
+          let inside : size ≤ length it.inbox.text = grind (e, line_is _ text held rest l, lengths) in
+          let same = past_more size it inside in
+          by_bool (leb (read_bytes it + size) it.limits.max_frame_bytes)
+            (λ fits.
+              grind only (e, t, l, longer_line, fits, same,
+                heard_more (element_of type held) it.inbox.offset (past size it)))
+            (λ long. grind only (e, t, l, longer_line, long))
+
+      with_type : (type_byte : ℕ) (text : List ℕ) (type : Option decode-Type)
+          → it.inbox.text ≡ type_byte ∷ text → type_of type_byte ≡ type
+          → read_header (with_more it) ≡ more_move (read_header it)
+      with_type type_byte text none e t = grind only (e, t)
+      with_type type_byte text (some type) e t = with_line type_byte text type _ e t refl
+
+      with_text : (text : List ℕ) → it.inbox.text ≡ text → read_header (with_more it) ≡ more_move (read_header it)
+      with_text [] e = absurd (no_wait (grind only e))
+      with_text (type_byte ∷ text) e = with_type type_byte text _ e refl
+
+  content_more : (announced : decode-Announced) (it : Decoder) → (read_content announced it ≡ waits → ⊥)
+      → read_content announced (with_more it) ≡ more_move (read_content announced it)
+  content_more announced it no_wait =
+      let size = announced.length in
+      let text = it.inbox.text in
+      by_bool (ltb (length text) (size + 2)) (λ less. absurd (no_wait (grind only less))) (λ enough.
+        let inside : size + 2 ≤ length text = grind only enough in
+        let still : ltb (length (text ++ more)) (size + 2) ≡ false = grind (lengths, inside) in
+        let taken = take-append_of_le size text more (grind only inside) in
+        let after : take 2 (drop size (text ++ more)) ≡ take 2 (drop size text) =
+          ap (take 2) (drop-append_of_le size text more (grind only inside))
+            ∙ take-append_of_le 2 (drop size text) more (grind (lengths, inside)) in
+        let same = past_more (size + 2) it inside in
+        let mid : Decoder = record (past (size + 2) it) { announced = none } in
+        by_bool (is_line_break (take 2 (drop size text)))
+          (λ ends.
+            grind only (enough, still, taken, after, same, ends,
+              heard_more (text_of_kind announced.kind (take size text)) announced.offset mid))
+          (λ no_end. grind only (enough, still, after, no_end)))
+
+  read_more_of : (it : Decoder) → (read_element it ≡ waits → ⊥)
+      → read_element (with_more it) ≡ more_move (read_element it)
+  read_more_of it = by_announced it.announced refl
+    where
+      by_announced : (announced : Option decode-Announced) → it.announced ≡ announced
+          → (read_element it ≡ waits → ⊥) → read_element (with_more it) ≡ more_move (read_element it)
+      by_announced none e no_wait = grind only (e, header_more it (λ is. no_wait (grind only (is, e))))
+      by_announced (some announced) e no_wait =
+          grind only (e, content_more announced it (λ is. no_wait (grind only (is, e))))
+
+  close_more : (full : decode-Open) (it : Decoder) → close full (with_more it) ≡ more_move (close full it)
+  close_more full it = grind
+
+  -- A step that does not wait stays the same when more bytes follow.
+  move_more : (it : Decoder) → (next_move it ≡ waits → ⊥) → next_move (with_more it) ≡ more_move (next_move it)
+  move_more it no_wait = by_innermost it.«open»
+      (λ e. grind only (e.0, read_more_of it (λ is. no_wait (grind only (is, e.0)))))
+      (λ around last e. by_bool (eqb (length last.items) last.count)
+        (λ full. grind only (e, full, close_more last (record it { «open» = around })))
+        (λ not_full. grind only (e, not_full, read_more_of it (λ is. no_wait (grind only (is, e, not_full))))))
+
+  placed_more : (reply : reply-Reply) (next after : Decoder) (answer : Option Answer)
+      → (answer, after) ≡ placed reply next → (answer, answered_more answer after) ≡ placed reply (with_more next)
+  placed_more reply next after answer put = by_innermost next.«open»
+      (λ is. grind only (put, is.0))
+      (λ around last is. grind only (put, is))
+
+  moves_more : (move : Move) (before after : Decoder) (answer : Option Answer)
+      → Moves move before answer after → (answer ≡ some (Ok none) → ⊥)
+      → Moves (more_move move) (with_more before) answer (answered_more answer after)
+  moves_more waits _ _ _ (is, _) no_wait = absurd (no_wait is)
+  moves_more (fails _ _) _ _ _ (is, same) _ = (is, grind only (is, same))
+  moves_more (goes _) _ _ _ (is, same) _ = (is, grind only (is, same))
+  moves_more (holds reply next) _ after answer put _ = placed_more reply next after answer put
+  moves_more (holds_error _ next) _ after answer (error, decoded, put) _ =
+      (error, decoded, placed_more (reply-Reply.Error error) next after answer put)
+  moves_more (gives _ _) _ _ _ (is, same) _ = (is, grind only (is, same))
+
+  step_more : (before after : Decoder) (answer : Option Answer)
+      → Step before answer after → (answer ≡ some (Ok none) → ⊥)
+      → Step (with_more before) answer (answered_more answer after)
+  step_more before after answer step no_wait =
+      subst (λ move. Moves move (with_more before) answer (answered_more answer after))
+        (sym (move_more before (λ is.
+          no_wait (subst (λ move. Moves move before answer after) is step).0)))
+        (moves_more (next_move before) before after answer step no_wait)
+
+  runs_more : {before after : Decoder} {answer : Answer} → Runs Step before answer after → (answer ≡ Ok none → ⊥)
+      → Runs Step (with_more before) answer (answered_more (some answer) after)
+  runs_more {before = before} {after = after} {answer = answer} (answers step) no_wait =
+      answers (step_more before after (some answer) step (λ is. no_wait (grind only is)))
+  runs_more {before = before} (goes_on {between = between} step rest) no_wait =
+      goes_on (step_more before between none step (λ is. grind only is)) (runs_more rest no_wait)
+
+none_placed : (reply : reply-Reply) (next : Decoder) {after : Decoder}
+    → (some (Ok none), after) ≡ placed reply next → ⊥
+none_placed reply next put = by_innermost next.«open»
+    (λ is. grind only (put, is.0))
+    (λ around last is. grind only (put, is))
+
+placed_keeps : (reply : reply-Reply) (next after : Decoder) (answer : Option Answer)
+    → (answer, after) ≡ placed reply next → kept after ≡ kept next
+placed_keeps reply next after answer put = by_innermost next.«open»
+    (λ is. grind only (put, is.0))
+    (λ around last is. grind only (put, is))
+
+-- Only a decoder that waits answers that it needs more bytes, and it stays as it is.
+only_waits : (move : Move) (before after : Decoder) → Moves move before (some (Ok none)) after → after ≡ before
+only_waits waits _ _ (_, same) = same
+only_waits (fails _ _) _ _ (is, _) = absurd (grind only is)
+only_waits (goes _) _ _ (is, _) = absurd (grind only is)
+only_waits (holds reply next) _ _ put = absurd (none_placed reply next put)
+only_waits (holds_error _ next) _ _ (error, _, put) = absurd (none_placed (reply-Reply.Error error) next put)
+only_waits (gives _ _) _ _ (is, _) = absurd (grind only is)
+
+moves_keep : (move : Move) (before after : Decoder) (answer : Option Answer)
+    → ((next : Decoder) → next_of move ≡ some next → kept next ≡ kept before)
+    → Moves move before answer after → ((error : error-ProtocolError) → answer ≡ some (Err error) → ⊥)
+    → kept after ≡ kept before
+moves_keep waits _ _ _ _ (_, same) _ = ap kept same
+moves_keep (fails _ _) _ _ _ _ (is, _) sound = absurd (sound _ is)
+moves_keep (goes next) _ _ _ keeps (_, same) _ = ap kept same ∙ keeps next refl
+moves_keep (holds reply next) _ after answer keeps put _ = placed_keeps reply next after answer put ∙ keeps next refl
+moves_keep (holds_error _ next) _ after answer keeps (error, _, put) _ =
+    placed_keeps (reply-Reply.Error error) next after answer put ∙ keeps next refl
+moves_keep (gives _ next) _ _ _ keeps (_, same) _ = ap kept same ∙ keeps next refl
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  step_keeps : (before after : Decoder) (answer : Option Answer) → Step before answer after
+      → ((error : error-ProtocolError) → answer ≡ some (Err error) → ⊥) → kept after ≡ kept before
+  step_keeps before after answer =
+      moves_keep (next_move before) before after answer (λ next is. by_gone next (move_next before next is))
+    where
+      by_gone : (next : Decoder) → HasGone before next → kept next ≡ kept before
+      by_gone next (inl (_, same, _)) = same
+      by_gone next (inr (_, same, _, _)) = same
+
+  -- Only a fault changes the limits or the fault.
+  runs_keep : {before after : Decoder} {answer : Answer} → Runs Step before answer after
+      → ((error : error-ProtocolError) → answer ≡ Err error → ⊥) → kept after ≡ kept before
+  runs_keep {before = before} {after = after} {answer = answer} (answers step) sound =
+      step_keeps before after (some answer) step (λ error is. sound error (grind only is))
+  runs_keep {before = before} (goes_on {between = between} step rest) sound =
+      runs_keep rest sound ∙ step_keeps before between none step (λ _ is. grind only is)
+
+  -- A run that waits goes on, once more bytes arrive, as if they had been there from the start.
+  waits_then : (more : List ℕ) {before mid after : Decoder} {given answer : Answer}
+      → Runs Step before given mid → given ≡ Ok none
+      → Runs Step (with_more more mid) answer after → Runs Step (with_more more before) answer after
+  waits_then more {before = before} {mid = mid} {after = after} {answer = answer} (answers step) is next =
+      subst (λ it. Runs Step (with_more more it) answer after)
+        (only_waits (next_move before) before mid
+          (subst (λ given. Step before (some given) mid) is step)) next
+  waits_then more {before = before} (goes_on {between = between} step rest) is next =
+      goes_on (step_more more before between none step (λ e. grind only e)) (waits_then more rest is next)
+
+  -- `next_frame` is called until it gives no frame: it answers `frames`, and then waits or meets the fault `last`.
+  pub data ReadsTo : (before : Decoder) (frames : List decode-Frame) (last : Option error-ProtocolError)
+      (after : Decoder) → Type 0 where
+    waits_at : {before after : Decoder} → Reads before (Ok none) after → ReadsTo before [] none after
+    breaks_at : {before after : Decoder} {error : error-ProtocolError}
+        → Reads before (Err error) after → ReadsTo before [] (some error) after
+    takes_one : {before next after : Decoder} {frame : decode-Frame} {frames : List decode-Frame}
+        {last : Option error-ProtocolError}
+        → Reads before (Ok (some frame)) next → ReadsTo next frames last after
+        → ReadsTo before (frame ∷ frames) last after
+
+  reads_from : {before other after : Decoder} {frames : List decode-Frame} {last : Option error-ProtocolError}
+      → ((answer : Answer) (after : Decoder) → Reads before answer after → Reads other answer after)
+      → ReadsTo before frames last after → ReadsTo other frames last after
+  reads_from each (waits_at read) = waits_at (each _ _ read)
+  reads_from each (breaks_at read) = breaks_at (each _ _ read)
+  reads_from each (takes_one read rest) = takes_one (each _ _ read) rest
+
+  still_sound : {before after : Decoder} {given : Option decode-Frame}
+      → before.fault ≡ none → Runs Step before (Ok given) after → after.fault ≡ none
+  still_sound sound run = ap (λ it. it.1) (runs_keep run (λ _ is. grind only is)) ∙ sound
+
+  then_more : (more : List ℕ) {before mid after : Decoder} {frames others : List decode-Frame}
+      {until last : Option error-ProtocolError}
+      → ReadsTo before frames until mid → until ≡ none → before.fault ≡ none
+      → ReadsTo (with_more more mid) others last after → ReadsTo (with_more more before) (frames ++ others) last after
+  then_more more {before = before} {mid = mid} (waits_at read) _ sound next =
+      let run = runs_of before sound read in
+      reads_from
+        (λ answer after reads. reads_by (with_more more before) sound
+          (waits_then more run refl (runs_of (with_more more mid) (still_sound sound run) reads))) next
+  then_more more (breaks_at _) is _ _ = absurd (grind only is)
+  then_more more {before = before} (takes_one read rest) is sound next =
+      let run = runs_of before sound read in
+      takes_one (reads_by (with_more more before) sound (runs_more more run (λ e. grind only e)))
+        (then_more more rest is (still_sound sound run) next)
+
+  broken_more : (more : List ℕ) {before after : Decoder} {frames : List decode-Frame}
+      {last : Option error-ProtocolError} (error : error-ProtocolError)
+      → ReadsTo before frames last after → last ≡ some error → before.fault ≡ none
+      → ReadsTo (with_more more before) frames last after
+  broken_more more error (waits_at _) is _ = absurd (grind only is)
+  broken_more more {before = before} error (breaks_at read) _ sound =
+      let run = runs_of before sound read in
+      breaks_at (reads_by (with_more more before) sound (runs_more more run (λ e. grind only e)))
+  broken_more more {before = before} error (takes_one read rest) is sound =
+      let run = runs_of before sound read in
+      takes_one (reads_by (with_more more before) sound (runs_more more run (λ e. grind only e)))
+        (broken_more more error rest is (still_sound sound run))
+
+  received_is : (bytes : List ℕ) (it : Decoder) → it.fault ≡ none → (received bytes it).1 ≡ with_more bytes it
+  received_is bytes it sound = grind only sound
+
+  received_twice : (one two : List ℕ) (it : Decoder) → it.fault ≡ none
+      → (received (one ++ two) it).1 ≡ with_more two (with_more one it)
+  received_twice one two it sound =
+      received_is (one ++ two) it sound
+        ∙ sym (ap (λ text. record it { inbox = record it.inbox { text = text } }) (append_assoc it.inbox.text one two))
+
+  -- A decoder that takes `one`, is read until it waits, and then takes `two` gives the frames, meets the fault, and
+  -- ends in the state of one that takes both at once.
+  pub cut_anywhere : (one two : List ℕ) (it mid after : Decoder) (frames others : List decode-Frame)
+      (last : Option error-ProtocolError) → it.fault ≡ none
+      → ReadsTo ((received one it).1) frames none mid → ReadsTo ((received two mid).1) others last after
+      → ReadsTo ((received (one ++ two) it).1) (frames ++ others) last after
+  cut_anywhere one two it mid after frames others last sound first second =
+      let first' = subst (λ it. ReadsTo it frames none mid) (received_is one it sound) first in
+      let sound' = reads_sound first' refl sound in
+      subst (λ it. ReadsTo it (frames ++ others) last after) (sym (received_twice one two it sound))
+        (then_more two first' refl sound
+          (subst (λ it. ReadsTo it others last after) (received_is two mid sound') second))
+    where
+      reads_sound : {before after : Decoder} {frames : List decode-Frame} {until : Option error-ProtocolError}
+          → ReadsTo before frames until after → until ≡ none → before.fault ≡ none → after.fault ≡ none
+      reads_sound {before = before} (waits_at read) _ sound = still_sound sound (runs_of before sound read)
+      reads_sound (breaks_at _) is _ = absurd (grind only is)
+      reads_sound {before = before} (takes_one read rest) is sound =
+          reads_sound rest is (still_sound sound (runs_of before sound read))
+
+  -- And one that meets a fault in `one` meets the same with whatever follows.
+  pub fault_anywhere : (one two : List ℕ) (it after : Decoder) (frames : List decode-Frame)
+      (error : error-ProtocolError) → it.fault ≡ none
+      → ReadsTo ((received one it).1) frames (some error) after
+      → ReadsTo ((received (one ++ two) it).1) frames (some error) after
+  fault_anywhere one two it after frames error sound first =
+      subst (λ it. ReadsTo it frames (some error) after) (sym (received_twice one two it sound))
+        (broken_more two error
+          (subst (λ it. ReadsTo it frames (some error) after) (received_is one it sound) first) refl sound)
+
+  -- A decoder can be read to only one end.
+  pub reads_to_once : {before after other : Decoder} {frames frames' : List decode-Frame}
+      {last last' : Option error-ProtocolError}
+      → ReadsTo before frames last after → ReadsTo before frames' last' other
+      → (frames ≡ frames') × (last ≡ last') × (after ≡ other)
+  reads_to_once (waits_at x) (waits_at y) = (refl, refl, (reads_once x y).1)
+  reads_to_once (waits_at x) (breaks_at y) = absurd (grind only ((reads_once x y).0))
+  reads_to_once (waits_at x) (takes_one y _) = absurd (grind only ((reads_once x y).0))
+  reads_to_once (breaks_at x) (waits_at y) = absurd (grind only ((reads_once x y).0))
+  reads_to_once (breaks_at x) (breaks_at y) = (refl, grind only ((reads_once x y).0), (reads_once x y).1)
+  reads_to_once (breaks_at x) (takes_one y _) = absurd (grind only ((reads_once x y).0))
+  reads_to_once (takes_one x _) (waits_at y) = absurd (grind only ((reads_once x y).0))
+  reads_to_once (takes_one x _) (breaks_at y) = absurd (grind only ((reads_once x y).0))
+  reads_to_once {after = after} {frames = _ ∷ frames} {last = last} (takes_one x xs) (takes_one y ys) =
+      let same = reads_once x y in
+      let rest = reads_to_once (subst (λ it. ReadsTo it frames last after) same.1 xs) ys in
+      (grind only (same.0, rest.0), rest.1, rest.2)

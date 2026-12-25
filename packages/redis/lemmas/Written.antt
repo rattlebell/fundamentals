@@ -1,0 +1,680 @@
+-- The bytes that a decoder took for a frame spell that frame.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.rattlebell__redis.specs.Decoding use
+    Answer, AreUnfilled, Decoder, Move, Moves, Reads, Step, announce, close, fails, frame_ended, full_taken, gives,
+    goes, heard, holds, innermost, is_line_break, is_push, most_bytes, next_move, open_aggregate, past, placed,
+    read_bytes, read_content, read_element, read_header, waits
+from Rattle.rattlebell__redis.specs.Lemmas.Decoding use
+    MayBeFull, by_innermost, innermost_pushed, innermost_unfilled, pushed_may_be, taken_unfilled, unfilled_may_be
+from Rattle.rattlebell__redis.specs.Lemmas.RoundTrip use StartsFrame, most_fits, read_more, runs_of, with_items
+from Rattle.rattlebell__redis.specs.Lemmas.Turns use line_is
+from Rattle.rattlebell__redis.specs.Running use Runs, answers, goes_on
+from Rattle.rattlebell__redis.specs.Spelling use
+    IsWhole, Says, SpellAll, Spells, SpellsAttribute, SpellsFrame, after_attribute, as_aggregate, as_push, as_reply,
+    as_string, attribute, attribute_first, in_line, no_items, one_more
+from Rattle.rattlebell__redis.specs.Wire use
+    Element, Line, after_cr, aggregate, broken, element_of, failure, gathered, invalid, line_break, line_of, longer,
+    parts, scalar, short, split_kind, string, text_of_kind, too_long, type_of, whole
+from Rattle.rattlebell__redis.types use
+    DepthLimit, ElementLimit, FrameLimit, InvalidLine, LineLimit, MissingTerminator, NestedPush, PushWithoutKind,
+    UnknownType, decode-Aggregate, decode-Announced, decode-Frame, decode-Open, decode-Text, decode-Type,
+    error-ProtocolErrorKind, limits-Limits, reply-Reply
+from RattleGenerated.Prelude use Ok, ThisTarget
+from RattleLanguage.Options use all
+from native.Bool use eqb, leb, ltb
+from native.List use drop, drop_left, length, length-append, lengths, take, take-append-drop
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+line_cut : (room : ℕ) (text held rest : List ℕ) → line_of room text ≡ whole held rest
+    → line_of room (held ++ line_break) ≡ whole held []
+line_cut zero _ _ _ is = absurd (grind only is)
+line_cut (suc _) [] _ _ is = absurd (grind only is)
+line_cut (suc room) (byte ∷ text) held rest is = by_bool (eqb byte 13)
+    (λ cr. nothing_held (after_cr text) (after_cr_holds text) (grind only (is, cr)))
+    (λ no_cr. by_bool (eqb byte 10)
+      (λ lf. absurd (grind only (is, no_cr, lf)))
+      (λ no_lf.
+        one_held no_cr no_lf (line_of room text) (λ others rest' e. line_cut room text others rest' e)
+          (grind only (is, no_cr, no_lf))))
+  where
+    after_cr_holds : (text held rest : List ℕ) → after_cr text ≡ whole held rest → held ≡ []
+    after_cr_holds [] _ _ is = absurd (grind only is)
+    after_cr_holds (byte ∷ _) _ _ is =
+        by_bool (eqb byte 10) (λ e. grind only (is, e)) (λ e. absurd (grind only (is, e)))
+
+    nothing_held : (it : Line) → ((held rest : List ℕ) → it ≡ whole held rest → held ≡ []) → it ≡ whole held rest
+        → line_of (suc room) (held ++ line_break) ≡ whole held []
+    nothing_held it empty is = grind only (empty held rest is)
+
+    one_held : eqb byte 13 ≡ false → eqb byte 10 ≡ false → (it : Line)
+        → ((others rest' : List ℕ) → it ≡ whole others rest' → line_of room (others ++ line_break) ≡ whole others [])
+        → longer byte it ≡ whole held rest → line_of (suc room) (held ++ line_break) ≡ whole held []
+    one_held no_cr no_lf (whole others rest') cut is =
+        grind only (is, no_cr, no_lf, cut others rest' refl)
+    one_held _ _ (broken _) _ is = absurd (grind only is)
+    one_held _ _ short _ is = absurd (grind only is)
+    one_held _ _ too_long _ is = absurd (grind only is)
+
+mod _ ⦃this_target : ThisTarget⦄ (limits : limits-Limits) where
+  as_frame : {elements elements' : ℕ} {written written' : List ℕ} {frame : decode-Frame}
+      → elements ≡ elements' → written ≡ written'
+      → SpellsFrame limits elements written frame → SpellsFrame limits elements' written' frame
+  as_frame {frame = frame} e w = subst (λ (it : ℕ × List ℕ). SpellsFrame limits it.0 it.1 frame) (λ i. (e i, w i))
+
+  as_items : {depth count count' elements elements' : ℕ} {written written' : List ℕ} {items items' : List reply-Reply}
+      → count ≡ count' → elements ≡ elements' → written ≡ written' → items ≡ items'
+      → SpellAll limits depth count elements written items → SpellAll limits depth count' elements' written' items'
+  as_items {depth = depth} c e w r =
+      subst (λ (it : ℕ × ℕ × List ℕ × List reply-Reply). SpellAll limits depth it.0 it.1 it.2 it.3)
+        (λ i. (c i, e i, w i, r i))
+
+  -- Attributes may stand before the first of the elements, if there is one.
+  attribute_before : {depth count elements more : ℕ} {written others : List ℕ} {items : List reply-Reply}
+      → (count ≡ 0 → ⊥) → SpellsAttribute limits depth elements written → SpellAll limits depth count more others items
+      → SpellAll limits depth count (elements + more) (written ++ others) items
+  attribute_before some_left _ no_items = absurd (some_left refl)
+  attribute_before {elements = elements} {written = written} _ spelled
+      (one_more {elements = first} {more = more} {written = one} {others = others} item rest) =
+      as_items refl (omega) (append_assoc written one others) refl (one_more (after_attribute spelled item) rest)
+
+  -- `written` stands before a frame and changes nothing of it.
+  abbrev Leads : (elements : ℕ) (written : List ℕ) → Type 0
+  Leads elements written =
+      (more : ℕ) (others : List ℕ) (frame : decode-Frame)
+      → SpellsFrame limits more others frame → SpellsFrame limits (elements + more) (written ++ others) frame
+
+  -- `written` spells the first `items` of `count` elements, and maybe attributes of the next one.
+  abbrev Begins : (depth count : ℕ) (items : List reply-Reply) (elements : ℕ) (written : List ℕ) → Type 0
+  Begins depth count items elements written =
+      (left more : ℕ) (others : List ℕ) (others_read : List reply-Reply)
+      → length items + left ≡ count → SpellAll limits depth left more others others_read
+      → SpellAll limits depth count (elements + more) (written ++ others) (items ++ others_read)
+
+  -- `written` spells the headers of the open aggregates and what each of them has so far.
+  data Held : (opens : List decode-Open) (elements : ℕ) (written : List ℕ) → Type 0 where
+    between_frames : {opens : List decode-Open} {elements : ℕ} {written : List ℕ}
+        → opens ≡ [] → Leads elements written → Held opens elements written
+    inside : {opens : List decode-Open} {elements : ℕ} {written : List ℕ}
+        (around : List decode-Open) (last : decode-Open) (count before since : ℕ) (earlier header held : List ℕ)
+        → Held around before earlier → opens ≡ around ++ [ last ]
+        → elements ≡ before + (parts last.kind count + since) → written ≡ earlier ++ (header ++ held)
+        → Says limits header (aggregate last.kind count) → last.count ≡ parts last.kind count
+        → length around < limits.max_depth → (is_push last.kind ≡ true → around ≡ []) → AreUnfilled around
+        → Begins (suc (length around)) last.count last.items since held
+        → Held opens elements written
+
+  same_innermost : (opens around around' : List decode-Open) (last last' : decode-Open)
+      → innermost opens ≡ some (around, last) → opens ≡ around' ++ [ last' ] → (around' ≡ around) × (last' ≡ last)
+  same_innermost opens around around' last last' is is' =
+      let same = sym (ap innermost is' ∙ innermost_pushed around' last') ∙ is in (grind only same, grind only same)
+
+  reply_begun : (depth count elements more : ℕ) (items : List reply-Reply) (reply : reply-Reply)
+      (written others : List ℕ) → Begins depth count items elements written → Spells limits depth more others reply
+      → Begins depth count (items ++ [ reply ]) (elements + more) (written ++ others)
+  reply_begun depth count elements more items reply written others begins spelled left last rest replies is all =
+      as_items refl (omega) (sym (append_assoc written others rest)) (sym (append_assoc items [ reply ] replies))
+        (begins (suc left) (more + last) (others ++ rest) (reply ∷ replies) (grind (lengths, is))
+          (one_more spelled all))
+
+  attribute_begun : (depth count elements more : ℕ) (items : List reply-Reply) (written others : List ℕ)
+      → length items < count
+      → Begins depth count items elements written → SpellsAttribute limits depth more others
+      → Begins depth count items (elements + more) (written ++ others)
+  attribute_begun depth count elements more items written others room begins spelled left last rest replies is all =
+      as_items refl (omega) (sym (append_assoc written others rest)) refl
+        (begins left (more + last) (others ++ rest) replies is
+          (attribute_before (λ none_left. grind only (none_left, is, room)) spelled all))
+
+  -- A whole element goes into the innermost aggregate.
+  reply_held : (opens around : List decode-Open) (last : decode-Open) (elements more : ℕ) (written others : List ℕ)
+      (reply : reply-Reply) → innermost opens ≡ some (around, last)
+      → Held opens elements written → Spells limits (length opens) more others reply
+      → Held (around ++ [ with_items last [ reply ] ]) (elements + more) (written ++ others)
+  reply_held opens around last elements more written others reply is (between_frames none_open _) _ =
+      absurd (grind only (is, none_open))
+  reply_held opens around last elements more written others reply is
+      (inside around' last' count before since earlier header held outer ends sum text says all_of shallow alone
+        unfilled begins) spelled =
+      let same = same_innermost opens around around' last last' is ends in
+      let deep : length opens ≡ suc (length around') = grind (lengths, ends) in
+      subst (λ (it : List decode-Open × decode-Open).
+          Held (it.0 ++ [ with_items it.1 [ reply ] ]) (elements + more) (written ++ others))
+        (λ i. (same.0 i, same.1 i))
+        (inside around' (with_items last' [ reply ]) count before (since + more) earlier header (held ++ others) outer
+          refl (grind only sum) (ap (λ it. it ++ others) text ∙ regroup earlier header held others) says all_of
+          shallow alone unfilled
+          (reply_begun (suc (length around')) last'.count since more last'.items reply held others begins
+            (subst (λ depth. Spells limits depth more others reply) deep spelled)))
+    where
+      regroup : (one two three four : List ℕ) → (one ++ (two ++ three)) ++ four ≡ one ++ (two ++ (three ++ four))
+      regroup one two three four =
+          append_assoc one (two ++ three) four ∙ ap (λ it. one ++ it) (append_assoc two three four)
+
+  -- An attribute stands before the next element of the innermost aggregate, or before the frame.
+  attribute_held : (opens : List decode-Open) (elements more : ℕ) (written others : List ℕ)
+      → AreUnfilled opens → Held opens elements written → SpellsAttribute limits (length opens) more others
+      → Held opens (elements + more) (written ++ others)
+  attribute_held opens elements more written others _ (between_frames none_open leads) spelled =
+      between_frames none_open (λ last rest frame frame_spelled.
+        as_frame (omega) (sym (append_assoc written others rest))
+          (leads (more + last) (others ++ rest) frame
+            (attribute_first (subst (λ opens. SpellsAttribute limits (length opens) more others) none_open spelled)
+              frame_spelled)))
+  attribute_held opens elements more written others room
+      (inside around last count before since earlier header held outer ends sum text says all_of shallow alone unfilled
+        begins) spelled =
+      let deep : length opens ≡ suc (length around) = grind (lengths, ends) in
+      let fewer = (innermost_unfilled opens around last (ap innermost ends ∙ innermost_pushed around last) room).1 in
+      inside around last count before (since + more) earlier header (held ++ others) outer ends
+        (grind only sum)
+        (ap (λ it. it ++ others) text ∙ append_assoc earlier (header ++ held) others
+          ∙ ap (λ it. earlier ++ it) (append_assoc header held others)) says all_of shallow alone unfilled
+        (attribute_begun (suc (length around)) last.count since more last.items held others fewer begins
+          (subst (λ depth. SpellsAttribute limits depth more others) deep spelled))
+
+  -- What the innermost aggregate spells once it has all its elements.
+  record Filled (around : List decode-Open) (last : decode-Open) (elements : ℕ) (written : List ℕ) : Type 0 where
+    count : ℕ
+    before : ℕ
+    since : ℕ
+    earlier : List ℕ
+    header : List ℕ
+    held : List ℕ
+    outer : Held around before earlier
+    sum : elements ≡ before + (parts last.kind count + since)
+    text : written ≡ earlier ++ (header ++ held)
+    says : Says limits header (aggregate last.kind count)
+    shallow : length around < limits.max_depth
+    alone : is_push last.kind ≡ true → around ≡ []
+    unfilled : AreUnfilled around
+    all : SpellAll limits (suc (length around)) (parts last.kind count) since held last.items
+
+  filled : (opens around : List decode-Open) (last : decode-Open) (elements : ℕ) (written : List ℕ)
+      → innermost opens ≡ some (around, last) → length last.items ≡ last.count → Held opens elements written
+      → Filled around last elements written
+  filled opens around last elements written is full (between_frames none_open _) = absurd (grind only (is, none_open))
+  filled opens around last elements written is full
+      (inside around' last' count before since earlier header held outer ends sum text says all_of shallow alone
+        unfilled begins) =
+      let same = same_innermost opens around around' last last' is ends in
+      let full' : length last'.items + 0 ≡ last'.count = grind only (same.1, full) in
+      subst (λ (it : List decode-Open × decode-Open). Filled it.0 it.1 elements written) (λ i. (same.0 i, same.1 i))
+        (record {
+          count = count;
+          before = before;
+          since = since;
+          earlier = earlier;
+          header = header;
+          held = held;
+          outer = outer;
+          sum = sum;
+          text = text;
+          says = says;
+          shallow = shallow;
+          alone = alone;
+          unfilled = unfilled;
+          all = as_items all_of (omega) (append-nil held) (append-nil last'.items) (begins 0 0 [] [] full' no_items);
+        })
+
+  leads_of : (opens : List decode-Open) (elements : ℕ) (written : List ℕ)
+      → opens ≡ [] → Held opens elements written → Leads elements written
+  leads_of opens elements written none_open (between_frames _ leads) = leads
+  leads_of opens elements written none_open (inside around last _ _ _ _ _ _ _ ends _ _ _ _ _ _ _ _) =
+      absurd (grind (lengths, none_open, ends))
+
+  as_held : {opens : List decode-Open} {elements elements' : ℕ} {written written' : List ℕ}
+      → elements ≡ elements' → written ≡ written' → Held opens elements written → Held opens elements' written'
+  as_held {opens = opens} e w = subst (λ (it : ℕ × List ℕ). Held opens it.0 it.1) (λ i. (e i, w i))
+
+-- `it` has read `taken` of `start`, with nothing of the frame before it.
+abbrev Been : (limits : limits-Limits) (start taken : List ℕ) → Decoder → Type 0
+Been limits start taken it =
+    (start ≡ taken ++ it.inbox.text) × (it.limits ≡ limits) × (it.fault ≡ none)
+    × (read_bytes it ≡ length taken) × (length taken ≤ limits.max_frame_bytes)
+    × (it.inbox.offset < 2 ^ 64) × (it.frame_offset < 2 ^ 64)
+
+-- A string is announced only where an element may stand, and `pending` is its header.
+abbrev Due : (limits : limits-Limits) → Option decode-Announced → (taken pending : List ℕ) → List decode-Open → Type 0
+Due limits none taken pending opens = pending ≡ []
+Due limits (some it) taken pending opens =
+    Says limits pending (string it.kind it.length) × AreUnfilled opens
+    × (length taken + it.length + 2 ≤ limits.max_frame_bytes)
+
+abbrev IsText : Element → Type 0
+IsText (string _ _) = ⊥
+IsText (aggregate _ _) = ⊥
+IsText _ = Unit {0}
+
+is_text : (kind : decode-Text) (content : List ℕ) → IsText (text_of_kind kind content)
+is_text decode-Text.Bulk _ = tt
+is_text decode-Text.Error _ = tt
+is_text decode-Text.Verbatim [] = tt
+is_text decode-Text.Verbatim (_ ∷ []) = tt
+is_text decode-Text.Verbatim (_ ∷ _ ∷ []) = tt
+is_text decode-Text.Verbatim (_ ∷ _ ∷ _ ∷ []) = tt
+is_text decode-Text.Verbatim (_ ∷ _ ∷ _ ∷ colon ∷ _) = by_bool (eqb colon 58) (λ e. rw e tt) (λ e. rw e tt)
+
+break_first : (text : List ℕ) → is_line_break (take 2 text) ≡ true → text ≡ line_break ++ drop 2 text
+break_first [] is = absurd (grind is)
+break_first (_ ∷ []) is = absurd (grind is)
+break_first (cr ∷ lf ∷ rest) is = grind is
+
+alone_if : (push : Bool) (opens : List decode-Open) → (push && ltb 0 (length opens)) ≡ false → push ≡ true → opens ≡ []
+alone_if push [] _ _ = refl
+alone_if push (first ∷ rest) not_both is = absurd (grind (not_both, is))
+
+mod _
+    ⦃this_target : ThisTarget⦄ (limits : limits-Limits) (small : limits.max_frame_bytes < 2 ^ 64) (start : List ℕ)
+  where
+  record Took (it : Decoder) : Type 0 where
+    closed : List ℕ
+    pending : List ℕ
+    held : Held limits it.«open» it.elements closed
+    due : Due limits it.announced (closed ++ pending) pending it.«open»
+    been : Been limits start (closed ++ pending) it
+    is_counted : it.elements ≤ limits.max_elements
+    may_be_full : MayBeFull it.«open»
+
+  record Gave (frame : decode-Frame) (after : Decoder) : Type 0 where
+    bytes : List ℕ
+    elements : ℕ
+    taken : start ≡ bytes ++ after.inbox.text
+    spelled : SpellsFrame limits elements bytes frame
+    is_counted : elements ≤ limits.max_elements
+    is_sized : length bytes ≤ limits.max_frame_bytes
+    starts : StartsFrame after
+
+  abbrev Follows : Option Answer → Decoder → Type 0
+  Follows none after = Took after
+  Follows (some (Ok (some frame))) after = Gave frame after
+  Follows _ _ = Unit {0}
+
+  -- What a move comes to, by what it is.
+  after_failing : (move : Move) (before next : Decoder) (answer : Option Answer) (kind : error-ProtocolErrorKind)
+      (offset : ℕ) → move ≡ fails kind offset → Moves move before answer next → Follows answer next
+  after_failing move before next answer kind offset is moves =
+      subst (λ answer. Follows answer next) (sym (subst (λ move. Moves move before answer next) is moves).0) tt
+
+  after_waiting : (move : Move) (before next : Decoder) (answer : Option Answer)
+      → move ≡ waits → Moves move before answer next → Follows answer next
+  after_waiting move before next answer is moves =
+      subst (λ answer. Follows answer next) (sym (subst (λ move. Moves move before answer next) is moves).0) tt
+
+  after_going : (move : Move) (before next : Decoder) (answer : Option Answer) (going : Decoder)
+      → move ≡ goes going → Moves move before answer next → Took going → Follows answer next
+  after_going move before next answer going is moves took =
+      let (none_yet, same) = subst (λ move. Moves move before answer next) is moves in
+      subst (λ (it : Option Answer × Decoder). Follows it.0 it.1) (sym (λ i. (none_yet i, same i))) took
+
+  been_past : (it : Decoder) (taken more rest : List ℕ) → Been limits start taken it → it.inbox.text ≡ more ++ rest
+      → read_bytes it + length more ≤ limits.max_frame_bytes → Been limits start (taken ++ more) (past (length more) it)
+  been_past it taken more rest (at, limited, sound, is_read, _, is_offset, starts) text fits =
+      let left : drop (length more) it.inbox.text ≡ rest = ap (drop (length more)) text ∙ drop_left more rest in
+      let sizes = length-append taken more in
+      (at ∙ ap (λ it. taken ++ it) (text ∙ ap (λ it. more ++ it) (sym left)) ∙ sym (append_assoc taken more _),
+        limited, sound,
+        read_more it.frame_offset it.inbox.offset (length more) starts is_offset (grind only (fits, small))
+          ∙ grind only (is_read, sizes),
+        grind only (is_read, fits, sizes), grind, starts)
+
+  ends_frame : (mid : Decoder) (frame : decode-Frame) (taken : List ℕ) → SpellsFrame limits mid.elements taken frame
+      → Been limits start taken mid → mid.elements ≤ limits.max_elements → mid.announced ≡ none → mid.«open» ≡ []
+      → Gave frame (frame_ended mid)
+  ends_frame mid frame taken spelled (at, _, sound, _, fits, is_offset, _) few no_due none_open = record {
+      bytes = taken;
+      elements = mid.elements;
+      taken = at;
+      spelled = spelled;
+      is_counted = few;
+      is_sized = fits;
+      starts = record {
+        no_fault = sound;
+        nothing_due = no_due;
+        nothing_open = none_open;
+        none_counted = refl;
+        starts_here = refl;
+        is_offset = is_offset;
+      };
+    }
+
+  -- With nothing announced, all that is read belongs to what is open.
+  took_all : (it : Decoder) (taken : List ℕ) → Held limits it.«open» it.elements taken → it.announced ≡ none
+      → Been limits start taken it → it.elements ≤ limits.max_elements → MayBeFull it.«open» → Took it
+  took_all it taken held no_due been few may_be = record {
+      closed = taken;
+      pending = [];
+      held = held;
+      due = subst (λ due. Due limits due (taken ++ []) [] it.«open») (sym no_due) refl;
+      been = subst (λ taken. Been limits start taken it) (sym (append-nil taken)) been;
+      is_counted = few;
+      may_be_full = may_be;
+    }
+
+  places : (mid next : Decoder) (answer : Option Answer) (closed more : List ℕ) (before since : ℕ) (reply : reply-Reply)
+      → Held limits mid.«open» before closed → Spells limits (length mid.«open») since more reply
+      → mid.elements ≡ before + since → Been limits start (closed ++ more) mid → mid.elements ≤ limits.max_elements
+      → mid.announced ≡ none → AreUnfilled mid.«open»
+      → (answer, next) ≡ placed reply mid → Follows answer next
+  places mid next answer closed more before since reply held spelled sum been few no_due unfilled put =
+      subst (λ (it : Option Answer × Decoder). Follows it.0 it.1) (sym put) (by_innermost mid.«open» (λ is.
+          let gives_frame : placed reply mid ≡ (some (Ok (some (decode-Frame.Reply reply))), frame_ended mid) =
+            grind only (is.0) in
+          let spelled' = subst (λ opens. Spells limits (length opens) since more reply) is.1 spelled in
+          subst (λ (it : Option Answer × Decoder). Follows it.0 it.1) (sym gives_frame)
+            (ends_frame mid (decode-Frame.Reply reply) (closed ++ more)
+              (as_frame limits (sym sum) refl
+                (leads_of limits mid.«open» before closed is.1 held since more _ (as_reply spelled')))
+              been few no_due is.1))
+        (λ around last is.
+          let opens = around ++ [ with_items last [ reply ] ] in
+          let goes_in : placed reply mid ≡ (none, record mid { «open» = opens }) = grind only is in
+          let parts = innermost_unfilled mid.«open» around last is unfilled in
+          subst (λ (it : Option Answer × Decoder). Follows it.0 it.1) (sym goes_in)
+            (took_all (record mid { «open» = opens }) (closed ++ more)
+              (as_held limits (sym sum) refl
+                (reply_held limits mid.«open» around last before since closed more reply is held spelled))
+              no_due been few (pushed_may_be around _ parts.0 (grind (lengths, parts.1))))))
+
+  -- An element that holds all its bytes, or none that is valid.
+  text_follows : (element : Element) (offset : ℕ) (mid before next : Decoder) (answer : Option Answer)
+      (closed more : List ℕ) → IsText element
+      → ((reply : reply-Reply) → IsWhole element reply → Spells limits (length mid.«open») 0 more reply)
+      → Held limits mid.«open» mid.elements closed → Been limits start (closed ++ more) mid
+      → mid.elements ≤ limits.max_elements → mid.announced ≡ none → AreUnfilled mid.«open»
+      → Moves (heard element offset mid) before answer next → Follows answer next
+  text_follows (scalar reply) offset mid before next answer closed more _ each held been few no_due unfilled put =
+      places mid next answer closed more mid.elements 0 reply held (each reply refl) (omega) been few no_due unfilled
+        put
+  text_follows (failure written) offset mid before next answer closed more _ each held been few no_due unfilled
+      (error, decoded, put) =
+      places mid next answer closed more mid.elements 0 (reply-Reply.Error error) held (each _ (error, decoded, refl))
+        (omega) been few no_due unfilled put
+  text_follows (invalid kind) offset mid before next answer closed more _ _ _ _ _ _ _ moves =
+      after_failing (fails kind offset) before next answer kind offset refl moves
+  text_follows (string _ _) _ _ _ _ _ _ _ never _ _ _ _ _ _ _ = absurd never
+  text_follows (aggregate _ _) _ _ _ _ _ _ _ never _ _ _ _ _ _ _ = absurd never
+
+  nothing_begun : (depth count : ℕ) → Begins limits depth count [] 0 []
+  nothing_begun depth count left more others items is all =
+      as_items limits (grind only is) (omega) refl refl all
+
+  heard_follows : (element : Element) (offset : ℕ) (mid before next : Decoder) (answer : Option Answer)
+      (closed header : List ℕ) → Says limits header element
+      → Held limits mid.«open» mid.elements closed → Been limits start (closed ++ header) mid
+      → mid.elements ≤ limits.max_elements → mid.announced ≡ none → AreUnfilled mid.«open»
+      → Moves (heard element offset mid) before answer next → Follows answer next
+  heard_follows (scalar reply) offset mid before next answer closed header says held been few no_due unfilled moves =
+      text_follows (scalar reply) offset mid before next answer closed header tt (λ reply is. in_line says is) held been
+        few no_due unfilled moves
+  heard_follows (failure written) offset mid before next answer closed header says held been few no_due unfilled moves =
+      text_follows (failure written) offset mid before next answer closed header tt (λ reply is. in_line says is) held
+        been few no_due unfilled moves
+  heard_follows (invalid kind) offset mid before next answer closed header says _ _ _ _ _ moves =
+      after_failing (fails kind offset) before next answer kind offset refl moves
+  heard_follows (string kind size) offset mid before next answer closed header says held been few no_due unfilled
+      moves =
+      by_bool (leb (read_bytes mid + size + 2) (most_bytes mid.limits))
+        (λ fits.
+          let going : Decoder = record mid {
+              announced = some (record { kind = kind; length = size; offset = offset });
+            } in
+          after_going (announce kind size offset mid) before next answer going (grind only fits) moves (record {
+              closed = closed;
+              pending = header;
+              held = held;
+              due = (says, unfilled,
+                grind only (fits, been.3, been.1, (most_fits mid.limits).0));
+              been = been;
+              is_counted = few;
+              may_be_full = unfilled_may_be mid.«open» unfilled;
+            }))
+        (λ long.
+          after_failing (announce kind size offset mid) before next answer FrameLimit offset (grind only long) moves)
+  heard_follows (aggregate kind count) offset mid before next answer closed header says held been few no_due unfilled
+      moves =
+      let opens = mid.«open» in
+      by_bool (is_push kind && ltb 0 (length opens))
+        (λ e. failed NestedPush (grind only e))
+        (λ e. by_bool (leb mid.limits.max_depth (length opens))
+          (λ deep. failed DepthLimit (grind only (e, deep)))
+          (λ room. by_bool (ltb mid.limits.max_elements (mid.elements + parts kind count))
+            (λ many. failed ElementLimit (grind only (e, room, many)))
+            (λ few'.
+              let number = parts kind count in
+              let opened : decode-Open = record { kind = kind; count = number; items = []; offset = offset } in
+              let going : Decoder = record mid { elements = mid.elements + number; «open» = opens ++ [ opened ] } in
+              after_going (open_aggregate kind count offset mid) before next answer going (grind only (e, room, few'))
+                moves
+                (took_all going (closed ++ header)
+                  (inside opens opened count mid.elements 0 closed header [] held refl (omega)
+                    (ap (λ it. closed ++ it) (sym (append-nil header))) says refl
+                    (grind only (room, been.1)) (alone_if (is_push kind) opens e) unfilled
+                    (nothing_begun (suc (length opens)) (parts kind count)))
+                  no_due been (grind only (few', been.1))
+                  (pushed_may_be opens opened unfilled (grind))))))
+    where
+      failed : (error : error-ProtocolErrorKind) → open_aggregate kind count offset mid ≡ fails error offset
+          → Follows answer next
+      failed error is = after_failing (open_aggregate kind count offset mid) before next answer error offset is moves
+
+  header_follows : (it next : Decoder) (answer : Option Answer) (closed : List ℕ)
+      → Held limits it.«open» it.elements closed → Been limits start closed it → it.elements ≤ limits.max_elements
+      → it.announced ≡ none → AreUnfilled it.«open»
+      → Moves (read_header it) it answer next → Follows answer next
+  header_follows it next answer closed held been few no_due unfilled moves = with_text it.inbox.text refl
+    where
+      failed : (error : error-ProtocolErrorKind) (offset : ℕ)
+          → read_header it ≡ fails error offset → Follows answer next
+      failed error offset is = after_failing (read_header it) it next answer error offset is moves
+
+      waited : read_header it ≡ waits → Follows answer next
+      waited is = after_waiting (read_header it) it next answer is moves
+
+      with_line : (type_byte : ℕ) (text : List ℕ) (type : decode-Type) (line : Line)
+          → it.inbox.text ≡ type_byte ∷ text → type_of type_byte ≡ some type
+          → line_of (it.limits.max_line_bytes + 1) text ≡ line → Follows answer next
+      with_line type_byte text type short e t l = waited (grind only (e, t, l))
+      with_line type_byte text type too_long e t l = failed LineLimit it.inbox.offset (grind only (e, t, l))
+      with_line type_byte text type (broken index) e t l =
+          failed InvalidLine ((it.inbox.offset + 1 + index) % 2 ^ 64) (grind only (e, t, l))
+      with_line type_byte text type (whole line rest) e t l =
+          let header : List ℕ = type_byte ∷ line ++ line_break in
+          let size : length header ≡ length line + 3 = grind (lengths) in
+          let whole_text : it.inbox.text ≡ header ++ rest =
+            e ∙ ap (λ it. type_byte ∷ it) (line_is _ text line rest l ∙ sym (append_assoc line line_break rest)) in
+          let cut =
+            subst (λ (it : limits-Limits). line_of (it.max_line_bytes + 1) (line ++ line_break) ≡ whole line []) been.1
+              (line_cut (it.limits.max_line_bytes + 1) text line rest l) in
+          let says : Says limits header (element_of type line) = (type_byte, type, line, [], refl, t, cut, refl) in
+          by_bool (leb (read_bytes it + (length line + 3)) it.limits.max_frame_bytes)
+            (λ fits.
+              let hears : read_header it ≡ heard (element_of type line) it.inbox.offset (past (length header) it) =
+                grind only (e, t, l, fits, size) in
+              heard_follows (element_of type line) it.inbox.offset (past (length header) it) it next answer closed
+                header says held (been_past it closed header rest been whole_text (grind only (fits, size, been.1))) few
+                no_due unfilled (subst (λ move. Moves move it answer next) hears moves))
+            (λ long. failed FrameLimit it.inbox.offset (grind only (e, t, l, long)))
+
+      with_type : (type_byte : ℕ) (text : List ℕ) (type : Option decode-Type)
+          → it.inbox.text ≡ type_byte ∷ text → type_of type_byte ≡ type → Follows answer next
+      with_type type_byte text none e t = failed UnknownType it.inbox.offset (grind only (e, t))
+      with_type type_byte text (some type) e t = with_line type_byte text type _ e t refl
+
+      with_text : (text : List ℕ) → it.inbox.text ≡ text → Follows answer next
+      with_text [] e = waited (grind only e)
+      with_text (type_byte ∷ text) e = with_type type_byte text _ e refl
+
+  content_follows : (announced : decode-Announced) (it next : Decoder) (answer : Option Answer)
+      (closed pending : List ℕ) → Held limits it.«open» it.elements closed → Been limits start (closed ++ pending) it
+      → it.elements ≤ limits.max_elements → Due limits (some announced) (closed ++ pending) pending it.«open»
+      → Moves (read_content announced it) it answer next → Follows answer next
+  content_follows announced it next answer closed pending held been few (says, unfilled, fits) moves =
+      let size = announced.length in
+      let text = it.inbox.text in
+      by_bool (ltb (length text) (size + 2))
+        (λ less. after_waiting (read_content announced it) it next answer (grind only less) moves)
+        (λ enough. by_bool (is_line_break (take 2 (drop size text)))
+          (λ ends.
+            let content = take size text in
+            let more = content ++ line_break in
+            let has_size : length content ≡ size = grind (lengths, enough) in
+            let more_size : length more ≡ size + 2 = grind (lengths, has_size) in
+            let parted : text ≡ more ++ drop 2 (drop size text) =
+              sym (take-append-drop size text) ∙ ap (λ it. content ++ it) (break_first (drop size text) ends)
+                ∙ sym (append_assoc content line_break (drop 2 (drop size text))) in
+            let mid : Decoder = record (past (length more) it) { announced = none } in
+            let hears : read_content announced it ≡ heard (text_of_kind announced.kind content) announced.offset mid =
+              grind only (enough, ends, more_size) in
+            let says' : Says limits pending (string announced.kind (length content)) =
+              subst (λ size. Says limits pending (string announced.kind size)) (sym has_size) says in
+            text_follows (text_of_kind announced.kind content) announced.offset mid it next answer closed
+              (pending ++ content ++ line_break) (is_text announced.kind content)
+              (λ reply is. as_string says' is) held
+              (subst (λ taken. Been limits start taken mid)
+                (append_assoc closed pending more
+                  ∙ ap (λ it. closed ++ it) (sym (append_assoc pending content line_break)))
+                (been_past it (closed ++ pending) more (drop 2 (drop size text)) been parted
+                  (grind only (fits, been.3, more_size))))
+              few refl unfilled (subst (λ move. Moves move it answer next) hears moves))
+          (λ no_end.
+            after_failing (read_content announced it) it next answer MissingTerminator
+              ((it.inbox.offset + size) % 2 ^ 64) (grind only (enough, no_end)) moves))
+
+  read_follows : (it next : Decoder) (answer : Option Answer) → Took it → AreUnfilled it.«open»
+      → Moves (read_element it) it answer next → Follows answer next
+  read_follows it next answer took unfilled moves = by_announced it.announced refl
+    where
+      by_announced : (announced : Option decode-Announced) → it.announced ≡ announced → Follows answer next
+      by_announced none e =
+          let none_pending =
+            subst (λ due. Due limits due (took.closed ++ took.pending) took.pending it.«open») e took.due in
+          let reads : read_element it ≡ read_header it = grind only e in
+          header_follows it next answer took.closed took.held
+            (subst (λ taken. Been limits start taken it)
+              (ap (λ it. took.closed ++ it) none_pending ∙ append-nil took.closed) took.been)
+            took.is_counted e unfilled (subst (λ move. Moves move it answer next) reads moves)
+      by_announced (some announced) e =
+          let reads : read_element it ≡ read_content announced it = grind only e in
+          content_follows announced it next answer took.closed took.pending took.held took.been took.is_counted
+            (subst (λ due. Due limits due (took.closed ++ took.pending) took.pending it.«open») e took.due)
+            (subst (λ move. Moves move it answer next) reads moves)
+
+  -- The innermost aggregate has all its elements, and `mid` no longer holds it.
+  close_follows : (kind : decode-Aggregate) (mid before next : Decoder) (last : decode-Open) (answer : Option Answer)
+      (taken : List ℕ) → last.kind ≡ kind → Filled limits mid.«open» last mid.elements taken
+      → Been limits start taken mid → mid.elements ≤ limits.max_elements → mid.announced ≡ none
+      → Moves (close last mid) before answer next → Follows answer next
+  close_follows kind mid before next last answer taken is all_in been few no_due moves = by_kind kind is
+    where
+      been' : Been limits start (all_in.earlier ++ (all_in.header ++ all_in.held)) mid
+      been' = subst (λ taken. Been limits start taken mid) all_in.text been
+
+      gathers : (reply : reply-Reply) → gathered last.kind last.items ≡ some reply → close last mid ≡ holds reply mid
+          → Follows answer next
+      gathers reply whole_one holds_so =
+          places mid next answer all_in.earlier (all_in.header ++ all_in.held) all_in.before
+            (parts last.kind all_in.count + all_in.since) reply all_in.outer
+            (as_aggregate all_in.says all_in.shallow all_in.all whole_one) all_in.sum been' few no_due all_in.unfilled
+            (subst (λ move. Moves move before answer next) holds_so moves)
+
+      pushes : last.kind ≡ decode-Aggregate.Push → (named : Option (List ℕ × List reply-Reply))
+          → split_kind last.items ≡ named → Follows answer next
+      pushes is none e =
+          after_failing (close last mid) before next answer PushWithoutKind last.offset (grind only (is, e)) moves
+      pushes is (some (named, others)) e =
+          let gives_so : close last mid ≡ gives (decode-Frame.Push named others) (frame_ended mid) =
+            grind only (is, e) in
+          let (answers_so, same) = subst (λ move. Moves move before answer next) gives_so moves in
+          let none_open = all_in.alone (grind only is) in
+          let says = subst (λ kind. Says limits all_in.header (aggregate kind all_in.count)) is all_in.says in
+          let all = subst (λ (it : decode-Aggregate × List decode-Open).
+              SpellAll limits (suc (length it.1)) (parts it.0 all_in.count) all_in.since all_in.held last.items)
+            (λ i. (is i, none_open i)) all_in.all in
+          let shallow = subst (λ opens. length opens < limits.max_depth) none_open all_in.shallow in
+          let sum : all_in.before + (all_in.count + all_in.since) ≡ mid.elements = grind only (all_in.sum, is) in
+          subst (λ (it : Option Answer × Decoder). Follows it.0 it.1) (sym (λ i. (answers_so i, same i)))
+            (ends_frame mid (decode-Frame.Push named others) (all_in.earlier ++ (all_in.header ++ all_in.held))
+              (as_frame limits sum refl
+                (leads_of limits mid.«open» all_in.before all_in.earlier none_open all_in.outer _ _ _
+                  (as_push says shallow all e)))
+              been' few no_due none_open)
+
+      by_kind : (kind : decode-Aggregate) → last.kind ≡ kind → Follows answer next
+      by_kind decode-Aggregate.Array is = gathers _ (ap (λ kind. gathered kind last.items) is) (grind only is)
+      by_kind decode-Aggregate.Set is = gathers _ (ap (λ kind. gathered kind last.items) is) (grind only is)
+      by_kind decode-Aggregate.Map is = gathers _ (ap (λ kind. gathered kind last.items) is) (grind only is)
+      by_kind decode-Aggregate.Push is = pushes is _ refl
+      by_kind decode-Aggregate.Attribute is =
+          let says = subst (λ kind. Says limits all_in.header (aggregate kind all_in.count)) is all_in.says in
+          let all = subst (λ kind.
+              SpellAll limits (suc (length mid.«open»)) (parts kind all_in.count) all_in.since all_in.held last.items)
+            is all_in.all in
+          let sum : all_in.before + (2 * all_in.count + all_in.since) ≡ mid.elements = grind only (all_in.sum, is) in
+          after_going (close last mid) before next answer mid (grind only is) moves
+            (took_all mid (all_in.earlier ++ (all_in.header ++ all_in.held))
+              (as_held limits sum refl
+                (attribute_held limits mid.«open» all_in.before _ all_in.earlier _ all_in.unfilled all_in.outer
+                  (attribute says all_in.shallow all)))
+              no_due been' few (unfilled_may_be mid.«open» all_in.unfilled))
+
+  step_follows : (it next : Decoder) (answer : Option Answer) → Took it → Step it answer next → Follows answer next
+  step_follows it next answer took step = by_innermost it.«open»
+      (λ is.
+        let reads : next_move it ≡ read_element it = grind only (is.0) in
+        read_follows it next answer took (subst AreUnfilled (sym is.1) tt)
+          (subst (λ move. Moves move it answer next) reads step))
+      (λ around last is. by_bool (eqb (length last.items) last.count)
+        (λ full.
+          let mid : Decoder = record it { «open» = around } in
+          let closes : next_move it ≡ close last mid = grind only (is, full) in
+          let (no_due, none_pending) = nothing_due_when around last is full it.announced took.due in
+          let taken = ap (λ it. took.closed ++ it) none_pending ∙ append-nil took.closed in
+          close_follows last.kind mid it next last answer took.closed refl
+            (filled limits it.«open» around last it.elements took.closed is (grind only full) took.held)
+            (subst (λ taken. Been limits start taken it) taken took.been) took.is_counted no_due
+            (subst (λ move. Moves move it answer next) closes step))
+        (λ not_full.
+          let reads : next_move it ≡ read_element it = grind only (is, not_full) in
+          let same : (full_taken it.«open»).1 ≡ it.«open» = grind only (is, not_full) in
+          read_follows it next answer took (subst AreUnfilled same (taken_unfilled it.«open» took.may_be_full))
+            (subst (λ move. Moves move it answer next) reads step)))
+    where
+      nothing_due_when : (around : List decode-Open) (last : decode-Open) → innermost it.«open» ≡ some (around, last)
+          → eqb (length last.items) last.count ≡ true → (announced : Option decode-Announced)
+          → Due limits announced (took.closed ++ took.pending) took.pending it.«open»
+          → (announced ≡ none) × (took.pending ≡ [])
+      nothing_due_when around last is full none none_pending = (refl, none_pending)
+      nothing_due_when around last is full (some _) (_, unfilled, _) =
+          absurd (grind only ((innermost_unfilled it.«open» around last is unfilled).1, full))
+
+  run_gives : {before after : Decoder} {answer : Answer} (frame : decode-Frame) → Runs Step before answer after
+      → answer ≡ Ok (some frame) → Took before → Gave frame after
+  run_gives {before = before} {after = after} {answer = answer} frame (answers step) is took =
+      subst (λ answer. Follows (some answer) after) is (step_follows before after (some answer) took step)
+  run_gives {before = before} frame (goes_on {between = between} step rest) is took =
+      run_gives frame rest is (step_follows before between none took step)
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  -- The bytes that a decoder took for a frame spell that frame, within the limits.
+  pub frame_written : (it after : Decoder) (frame : decode-Frame)
+      → it.limits.max_frame_bytes < 2 ^ 64 → StartsFrame it → Reads it (Ok (some frame)) after
+      → (bytes : List ℕ) × (elements : ℕ) × (it.inbox.text ≡ bytes ++ after.inbox.text)
+        × SpellsFrame it.limits elements bytes frame
+        × (elements ≤ it.limits.max_elements) × (length bytes ≤ it.limits.max_frame_bytes) × StartsFrame after
+  frame_written it after frame small starts reads =
+      let none_open = starts.nothing_open in
+      let nothing_read : read_bytes it ≡ 0 = grind (starts.starts_here, starts.is_offset) in
+      let took : Took it.limits small it.inbox.text it =
+        took_all it.limits small it.inbox.text it []
+          (between_frames none_open
+            (λ more others frame spelled. as_frame it.limits (grind only (starts.none_counted)) refl spelled))
+          starts.nothing_due
+          (refl, refl, starts.no_fault, nothing_read, grind, starts.is_offset,
+            grind only (starts.starts_here, starts.is_offset))
+          (grind only (starts.none_counted)) (unfilled_may_be it.«open» (subst AreUnfilled (sym none_open) tt)) in
+      let gave = run_gives it.limits small it.inbox.text frame (runs_of it starts.no_fault reads) refl took in
+      (gave.bytes, gave.elements, gave.taken, gave.spelled, gave.is_counted, gave.is_sized, gave.starts)
