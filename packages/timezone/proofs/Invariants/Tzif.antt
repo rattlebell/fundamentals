@@ -1,3 +1,123 @@
 -- The loops of `src/tzif.rt`, and what its calls stand for.
 from RattleGenerated.Prelude use ThisTarget
 mod Tzif {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.core.specs.Traits.Iterator use Peeking
+use Rattle.rattlebell__timezone.crate.given {𝓁} as given
+from Rattle.rattlebell__timezone.specs.Steps use each, then
+from Rattle.rattlebell__timezone.specs.Tzif use
+    Ascend, check_type, correction_at, first_correction, leap_second_at, local_type_at, signed_at, times_at,
+    type_indices_at, unix_time, unsigned_at
+from Rattle.rattlebell__timezone.types use
+    cursor-Cursor as Cursor, local_type-LocalTimeType as LocalTimeType, local_type-UtcOffset as UtcOffset,
+    tzif-LeapSecond as LeapSecond, tzif-TzifError as TzifError, zone-Transition as Transition
+from RattleGenerated.Prelude use Ok, Result
+from RattleIntegers.Integer use ℤ, ◌≤ℤ◌
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from native.List use drop, get_elem?, length
+from std.Bool use Bool, not
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- `count` octets after the start of the part that is read.
+abbrev pub IsAfter : (start now : Cursor) (count : ℕ) → Type 0
+IsAfter start now count = (now.bytes ≡ start.bytes) × (now.index ≡ start.index + count)
+
+-- The transitions that Unix times and the indices of their types make.
+abbrev pub transitions_at : List LocalTimeType → (times : List ℤ) (type_indices : List ℕ) → List Transition
+transitions_at _ [] _ = []
+transitions_at _ (_ ∷ _) [] = []
+transitions_at types (time ∷ times) (type_index ∷ type_indices) =
+    elim (get_elem? types type_index) [
+      some type ↦ record { at = time; local_type = type; } ∷ transitions_at types times type_indices
+    | none ↦ [] ]
+
+abbrev pub AreBelow : (count : ℕ) → List ℕ → Type 0
+AreBelow count indices = (i index : ℕ) → HasAt indices i index → index < count
+
+abbrev pub tzif-impl-Reader-a-block : given.tzif-impl-Reader-a-block-given {_}
+tzif-impl-Reader-a-block = record {
+  loop-self = λ now.
+    let start = now.args.self.old.cursor in
+    let width = now.time_length in
+    IsAfter start now.self.old.cursor (now.for-counter * width)
+      × (times_at width now.for-counter start.bytes.now start.index ≡ Ok now.times);
+  loop-self-2 = λ now.
+    let start = now.args.self.old.cursor in
+    let count = now.args.header.now.transitions.value in
+    let first = count * now.time_length in
+    IsAfter start now.self.old.cursor (first + now.for-counter)
+      × (type_indices_at now.header.now.types.value now.for-counter start.bytes.now (start.index + first)
+        ≡ Ok now.type_indices);
+  loop-at = λ now.
+    let left = now.at-iterator in
+    let all = now.at-iterator-initial in
+    (now.transitions ++ transitions_at now.types left.left left.right ≡ transitions_at now.types all.left all.right)
+      × AreBelow (length now.types) left.right;
+}
+
+-- What the reader keeps of a type until it has the designations: the place and the value of its index into them last.
+abbrev pub TypeRecord : Type 0
+TypeRecord = UtcOffset × Bool × ℕ × ℕ
+
+abbrev pub record_at : (file : List ℕ) (index : ℕ) → Result TypeRecord TzifError
+record_at file index =
+    then (check_type file index) λ _.
+    Ok (record { seconds = signed_at 4 file index; }, eqb (unsigned_at 1 file (index + 4)) 1, index + 5,
+      unsigned_at 1 file (index + 5))
+
+abbrev pub tzif-impl-Reader-a-types : given.tzif-impl-Reader-a-types-given {_}
+tzif-impl-Reader-a-types = record {
+  loop-self = λ now.
+    let start = now.args.self.old.cursor in
+    IsAfter start now.self.old.cursor (now.for-counter * 6)
+      × (each now.for-counter (λ n. record_at start.bytes.now (start.index + n * 6)) ≡ Ok now.records);
+  loop-utc_offset = λ now.
+    let start = now.args.self.old.cursor in
+    let done = length now.types in
+    let all = now.utc_offset-iterator-initial in
+    (each done (λ n. local_type_at now.designations.now start.bytes.now (start.index + n * 6)) ≡ Ok now.types)
+      × (now.utc_offset-iterator ≡ drop done all)
+      × (done + length now.utc_offset-iterator ≡ length all);
+}
+
+abbrev pub tzif-impl-Reader-a-leap_seconds : given.tzif-impl-Reader-a-leap_seconds-given {_}
+tzif-impl-Reader-a-leap_seconds = record {
+  loop-index = λ now.
+    let start = now.args.self.old.cursor in
+    let width = now.time_length in
+    IsAfter start now.self.old.cursor (now.index * (width + 4))
+      × (each now.index (leap_second_at now.args.header.now width start.bytes.now start.index) ≡ Ok now.table);
+}
+
+-- What a table still holds, the record that was looked at among it.
+abbrev pub left_over : Peeking (List LeapSecond) (RefValue LeapSecond) → List LeapSecond
+left_over later = elim later.peeked [
+    none ↦ later.source
+  | some none ↦ []
+  | some (some leap) ↦ leap.now ∷ later.source ]
+
+-- From `at` on, what is left corrects as the whole table does.
+abbrev pub CorrectsAlike : (table left : List LeapSecond) (correction at : ℤ) → Type 0
+CorrectsAlike table left correction at =
+    (time : ℤ) → at ≤ℤ time
+      → correction_at (first_correction table) table time ≡ correction_at correction left time
+
+abbrev pub tzif-without_leap_seconds : given.tzif-without_leap_seconds-given {_}
+tzif-without_leap_seconds = record {
+  loop-time = λ now.
+    let table = now.args.table.now in
+    let left = now.time-iterator in
+    (now.unix_times ++ map (unix_time table) left ≡ map (unix_time table) now.args.times)
+      × Ascend left
+      × ((at : ℤ) → HasAt left 0 at → CorrectsAlike table (left_over now.later) now.correction at);
+  loop-later = λ now. CorrectsAlike now.args.table.now (left_over now.later) now.correction now.time;
+  loop-later-measure = λ now. length (left_over now.later);
+}
+
+abbrev pub tzif-impl-Reader-a-footer : given.tzif-impl-Reader-a-footer-given
+tzif-impl-Reader-a-footer = record { take_while-text-ghosts = record { test = λ byte. not (eqb byte 0x0a) } }
