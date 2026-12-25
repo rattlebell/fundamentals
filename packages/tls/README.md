@@ -39,10 +39,13 @@ makes a random number.
   are refused (`silent_handshake`).
 - **In order.** The handshake takes the arrows of RFC 8446, appendix A.1, one after another, and no other
   way (`in_order`).
-- **Any cut.** Where the bytes of a stream are cut into two calls of `receive` changes neither the last
-  answer nor the connection (`cut_anywhere`).
-- **No byte is lost.** Until the server closes its direction, the bytes received are the records that
-  were read, in order, and the bytes that are held for the next call (`no_byte_lost`).
+- **Any cut.** Where two calls of `receive` take two parts of a stream, the last answer and the connection
+  they leave are what the contract of `receive` allows for one call with all the bytes, too
+  (`cut_anywhere`).
+- **No byte is lost.** After a `receive` that answers `Ok(())`, and until the server closes its direction,
+  the bytes held before the call and the new ones are whole records, one after another, and then exactly
+  the bytes that the client holds now (`no_byte_lost`). What becomes of each record, the contract of
+  `receive` says.
 - **The limits hold.** Between two calls the client holds less than one record that is not read, fewer
   than 2^14 + 261 bytes, and less than one handshake message, fewer than `max_handshake_message_bytes`
   + 4 bytes. The records without content and the messages without data stay within their limits
