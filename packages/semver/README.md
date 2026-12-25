@@ -17,7 +17,8 @@ them. It also proves what they return:
   greatest matches. The text `Display` writes for a range and for each error is stated in full.
 
 Not proven, only tested: that these specs agree with node-semver, and the bound on the work of a parse. Nothing yet
-says that the text of a range parses back to the same range.
+says that the text of a range parses back to the same range, what `Display` writes for a hole with options such as
+`{:>20}`, or what `Debug` writes.
 
 ## Example
 
