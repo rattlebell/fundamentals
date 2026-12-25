@@ -16,13 +16,15 @@ panic, and no function does IO.
   does the same for a text by `specs/TzString.antt`.
 - A zone observes one local time at each instant, that of its last transition or else of its rule in that year, and
   `to_local` returns exactly what a clock then shows.
-- `period_at` and `period_before` return the local time and the last change at or before the instant and the first one
-  after it, or `None` where the years of `DateTime` hold none.
+- `period_at` returns the local time at the instant, the last change at or before it, and the first one after it, with
+  `None` where the years of `DateTime` hold none. `period_before` returns the same for the time just before the instant,
+  or at the first instant there is for that one.
 - `instants_of` returns `One` only for the single instant that shows the time, `Overlap` with the first and the last of
   them, `Gap` with the change that skips the time and the instants under the offsets of its two sides, and an error only
-  where the time lies outside the years.
-- `latest_local_before` returns the time just after the latest reading before the instant, so every reading before it is
-  earlier.
+  where no instant shows the time and one that an offset of the zone gives it lies outside the years.
+- `latest_local_before` returns the time just after the latest reading before the instant, so every reading before the
+  instant is earlier. At the first instant there is, it returns the reading at that instant, and where it returns the last
+  time there is, it says nothing of the readings before.
 - Every offset lies within `MIN_UTC_OFFSET` and `MAX_UTC_OFFSET`, every designation has its form, and every
   `LocalDateTime` holds a date of the calendar and a time of the day.
 - Each accessor returns exactly the part it names. `Display` of `LocalDateTime` and of each error writes exactly its text
@@ -31,7 +33,8 @@ panic, and no function does IO.
 `lemmas/Laws.antt` holds what follows for the proofs of a caller, to import from
 `Rattle.rattlebell__timezone.specs.Lemmas.Laws`:
 
-- Each of these functions has one right result for each input, its error included.
+- `from_tzif`, `from_tzif_with`, `from_tz_string`, `to_local`, `period_at`, `period_before`, `instants_of`, and
+  `latest_local_before` have one right result for each input, the error included.
 - Throughout a period the zone observes one local time, and after its last transition the same one again 400 years later.
 - `instants_of` finds an instant again by its local time, alone or within an overlap.
 - A zone is its rule, the instant from which that decides, and what it observes before.
