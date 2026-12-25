@@ -200,13 +200,14 @@ The types derive the lawful `Eq`, `Ord`, and `Hash`, but for these:
 - A payload within the limit is read back from the packets it is written in, however many they are, and exactly their
   bytes are taken. So is each field, and in the binary protocol each `Value` but `Null` for a column of its type.
 - Where the caller cuts the received bytes changes no event, no error, and no state of the connection.
-- Whatever is called and whatever the server sends, a connection keeps no more bytes of an unfinished payload than the
-  limit, and no more columns of a result than packets within the limit hold. A command beyond the limit is refused, and
-  a refused command sends nothing.
+- Whatever is called and whatever the server sends, the parts a connection has joined of an unfinished payload hold no
+  more bytes than the limit, and it keeps no more columns of a result than packets within the limit hold. The bytes
+  `next_event` has not read yet are bounded by you alone. A command beyond the limit is refused, and a refused command
+  sends nothing.
 - Before `tls_established`, a connection that demands TLS sends the same bytes for every user, every password, and every
   name of a database.
-- The user, the answer to the nonce, and the database stand in the login packet as whole fields, and the server accepts
-  that answer by the check of its own method.
+- The user, the answer to the nonce, and the database stand in the login packet as whole fields. Where there is a
+  password, the server accepts that answer by the check of its own method.
 - An error ends the connection, which answers it to every later call and sends nothing more.
 - The text `Display` writes for a `Date`, a `Time`, or a `DateTime` is read back as the same value.
 
