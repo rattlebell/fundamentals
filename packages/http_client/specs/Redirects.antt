@@ -1,0 +1,102 @@
+-- The request that follows a redirect, RFC 9110, section 15.4.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__http_client.specs.Headers use kept_by, single
+from Rattle.rattlebell__http_client.specs.Requests use endpoint_of, request
+from Rattle.rattlebell__http_client.specs.Responses use after
+from Rattle.rattlebell__http_client.types use
+    Downgrade, Get, InvalidLocation, InvalidTarget, Post, TooManyRedirects, endpoint-Endpoint, error-RequestError,
+    headers-Headers, method-Method, redirect-RedirectError, redirect-RedirectPolicy, request-Body, request-Request,
+    response-Response
+from Rattle.rattlebell__url.specs.Parse use parsed
+from Rattle.rattlebell__url.specs.Resolve use joined
+from Rattle.rattlebell__url.specs.Url use fragment
+from Rattle.rattlebell__url.types use host-Host, url-Url
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use any
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+abbrev pub is_redirect : (status : ℕ) → Bool
+is_redirect status = any (eqb status) [ 301, 302, 303, 307, 308 ]
+
+abbrev pub turns_into_get : (status : ℕ) → method-Method → Bool
+turns_into_get status method-Method.Head = false
+turns_into_get status Post = any (eqb status) [ 301, 302, 303 ]
+turns_into_get status _ = eqb status 303
+
+-- It says something about a body, so a request without one drops it. Section 10.1.1 forbids an `expect` there.
+abbrev pub describes_content : (name : List ℕ) → Bool
+describes_content name =
+    elim (after (bytes "content-") name) [ some _ ↦ true | none ↦ false ]
+      || any (text_eq name) [ bytes "digest", bytes "expect", bytes "last-modified" ]
+
+-- The text of a location that has no fragment takes that of the base, section 10.2.2.
+abbrev pub with_fragment : Option (List ℕ) → (text : List ℕ) → List ℕ
+with_fragment none text = text
+with_fragment (some fragment) text = cond (any (eqb 0x23) text) text (text ++ 0x23 ∷ fragment)
+
+abbrev pub target_of : (base : url-Url) (location : List ℕ) → Result url-Url redirect-RedirectError
+target_of base location =
+    cond (is_utf8 location) (elim (parsed (with_fragment (fragment base) location)) [
+      | Err _ ↦ Err InvalidLocation
+      | Ok reference ↦ Ok (joined base reference)
+    ]) (Err InvalidLocation)
+
+abbrev pub same_host : (one other : host-Host) → Bool
+same_host (host-Host.Ipv4 one) (host-Host.Ipv4 other) = eqb one other
+same_host (host-Host.Ipv6 one) (host-Host.Ipv6 other) = eqb one other
+same_host (host-Host.Future one) (host-Host.Future other) = text_eq one other
+same_host (host-Host.Name one) (host-Host.Name other) = text_eq one other
+same_host _ _ = false
+
+-- One origin, section 4.3.1.
+abbrev pub same_endpoint : (one other : endpoint-Endpoint) → Bool
+same_endpoint one other =
+    same_host one.host other.host && eqb one.port other.port && not (one.is_tls && not other.is_tls)
+      && not (other.is_tls && not one.is_tls)
+
+-- Another endpoint gets no credential.
+abbrev pub headers_for : request-Request → endpoint-Endpoint → headers-Headers
+headers_for it endpoint =
+    cond (same_endpoint endpoint it.endpoint) it.headers (kept_by (λ field. not field.is_credential) it.headers)
+
+abbrev pub redirected :
+    request-Request → (status : ℕ) (url : url-Url) (headers : headers-Headers)
+    → Result (Option request-Request) redirect-RedirectError
+redirected it status url headers = elim made [
+  | Err error ↦ Err (InvalidTarget error)
+  | Ok next ↦ Ok (some next)
+]
+  where
+  made : Result request-Request error-RequestError
+  made =
+      cond (turns_into_get status it.method)
+        (request Get url (kept_by (λ field. not (describes_content field.name)) headers) request-Body.Empty)
+        (request it.method url headers it.body)
+
+abbrev pub next_request :
+    redirect-RedirectPolicy → request-Request → response-Response → (followed : ℕ)
+    → Result (Option request-Request) redirect-RedirectError
+next_request policy it response followed =
+    cond (is_redirect response.status) (elim (single response.headers (bytes "location")) [
+      | Err _ ↦ Err InvalidLocation
+      | Ok none ↦ Ok none
+      | Ok (some location) ↦ cond (leb policy.max_redirects followed) (Err TooManyRedirects) (
+          elim (target_of it.url location) [
+            | Err error ↦ Err error
+            | Ok url ↦ elim (endpoint_of url) [
+              | Err error ↦ Err (InvalidTarget error)
+              | Ok endpoint ↦ cond (it.endpoint.is_tls && not endpoint.is_tls && not policy.is_downgrade_allowed)
+                  (Err Downgrade) (redirected it response.status url (headers_for it endpoint))
+            ]
+          ])
+    ]) (Ok none)
+
+abbrev pub default_policy : redirect-RedirectPolicy
+default_policy = record { max_redirects = 10; is_downgrade_allowed = false }

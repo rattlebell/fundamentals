@@ -14,17 +14,23 @@ use crate::syntax::{is_field_text, is_token, parse_number, trimmed};
 pub struct Response {
     status: u16,
     headers: Headers,
+    ghost is_status: { 100 ≤ status × status ≤ 999 },
 }
 
 impl Response {
     /// The status, 100 to 999. RFC 9110, section 15, asks a client to read one it does not know as the
     /// first of its hundred, such as 471 as 400, and one above 599 as an error of the server.
-    pub fn status(&self) -> u16 {
+    pub fn status(&self) -> u16
+        ensures is { result ≡ self.now.status }
+        ensures ranges { 100 ≤ result × result ≤ 999 }
+    {
         self.status
     }
 
     /// The headers. The trailers of a chunked body come with `Event::End` and are never among them.
-    pub fn headers(&self) -> &Headers {
+    pub fn headers(&self) -> &Headers
+        ensures { result.now ≡ self.now.headers }
+    {
         &self.headers
     }
 }
@@ -47,15 +53,20 @@ pub(crate) struct HeadReader {
 struct StatusLine {
     status: u16,
     is_http_1_0: bool,
+    ghost is_status: { 100 ≤ status × status ≤ 999 },
 }
 
 impl HeadReader {
-    pub(crate) fn new(limits: &Limits) -> HeadReader {
+    pub(crate) fn new(limits: &Limits) -> HeadReader
+        ensures { result ≡ specs.new_head_reader limits.now }
+    {
         HeadReader { status_line: None, fields: FieldReader::new(limits) }
     }
 
     /// Reads each line that is there. Answers the head at its empty line, and `None` before it.
-    pub(crate) fn read(&mut self, inbox: &mut Inbox) -> Result<Option<ResponseHead>, ResponseError> {
+    pub(crate) fn read(&mut self, inbox: &mut Inbox) -> Result<Option<ResponseHead>, ResponseError>
+        ensures { specs.Reads (specs.read_head self.old inbox.old.text) inbox.old result self.new inbox.new }
+    {
         let status_line = match self.status_line {
             Some(status_line) => status_line,
             None => match self.fields.take_line(inbox)? {
@@ -81,7 +92,9 @@ pub(crate) struct FieldReader {
 }
 
 impl FieldReader {
-    pub(crate) fn new(limits: &Limits) -> FieldReader {
+    pub(crate) fn new(limits: &Limits) -> FieldReader
+        ensures { result ≡ specs.new_field_reader limits.now }
+    {
         FieldReader {
             headers: Headers::default(),
             bytes_left: limits.max_head_bytes,
@@ -90,7 +103,9 @@ impl FieldReader {
     }
 
     /// Reads each line that is there. Answers the fields at the empty line, and `None` before it.
-    pub(crate) fn read(&mut self, inbox: &mut Inbox) -> Result<Option<Headers>, ResponseError> {
+    pub(crate) fn read(&mut self, inbox: &mut Inbox) -> Result<Option<Headers>, ResponseError>
+        ensures { specs.Reads (specs.read_fields self.old inbox.old.text) inbox.old result self.new inbox.new }
+    {
         while let Some(line) = self.take_line(inbox)? {
             if line.is_empty() {
                 return Ok(Some(mem::take(&mut self.headers)));
@@ -101,7 +116,15 @@ impl FieldReader {
     }
 
     /// The next line, counted against the limit of bytes.
-    fn take_line<'a>(&mut self, inbox: &'a mut Inbox) -> Result<Option<&'a [u8]>, ResponseError> {
+    fn take_line<'a>(&mut self, inbox: &'a mut Inbox) -> Result<Option<&'a [u8]>, ResponseError>
+        ensures taken {
+            specs.TakesLine (specs.line_of self.old.bytes_left inbox.old.text) types.HeadTooLarge inbox.old
+              (specs.in_ok specs.referent result) inbox.new
+        }
+        ensures counted {
+            self.new ≡ elim result [ Ok (Some line) ↦ specs.less self.old line.now | _ ↦ self.old ]
+        }
+    {
         let line = inbox.take_line(self.bytes_left, ResponseError::HeadTooLarge)?;
         if let Some(line) = line {
             // The inbox held the line and its CRLF to what is left, so this stays above zero.
@@ -110,9 +133,16 @@ impl FieldReader {
         Ok(line)
     }
 
-    fn read_field_line(&mut self, line: &[u8]) -> Result<(), ResponseError> {
+    fn read_field_line(&mut self, line: &[u8]) -> Result<(), ResponseError>
+        ensures {
+            elim (specs.with_line self.old line.now) [
+              | Err error ↦ result ≡ Err error
+              | Ok reader ↦ (result ≡ Ok tt) × (self.new ≡ reader)
+            ]
+        }
+    {
         // A user agent joins a folded line to the value before it (RFC 9112, section 5.2).
-        if line.starts_with(b" ") || line.starts_with(b"\t") {
+        if matches!(line, [b' ' | b'\t', ..]) {
             let content = trimmed(line);
             if !is_field_text(content) || !self.headers.continue_last(content) {
                 return Err(ResponseError::InvalidFieldLine);
@@ -130,24 +160,32 @@ impl FieldReader {
 }
 
 /// The version and the status of a status line (RFC 9112, section 4), whose reason is checked and dropped.
-fn parse_status_line(line: &[u8]) -> Result<StatusLine, ResponseError> {
-    let rest = line.strip_prefix(b"HTTP/").ok_or(ResponseError::InvalidStatusLine)?;
-    let version_length = rest.iter().position(|byte| *byte == b' ').unwrap_or(rest.len());
-    let is_http_1_0 = match &rest[..version_length] {
+fn parse_status_line(line: &[u8]) -> Result<StatusLine, ResponseError>
+    ensures { result ≡ specs.status_line line.now }
+{
+    let [b'H', b'T', b'T', b'P', b'/', rest @ ..] = line else {
+        return Err(ResponseError::InvalidStatusLine);
+    };
+    let (version, rest) = split_before(rest, b' ');
+    let is_http_1_0 = match version {
         [b'1', b'.', minor] if minor.is_ascii_digit() => *minor == b'0',
         _ => return Err(ResponseError::UnsupportedVersion),
     };
-    let status = parse_status(&rest[version_length..]).ok_or(ResponseError::InvalidStatusLine)?;
+    let status = parse_status(rest).ok_or(ResponseError::InvalidStatusLine)?;
     Ok(StatusLine { status, is_http_1_0 })
 }
 
 /// The status in what follows the version: a space, three digits from 100, then nothing or a space and
 /// a reason.
-fn parse_status(text: &[u8]) -> Option<u16> {
-    let text = text.strip_prefix(b" ")?;
-    let status = parse_number(text.get(..3)?, 10)?;
-    let reason = &text[3..];
-    let is_reason = reason.is_empty() || (reason.starts_with(b" ") && is_field_text(reason));
+fn parse_status(text: &[u8]) -> Option<u16>
+    ensures is { result ≡ specs.status_of text.now }
+    ensures ranges { (status : ℕ) → result ≡ Some status → 100 ≤ status × status ≤ 999 }
+{
+    let [b' ', first, second, third, reason @ ..] = text else {
+        return None;
+    };
+    let status = parse_number(&[*first, *second, *third], 10)?;
+    let is_reason = matches!(reason, [] | [b' ', ..]) && is_field_text(reason);
     if status < 100 || !is_reason {
         return None;
     }
@@ -156,12 +194,27 @@ fn parse_status(text: &[u8]) -> Option<u16> {
 }
 
 /// The name and the trimmed value of a field line. A name with whitespace before its colon is no token.
-fn parse_field_line(line: &[u8]) -> Option<(&str, &[u8])> {
-    let colon = line.iter().position(|byte| *byte == b':')?;
-    let name = &line[..colon];
-    let value = trimmed(&line[colon + 1..]);
+fn parse_field_line(line: &[u8]) -> Option<(&str, &[u8])>
+    ensures { elim result [ None ↦ None | Some (name, value) ↦ Some (name.now, value.now) ] ≡ specs.field_of line.now }
+{
+    let (name, rest) = split_before(line, b':');
+    let [_, value @ ..] = rest else {
+        return None;
+    };
+    let value = trimmed(value);
     if !is_token(name) || !is_field_text(value) {
         return None;
     }
     Some((std::str::from_utf8(name).ok()?, value))
+}
+
+/// What stands before the first byte `mark`, and what stands from it on.
+fn split_before(text: &[u8], mark: u8) -> (&[u8], &[u8])
+    ensures { (result.0.now, result.1.now) ≡ specs.until mark text.now }
+{
+    let mut length = 0;
+    while length < text.len() && text[length] != mark {
+        length += 1;
+    }
+    text.split_at(length)
 }

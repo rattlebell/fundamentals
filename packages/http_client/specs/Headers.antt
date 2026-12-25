@@ -1,0 +1,150 @@
+-- The fields of a request or a response in their order.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Sequences.Slice.Nested use flattened
+from Rattle.core.specs.Text.Str use in_lowercase, is_utf8
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__http_client.specs.Syntax use elements, is_field_value, is_token, same_name
+from Rattle.rattlebell__http_client.types use
+    InvalidHeaderName, InvalidHeaderValue, ReservedHeader, error-RequestError, headers-Field, headers-Headers,
+    headers-RepeatedField
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use all, any
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- What a reader of the fields sees
+
+abbrev pub no_headers : headers-Headers
+no_headers = record { fields = [] }
+
+abbrev pub first : {A : Type 0} → List A → Option A
+first [] = none
+first (x ∷ _) = some x
+
+abbrev pub is_empty : {A : Type 0} → List A → Bool
+is_empty [] = true
+is_empty (_ ∷ _) = false
+
+abbrev pub values_in : (fields : List headers-Field) (name : List ℕ) → List (List ℕ)
+values_in [] name = []
+values_in (field ∷ rest) name =
+    cond (same_name field.name name) (field.value ∷ values_in rest name) (values_in rest name)
+
+-- The value of each field of a name, in any case.
+abbrev pub values_of : headers-Headers → (name : List ℕ) → List (List ℕ)
+values_of headers name = values_in headers.fields name
+
+-- The value of a field that may stand once.
+abbrev pub single : headers-Headers → (name : List ℕ) → Result (Option (List ℕ)) headers-RepeatedField
+single headers name = elim (values_of headers name) [
+  | [] ↦ Ok none
+  | value ∷ [] ↦ Ok (some value)
+  | _ ∷ _ ∷ _ ↦ Err (record {})
+]
+
+abbrev pub as_text : Option (List ℕ) → Option (List ℕ)
+as_text none = none
+as_text (some value) = cond (is_utf8 value) (some value) none
+
+abbrev pub pairs_of : headers-Headers → List (List ℕ × List ℕ)
+pairs_of headers = map (λ field. (field.name, field.value)) headers.fields
+
+-- The fields of one name read as one comma list, RFC 9110, section 5.3.
+abbrev pub elements_of : headers-Headers → (name : List ℕ) → List (List ℕ)
+elements_of headers name = flattened (map elements (values_of headers name))
+
+-- What `Debug` shows of a credential.
+abbrev pub masked : headers-Field → List ℕ
+masked field = field.name ++ bytes ": ***"
+
+-- ---- What a field may be
+
+-- They carry a credential by their name alone.
+abbrev pub is_credential_name : List ℕ → Bool
+is_credential_name name =
+    any (text_eq name) [ bytes "authorization", bytes "cookie", bytes "proxy-authorization", bytes "set-cookie" ]
+
+-- They say where a message ends and whom it is for.
+abbrev pub is_reserved_name : List ℕ → Bool
+is_reserved_name name = any (text_eq name) [ bytes "content-length", bytes "host", bytes "transfer-encoding" ]
+
+abbrev pub is_lowercase : List ℕ → Bool
+is_lowercase text = text_eq (in_lowercase text) text
+
+-- The name of a field as it is kept, a token in lower case.
+abbrev pub is_name : List ℕ → Bool
+is_name name = is_token name && is_lowercase name
+
+abbrev pub is_field : headers-Field → Bool
+is_field field =
+    is_name field.name && is_field_value field.value
+      && (field.is_credential || not (is_credential_name field.name))
+
+abbrev pub AreFields : List headers-Field → Type 0
+AreFields fields = all is_field fields ≡ true
+
+abbrev pub has_no_reserved : headers-Headers → Bool
+has_no_reserved headers = all (λ field. not (is_reserved_name field.name)) headers.fields
+
+-- ---- What changes them
+
+abbrev pub new_field : (name value : List ℕ) (is_marked : Bool) → headers-Field
+new_field name value is_marked =
+    record { name = name; value = value; is_credential = is_marked || is_credential_name name }
+
+abbrev pub kept_by : (keep : headers-Field → Bool) → headers-Headers → headers-Headers
+kept_by keep headers = record { fields = kept headers.fields }
+  where
+  kept : List headers-Field → List headers-Field
+  kept [] = []
+  kept (field ∷ rest) = cond (keep field) (field ∷ kept rest) (kept rest)
+
+abbrev pub added : headers-Headers → headers-Field → headers-Headers
+added headers field = record { fields = headers.fields ++ [ field ] }
+
+-- The field in place of each of its name.
+abbrev pub placed : headers-Headers → headers-Field → headers-Headers
+placed headers field = added (kept_by (λ other. not (text_eq other.name field.name)) headers) field
+
+-- The field a caller sets, or why it could split the request.
+abbrev pub checked :
+    headers-Headers → (name value : List ℕ) (is_marked : Bool) → Result headers-Headers error-RequestError
+checked headers name value is_marked =
+    let lower = in_lowercase name in
+    cond (not (is_token name)) (Err InvalidHeaderName) (
+      cond (is_reserved_name lower) (Err (ReservedHeader lower)) (
+        cond (is_field_value value) (Ok (placed headers (new_field lower value is_marked)))
+          (Err (InvalidHeaderValue lower))))
+
+-- What a call answers that changes the headers to these, or changes nothing where it refuses.
+abbrev pub Changes : Result headers-Headers error-RequestError → (old : headers-Headers)
+    → Result (Unit {0}) error-RequestError → (new : headers-Headers) → Type 0
+Changes (Ok headers) old result new = (result ≡ Ok tt) × (new ≡ headers)
+Changes (Err error) old result new = (result ≡ Err error) × (new ≡ old)
+
+-- A value with the text of a folded line behind it. A blank stands between two texts alone.
+abbrev pub folded : (value text : List ℕ) → List ℕ
+folded [] text = text
+folded (x ∷ value) [] = x ∷ value
+folded (x ∷ value) (y ∷ text) = (x ∷ value) ++ 0x20 ∷ y ∷ text
+
+-- The headers with a folded line behind their last field, where they have one.
+abbrev pub continued : headers-Headers → (text : List ℕ) → Option headers-Headers
+continued headers text =
+    elim (in_last headers.fields) [ none ↦ none | some fields ↦ some (record { fields = fields }) ]
+  where
+  in_last : List headers-Field → Option (List headers-Field)
+  in_last [] = none
+  in_last (field ∷ []) = some [ record field { value = folded field.value text } ]
+  in_last (field ∷ next ∷ rest) =
+      elim (in_last (next ∷ rest)) [ none ↦ none | some fields ↦ some (field ∷ fields) ]
+
+-- What a call answers that adds a folded line, or adds nothing where no field stands before it.
+abbrev pub Continues :
+    Option headers-Headers → (old : headers-Headers) (result : Bool) (new : headers-Headers) → Type 0
+Continues none old result new = (result ≡ false) × (new ≡ old)
+Continues (some headers) old result new = (result ≡ true) × (new ≡ headers)

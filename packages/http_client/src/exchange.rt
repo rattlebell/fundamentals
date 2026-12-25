@@ -34,6 +34,9 @@ pub enum Event {
 }
 
 impl fmt::Debug for Event {
+    ghost fmt_gives = { specs.debug.Gives specs.shown_event };
+    ghost shows = { specs.debug.stated specs.shown_event };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Event::Interim(response) => write!(f, "Interim({:?})", response),
@@ -61,6 +64,9 @@ pub enum Connection {
 }
 
 impl fmt::Debug for Connection {
+    ghost fmt_gives = { specs.debug.Gives λ it. Some (specs.exactly (specs.shown_connection it)) };
+    ghost shows = { specs.debug.stated λ it. Some (specs.exactly (specs.shown_connection it)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Connection::Reusable => write!(f, "Reusable"),
@@ -128,7 +134,9 @@ enum AfterEnd {
 impl Exchange {
     /// Starts the exchange of `request`, and answers the bytes to write to its endpoint: the head, and a
     /// `Body::Whole` with it.
-    pub fn start(request: &Request, limits: Limits) -> (Exchange, Vec<u8>) {
+    pub fn start(request: &Request, limits: Limits) -> (Exchange, Vec<u8>)
+        ensures { result ≡ specs.started request.now limits }
+    {
         let kind = match request.method() {
             Method::Head => AskedKind::Head,
             _ => AskedKind::Other,
@@ -147,7 +155,9 @@ impl Exchange {
     }
 
     /// Starts the exchange of `tunnel`, and answers the bytes to write to the proxy.
-    pub fn connect(tunnel: &Tunnel, limits: Limits) -> (Exchange, Vec<u8>) {
+    pub fn connect(tunnel: &Tunnel, limits: Limits) -> (Exchange, Vec<u8>)
+        ensures { result ≡ specs.connected tunnel.now limits }
+    {
         let asked = Asked::new(AskedKind::Tunnel, tunnel.headers());
         (Exchange::new(asked, Sending::Sized { left: 0 }, limits), tunnel.head_bytes())
     }
@@ -157,7 +167,9 @@ impl Exchange {
     /// A part beyond the declared length is `SendError::BodyTooLong`, and so is any part of a request
     /// without a body to send. An empty part of a chunked body writes nothing, since an empty chunk
     /// would end it.
-    pub fn send_body(&mut self, data: &[u8]) -> Result<Vec<u8>, SendError> {
+    pub fn send_body(&mut self, data: &[u8]) -> Result<Vec<u8>, SendError>
+        ensures { specs.Sends (specs.sent self.old.sending data.now) self.old result self.new }
+    {
         match self.sending {
             Sending::Sized { left } => {
                 let length = data.len() as u64;
@@ -179,7 +191,9 @@ impl Exchange {
 
     /// The bytes to write for the end of the body, which only a chunked one has. A body short of its
     /// declared length is `SendError::BodyTooShort`. A second call writes nothing.
-    pub fn finish_body(&mut self) -> Result<Vec<u8>, SendError> {
+    pub fn finish_body(&mut self) -> Result<Vec<u8>, SendError>
+        ensures { specs.Sends (specs.sent_end self.old.sending) self.old result self.new }
+    {
         match self.sending {
             Sending::Sized { left: 0 } => Ok(Vec::new()),
             Sending::Sized { left } => Err(SendError::BodyTooShort { missing: left }),
@@ -191,20 +205,26 @@ impl Exchange {
     }
 
     /// Takes the bytes the caller read from the connection.
-    pub fn receive(&mut self, data: &[u8]) {
+    pub fn receive(&mut self, data: &[u8])
+        ensures { self.new ≡ specs.received self.old data.now }
+    {
         self.inbox.receive(data);
     }
 
     /// Takes note that the server closed its side. Only a clean end counts, such as a read of 0 bytes and
     /// under TLS its `close_notify`, because a body until close cannot tell a cut from its end: on any
     /// other end the caller drops the exchange.
-    pub fn receive_end(&mut self) {
+    pub fn receive_end(&mut self)
+        ensures { self.new ≡ specs.closed self.old }
+    {
         self.is_closed = true;
     }
 
     /// The next event of the response. `None` says that more bytes are due, and nothing else, so it never
     /// comes after `receive_end`. An error comes again at each later call.
-    pub fn next_event(&mut self) -> Result<Option<Event>, ResponseError> {
+    pub fn next_event(&mut self) -> Result<Option<Event>, ResponseError>
+        ensures { specs.Answers (specs.next_event self.old) self.old result self.new }
+    {
         let answer = self.read_event();
         if let Err(error) = &answer {
             self.reading = Reading::Failed(*error);
@@ -214,7 +234,9 @@ impl Exchange {
 
     /// What the connection is good for now. Before `Event::End`, before the end of the body of the
     /// request, and after an error it is `Connection::MustClose`.
-    pub fn finish(self) -> Connection {
+    pub fn finish(self) -> Connection
+        ensures { result ≡ specs.finished self }
+    {
         let is_request_whole = matches!(self.sending, Sending::Sized { left: 0 });
         if !is_request_whole || !matches!(self.reading, Reading::Ended { .. }) {
             return Connection::MustClose;
@@ -227,7 +249,9 @@ impl Exchange {
         }
     }
 
-    fn new(asked: Asked, sending: Sending, limits: Limits) -> Exchange {
+    fn new(asked: Asked, sending: Sending, limits: Limits) -> Exchange
+        ensures { result ≡ specs.new_exchange asked sending limits }
+    {
         Exchange {
             asked,
             limits,
@@ -242,14 +266,16 @@ impl Exchange {
     }
 
     /// Reads the received bytes up to the next event. An error it answers ends the reading.
-    fn read_event(&mut self) -> Result<Option<Event>, ResponseError> {
+    fn read_event(&mut self) -> Result<Option<Event>, ResponseError>
+        ensures { specs.Reaches (specs.next_event self.old) self.old result self.new }
+    {
         loop {
             match &mut self.reading {
                 Reading::Head(reader) => {
                     let Some(head) = reader.read(&mut self.inbox)? else {
                         return self.starved();
                     };
-                    return self.take_head(head).map(Some);
+                    return self.take_head(head);
                 }
                 Reading::Data { left: 0, is_chunk } => {
                     self.reading =
@@ -311,7 +337,9 @@ impl Exchange {
     }
 
     /// The answer where the received bytes end inside a response: more are due, unless the server closed.
-    fn starved(&self) -> Result<Option<Event>, ResponseError> {
+    fn starved(&self) -> Result<Option<Event>, ResponseError>
+        ensures { specs.Reaches (specs.starved_outcome self.now) self.now result self.now }
+    {
         if !self.is_closed {
             return Ok(None);
         }
@@ -322,7 +350,9 @@ impl Exchange {
     }
 
     /// The event of a whole `head`, and the turn to what follows it.
-    fn take_head(&mut self, head: ResponseHead) -> Result<Event, ResponseError> {
+    fn take_head(&mut self, head: ResponseHead) -> Result<Option<Event>, ResponseError>
+        ensures { specs.Reaches (specs.head_outcome self.old head) self.old result self.new }
+    {
         let (reading, after_end) = match frame(&self.asked, &head)? {
             Framing::Interim => {
                 if self.interim_responses_left == 0 {
@@ -330,7 +360,7 @@ impl Exchange {
                 }
                 self.interim_responses_left -= 1;
                 self.reading = Reading::Head(HeadReader::new(&self.limits));
-                return Ok(Event::Interim(head.response));
+                return Ok(Some(Event::Interim(head.response)));
             }
             Framing::HandOver => (Reading::Data { left: 0, is_chunk: false }, AfterEnd::HandsOver),
             Framing::Final { body, persists } => {
@@ -344,6 +374,6 @@ impl Exchange {
         };
         self.reading = reading;
         self.after_end = after_end;
-        Ok(Event::Response(head.response))
+        Ok(Some(Event::Response(head.response)))
     }
 }
