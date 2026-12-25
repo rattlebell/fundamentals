@@ -1,0 +1,87 @@
+-- What the server answers to the commands of a transaction, and what the caller learns of it.
+from Prim.Native.Nat use suc, ℕ
+from Rattle.rattlebell__redis.specs.Lists use how_many, same_bytes
+from Rattle.rattlebell__redis.types use
+    Conflict, Done, Ended, LeftOpen, Opening, Queueing, Waiting, error-ServerError, reply-Reply,
+    reply-Reply-list-view, transaction-Execution, transaction-Gathering, transaction-Progress, transaction-Stage
+from RattleLanguage.Options use any, only_if
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+abbrev pub gathering_of : (commands : ℕ) → transaction-Gathering
+gathering_of commands = record { commands = commands; stage = Opening }
+
+-- What each command of a transaction met: the error that refused it, or `none` where the server queued it.
+abbrev pub Refusals : Type 0
+Refusals = List (Option error-ServerError)
+
+abbrev pub is_queued : (refusal : Option error-ServerError) → Bool
+is_queued none = true
+is_queued (some _) = false
+
+-- Each refusal in its place, and the replies of `EXEC` in those of the commands the server queued.
+abbrev pub in_places : Refusals → (replies : List reply-Reply) → List reply-Reply
+in_places [] _ = []
+in_places (some error ∷ rest) replies = reply-Reply.Error error ∷ in_places rest replies
+in_places (none ∷ rest) (reply ∷ replies) = reply ∷ in_places rest replies
+in_places (none ∷ rest) [] = in_places rest []
+
+abbrev pub first_refusal : (index : ℕ) → Refusals → Option (ℕ × error-ServerError)
+first_refusal _ [] = none
+first_refusal index (some error ∷ _) = some (index, error)
+first_refusal index (none ∷ rest) = first_refusal (suc index) rest
+
+abbrev pub refused : Refusals → (of_exec : error-ServerError) → transaction-Execution
+refused refusals of_exec = elim (first_refusal 0 refusals) [
+  | some (index, error) ↦ transaction-Execution.Refused (some index) error
+  | none ↦ transaction-Execution.Refused none of_exec
+]
+
+-- The codes with which a server refuses `EXEC` and ends the transaction.
+abbrev pub ends_transaction : (code : List ℕ) → Bool
+ends_transaction code = any (same_bytes code) [
+    bytes "EXECABORT", bytes "ERR", bytes "MOVED", bytes "ASK", bytes "CROSSSLOT", bytes "TRYAGAIN",
+    bytes "CLUSTERDOWN"
+  ]
+
+-- What the reply to `EXEC` says, or `none` for one that `EXEC` cannot have.
+abbrev pub executed : Refusals → (of_exec : reply-Reply) → Option transaction-Progress
+executed refusals (reply-Reply.Array items) =
+    let replies = reply-Reply-list-view items in
+    only_if (eqb (length replies) (how_many is_queued refusals)) (Ended (Done (in_places refusals replies)))
+executed _ reply-Reply.Null = some (Ended Conflict)
+executed refusals (reply-Reply.Error error) =
+    some (cond (ends_transaction error.code) (Ended (refused refusals error)) (LeftOpen (refused refusals error) error))
+executed _ _ = none
+
+-- What the server says to a command inside `MULTI`: that it queued it, or the error that refused it.
+abbrev pub refusal_in : reply-Reply → Option (Option error-ServerError)
+refusal_in (reply-Reply.Error error) = some (some error)
+refusal_in (reply-Reply.Simple text) = only_if (same_bytes text (bytes "QUEUED")) none
+refusal_in _ = none
+
+-- How a transaction stands after its next reply, or `none` for one that cannot stand there.
+abbrev pub progress : transaction-Gathering → reply-Reply → Option transaction-Progress
+progress it reply =
+    let on : transaction-Stage → Option transaction-Progress = λ stage. some (Waiting (record it { stage = stage })) in
+    elim it.stage [
+      | Opening ↦ elim reply [
+        | reply-Reply.Error error ↦ on (transaction-Stage.Separate error [])
+        | reply-Reply.Simple text ↦ cond (same_bytes text (bytes "OK")) (on (Queueing [])) none
+        | _ ↦ none
+      ]
+      | Queueing refusals ↦
+          cond (ltb (length refusals) it.commands)
+            (elim (refusal_in reply) [ some refusal ↦ on (Queueing (refusals ++ [ refusal ])) | none ↦ none ])
+            (executed refusals reply)
+      | transaction-Stage.Separate error replies ↦
+          cond (ltb (length replies) it.commands) (on (transaction-Stage.Separate error (replies ++ [ reply ])))
+            (elim reply [
+              | reply-Reply.Error _ ↦ some (Ended (transaction-Execution.Separate error replies))
+              | _ ↦ none
+            ])
+    ]

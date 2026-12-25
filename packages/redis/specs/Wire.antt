@@ -1,25 +1,22 @@
--- The bytes of RESP2 and RESP3: what one element says, how a command is written, and which bytes spell a frame.
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+-- The bytes of RESP2 and RESP3: what one element says, and how a command is written.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌^◌
 from Rattle.core.specs.Numbers.Decimal use minus, of_natural, plus
 from Rattle.core.specs.Sequences.Slice.Nested use flattened
 from Rattle.core.specs.Text.Char use is_ascii_digit
-from Rattle.rattlebell__redis.specs.Errors use IsServerError
+from Rattle.rattlebell__redis.specs.Lists use looked_up
 from Rattle.rattlebell__redis.specs.Numbers use double_of, integer_of, natural_of
 from Rattle.rattlebell__redis.specs.Replies use paired, text_of
 from Rattle.rattlebell__redis.types use
     InvalidBigNumber, InvalidBoolean, InvalidDouble, InvalidInteger, InvalidLength, InvalidNull, InvalidVerbatim,
-    decode-Aggregate, decode-Frame, decode-Text, decode-Type, error-ProtocolErrorKind, error-ServerError,
-    limits-Limits, reply-Reply, reply-Reply-Map-pair-list-back, reply-Reply-list-back
-from RattleLanguage.Options use all
+    decode-Aggregate, decode-Text, decode-Type, error-ProtocolErrorKind, reply-Reply,
+    reply-Reply-Map-pair-list-back, reply-Reply-list-back
+from RattleLanguage.Options use all, bind
 from native.Bool use eqb
 from native.List use length
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌
 from std.Option use Option, none, some
-from std.Path use ◌≡◌
-
--- ---- Lines
 
 abbrev pub line_break : List ℕ
 line_break = [ 13, 10 ]
@@ -56,8 +53,7 @@ line_of (suc _) [] = short
 line_of (suc room) (byte ∷ rest) =
     cond (eqb byte 13) (after_cr rest) (cond (eqb byte 10) (broken 0) (longer byte (line_of room rest)))
 
--- ---- Bytes received and not read
-
+-- Bytes received and not read.
 pub record Unread : Type 0 where
   pub text : List ℕ
   -- That of the first of them in the stream, which starts again after 2^64 bytes.
@@ -66,8 +62,7 @@ pub record Unread : Type 0 where
 abbrev pub nothing_unread : Unread
 nothing_unread = record { text = []; offset = 0 }
 
--- ---- What an element says with its type byte and its line
-
+-- What an element says with its type byte and its line.
 pub data Element : Type 0 where
   -- The line holds all of it.
   scalar : reply-Reply → Element
@@ -99,12 +94,8 @@ types = [
     (124, decode-Type.Aggregate decode-Aggregate.Attribute)
   ]
 
-abbrev pub found_at : (byte : ℕ) → List (ℕ × decode-Type) → Option decode-Type
-found_at _ [] = none
-found_at byte ((type_byte, type) ∷ rest) = cond (eqb byte type_byte) (some type) (found_at byte rest)
-
 abbrev pub type_of : (byte : ℕ) → Option decode-Type
-type_of byte = found_at byte types
+type_of byte = looked_up (λ type_byte. eqb byte type_byte) types
 
 abbrev pub boolean_of : (held : List ℕ) → Option Bool
 boolean_of (byte ∷ []) = cond (eqb byte 116) (some true) (cond (eqb byte 102) (some false) none)
@@ -151,8 +142,6 @@ parts decode-Aggregate.Map count = 2 * count
 parts decode-Aggregate.Attribute count = 2 * count
 parts _ count = count
 
--- ---- A whole string and a whole aggregate
-
 -- What a string says once its content is there, in the words of `Element`. A verbatim string starts with a format of
 -- three bytes and a colon.
 abbrev pub text_of_kind : decode-Text → (content : List ℕ) → Element
@@ -161,13 +150,6 @@ text_of_kind decode-Text.Error content = failure content
 text_of_kind decode-Text.Verbatim (first ∷ second ∷ third ∷ colon ∷ text) =
     cond (eqb colon 58) (scalar (reply-Reply.Verbatim [ first, second, third ] text)) (invalid InvalidVerbatim)
 text_of_kind decode-Text.Verbatim _ = invalid InvalidVerbatim
-
--- The reply of an element that is whole.
-abbrev pub IsWhole : Element → reply-Reply → Type 0
-IsWhole (scalar it) reply = reply ≡ it
-IsWhole (failure written) reply =
-    (error : error-ServerError) × IsServerError written error × (reply ≡ reply-Reply.Error error)
-IsWhole _ _ = ⊥
 
 -- The reply that an array, a set or a map is, once it has these elements.
 abbrev pub gathered : decode-Aggregate → (items : List reply-Reply) → Option reply-Reply
@@ -179,67 +161,10 @@ gathered _ _ = none
 -- The kind that the first element names, and the others.
 abbrev pub split_kind : (items : List reply-Reply) → Option (List ℕ × List reply-Reply)
 split_kind [] = none
-split_kind (first ∷ rest) = elim (text_of first) [ some kind ↦ some (kind, rest) | none ↦ none ]
-
--- ---- What a command sends
+split_kind (first ∷ rest) = bind (text_of first) λ kind. some (kind, rest)
 
 abbrev pub sent_part : (part : List ℕ) → List ℕ
 sent_part part = line 36 (of_natural (length part)) ++ part ++ line_break
 
 abbrev pub sent : (parts : List (List ℕ)) → List ℕ
 sent parts = line 42 (of_natural (length parts)) ++ flattened (map sent_part parts)
-
--- ---- Which bytes spell a reply, a list of them, and a frame
-
-mod _ (limits : limits-Limits) where
-  -- A line that says this and is no longer than the limit.
-  abbrev pub Says : (written : List ℕ) → Element → Type 0
-  Says written element =
-      (type_byte : ℕ) × (type : decode-Type) × (held rest : List ℕ)
-      × (written ≡ line type_byte held)
-      × (type_of type_byte ≡ some type)
-      × (line_of (limits.max_line_bytes + 1) (held ++ line_break) ≡ whole held [])
-      × (element_of type held ≡ element)
-
-  -- They stand in `depth` open aggregates, and their headers announce `elements` in all. An attribute may come before
-  -- any element, and is dropped.
-  mutual
-    pub data Spells : (depth elements : ℕ) (written : List ℕ) → reply-Reply → Type 0 where
-      in_line : {depth : ℕ} {written : List ℕ} {element : Element} {reply : reply-Reply}
-          → Says written element → IsWhole element reply → Spells depth 0 written reply
-      as_string : {depth : ℕ} {header content : List ℕ} {kind : decode-Text} {reply : reply-Reply}
-          → Says header (string kind (length content)) → IsWhole (text_of_kind kind content) reply
-          → Spells depth 0 (header ++ content ++ line_break) reply
-      as_aggregate : {depth count elements : ℕ} {header written : List ℕ} {kind : decode-Aggregate}
-          {items : List reply-Reply} {reply : reply-Reply}
-          → Says header (aggregate kind count) → depth < limits.max_depth
-          → SpellAll (suc depth) (parts kind count) elements written items → gathered kind items ≡ some reply
-          → Spells depth (parts kind count + elements) (header ++ written) reply
-      after_attribute : {depth elements more : ℕ} {attribute written : List ℕ} {reply : reply-Reply}
-          → SpellsAttribute depth elements attribute → Spells depth more written reply
-          → Spells depth (elements + more) (attribute ++ written) reply
-
-    pub data SpellAll : (depth count elements : ℕ) (written : List ℕ) → List reply-Reply → Type 0 where
-      no_items : {depth : ℕ} → SpellAll depth 0 0 [] []
-      one_more : {depth count elements more : ℕ} {written others : List ℕ} {item : reply-Reply}
-          {items : List reply-Reply}
-          → Spells depth elements written item → SpellAll depth count more others items
-          → SpellAll depth (suc count) (elements + more) (written ++ others) (item ∷ items)
-
-    pub data SpellsAttribute : (depth elements : ℕ) (written : List ℕ) → Type 0 where
-      attribute : {depth count elements : ℕ} {header written : List ℕ} {items : List reply-Reply}
-          → Says header (aggregate decode-Aggregate.Attribute count) → depth < limits.max_depth
-          → SpellAll (suc depth) (2 * count) elements written items
-          → SpellsAttribute depth (2 * count + elements) (header ++ written)
-
-  -- A push stands in no other element.
-  pub data SpellsFrame : (elements : ℕ) (written : List ℕ) → decode-Frame → Type 0 where
-    as_reply : {elements : ℕ} {written : List ℕ} {reply : reply-Reply}
-        → Spells 0 elements written reply → SpellsFrame elements written (decode-Frame.Reply reply)
-    as_push : {count elements : ℕ} {header written kind : List ℕ} {items others : List reply-Reply}
-        → Says header (aggregate decode-Aggregate.Push count) → 0 < limits.max_depth
-        → SpellAll 1 count elements written items → split_kind items ≡ some (kind, others)
-        → SpellsFrame (count + elements) (header ++ written) (decode-Frame.Push kind others)
-    attribute_first : {elements more : ℕ} {written others : List ℕ} {frame : decode-Frame}
-        → SpellsAttribute 0 elements written → SpellsFrame more others frame
-        → SpellsFrame (elements + more) (written ++ others) frame

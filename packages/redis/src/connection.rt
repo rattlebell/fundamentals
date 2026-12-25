@@ -211,13 +211,13 @@ impl Queue {
     }
 
     fn has_script(&self) -> bool
-        ensures { result ≡ specs.has_any specs.is_script self.now }
+        ensures { result ≡ specs.any specs.is_script self.now }
     {
         self.scripts > 0
     }
 
     fn has_subscription(&self) -> bool
-        ensures { result ≡ specs.has_any specs.is_subscription self.now }
+        ensures { result ≡ specs.any specs.is_subscription self.now }
     {
         self.subscriptions > 0
     }
@@ -376,7 +376,7 @@ impl Connection {
     pub fn receive(&mut self, bytes: &[u8]) -> Result<(), ConnectionError>
         ensures { (result, self.new) ≡ specs.receive bytes.now self.old }
     {
-        if let Phase::Failed(error) = &self.phase {
+        if let Some(error) = self.ended() {
             return Err(error.clone());
         }
         self.decoder.receive(bytes).map_err(|error| ConnectionError::Protocol(error))
@@ -387,7 +387,7 @@ impl Connection {
     pub fn next_event(&mut self) -> Result<Option<Event>, ConnectionError>
         ensures { specs.NextEvent self.old result self.new }
     {
-        if let Phase::Failed(error) = &self.phase {
+        if let Some(error) = self.ended() {
             return Err(error.clone());
         }
         if let Some(event) = self.ready.take() {
@@ -407,13 +407,23 @@ impl Connection {
         self.queue.len()
     }
 
+    /// The error the connection ended with.
+    fn ended(&self) -> Option<&ConnectionError>
+        ensures { specs.bare result ≡ specs.ended self.now.phase }
+    {
+        match &self.phase {
+            Phase::Handshaking { .. } | Phase::Ready => None,
+            Phase::Failed(error) => Some(error),
+        }
+    }
+
     /// Refuses a request to a connection that failed.
     fn check_open(&self) -> Result<(), SendError>
         ensures { result ≡ specs.unless (specs.failed_before self.now) }
     {
-        match &self.phase {
-            Phase::Handshaking { .. } | Phase::Ready => Ok(()),
-            Phase::Failed(error) => Err(SendError::Failed(error.clone())),
+        match self.ended() {
+            Some(error) => Err(SendError::Failed(error.clone())),
+            None => Ok(()),
         }
     }
 
@@ -487,13 +497,23 @@ impl Connection {
             specs.Runs specs.FrameStep self.old result (specs.closed_by result self.new)
         }
     {
-        while let Some(frame) = self.decoder.next_frame().map_err(|error| ConnectionError::Protocol(error))? {
-            let event = self.take_frame(frame)?;
-            if event.is_some() {
-                return Ok(event);
+        while let Some(frame) = self.read_frame()? {
+            match self.take_frame(frame) {
+                Ok(None) => {}
+                told => return told,
             }
         }
         Ok(None)
+    }
+
+    fn read_frame(&mut self) -> Result<Option<Frame>, ConnectionError>
+        ensures { specs.ReadsFrame self.old result self.new }
+        ensures progress {
+            (frame : types.decode-Frame) → result ≡ Ok (Some frame)
+            → length self.new.decoder.inbox.text < length self.old.decoder.inbox.text
+        }
+    {
+        self.decoder.next_frame().map_err(|error| ConnectionError::Protocol(error))
     }
 
     /// Takes one frame, and answers its event if it is one.
