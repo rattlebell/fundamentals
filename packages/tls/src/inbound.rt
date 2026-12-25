@@ -88,23 +88,39 @@ impl Inbound {
             let Some((content_type, content)) = self.next_record()? else {
                 return Ok(None);
             };
-            let received = match content_type {
-                ContentType::Handshake if content.is_empty() => return Err(TlsError::EmptyRecord),
-                ContentType::Handshake => {
-                    self.messages.extend_from_slice(&content);
-                    continue;
-                }
-                // It may stand anywhere until the Finished of the server, so also inside a message.
-                ContentType::ChangeCipherSpec if PartialEq::eq(content.as_slice(), CHANGE_CIPHER_SPEC.as_slice()) => {
-                    return Ok(Some(Received::ChangeCipherSpec));
-                }
-                ContentType::ChangeCipherSpec => return Err(TlsError::InvalidChangeCipherSpec),
-                ContentType::Alert => read_alert(&content)?,
-                ContentType::ApplicationData => Received::Data(content),
-            };
-            // 5.1: no other record stands between the parts of a message.
-            return self.messages.is_empty().then_some(Some(received)).ok_or(TlsError::InterleavedRecord);
+            if let Some(answer) = self.take_content(content_type, content) {
+                return answer;
+            }
         }
+    }
+
+    /// What the content of a record says, or `None` where it is a part of a message, which goes to the parts before it.
+    fn take_content(
+        &mut self,
+        content_type: ContentType,
+        content: Vec<u8>,
+    ) -> Option<Result<Option<Received>, TlsError>>
+        ensures { (result, self.new) ≡ specs.received_as (content_type, content) self.old }
+    {
+        let received = match content_type {
+            ContentType::Handshake if content.is_empty() => return Some(Err(TlsError::EmptyRecord)),
+            ContentType::Handshake => {
+                self.messages.extend_from_slice(&content);
+                return None;
+            }
+            // It may stand anywhere until the Finished of the server, so also inside a message.
+            ContentType::ChangeCipherSpec if PartialEq::eq(content.as_slice(), CHANGE_CIPHER_SPEC.as_slice()) => {
+                return Some(Ok(Some(Received::ChangeCipherSpec)));
+            }
+            ContentType::ChangeCipherSpec => return Some(Err(TlsError::InvalidChangeCipherSpec)),
+            ContentType::Alert => match read_alert(&content) {
+                Ok(received) => received,
+                Err(error) => return Some(Err(error)),
+            },
+            ContentType::ApplicationData => Received::Data(content),
+        };
+        // 5.1: no other record stands between the parts of a message.
+        Some(self.messages.is_empty().then_some(Some(received)).ok_or(TlsError::InterleavedRecord))
     }
 
     /// Takes the next handshake message off the content that came, if it is whole.
