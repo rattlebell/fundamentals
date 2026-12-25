@@ -18,6 +18,14 @@ use crate::source::{Deserialize, Kind, Node, Source};
 
 pub use rattlebell__json::{Limits, ParseError, Value};
 
+ghost { from Rattle.core.specs.Text.Utf8 use encode };
+ghost { from Rattle.rattlebell__json.specs.Writing use comma_unless };
+ghost {
+    from Rattle.rattlebell__serialize.specs.Compact use
+        level_closed, or_out_of_step, taken, text_of, token_written, value_begun
+};
+ghost { from std.Bool use cond, false };
+
 /// Why a text was not read as a type.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ReadError {
@@ -28,6 +36,8 @@ pub enum ReadError {
 }
 
 impl fmt::Display for ReadError {
+    ghost shows = { λ error. Some (specs.read_error_text error) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ReadError::Syntax(error) => write!(f, "{}", error),
@@ -37,15 +47,30 @@ impl fmt::Display for ReadError {
 }
 
 /// The value of the type `T` in a JSON text that nests at most 128 deep.
-pub fn from_str<T: Deserialize>(text: &str) -> Result<T, ReadError> {
+pub fn from_str<T: Deserialize>(text: &str) -> Result<T, ReadError>
+    ensures { result ≡ specs.given_or (specs.read_from T-Deserialize.read 128 text.now) result }
+    total_if { (it : _) → T-Deserialize.__from_json-total_if this-call it }
+    panics_only_if { (it : _) × T-Deserialize.__from_json-allows this-call it panic }
+{
     from_str_with(text, Limits::default())
 }
 
 /// The value of the type `T` in a JSON text, under limits of the caller. Reading and dropping a
 /// value recurse once per level of nesting, so raise the depth only as far as the stack allows.
-pub fn from_str_with<T: Deserialize>(text: &str, limits: Limits) -> Result<T, ReadError> {
-    let value = parse_with(text, limits).map_err(ReadError::Syntax)?;
-    from_value(&value).map_err(ReadError::Value)
+pub fn from_str_with<T: Deserialize>(text: &str, limits: Limits) -> Result<T, ReadError>
+    ensures {
+        result ≡ specs.given_or (specs.read_from T-Deserialize.read (specs.depth_limit limits) text.now) result
+    }
+    total_if { (it : _) → T-Deserialize.__from_json-total_if this-call it }
+    panics_only_if { (it : _) × T-Deserialize.__from_json-allows this-call it panic }
+{
+    match parse_with(text, limits) {
+        Ok(value) => match from_value(&value) {
+            Ok(it) => Ok(it),
+            Err(error) => Err(ReadError::Value(error)),
+        },
+        Err(error) => Err(ReadError::Syntax(error)),
+    }
 }
 
 /// The value of the type `T` in a JSON value.
@@ -63,7 +88,9 @@ pub fn from_value<T: Deserialize>(value: &Value) -> Result<T, Error>
 /// `i64` and `u64` is `OutOfRange`, since it would read back as a float. A `Patch::Missing` where no
 /// key can be left out is `Missing`, and a `Serialize` written by hand that writes no single value
 /// is `OutOfStep`.
-pub fn to_string<T: Serialize>(value: &T) -> Result<String, Error> {
+pub fn to_string<T: Serialize>(value: &T) -> Result<String, Error>
+    ensures { result ≡ specs.given_or (specs.with text_of (T-Serialize.tree value.now)) result }
+{
     let mut sink = TextSink { text: String::new(), due: vec![Due::Value] };
     value.serialize(&mut sink)?;
     if sink.due.is_empty() {
@@ -129,7 +156,9 @@ enum Due {
 
 impl TextSink {
     /// Takes the place of the next value, with the comma before it.
-    fn begin_value(&mut self) -> Result<(), Error> {
+    fn begin_value(&mut self) -> Result<(), Error>
+        ensures { specs.Gives (or_out_of_step self.old (value_begun self.old)) result self.new }
+    {
         match self.due.last_mut() {
             Some(Due::Value) => {
                 self.due.pop();
@@ -141,14 +170,21 @@ impl TextSink {
     }
 
     /// Writes `token` in the place of the next value: a scalar, or the opening bracket of a value.
-    fn write_token(&mut self, token: &str) -> Result<(), Error> {
+    fn write_token(&mut self, token: &str) -> Result<(), Error>
+        ensures { specs.Gives (or_out_of_step self.old (token_written token.now self.old)) result self.new }
+    {
         self.begin_value()?;
         self.text.push_str(token);
         Ok(())
     }
 
     /// Closes the innermost level with `bracket`, if its end `is_due`.
-    fn close(&mut self, is_due: bool, bracket: char) -> Result<(), Error> {
+    fn close(&mut self, is_due: bool, bracket: char) -> Result<(), Error>
+        ensures {
+            let after = cond is_due (Some (level_closed (encode bracket) self.old)) None in
+            specs.Gives (or_out_of_step self.old after) result self.new
+        }
+    {
         if !is_due {
             return Err(Error::new(ErrorKind::OutOfStep));
         }
@@ -159,7 +195,9 @@ impl TextSink {
 }
 
 /// Writes the comma before an element or a member that is not the first.
-fn separate(text: &mut String, is_first: &mut bool) {
+fn separate(text: &mut String, is_first: &mut bool)
+    ensures { (text.new ≡ text.old ++ comma_unless is_first.old) × (is_first.new ≡ false) }
+{
     if !*is_first {
         text.push(',');
     }
@@ -167,6 +205,8 @@ fn separate(text: &mut String, is_first: &mut bool) {
 }
 
 impl Sink for TextSink {
+    ghost takes = { taken };
+
     fn write_null(&mut self) -> Result<(), Error> {
         self.write_token("null")
     }
