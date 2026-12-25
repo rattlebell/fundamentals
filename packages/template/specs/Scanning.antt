@@ -1,0 +1,660 @@
+-- What the scanner of the HTML around the values does with each byte, value, and join. Only the contracts of private
+-- functions write the words of this. `Markup.antt` says what the HTML standard does, and `lemmas/Scanner.antt` that
+-- the two agree.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Rattle.core.specs.Text.Char use is_ascii_alphabetic, is_ascii_whitespace, to_ascii_lowercase
+from Rattle.core.specs.Traits.Cmp use Greater, Less, Ordering, list_cmp, nat_cmp
+from Rattle.core.specs.Traits.Cmp use and_then as then_by
+from Rattle.rattlebell__template.specs.Results use and_then
+from Rattle.rattlebell__template.specs.Schemes use is_break, safe_names
+from Rattle.rattlebell__template.specs.Texts use ends_with, is_same_text, is_text_of
+from Rattle.rattlebell__template.types use
+    AfterJoinedName, AfterName, AttributeName, BeforeValue, BogusComment, BranchesDiffer, Comment, CommentBang,
+    CommentDash, CommentInScript, DeclarationDash, DeclarationOpen, Element, Elements, EndBang, EndDash, EndTag,
+    EndTagOpen, Escape, EventHandler, JavaScript, JoinedName, JsonString, LessThan, MarkupInText, Other, Outside,
+    Quoted, Raw, RawElement, Refused, Script, ScriptType, Settled, Space, Srcdoc, StartDash, Style, Tag, TagName,
+    TagOpen, Unknown, Unquoted, UnquotedAttribute, Unsafe, UnsafePlace, UrlPart, UrlScheme, error-ParseErrorKind,
+    error-UnsafePlace, markup-Comment, markup-Element, markup-ElementText, markup-JsonPlace, markup-Markup,
+    markup-Opening, markup-place-Place, markup-place-StaticText, markup-place-TextPlace, markup-tag-Attribute,
+    markup-tag-MediaType, markup-tag-Name, markup-tag-Part, markup-tag-Tag, markup-url-Possibility, markup-url-Url,
+    scheme-Scheme
+from Rattle.rattlebell__url.specs.Chars use after, is_one_of
+from Rattle.std.specs.Collections.BTree use is_some, keys
+from Rattle.std.specs.Collections.Merging use all_inserted
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb, ltb
+from native.Decide use ℕ_discrete
+from native.List use drop, get_elem?, length, take
+from package.text.TextBytes use bytes
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.HLevel use Discrete
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- The scheme of a URL
+
+-- Whether one of `names` starts with `text`.
+abbrev pub begins_safe_name : (names : List (List ℕ)) (text : List ℕ) → Bool
+begins_safe_name [] _ = false
+begins_safe_name (first ∷ rest) text = is_some (after text first) || begins_safe_name rest text
+
+-- A `/`, a `?`, or a `#`, after which a colon ends no scheme.
+abbrev pub ends_first_segment : (byte : ℕ) → Bool
+ends_first_segment = is_one_of [ 0x2f, 0x3f, 0x23 ]
+
+abbrev pub scheme_of : (text : List ℕ) → scheme-Scheme
+scheme_of text = cond (begins_safe_name safe_names text) (scheme-Scheme.Literal text) Other
+
+abbrev pub scheme_after : scheme-Scheme → (byte : ℕ) → scheme-Scheme
+scheme_after scheme-Scheme.Start byte =
+    cond (leb byte 0x20) scheme-Scheme.Start (
+    cond (ends_first_segment byte) Settled (
+    cond (eqb byte 0x3a) Unsafe (
+    scheme_of [ to_ascii_lowercase byte ])))
+scheme_after (scheme-Scheme.Literal text) byte =
+    cond (is_break byte) (scheme-Scheme.Literal text) (
+    cond (ends_first_segment byte) Settled (
+    cond (eqb byte 0x3a) (cond (is_text_of safe_names text) Settled Unsafe) (
+    scheme_of (text ++ [ to_ascii_lowercase byte ]))))
+scheme_after Other byte =
+    cond (ends_first_segment byte) Settled (cond (eqb byte 0x3a) Unsafe Other)
+scheme_after Unknown byte =
+    cond (ends_first_segment byte) Settled (
+    cond (eqb byte 0x3a) Unsafe Unknown)
+scheme_after Settled _ = Settled
+scheme_after Unsafe _ = Unsafe
+
+-- After a value, whose text is not known here.
+abbrev pub scheme_past_value : scheme-Scheme → scheme-Scheme
+scheme_past_value Settled = Settled
+scheme_past_value _ = Unknown
+
+-- ---- A URL, as every text that the branches before can have left
+
+-- The one named character reference of a colon, after its `&`.
+abbrev pub colon_name : List ℕ
+colon_name = bytes "colon;"
+
+abbrev pub scheme_rank : scheme-Scheme → ℕ
+scheme_rank scheme-Scheme.Start = 0
+scheme_rank (scheme-Scheme.Literal _) = 1
+scheme_rank Other = 2
+scheme_rank Unknown = 3
+scheme_rank Settled = 4
+scheme_rank Unsafe = 5
+
+abbrev pub literal_of : scheme-Scheme → List ℕ
+literal_of (scheme-Scheme.Literal text) = text
+literal_of _ = []
+
+abbrev pub length_cmp : Option ℕ → Option ℕ → Ordering
+length_cmp none none = nat_cmp 0 0
+length_cmp none (some _) = Less
+length_cmp (some _) none = Greater
+length_cmp (some one) (some other) = nat_cmp one other
+
+abbrev pub possibility_cmp : (one other : markup-url-Possibility) → Ordering
+possibility_cmp one other =
+    then_by (nat_cmp (scheme_rank one.scheme) (scheme_rank other.scheme))
+      (then_by (list_cmp nat_cmp (literal_of one.scheme) (literal_of other.scheme))
+        (length_cmp one.colon_name_length other.colon_name_length))
+
+-- In order, and each once.
+abbrev pub united : List markup-url-Possibility → List markup-url-Possibility
+united all = keys (all_inserted possibility_cmp [] (map (λ it. (it, tt)) all))
+
+abbrev pub new_url : markup-url-Url
+new_url = record { possibilities = [ record { scheme = scheme-Scheme.Start; colon_name_length = none } ] }
+
+abbrev pub is_open : scheme-Scheme → Bool
+is_open Settled = false
+is_open Unsafe = false
+is_open _ = true
+
+abbrev pub is_unsafe : scheme-Scheme → Bool
+is_unsafe Unsafe = true
+is_unsafe _ = false
+
+abbrev pub is_unknown : scheme-Scheme → Bool
+is_unknown Unknown = true
+is_unknown _ = false
+
+abbrev pub is_start : scheme-Scheme → Bool
+is_start scheme-Scheme.Start = true
+is_start _ = false
+
+-- What a byte after the `length` bytes of the name of a colon, that stand after a `&`, counts as: a colon, one more
+-- byte of the name, or itself.
+pub data Counted : Type 0 where
+  as_colon : Counted
+  as_name : (length : ℕ) → Counted
+  as_itself : Counted
+
+abbrev pub counted : (length : Option ℕ) (byte : ℕ) → Counted
+counted none _ = as_itself
+counted (some length) byte = elim (get_elem? colon_name length) [
+      none ↦ as_itself
+    | some expected ↦
+        cond (eqb expected byte) (cond (ltb (length + 1) 6) (as_name (length + 1)) as_colon) (
+        cond (eqb length 0 && eqb byte 0x23) as_colon as_itself)
+    ]
+
+-- The possibility once its scheme has read `byte`. A colon after a value would let the value choose the scheme.
+abbrev pub scheme_read : markup-url-Possibility → (byte : ℕ) → Result markup-url-Possibility error-UnsafePlace
+scheme_read it byte =
+    let next = scheme_after it.scheme byte in
+    cond (is_unknown it.scheme && is_unsafe next) (Err UrlScheme)
+      (Ok (record { scheme = next; colon_name_length = cond (eqb byte 0x26) (some 0) none }))
+
+abbrev pub possibility_after : markup-url-Possibility → (byte : ℕ) → Result markup-url-Possibility error-UnsafePlace
+possibility_after it byte = cond (is_open it.scheme) (elim (counted it.colon_name_length byte) [
+      as_colon ↦ scheme_read it 0x3a
+    | as_name length ↦ Ok (record { scheme = it.scheme; colon_name_length = some length })
+    | as_itself ↦ scheme_read it byte
+    ]) (Ok it)
+
+abbrev pub possibilities_after :
+    List markup-url-Possibility → (byte : ℕ) → Result (List markup-url-Possibility) error-UnsafePlace
+possibilities_after [] _ = Ok []
+possibilities_after (it ∷ rest) byte =
+    and_then (possibility_after it byte)
+        (λ next. and_then (possibilities_after rest byte) (λ others. Ok (next ∷ others)))
+
+abbrev pub url_after : markup-url-Url → (byte : ℕ) → Result markup-url-Url error-UnsafePlace
+url_after url byte =
+    and_then (possibilities_after url.possibilities byte) (λ all. Ok (record { possibilities = united all }))
+
+abbrev pub has_unsafe : List markup-url-Possibility → Bool
+has_unsafe [] = false
+has_unsafe (it ∷ rest) = is_unsafe it.scheme || has_unsafe rest
+
+abbrev pub all_start : List markup-url-Possibility → Bool
+all_start [] = true
+all_start (it ∷ rest) = is_start it.scheme && all_start rest
+
+abbrev pub past_value : markup-url-Possibility → markup-url-Possibility
+past_value it = record { scheme = scheme_past_value it.scheme; colon_name_length = it.colon_name_length }
+
+-- The place of a value in the URL, and the URL past it.
+abbrev pub url_place : markup-url-Url → Result (markup-place-Place × markup-url-Url) error-UnsafePlace
+url_place url =
+    cond (has_unsafe url.possibilities) (Err UrlScheme)
+      (Ok (cond (all_start url.possibilities) markup-place-Place.Url UrlPart,
+           record { possibilities = united (map past_value url.possibilities) }))
+
+abbrev pub url_join : (one other : markup-url-Url) → markup-url-Url
+url_join one other = record { possibilities = united (one.possibilities ++ other.possibilities) }
+
+-- ---- Names
+
+-- A name or a type is kept up to this length.
+abbrev pub longest_text : ℕ
+longest_text = 32
+
+abbrev pub new_name : markup-tag-Name
+new_name = record { start = []; is_cut = false }
+
+abbrev pub name_with : (byte : ℕ) → markup-tag-Name → markup-tag-Name
+name_with byte name =
+    cond (ltb (length name.start) longest_text)
+      (record { start = name.start ++ [ to_ascii_lowercase byte ]; is_cut = name.is_cut })
+      (record { start = name.start; is_cut = true })
+
+abbrev pub whole : markup-tag-Name → List ℕ
+whole name = cond name.is_cut [] name.start
+
+-- Whitespace, a `/`, or a `>`.
+abbrev pub is_name_end : (byte : ℕ) → Bool
+is_name_end byte = is_ascii_whitespace byte || is_one_of [ 0x2f, 0x3e ] byte
+
+-- ---- The type of a script
+
+abbrev pub new_type : markup-tag-MediaType
+new_type = record { end = []; is_cut = false }
+
+abbrev pub type_with : (byte : ℕ) → markup-tag-MediaType → markup-tag-MediaType
+type_with byte media =
+    let written = cond (is_ascii_whitespace byte) 0x20 (to_ascii_lowercase byte) in
+    cond (eqb written 0x20 && (eqb (length media.end) 0 || ends_with [ 0x20 ] media.end)) media (
+    cond (eqb (length media.end) longest_text)
+      (record { end = drop 1 media.end ++ [ written ]; is_cut = true })
+      (record { end = media.end ++ [ written ]; is_cut = media.is_cut }))
+
+abbrev pub is_json_type : markup-tag-MediaType → Bool
+is_json_type media =
+    let end = cond (ends_with [ 0x20 ] media.end) (take (length media.end - 1) media.end) media.end in
+    ends_with (bytes "+json") end
+    || (not media.is_cut && is_text_of [ bytes "application/json", bytes "text/json" ] end)
+
+-- ---- A tag
+
+-- Whether the text of the `script` that the tag opens is JSON.
+abbrev pub is_json_tag : markup-tag-Tag → Bool
+is_json_tag tag = elim tag.media_type [ none ↦ false | some it ↦ is_json_type it ]
+
+abbrev pub url_names : List (List ℕ)
+url_names = [
+  bytes "action", bytes "background", bytes "cite", bytes "codebase", bytes "data", bytes "formaction", bytes "href",
+  bytes "longdesc", bytes "manifest", bytes "poster", bytes "profile", bytes "src", bytes "xlink:href"
+]
+
+-- What the attribute `name` of a tag takes as its value.
+abbrev pub attribute_of : markup-tag-Tag → (name : markup-tag-Name) → markup-tag-Attribute
+attribute_of tag name =
+    cond (is_some (after (bytes "on") name.start)) (Refused EventHandler) (
+    cond (is_same_text (whole name) (bytes "style")) (Refused Style) (
+    cond (is_same_text (whole name) (bytes "srcdoc")) (Refused Srcdoc) (
+    cond (is_same_text (whole name) (bytes "type") && is_same_text (whole tag.name) (bytes "script"))
+      (elim tag.media_type [
+        none ↦ markup-tag-Attribute.ScriptType
+      | some _ ↦ Refused ScriptType
+      ]) (
+    cond (is_text_of url_names (whole name)) (markup-tag-Attribute.Url new_url) markup-tag-Attribute.Plain))))
+
+abbrev pub is_script_type : markup-tag-Attribute → Bool
+is_script_type markup-tag-Attribute.ScriptType = true
+is_script_type _ = false
+
+abbrev pub is_quoted : markup-tag-Part → Bool
+is_quoted (Quoted _ _) = true
+is_quoted _ = false
+
+abbrev pub in_part : markup-tag-Tag → markup-tag-Part → markup-tag-Tag
+in_part tag part = record { name = tag.name; is_end = tag.is_end; media_type = tag.media_type; part = part }
+
+-- The tag once the name of an attribute has ended, if it is in one.
+abbrev pub with_name_ended : markup-tag-Tag → markup-tag-Tag
+with_name_ended tag = elim tag.part [
+      AttributeName name ↦
+        let attribute = attribute_of tag name in
+        record {
+          name = tag.name;
+          is_end = tag.is_end;
+          media_type = cond (is_script_type attribute) (some new_type) tag.media_type;
+          part = AfterName attribute;
+        }
+    | _ ↦ tag
+    ]
+
+abbrev pub with_type : (byte : ℕ) → markup-tag-Tag → markup-tag-Tag
+with_type byte tag = record {
+  name = tag.name;
+  is_end = tag.is_end;
+  media_type = elim tag.media_type [ none ↦ none | some it ↦ some (type_with byte it) ];
+  part = tag.part;
+}
+
+-- After a byte before the name of an attribute.
+abbrev pub before_name : markup-tag-Tag → (byte : ℕ) → markup-tag-Tag
+before_name tag byte =
+    cond (is_ascii_whitespace byte) tag (
+    cond (eqb byte 0x2f) (in_part tag Space)
+      (in_part tag (AttributeName (name_with byte new_name))))
+
+-- After a byte in or before the value of an attribute, or in its name, that does not close the tag.
+abbrev pub part_after : markup-tag-Tag → (byte : ℕ) → Result markup-tag-Tag error-ParseErrorKind
+part_after tag byte = elim tag.part [
+      markup-tag-Part.TagName ↦
+        Ok (cond (is_name_end byte) (in_part tag Space) (record {
+          name = name_with byte tag.name;
+          is_end = tag.is_end;
+          media_type = tag.media_type;
+          part = tag.part;
+        }))
+    | Space ↦ Ok (before_name tag byte)
+    | AttributeName name ↦ Ok (in_part tag (AttributeName (name_with byte name)))
+    | AfterName attribute ↦
+        Ok (cond (eqb byte 0x3d) (in_part tag (BeforeValue attribute)) (before_name tag byte))
+    | JoinedName ↦
+        cond (is_ascii_whitespace byte) (Ok (in_part tag AfterJoinedName)) (
+        cond (is_name_end byte) (Ok (before_name tag byte)) (Err BranchesDiffer))
+    | AfterJoinedName ↦ cond (eqb byte 0x3d) (Err BranchesDiffer) (Ok (before_name tag byte))
+    | BeforeValue attribute ↦
+        Ok (cond (is_ascii_whitespace byte) tag (
+            cond (is_one_of [ 0x22, 0x27 ] byte) (in_part tag (Quoted byte attribute)) (
+            in_part (cond (is_script_type attribute) (with_type byte tag) tag)
+              (Unquoted (is_script_type attribute)))))
+    | Unquoted is_type ↦
+        Ok (cond (is_ascii_whitespace byte) (in_part tag Space) (
+            cond is_type (with_type byte tag) tag))
+    | Quoted quote attribute ↦
+        cond (eqb byte quote) (Ok (in_part tag Space)) (elim attribute [
+          markup-tag-Attribute.Url url ↦ elim (url_after url byte) [
+              Ok next ↦ Ok (in_part tag (Quoted quote (markup-tag-Attribute.Url next)))
+            | Err place ↦ Err (UnsafePlace place)
+            ]
+        | markup-tag-Attribute.ScriptType ↦ Ok (with_type byte tag)
+        | _ ↦ Ok tag
+        ])
+    ]
+
+-- Whether `byte` closes the tag, and the tag after it.
+abbrev pub tag_after : markup-tag-Tag → (byte : ℕ) → Result (Bool × markup-tag-Tag) error-ParseErrorKind
+tag_after before byte =
+    let tag = cond (is_name_end byte || eqb byte 0x3d) (with_name_ended before) before in
+    cond (eqb byte 0x3e && not (is_quoted tag.part)) (Ok (true, tag))
+      (and_then (part_after tag byte) (λ next. Ok (false, next)))
+
+abbrev pub plain_place : markup-place-Place
+plain_place = markup-place-Place.Text markup-place-TextPlace.Plain
+
+-- The place of a value in the tag, and the tag past it.
+abbrev pub tag_place : markup-tag-Tag → Result (markup-place-Place × markup-tag-Tag) error-UnsafePlace
+tag_place tag = elim tag.part [
+      markup-tag-Part.TagName ↦ Err TagName
+    | BeforeValue _ ↦ Err UnquotedAttribute
+    | Unquoted _ ↦ Err UnquotedAttribute
+    | Quoted quote attribute ↦ elim attribute [
+          markup-tag-Attribute.Plain ↦ Ok (plain_place, tag)
+        | markup-tag-Attribute.Url url ↦ and_then (url_place url)
+            (λ it. Ok (it.0, in_part tag (Quoted quote (markup-tag-Attribute.Url it.1))))
+        | markup-tag-Attribute.ScriptType ↦ Err ScriptType
+        | Refused place ↦ Err place
+        ]
+    | _ ↦ Err Tag
+    ]
+
+abbrev pub is_in_name : markup-tag-Part → Bool
+is_in_name (AttributeName _) = true
+is_in_name JoinedName = true
+is_in_name _ = false
+
+abbrev pub is_around_name : markup-tag-Part → Bool
+is_around_name Space = true
+is_around_name (AttributeName _) = true
+is_around_name (AfterName _) = true
+is_around_name JoinedName = true
+is_around_name AfterJoinedName = true
+is_around_name _ = false
+
+-- Whether two values are the same, for types whose parts can be told apart.
+abbrev pub is_same : {A : Type 0} → Discrete A → (one other : A) → Bool
+is_same tells one other = elim (tells one other) [ yes _ ↦ true | no _ ↦ false ]
+
+pub name_discrete : Discrete markup-tag-Name
+name_discrete = hlevel (ℕ_discrete)
+
+pub type_discrete : Discrete (Option markup-tag-MediaType)
+type_discrete = hlevel (ℕ_discrete)
+
+pub tag_discrete : Discrete markup-tag-Tag
+tag_discrete = hlevel (ℕ_discrete)
+
+abbrev pub is_same_bool : (one other : Bool) → Bool
+is_same_bool one other = cond one other (not other)
+
+abbrev pub quoted_join : (one other : markup-tag-Part) → Option markup-tag-Part
+quoted_join (Quoted quote (markup-tag-Attribute.Url one)) other = elim other [
+      Quoted other_quote attribute ↦ elim attribute [
+          markup-tag-Attribute.Url two ↦
+            cond (eqb quote other_quote)
+                (some (Quoted quote (markup-tag-Attribute.Url (url_join one two)))) none
+        | _ ↦ none
+        ]
+    | _ ↦ none
+    ]
+quoted_join _ _ = none
+
+-- `is_in_name` says whether one of the two branches ended in a name, so that nothing may add to it.
+abbrev pub part_join : (is_in_name : Bool) (one other : markup-tag-Part) → Option markup-tag-Part
+part_join is_in_name one other =
+    cond (is_around_name one && is_around_name other)
+      (some (cond is_in_name JoinedName AfterJoinedName))
+      (quoted_join one other)
+
+abbrev pub tag_join : (one other : markup-tag-Tag) → Option markup-tag-Tag
+tag_join one other =
+    let first = with_name_ended one in
+    let second = with_name_ended other in
+    cond (is_same tag_discrete one other) (some one) (
+    cond (
+      is_same name_discrete first.name second.name
+      && is_same_bool first.is_end second.is_end
+      && is_same type_discrete first.media_type second.media_type)
+      (elim (part_join (is_in_name one.part || is_in_name other.part) first.part second.part) [
+          none ↦ none
+        | some part ↦ some (in_part first part)
+        ])
+      none)
+
+-- ---- A comment
+
+-- The state after `byte`, or nothing where the comment ends.
+abbrev pub comment_after : markup-Comment → (byte : ℕ) → Option markup-Comment
+comment_after markup-Comment.Start byte =
+    cond (eqb byte 0x3e) none (some (cond (eqb byte 0x2d) StartDash markup-Comment.Text))
+comment_after StartDash byte =
+    cond (eqb byte 0x3e) none (some (cond (eqb byte 0x2d) markup-Comment.End markup-Comment.Text))
+comment_after markup-Comment.Text byte = some (cond (eqb byte 0x2d) EndDash markup-Comment.Text)
+comment_after EndDash byte = some (cond (eqb byte 0x2d) markup-Comment.End markup-Comment.Text)
+comment_after markup-Comment.End byte =
+    cond (eqb byte 0x3e) none (some (
+    cond (eqb byte 0x2d) markup-Comment.End (cond (eqb byte 0x21) EndBang markup-Comment.Text)))
+comment_after EndBang byte =
+    cond (eqb byte 0x3e) none (some (cond (eqb byte 0x2d) EndDash markup-Comment.Text))
+
+-- ---- An element whose text is raw
+
+abbrev pub json_after : markup-JsonPlace → (byte : ℕ) → markup-JsonPlace
+json_after Outside byte = cond (eqb byte 0x22) markup-JsonPlace.String Outside
+json_after markup-JsonPlace.String byte =
+    cond (eqb byte 0x22) Outside (cond (eqb byte 0x5c) Escape markup-JsonPlace.String)
+json_after Escape _ = markup-JsonPlace.String
+
+abbrev pub text_after : markup-ElementText → (byte : ℕ) → markup-ElementText
+text_after (markup-ElementText.Json place) byte = markup-ElementText.Json (json_after place byte)
+text_after text _ = text
+
+abbrev pub is_plain_text : markup-ElementText → Bool
+is_plain_text markup-ElementText.Plain = true
+is_plain_text _ = false
+
+abbrev pub is_script_text : markup-ElementText → Bool
+is_script_text JavaScript = true
+is_script_text (markup-ElementText.Json _) = true
+is_script_text _ = false
+
+abbrev pub is_none_open : markup-Opening → Bool
+is_none_open markup-Opening.None = true
+is_none_open _ = false
+
+abbrev pub end_tag : markup-tag-Name → markup-tag-Tag
+end_tag name = record { name = name; is_end = true; media_type = none; part = markup-tag-Part.TagName }
+
+abbrev pub start_tag : markup-tag-Tag
+start_tag = record { name = new_name; is_end = false; media_type = none; part = markup-tag-Part.TagName }
+
+abbrev pub with_opening : markup-Element → markup-Opening → markup-Element
+with_opening element opening = record { name = element.name; text = element.text; opening = opening }
+
+-- The opening after a byte that goes on in none.
+abbrev pub opened : (byte : ℕ) → markup-Opening
+opened byte = cond (eqb byte 0x3c) LessThan markup-Opening.None
+
+-- The opening after `byte`, or a fault, or nothing where the byte ends the name of the end tag of the element.
+abbrev pub opening_after : markup-Element → (byte : ℕ) → Result (Option markup-Opening) error-ParseErrorKind
+opening_after element byte = elim element.opening [
+      markup-Opening.None ↦ Ok (some (opened byte))
+    | LessThan ↦
+        cond (eqb byte 0x2f) (Ok (some (EndTag new_name))) (
+        cond (is_plain_text element.text && (is_ascii_alphabetic byte || is_one_of [ 0x21, 0x3f ] byte))
+            (Err MarkupInText) (
+        cond (is_script_text element.text && eqb byte 0x21) (Ok (some CommentBang))
+            (Ok (some (opened byte)))))
+    | EndTag name ↦
+        cond (is_ascii_alphabetic byte) (Ok (some (EndTag (name_with byte name)))) (
+        cond (is_name_end byte && is_same name_discrete name element.name) (Ok none) (
+        cond (is_plain_text element.text) (Err MarkupInText) (Ok (some (opened byte)))))
+    | CommentBang ↦ Ok (some (cond (eqb byte 0x2d) CommentDash (opened byte)))
+    | CommentDash ↦ cond (eqb byte 0x2d) (Err CommentInScript) (Ok (some (opened byte)))
+    ]
+
+-- The end tag of the element where `byte` ends its name, and the element after the byte.
+abbrev pub element_after :
+    markup-Element → (byte : ℕ) → Result (Option markup-tag-Tag × markup-Element) error-ParseErrorKind
+element_after before byte =
+    let element : markup-Element =
+        record { name = before.name; text = text_after before.text byte; opening = before.opening } in
+    and_then (opening_after element byte) (λ opening. Ok (elim opening [
+        none ↦ (some (end_tag before.name), element)
+      | some it ↦ (none, with_opening element it)
+      ]))
+
+abbrev pub element_place : markup-Element → Result markup-place-Place error-UnsafePlace
+element_place element = elim element.text [
+      Raw ↦ Err RawElement
+    | markup-ElementText.Plain ↦ cond (is_none_open element.opening) (Ok plain_place) (Err TagName)
+    | JavaScript ↦ Err (cond (is_none_open element.opening) Script TagName)
+    | markup-ElementText.Json place ↦
+        cond (is_none_open element.opening)
+          (elim place [ Outside ↦ Ok markup-place-Place.Json | _ ↦ Err JsonString ])
+          (Err TagName)
+    ]
+
+-- ---- The HTML
+
+abbrev pub new_markup : markup-Markup
+new_markup = markup-Markup.Text
+
+pub markup_discrete : Discrete markup-Markup
+markup_discrete = hlevel (ℕ_discrete)
+
+-- How the text of an element with this start tag is read, if it is raw.
+abbrev pub element_text : markup-tag-Tag → Option markup-ElementText
+element_text tag =
+    let name = whole tag.name in
+    cond (is_text_of [ bytes "title", bytes "textarea" ] name) (some markup-ElementText.Plain) (
+    cond (is_text_of [ bytes "style", bytes "xmp", bytes "iframe", bytes "noembed", bytes "noframes" ] name)
+      (some Raw) (
+    cond (is_same_text name (bytes "script"))
+      (some (cond (is_json_tag tag)
+        (markup-ElementText.Json Outside) JavaScript))
+      none))
+
+abbrev pub after_tag : markup-tag-Tag → markup-Markup
+after_tag tag = cond tag.is_end markup-Markup.Text (elim (element_text tag) [
+      none ↦ markup-Markup.Text
+    | some text ↦ Element (record { name = tag.name; text = text; opening = markup-Opening.None })
+    ])
+
+abbrev pub in_tag : markup-tag-Tag → (byte : ℕ) → Result markup-Markup error-ParseErrorKind
+in_tag tag byte =
+    and_then (tag_after tag byte) (λ it. Ok (cond it.0 (after_tag it.1) (markup-Markup.Tag it.1)))
+
+abbrev pub markup_after : markup-Markup → (byte : ℕ) → Result markup-Markup error-ParseErrorKind
+markup_after markup-Markup.Text byte = Ok (cond (eqb byte 0x3c) TagOpen markup-Markup.Text)
+markup_after TagOpen byte =
+    cond (is_ascii_alphabetic byte) (in_tag start_tag byte) (Ok (
+    cond (eqb byte 0x21) DeclarationOpen (
+    cond (eqb byte 0x2f) EndTagOpen (
+    cond (eqb byte 0x3f) BogusComment (
+    cond (eqb byte 0x3c) TagOpen markup-Markup.Text)))))
+markup_after EndTagOpen byte =
+    cond (is_ascii_alphabetic byte) (in_tag (end_tag new_name) byte)
+      (Ok (cond (eqb byte 0x3e) markup-Markup.Text BogusComment))
+markup_after DeclarationOpen byte =
+    Ok (cond (eqb byte 0x3e) markup-Markup.Text (
+        cond (eqb byte 0x2d) DeclarationDash BogusComment))
+markup_after DeclarationDash byte =
+    Ok (cond (eqb byte 0x3e) markup-Markup.Text (
+        cond (eqb byte 0x2d) (markup-Markup.Comment markup-Comment.Start) BogusComment))
+markup_after BogusComment byte = Ok (cond (eqb byte 0x3e) markup-Markup.Text BogusComment)
+markup_after (markup-Markup.Comment comment) byte =
+    Ok (elim (comment_after comment byte) [ none ↦ markup-Markup.Text | some next ↦ markup-Markup.Comment next ])
+markup_after (markup-Markup.Tag tag) byte = in_tag tag byte
+markup_after (Element element) byte = and_then (element_after element byte) (λ it. elim it.0 [
+      none ↦ Ok (Element it.1)
+    | some tag ↦ in_tag tag byte
+    ])
+
+-- The place of a value, and the HTML past it.
+abbrev pub markup_place : markup-Markup → Result (markup-place-Place × markup-Markup) error-UnsafePlace
+markup_place markup-Markup.Text = Ok (markup-place-Place.Text Elements, markup-Markup.Text)
+markup_place TagOpen = Err TagName
+markup_place EndTagOpen = Err TagName
+markup_place DeclarationOpen = Err Comment
+markup_place DeclarationDash = Err Comment
+markup_place BogusComment = Err Comment
+markup_place (markup-Markup.Comment _) = Err Comment
+markup_place (markup-Markup.Tag tag) = and_then (tag_place tag) (λ it. Ok (it.0, markup-Markup.Tag it.1))
+markup_place (Element element) =
+    and_then (element_place element) (λ place. Ok (place, Element element))
+
+-- What a hole can hold.
+abbrev pub hole_place : markup-Markup → Option markup-place-TextPlace
+hole_place markup-Markup.Text = some Elements
+hole_place (Element element) = elim (element_place element) [
+      Ok place ↦ elim place [ markup-place-Place.Text it ↦ some it | _ ↦ none ]
+    | Err _ ↦ none
+    ]
+hole_place _ = none
+
+abbrev pub markup_join : (one other : markup-Markup) → Option markup-Markup
+markup_join one other =
+    let if_same = cond (is_same markup_discrete one other) (some one) none in
+    elim one [
+      markup-Markup.Tag first ↦ elim other [
+          markup-Markup.Tag second ↦ elim (tag_join first second)
+              [ none ↦ none | some it ↦ some (markup-Markup.Tag it) ]
+        | _ ↦ if_same
+        ]
+    | _ ↦ if_same
+    ]
+
+-- The place of a value that was read as standing between elements, once its template fills a hole there.
+abbrev pub place_within : markup-place-Place → (around : markup-place-TextPlace) → markup-place-Place
+place_within (markup-place-Place.Text place) around =
+    markup-place-Place.Text
+        (elim place [ Elements ↦ around | markup-place-TextPlace.Plain ↦
+          markup-place-TextPlace.Plain ])
+place_within place _ = place
+
+-- ---- A static text
+
+abbrev pub is_text : markup-Markup → Bool
+is_text markup-Markup.Text = true
+is_text _ = false
+
+abbrev pub is_before_markup : markup-Markup → Bool
+is_before_markup markup-Markup.Text = true
+is_before_markup TagOpen = true
+is_before_markup _ = false
+
+abbrev pub is_in_tag : markup-Markup → Bool
+is_in_tag (markup-Markup.Tag _) = true
+is_in_tag _ = false
+
+-- In the start tag of an element after which a browser takes one line feed away.
+abbrev pub can_drop_line_feed : markup-Markup → Bool
+can_drop_line_feed (markup-Markup.Tag tag) =
+    not tag.is_end && is_text_of [ bytes "pre", bytes "listing", bytes "textarea" ] (whole tag.name)
+can_drop_line_feed _ = false
+
+-- Whether a fault is about the last `<` before the byte, and not about the byte.
+abbrev pub is_about_less_than : error-ParseErrorKind → Bool
+is_about_less_than MarkupInText = true
+is_about_less_than CommentInScript = true
+is_about_less_than _ = false
+
+abbrev pub traits_after :
+    markup-place-StaticText → (before : markup-Markup) (byte : ℕ) (after : markup-Markup) → markup-place-StaticText
+traits_after traits before byte after = record {
+  has_markup = traits.has_markup || not (is_before_markup after);
+  drops_line_feed = eqb byte 0x3e && can_drop_line_feed before && not (is_in_tag after);
+}
+
+abbrev pub Read : Type 0
+Read = Result (markup-place-StaticText × markup-Markup) (ℕ × error-ParseErrorKind)
+
+-- `rest` starts at `offset` of the whole text, whose last `<` before that stands at `last`.
+abbrev pub reads_on : markup-Markup → (offset last : ℕ) (traits : markup-place-StaticText) (rest : List ℕ) → Read
+reads_on markup _ _ traits [] = Ok (traits, markup)
+reads_on markup offset last traits (byte ∷ rest) = elim (markup_after markup byte) [
+      Err kind ↦ Err (cond (is_about_less_than kind) last offset, kind)
+    | Ok next ↦
+        reads_on next (offset + 1) (cond (eqb byte 0x3c) offset last) (traits_after traits markup byte next) rest
+    ]
+
+abbrev pub read_text : markup-Markup → (text : List ℕ) → Read
+read_text markup text = reads_on markup 0 0 (record { has_markup = false; drops_line_feed = false }) text

@@ -1,0 +1,291 @@
+-- The scanner reads a tag as a browser does.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Text.Char use is_ascii_whitespace, to_ascii_lowercase
+from Rattle.rattlebell__template.specs.Markup use
+    State, Token, after_attribute_name, attribute_name, before_an_attribute, emitted, quoted_value, raw_kind, script,
+    self_closing, tag_name, tokenized, unquoted_value
+from Rattle.rattlebell__template.specs.Scanning use
+    after_tag, attribute_of, element_text, in_part, in_tag, is_script_type, name_with, new_name, url_after, url_names,
+    whole, with_name_ended, with_type
+from Rattle.rattlebell__template.specs.Texts use is_same_text
+from Rattle.rattlebell__template.types use
+    AfterJoinedName, AfterName, AttributeName, BeforeValue, BranchesDiffer, Element, JoinedName, Quoted, Refused,
+    Space, Unquoted, UnsafePlace, error-UnsafePlace, markup-ElementText, markup-Markup, markup-Opening,
+    markup-tag-Attribute, markup-tag-Part, markup-tag-Tag, markup-url-Url
+from Rattle.rattlebell__url.specs.Chars use after, is_one_of
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb
+from package.text.TextBytes use bytes
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Option use map as map_option
+from std.Path use refl, subst, sym, ◌≡◌
+from Rattle.rattlebell__template.specs.Lemmas.Names use all_kept, found_in, kept, kept_with, starts_on
+from Rattle.rattlebell__template.specs.Lemmas.Standing use
+    InPart, IsBetween, IsTag, Names, Stands, StandsAfter, arrives, kind_of_text, refused
+
+attribute_named : (tag : markup-tag-Tag) (read : Token) (name : List ℕ) → IsTag tag read
+    → Names (attribute_of tag (kept name)) read.name name
+attribute_named tag read name is_tag = by_attribute (attribute_of tag (kept name)) refl where
+  by_name : (known : List ℕ) → all_kept [ known ] ≡ true
+      → is_same_text (whole (kept name)) known ≡ is_same_text name known
+  by_name known is_kept = grind only (found_in [ known ] name is_kept)
+
+  is_of_script : is_same_text (whole tag.name) (bytes "script") ≡ is_same_text read.name (bytes "script")
+  is_of_script = grind only (found_in [ bytes "script" ] read.name refl, is_tag)
+
+  by_attribute : (attribute : markup-tag-Attribute) → attribute_of tag (kept name) ≡ attribute
+      → Names attribute read.name name
+  by_attribute markup-tag-Attribute.Plain is =
+      grind (is, starts_on name, by_name (bytes "style") refl, by_name (bytes "srcdoc") refl,
+        by_name (bytes "type") refl,
+        found_in url_names name refl, is_of_script)
+  by_attribute (markup-tag-Attribute.Url _) is =
+      grind (is, found_in url_names name refl)
+  by_attribute markup-tag-Attribute.ScriptType _ = tt
+  by_attribute (Refused _) _ = tt
+
+-- The start tag of an element whose text is raw leads into that text, and every other tag between elements.
+closes : (tag : markup-tag-Tag) (read : Token) → IsTag tag read → Stands (after_tag tag) (emitted read)
+closes tag read is_tag =
+    by_bool tag.is_end
+      (λ ends. let goes : after_tag tag ≡ markup-Markup.Text = grind only ends in
+        subst (λ it. Stands it (emitted read)) (sym goes) (grind only (ends, is_tag)))
+      (λ starts. by_text starts (element_text tag) refl)
+  where
+  kind_is : (text : Option markup-ElementText) → element_text tag ≡ text
+      → raw_kind read.name ≡ map_option kind_of_text text
+  kind_is text is =
+      grind (is, is_tag, found_in [ bytes "title", bytes "textarea" ] read.name refl,
+        found_in [ bytes "style", bytes "xmp", bytes "iframe", bytes "noembed", bytes "noframes" ] read.name refl,
+        found_in [ bytes "script" ] read.name refl)
+
+  by_text : tag.is_end ≡ false → (text : Option markup-ElementText) → element_text tag ≡ text
+      → Stands (after_tag tag) (emitted read)
+  by_text starts none is =
+      let goes : after_tag tag ≡ markup-Markup.Text = grind only (starts, is) in
+      let no_kind : raw_kind read.name ≡ none = kind_is none is in
+      subst (λ it. Stands it (emitted read)) (sym goes) (grind only (starts, is_tag, no_kind))
+  by_text starts (some text) is =
+      let goes : after_tag tag ≡ Element
+          (record { name = tag.name; text = text; opening = markup-Opening.None }) =
+          grind only (starts, is) in
+      let its_kind : raw_kind read.name ≡ some (kind_of_text text) = kind_is (some text) is in
+      subst (λ it. Stands it (emitted read)) (sym goes)
+        (read.name, is_tag.0, its_kind, grind only (starts, is_tag, its_kind))
+
+-- A byte that ends no name and closes no tag.
+abbrev pub IsOther : ℕ → Type 0
+IsOther byte =
+    (is_ascii_whitespace byte ≡ false) × (eqb byte 0x2f ≡ false) × (eqb byte 0x3e ≡ false) × (eqb byte 0x3d ≡ false)
+
+by_byte : {P : Type 0} (byte : ℕ) → (is_ascii_whitespace byte ≡ true → P) → (byte ≡ 0x2f → P) → (byte ≡ 0x3e → P)
+    → (byte ≡ 0x3d → P) → (IsOther byte → P) → P
+by_byte byte space slash closing equals other =
+    by_bool (is_ascii_whitespace byte) space λ no_space.
+    by_bool (eqb byte 0x2f) (λ it. slash (grind only it)) λ no_slash.
+    by_bool (eqb byte 0x3e) (λ it. closing (grind only it)) λ no_closing.
+    by_bool (eqb byte 0x3d) (λ it. equals (grind only it)) λ no_equals.
+    other (no_space, no_slash, no_closing, no_equals)
+
+-- A byte in a tag keeps the relation.
+pub tag_reads : (tag : markup-tag-Tag) (read : Token) (state : State) (byte : ℕ) → IsTag tag read
+    → InPart tag.part read state → StandsAfter (in_tag tag byte) (tokenized state byte)
+tag_reads tag read state byte is_tag stands = by_part tag.part stands where
+  Reads : markup-tag-Part → Type 0
+  Reads part = StandsAfter (in_tag (in_part tag part) byte) (tokenized state byte)
+
+  to : {part : markup-tag-Part} {goes : State} (next : markup-tag-Part)
+      → in_tag (in_part tag part) byte ≡ Ok (markup-Markup.Tag (in_part tag next)) → tokenized state byte ≡ goes
+      → InPart next read goes → Reads part
+  to _ is goes stands = arrives is goes (read, is_tag, stands)
+
+  closed : (part : markup-tag-Part) → in_tag (in_part tag part) byte ≡ Ok (after_tag (in_part tag part))
+      → tokenized state byte ≡ emitted read → Reads part
+  closed part is goes = arrives is goes (closes (in_part tag part) read is_tag)
+
+  -- Where the next byte starts an attribute or leaves the tag.
+  between : (part : markup-tag-Part) → tokenized state byte ≡ before_an_attribute read byte
+      → in_tag (in_part tag part) byte ≡ in_tag (in_part tag Space) byte → Reads part
+  between part goes is =
+      by_byte byte
+        (λ space. to Space (grind only (is, space)) (grind only (goes, space)) (inl refl))
+        (λ slash. to Space (grind only (is, slash)) (grind only (goes, slash)) (inr (inr refl)))
+        (λ closing. arrives {markup = after_tag (in_part tag Space)}
+          (grind only (is, closing)) (grind only (goes, closing))
+          (closes (in_part tag Space) read is_tag))
+        (λ equals. named (grind only (is, equals)) (grind only (goes, equals)))
+        (λ other. named (grind only (is, other)) (grind only (goes, other)))
+    where
+    named : in_tag (in_part tag part) byte
+        ≡ Ok (markup-Markup.Tag (in_part tag (AttributeName (name_with byte new_name))))
+        → tokenized state byte ≡ attribute_name read [ to_ascii_lowercase byte ] → Reads part
+    named is goes = arrives is goes (read, is_tag, ([ to_ascii_lowercase byte ], refl, kept_with [] byte))
+
+  -- After a whole attribute name, a byte that is no space and no `=` counts as between attributes.
+  by_after : (part : markup-tag-Part) (its_name : List ℕ) → state ≡ after_attribute_name read its_name
+      → (is_ascii_whitespace byte ≡ true → Reads part) → (byte ≡ 0x3d → Reads part)
+      → (is_ascii_whitespace byte ≡ false → eqb byte 0x3d ≡ false
+        → in_tag (in_part tag part) byte ≡ in_tag (in_part tag Space) byte)
+      → Reads part
+  by_after part its_name is space equals other =
+      by_bool (is_ascii_whitespace byte) space λ no_space.
+      by_bool (eqb byte 0x3d) (λ it. equals (grind only it)) λ no_equals.
+      between part (grind only (is, no_space, no_equals)) (other no_space no_equals)
+
+  between_goes : IsBetween read state → tokenized state byte ≡ before_an_attribute read byte
+  between_goes (inl is) = grind only is
+  between_goes (inr (inl is)) = grind only is
+  between_goes (inr (inr is)) = grind only is
+
+  joined : (is_ascii_whitespace byte ≡ true → InPart AfterJoinedName read (tokenized state byte))
+      → (byte ≡ 0x2f → tokenized state byte ≡ self_closing read) → (byte ≡ 0x3e → tokenized state byte ≡ emitted read)
+      → Reads JoinedName
+  joined spaces slashes closings =
+      by_byte byte
+        (λ space. to AfterJoinedName (grind only space) refl (spaces space))
+        (λ slash. to Space (grind only slash) (slashes slash) (inr (inr refl)))
+        (λ closing. closed JoinedName (grind only closing) (closings closing))
+        (λ equals. refused {kind = BranchesDiffer} (grind only equals))
+        (λ other. refused {kind = BranchesDiffer} (grind only other))
+
+  -- The type of a script grows in its value, and a browser keeps none here.
+  typed : (is_type : Bool) → markup-tag-Part → markup-tag-Tag
+  typed is_type part = cond is_type (with_type byte (in_part tag part)) (in_part tag part)
+
+  is_typed : (is_type : Bool) (part : markup-tag-Part) → IsTag (typed is_type part) read
+  is_typed true _ = is_tag
+  is_typed false _ = is_tag
+
+  by_part : (part : markup-tag-Part) → InPart part read state → Reads part
+  by_part markup-tag-Part.TagName is =
+      by_byte byte
+        (λ space. to Space (grind only space) (grind only (is, space)) (inl refl))
+        (λ slash. to Space (grind only slash) (grind only (is, slash)) (inr (inr refl)))
+        (λ closing. closed markup-tag-Part.TagName (grind only closing) (grind only (is, closing)))
+        (λ equals. longer (grind only equals) (grind only (is, equals)))
+        (λ other. longer (grind only other) (grind only (is, other)))
+    where
+    named : markup-tag-Tag
+    named = record {
+      name = name_with byte tag.name;
+      is_end = tag.is_end;
+      media_type = tag.media_type;
+      part = markup-tag-Part.TagName;
+    }
+
+    its_token : Token
+    its_token = record { is_end = read.is_end; name = read.name ++ [ to_ascii_lowercase byte ] }
+
+    longer : in_tag (in_part tag markup-tag-Part.TagName) byte ≡ Ok (markup-Markup.Tag named)
+        → tokenized state byte ≡ tag_name its_token → Reads markup-tag-Part.TagName
+    longer is goes = arrives is goes (its_token, (grind only (is_tag, kept_with read.name byte), is_tag.1), refl)
+  by_part Space is = between Space (between_goes is) refl
+  by_part (AttributeName name) (its_name, is, is_kept) =
+      let ended : markup-tag-Tag = with_name_ended (in_part tag (AttributeName name)) in
+      let attribute : markup-tag-Attribute = attribute_of tag name in
+      let names : Names attribute read.name its_name =
+          subst (λ it. Names (attribute_of tag it) read.name its_name) (sym is_kept)
+              (attribute_named tag read its_name is_tag) in
+      by_byte byte
+        (λ space. arrives {markup = markup-Markup.Tag ended}
+          (grind only space) (grind only (is, space)) (read, is_tag, (its_name, refl, names)))
+        (λ slash. arrives {markup = markup-Markup.Tag (in_part ended Space)}
+          (grind only slash) (grind only (is, slash)) (read, is_tag, inr (inr refl)))
+        (λ closing. arrives {markup = after_tag ended}
+          (grind only closing) (grind only (is, closing)) (closes ended read is_tag))
+        (λ equals. arrives {markup = markup-Markup.Tag (in_part ended (BeforeValue attribute))}
+          (grind only equals) (grind only (is, equals)) (read, is_tag, (its_name, refl, names)))
+        (λ other. to (AttributeName (name_with byte name)) (grind only other) (grind only (is, other))
+          (its_name ++ [ to_ascii_lowercase byte ], refl, grind only (is_kept, kept_with its_name byte)))
+  by_part (AfterName attribute) (its_name, is, names) =
+      by_after (AfterName attribute) its_name is
+        (λ space. to (AfterName attribute) (grind only space) (grind only (is, space))
+          (its_name, refl, names))
+        (λ equals. to (BeforeValue attribute) (grind only equals) (grind only (is, equals))
+          (its_name, refl, names))
+        (λ no_space no_equals. grind only (no_space, no_equals))
+  by_part JoinedName (inl is) =
+      let goes : tokenized state byte ≡ before_an_attribute read byte = between_goes is in
+      joined (λ space. inl (inl (grind only (goes, space)))) (λ slash. grind only (goes, slash))
+        (λ closing. grind only (goes, closing))
+  by_part JoinedName (inr (its_name, inl is)) =
+      joined (λ space. inr (its_name, grind only (is, space))) (λ slash. grind only (is, slash))
+        (λ closing. grind only (is, closing))
+  by_part JoinedName (inr (its_name, inr is)) =
+      joined (λ space. inr (its_name, grind only (is, space))) (λ slash. grind only (is, slash))
+        (λ closing. grind only (is, closing))
+  by_part AfterJoinedName (inl is) =
+      let goes : tokenized state byte ≡ before_an_attribute read byte = between_goes is in
+      by_bool (is_ascii_whitespace byte)
+        (λ space. to AfterJoinedName (grind only space) (grind only (goes, space)) (inl (inl refl)))
+        λ no_space.
+      by_bool (eqb byte 0x3d) (λ equals. refused {kind = BranchesDiffer} (grind only equals)) λ no_equals.
+      between AfterJoinedName goes (grind only (no_space, no_equals))
+  by_part AfterJoinedName (inr (its_name, is)) =
+      by_after AfterJoinedName its_name is
+        (λ space. to AfterJoinedName (grind only space) (grind only (is, space)) (inr (its_name, refl)))
+        (λ equals. refused {kind = BranchesDiffer} (grind only equals))
+        (λ no_space no_equals. grind only (no_space, no_equals))
+  by_part (BeforeValue attribute) (its_name, is, names) =
+      let part : markup-tag-Part = BeforeValue attribute in
+      let is_type : Bool = is_script_type attribute in
+      by_bool (is_ascii_whitespace byte)
+        (λ space. to part (grind only space) (grind only (is, space)) (its_name, refl, names))
+        λ no_space.
+      by_bool (is_one_of [ 0x22, 0x27 ] byte)
+        (λ quote. to (Quoted byte attribute) (grind only (no_space, quote))
+          (grind only (is, no_space, quote)) (its_name, refl, quote, names))
+        λ no_quote.
+      by_bool (eqb byte 0x3e)
+        (λ closing. closed part (grind only closing) (grind only (is, no_space, no_quote, closing)))
+        λ no_closing.
+      arrives {markup = markup-Markup.Tag (in_part (typed is_type part) (Unquoted is_type))}
+        (grind only (no_space, no_quote, no_closing)) (grind only (is, no_space, no_quote, no_closing))
+        (read, is_typed is_type part, (its_name, refl))
+  by_part (Quoted quote attribute) (its_name, is, is_quote, names) =
+      by_bool (eqb byte quote)
+        (λ ends. to Space (grind only ends) (grind only (is, ends)) (inr (inl refl)))
+        λ goes_on. in_value attribute names (grind only (is, goes_on)) goes_on
+    where
+    Stays : markup-tag-Attribute → Type 0
+    Stays it = Names it read.name its_name → tokenized state byte ≡ quoted_value quote read its_name
+        → eqb byte quote ≡ false → Reads (Quoted quote it)
+
+    in_value : (it : markup-tag-Attribute) → Stays it
+    in_value markup-tag-Attribute.Plain names goes goes_on =
+        to (Quoted quote markup-tag-Attribute.Plain) (grind only goes_on) goes
+            (its_name, refl, is_quote, names)
+    in_value markup-tag-Attribute.ScriptType names goes goes_on =
+        arrives {markup = markup-Markup.Tag
+          (with_type byte (in_part tag (Quoted quote markup-tag-Attribute.ScriptType)))}
+          (grind only goes_on) goes (read, is_tag, (its_name, refl, is_quote, tt))
+    in_value (Refused place) names goes goes_on =
+        to (Quoted quote (Refused place)) (grind only goes_on) goes
+            (its_name, refl, is_quote, tt)
+    in_value (markup-tag-Attribute.Url url) names goes goes_on = by_url (url_after url byte) refl where
+      by_url : (after : Result markup-url-Url error-UnsafePlace) → url_after url byte ≡ after
+          → Reads (Quoted quote (markup-tag-Attribute.Url url))
+      by_url (Ok next) becomes =
+          to (Quoted quote (markup-tag-Attribute.Url next)) (grind only (goes_on, becomes)) goes
+              (its_name, refl, is_quote, names)
+      by_url (Err place) becomes = refused {kind = UnsafePlace place} (grind only (goes_on, becomes))
+  by_part (Unquoted is_type) (its_name, is) =
+      let part : markup-tag-Part = Unquoted is_type in
+      by_bool (is_ascii_whitespace byte)
+        (λ space. to Space (grind only space) (grind only (is, space)) (inl refl))
+        λ no_space.
+      by_bool (eqb byte 0x3e) (λ closing. closed part (grind only closing) (grind only (is, no_space, closing)))
+        λ no_closing.
+      arrives {markup = markup-Markup.Tag (typed is_type part)}
+        (grind only (no_space, no_closing)) (grind only (is, no_space, no_closing))
+        (read, is_typed is_type part, by_type is_type)
+    where
+    by_type : (it : Bool)
+        → InPart (typed it (Unquoted is_type)).part read (unquoted_value read its_name)
+    by_type true = (its_name, refl)
+    by_type false = (its_name, refl)

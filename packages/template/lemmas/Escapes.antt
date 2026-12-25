@@ -1,0 +1,184 @@
+-- How the escapes of a text follow its characters.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Utf8 use first_once
+from Rattle.core.specs.Text.Str use between
+from Rattle.core.specs.Text.Utf8 use IsFirst, IsScalar, encode, last_bits
+from Rattle.rattlebell__template.specs.Escapes use
+    AreScalars, Escape, Row, escape_at, escape_of, escaped, escaped_past, escapes_of, is_in_reference, last_outside
+from Rattle.rattlebell__template.specs.Lemmas.Boundaries use IsLeft
+from Rattle.rattlebell__url.specs.Chars use after
+from native.Bool use ltb
+from native.List use drop, length, lengths, take_left, take_of_length-le
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- The last byte outside a reference
+
+-- A text one byte longer.
+pub last_outside_with : (text : List ℕ) (byte : ℕ)
+    → last_outside (text ++ [ byte ]) ≡ cond (is_in_reference byte) (last_outside text) (some byte)
+last_outside_with [] byte = grind
+last_outside_with (first ∷ rest) byte = grind (last_outside_with rest byte)
+
+-- ---- A text that starts with another
+
+pub after_itself : (front rest : List ℕ) → after front (front ++ rest) ≡ some rest
+after_itself [] _ = refl
+after_itself (first ∷ front) rest = grind (after_itself front rest)
+
+pub after_gives : (front text rest : List ℕ) → after front text ≡ some rest → text ≡ front ++ rest
+after_gives [] _ _ is = grind only is
+after_gives (_ ∷ _) [] _ is = absurd (grind only is)
+after_gives (wanted ∷ front) (byte ∷ text) rest is = grind (after_gives front text rest)
+
+-- ---- A character
+
+-- What is written in place of a character: its escape, or itself.
+abbrev pub character_written : List Row → (character : ℕ) → List ℕ
+character_written rows character = elim (escape_of rows character) [ none ↦ encode character | some it ↦ it ]
+
+-- An escape stands for the character that the text starts with, or for none.
+at_character : (rows : List Row) (character : ℕ) (rest : List ℕ) → AreScalars rows → IsScalar character
+    → escape_at (escapes_of rows) (encode character ++ rest)
+      ≡ elim (escape_of rows character) [ none ↦ none | some it ↦ some (length (encode character), it) ]
+at_character [] _ _ _ _ = refl
+at_character (row ∷ others) character rest scalars scalar =
+    by_front (after (encode row.0) (encode character ++ rest)) refl
+        (at_character others character rest scalars.1 scalar)
+  where
+  answer : List Row → Option (ℕ × List ℕ)
+  answer rows = elim (escape_of rows character) [ none ↦ none | some it ↦ some (length (encode character), it) ]
+  by_front : (left : Option (List ℕ)) → after (encode row.0) (encode character ++ rest) ≡ left
+      → escape_at (escapes_of others) (encode character ++ rest) ≡ answer others
+      → escape_at (escapes_of (row ∷ others)) (encode character ++ rest) ≡ answer (row ∷ others)
+  by_front (some left) is _ =
+      let same : character ≡ row.0 =
+        (first_once character row.0 rest left (scalar, refl)
+          (scalars.0, after_gives (encode row.0) (encode character ++ rest) left is)).0 in
+      grind only (is, same)
+  by_front none is later =
+      let differ : ¬ (character ≡ row.0) = λ same.
+        absurd (grind only (is, after_itself (encode character) rest, same)) in
+      grind only (is, differ, later)
+
+-- No escape stands for a text that starts in the middle of a character.
+inside : (rows : List Row) (byte : ℕ) (rest : List ℕ) → AreScalars rows → 0x80 ≤ byte → byte < 0xc0
+    → escape_at (escapes_of rows) (byte ∷ rest) ≡ none
+inside [] _ _ _ _ _ = refl
+inside (row ∷ others) byte rest scalars low high =
+    let away : after (encode row.0) (byte ∷ rest) ≡ none = grind (scalars.0, low, high) in
+    grind only (away, inside others byte rest scalars.1 low high)
+
+covered : (escapes : List Escape) (front rest : List ℕ)
+    → escaped_past escapes (length front) (front ++ rest) ≡ escaped_past escapes 0 rest
+covered _ [] _ = refl
+covered escapes (_ ∷ front) rest = covered escapes front rest
+
+abbrev pub AreInside : List ℕ → Type 0
+AreInside [] = Unit {0}
+AreInside (byte ∷ rest) = (0x80 ≤ byte) × (byte < 0xc0) × AreInside rest
+
+stay : (rows : List Row) (front rest : List ℕ) → AreScalars rows → AreInside front
+    → escaped (escapes_of rows) (front ++ rest) ≡ front ++ escaped (escapes_of rows) rest
+stay _ [] _ _ _ = refl
+stay rows (byte ∷ front) rest scalars are =
+    let kept = inside rows byte (front ++ rest) scalars are.0 are.1 in
+    grind only (kept, stay rows front rest scalars are.2)
+
+pub record IsSpelled (character : ℕ) : Type 0 where
+  pub first : ℕ
+  pub more : List ℕ
+  pub same : encode character ≡ first ∷ more
+  pub inside : AreInside more
+
+spelled : (character : ℕ) → IsSpelled character
+spelled character = by_size (ltb character 0x80) refl where
+  by_size : (is_small : Bool) → ltb character 0x80 ≡ is_small → IsSpelled character
+  by_size true is = record { first = character; more = []; same = grind only is; inside = tt }
+  by_size false is = by_two (ltb character 0x800) refl where
+    by_two : (is_two : Bool) → ltb character 0x800 ≡ is_two → IsSpelled character
+    by_two true two = record {
+      first = 0xc0 + character / 0x40;
+      more = [ last_bits character ];
+      same = grind only (is, two);
+      inside = (omega only, omega only, tt);
+    }
+    by_two false two = by_three (ltb character 0x1_0000) refl where
+      by_three : (is_three : Bool) → ltb character 0x1_0000 ≡ is_three → IsSpelled character
+      by_three true three = record {
+        first = 0xe0 + character / 0x1000;
+        more = [ last_bits (character / 0x40), last_bits character ];
+        same = grind only (is, two, three);
+        inside = (omega only, omega only, (omega only, omega only, tt));
+      }
+      by_three false three = record {
+        first = 0xf0 + character / 0x4_0000;
+        more = [ last_bits (character / 0x1000), last_bits (character / 0x40), last_bits character ];
+        same = grind only (is, two, three);
+        inside = (omega only, omega only, (omega only, omega only, (omega only, omega only, tt)));
+      }
+
+pub escaped_character : (rows : List Row) (character : ℕ) (rest : List ℕ) → AreScalars rows → IsScalar character
+    → escaped (escapes_of rows) (encode character ++ rest)
+      ≡ character_written rows character ++ escaped (escapes_of rows) rest
+escaped_character rows character rest scalars scalar =
+    let it = spelled character in
+    let found = at_character rows character rest scalars scalar in
+    let stays = stay rows it.more rest scalars it.inside in
+    let past = covered (escapes_of rows) it.more rest in
+    grind only (it.same, found, stays, past)
+
+-- ---- The write of a text, a run at a time
+
+-- What is still to be written: the run from `run` to `position`, which needs no escape, and what is left after it.
+abbrev pub to_come : List Row → (text : List ℕ) (run position : ℕ) (left : List ℕ) → List ℕ
+to_come rows text run position left = between text run position ++ escaped (escapes_of rows) left
+
+longer : (text : List ℕ) (run position : ℕ) (next rest : List ℕ) → run ≤ position → drop position text ≡ next ++ rest
+    → between text run (position + length next) ≡ between text run position ++ next
+longer text zero zero next rest _ is = grind (take_left next rest)
+longer [] zero (suc position) next rest _ is = grind
+longer [] (suc run) _ next rest _ is = grind
+longer _ (suc _) zero _ _ fits _ = absurd (omega only fits)
+longer (first ∷ text) zero (suc position) next rest fits is = grind (longer text zero position next rest)
+longer (first ∷ text) (suc run) (suc position) next rest fits is = grind (longer text run position next rest)
+
+pub none_waits : (rows : List Row) (text : List ℕ) → to_come rows text 0 0 text ≡ escaped (escapes_of rows) text
+none_waits _ _ = refl
+
+pub waits_on : (rows : List Row) (text : List ℕ) (run position : ℕ) (left : List ℕ) (character : ℕ) (rest : List ℕ)
+    → AreScalars rows → run ≤ position → IsLeft text position left → IsFirst left character rest
+    → escape_of rows character ≡ none
+    → to_come rows text run (position + length (encode character)) rest ≡ to_come rows text run position left
+waits_on rows text run position left character rest scalars fits is first none_stands =
+    let more = longer text run position (encode character) rest fits (sym is.same ∙ first.1) in
+    let written = escaped_character rows character rest scalars first.0 in
+    grind only (more, written, first.1, none_stands, append_assoc)
+
+pub waits_for : (rows : List Row) (text : List ℕ) (run position : ℕ) (left : List ℕ) (character : ℕ) (rest : List ℕ)
+    (escape : List ℕ)
+    → AreScalars rows → IsLeft text position left → IsFirst left character rest
+    → escape_of rows character ≡ some escape
+    → to_come rows text run position left
+      ≡ between text run position
+        ++ (escape
+          ++ to_come rows text (position + length (encode character)) (position + length (encode character)) rest)
+waits_for rows text run position left character rest escape scalars is first stands =
+    let written = escaped_character rows character rest scalars first.0 in
+    let empty : between text (position + length (encode character)) (position + length (encode character)) ≡ [] =
+      grind only (empty_run text (position + length (encode character))) in
+    grind only (written, first.1, stands, empty)
+  where
+  empty_run : (text : List ℕ) (position : ℕ) → between text position position ≡ []
+  empty_run _ zero = refl
+  empty_run [] (suc _) = refl
+  empty_run (_ ∷ text) (suc position) = empty_run text position
+
+pub last_waits : (rows : List Row) (text : List ℕ) (run position : ℕ) → IsLeft text position []
+    → to_come rows text run position [] ≡ drop run text
+last_waits rows text run position is =
+    let all : position ≡ length text = grind only (lengths, is.same, is.inside) in
+    grind only (all, append-nil, take_of_length-le)

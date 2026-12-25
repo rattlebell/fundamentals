@@ -1,0 +1,211 @@
+-- What the JSON writer adds to the text of a render, and which bytes it holds none of.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌/◌, ◌%◌, ◌-◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use Ok
+from RattleIeee.Bits use top
+from RattleIntegers.Integer use negsuc, pos
+from Rattle.core.specs.Numbers.Decimal use digit, minus, of_natural
+from Rattle.core.specs.Numbers.FloatDigits use binary64, digits_of, last_digits, text as float_digits, without_exponent
+from Rattle.rattlebell__json.specs.Values use Form, float, form_of, signed, unsigned
+from Rattle.rattlebell__json.specs.Writing use number_text, string_text
+from Rattle.rattlebell__json.types use number-Number
+from Rattle.rattlebell__template.specs.Escapes use escape_at, escaped_past, json_escapes
+from Rattle.rattlebell__template.specs.Lemmas.Marks use free_both, free_natural
+from Rattle.rattlebell__template.specs.Lemmas.Writing use
+    Adds, adds_both, between, stepped_adds, wrote_adds, wrote_nothing
+from Rattle.rattlebell__template.specs.Results use and_then
+from Rattle.rattlebell__template.specs.Values use
+    Data, Datum, Fields, boolean, datum, field, fields, html, list, no_data, no_fields, null, number, text
+from Rattle.rattlebell__template.specs.Writing use
+    Metered, comma_unless, json_fields, json_items, json_string, json_text, json_wrote, json_wrote_fields,
+    json_wrote_items, stepped, wrote
+from Rattle.rattlebell__template.types use meter-Meter
+from Rattle.rattlebell__url.specs.Chars use is_one_of
+from Rattle.rattlebell__url.specs.Lemmas.Laws use Free
+from native.Bool use eqb, ltb
+from package.text.TextBytes use bytes
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- The characters that could end the `script` around the JSON or open a comment in it: `<`, `>`, and `&`.
+abbrev pub script_marks : List ℕ
+script_marks = [ 0x3c, 0x3e, 0x26 ]
+
+-- ---- A number
+
+free_last_digits : (count n : ℕ) → Free script_marks (last_digits count n)
+free_last_digits zero _ = refl
+free_last_digits (suc count) n =
+    free_both script_marks (last_digits count (n / 10)) [ digit (n % 10) ] (free_last_digits count (n / 10))
+        (free_digit n)
+  where
+  free_digit : (n : ℕ) → Free script_marks [ digit (n % 10) ]
+  free_digit n = grind
+
+others : (byte : ℕ) → 0x30 ≤ byte → byte ≤ 0x39 → is_one_of script_marks byte ≡ false
+others byte low high = grind only (low, high)
+
+free_float : (bits : ℕ) → Free script_marks (float_digits binary64 bits)
+unfolding float_digits
+free_float bits = by_digits (digits_of binary64 bits) refl where
+  sign : List ℕ
+  sign = cond (ltb bits (top binary64)) [] [ minus ]
+  free_sign : Free script_marks sign
+  free_sign = grind
+  free_places : (digits place : ℕ) → Free script_marks (without_exponent digits place)
+  free_places digits place =
+      free_both script_marks (of_natural (digits * 10 ^ (309 - place) / 10 ^ (place - 309)))
+        (cond (eqb (place - 309) 0) [] (46 ∷ last_digits (place - 309) digits))
+        (free_natural script_marks (digits * 10 ^ (309 - place) / 10 ^ (place - 309)) others)
+        (grind (free_last_digits (place - 309) digits))
+  by_digits : (found : Option (ℕ × ℕ)) → digits_of binary64 bits ≡ found
+      → Free script_marks (float_digits binary64 bits)
+  by_digits (some it) is =
+      grind only (is, free_both script_marks sign (without_exponent it.0 it.1) free_sign (free_places it.0 it.1))
+  by_digits none is = grind (is, free_both script_marks sign (bytes "inf") free_sign)
+
+free_number : (it : number-Number) → Free script_marks (number_text it)
+free_number it = by_form (form_of it) refl where
+  by_form : (form : Form) → form_of it ≡ form → Free script_marks (number_text it)
+  by_form (signed (pos n)) is = grind only (is, free_natural script_marks n others)
+  by_form (signed (negsuc n)) is = grind only (is, free_natural script_marks (suc n) others)
+  by_form (unsigned n) is = grind only (is, free_natural script_marks n others)
+  by_form (float bits) is =
+      grind only (is, free_float bits, free_both script_marks (float_digits binary64 bits) (bytes ".0")
+        (free_float bits) refl)
+
+-- ---- A string
+
+free_escaped : (covered : ℕ) (its_text : List ℕ) → Free script_marks (escaped_past json_escapes covered its_text)
+free_escaped _ [] = refl
+free_escaped (suc covered) (_ ∷ rest) = free_escaped covered rest
+free_escaped zero (byte ∷ rest) =
+    by_escape (escape_at json_escapes (byte ∷ rest)) refl (λ covered. free_escaped covered rest)
+  where
+  by_escape : (found : Option (ℕ × List ℕ)) → escape_at json_escapes (byte ∷ rest) ≡ found
+      → ((covered : ℕ) → Free script_marks (escaped_past json_escapes covered rest))
+      → Free script_marks (escaped_past json_escapes 0 (byte ∷ rest))
+  by_escape none is later =
+      let no_mark : is_one_of script_marks byte ≡ false = grind (is) in
+      grind only (is, no_mark, later 0)
+  by_escape (some it) is later =
+      let free : Free script_marks it.1 = grind (is) in
+      grind only (is, free_both script_marks it.1 (escaped_past json_escapes (it.0 - 1) rest) free (later (it.0 - 1)))
+
+free_string : (its_text : List ℕ) → Free script_marks (json_string its_text)
+free_string its_text = free_escaped 0 (string_text its_text)
+
+-- ---- A value
+
+free_comma : (is_first : Bool) → Free script_marks (comma_unless is_first)
+free_comma true = refl
+free_comma false = refl
+
+mutual
+  -- The JSON of a value ends no `script` around it and opens no comment there, whatever its texts hold.
+  pub no_mark_in_json : (value : Datum) → Free script_marks (json_text value)
+  no_mark_in_json null = refl
+  no_mark_in_json (boolean true) = refl
+  no_mark_in_json (boolean false) = refl
+  no_mark_in_json (number it) = free_number it
+  no_mark_in_json (text it) = free_string it
+  no_mark_in_json (html _) = refl
+  no_mark_in_json (list items) =
+      free_both script_marks (bytes "[" ++ json_items true items) (bytes "]")
+        (free_both script_marks (bytes "[") (json_items true items) refl (no_mark_in_items true items)) refl
+  no_mark_in_json (fields all) =
+      free_both script_marks (bytes "{" ++ json_fields true all) (bytes "}")
+        (free_both script_marks (bytes "{") (json_fields true all) refl (no_mark_in_fields true all)) refl
+
+  no_mark_in_items : (is_first : Bool) (items : Data) → Free script_marks (json_items is_first items)
+  no_mark_in_items _ no_data = refl
+  no_mark_in_items is_first (datum it rest) =
+      free_both script_marks (comma_unless is_first ++ json_text it) (json_items false rest)
+        (free_both script_marks (comma_unless is_first) (json_text it) (free_comma is_first) (no_mark_in_json it))
+        (no_mark_in_items false rest)
+
+  no_mark_in_fields : (is_first : Bool) (all : Fields) → Free script_marks (json_fields is_first all)
+  no_mark_in_fields _ no_fields = refl
+  no_mark_in_fields is_first (field name it rest) =
+      let front = comma_unless is_first ++ json_string name in
+      free_both script_marks (front ++ bytes ":" ++ json_text it) (json_fields false rest)
+        (free_both script_marks (front ++ bytes ":") (json_text it)
+          (free_both script_marks front (bytes ":")
+            (free_both script_marks (comma_unless is_first) (json_string name) (free_comma is_first) (free_string name))
+            refl)
+          (no_mark_in_json it))
+        (no_mark_in_fields false rest)
+
+-- ---- The write
+
+abbrev wrote_none : meter-Meter → Metered
+wrote_none meter = Ok meter
+
+nothing : (before after : meter-Meter) → wrote_none before ≡ Ok after → Adds [] before after
+nothing before after is = wrote_adds [] before after (grind only (is, wrote_nothing before))
+
+leaf : (its_text : List ℕ) (before after : meter-Meter) → and_then (stepped before) (wrote its_text) ≡ Ok after
+    → Adds its_text before after
+leaf its_text before after is =
+    let it = between (stepped before) (wrote its_text) after is in
+    adds_both [] its_text before it.middle after (stepped_adds before it.middle it.before)
+      (wrote_adds its_text it.middle after it.behind)
+
+mutual
+  -- What the writer adds for a value: its JSON.
+  pub json_adds : (left : ℕ) (value : Datum) (before after : meter-Meter) → json_wrote left value before ≡ Ok after
+      → Adds (json_text value) before after
+  json_adds left null before after is = leaf (bytes "null") before after is
+  json_adds left (boolean it) before after is = leaf (cond it (bytes "true") (bytes "false")) before after is
+  json_adds left (number it) before after is = leaf (number_text it) before after is
+  json_adds left (text it) before after is = leaf (json_string it) before after is
+  json_adds left (html it) before after is = absurd (grind (is))
+  json_adds zero (list items) before after is = absurd (grind (is))
+  json_adds (suc left) (list items) before after is =
+      let opened = and_then (stepped before) (wrote (bytes "[")) in
+      let last = between (and_then opened (json_wrote_items left true items)) (wrote (bytes "]")) after is in
+      let inner = between opened (json_wrote_items left true items) last.middle last.before in
+      let front = adds_both (bytes "[") (json_items true items) before inner.middle last.middle
+        (leaf (bytes "[") before inner.middle inner.before)
+        (items_add left true items inner.middle last.middle inner.behind) in
+      adds_both (bytes "[" ++ json_items true items) (bytes "]") before last.middle after front
+        (wrote_adds (bytes "]") last.middle after last.behind)
+  json_adds zero (fields all) before after is = absurd (grind (is))
+  json_adds (suc left) (fields all) before after is =
+      let opened = and_then (stepped before) (wrote (bytes "{")) in
+      let last = between (and_then opened (json_wrote_fields left true all)) (wrote (bytes "}")) after is in
+      let inner = between opened (json_wrote_fields left true all) last.middle last.before in
+      let front = adds_both (bytes "{") (json_fields true all) before inner.middle last.middle
+        (leaf (bytes "{") before inner.middle inner.before)
+        (fields_add left true all inner.middle last.middle inner.behind) in
+      adds_both (bytes "{" ++ json_fields true all) (bytes "}") before last.middle after front
+        (wrote_adds (bytes "}") last.middle after last.behind)
+
+  items_add : (left : ℕ) (is_first : Bool) (items : Data) (before after : meter-Meter)
+      → json_wrote_items left is_first items before ≡ Ok after → Adds (json_items is_first items) before after
+  items_add _ _ no_data before after is = nothing before after is
+  items_add left is_first (datum it rest) before after is =
+      let comma = wrote (comma_unless is_first) before in
+      let last = between (and_then comma (json_wrote left it)) (json_wrote_items left false rest) after is in
+      let inner = between comma (json_wrote left it) last.middle last.before in
+      let front = adds_both (comma_unless is_first) (json_text it) before inner.middle last.middle
+        (wrote_adds (comma_unless is_first) before inner.middle inner.before)
+        (json_adds left it inner.middle last.middle inner.behind) in
+      adds_both (comma_unless is_first ++ json_text it) (json_items false rest) before last.middle after front
+        (items_add left false rest last.middle after last.behind)
+
+  fields_add : (left : ℕ) (is_first : Bool) (all : Fields) (before after : meter-Meter)
+      → json_wrote_fields left is_first all before ≡ Ok after → Adds (json_fields is_first all) before after
+  fields_add _ _ no_fields before after is = nothing before after is
+  fields_add left is_first (field name it rest) before after is =
+      let its_name = comma_unless is_first ++ json_string name ++ bytes ":" in
+      let named = wrote its_name before in
+      let last = between (and_then named (json_wrote left it)) (json_wrote_fields left false rest) after is in
+      let inner = between named (json_wrote left it) last.middle last.before in
+      let front = adds_both its_name (json_text it) before inner.middle last.middle
+        (wrote_adds its_name before inner.middle inner.before)
+        (json_adds left it inner.middle last.middle inner.behind) in
+      adds_both (its_name ++ json_text it) (json_fields false rest) before last.middle after front
+        (fields_add left false rest last.middle after last.behind)

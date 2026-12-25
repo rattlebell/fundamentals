@@ -1,0 +1,468 @@
+-- The scanner reads the HTML of a template as a browser does, and lets a value stand only where a browser is in a
+-- state of its place.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself, same_if_list_eq
+from Rattle.core.specs.Text.Char use is_ascii_alphabetic, to_ascii_lowercase
+from Rattle.rattlebell__template.specs.Markup use
+    RawKind, State, Token, data_state, in_comment, in_comment_end, in_raw, in_tag_name, is_script, quoted_value, raw,
+    raw_kind, rawtext, rcdata, script, tag_name, tokenized, tokenized_text
+from Rattle.rattlebell__template.specs.Results use OnOk
+from Rattle.rattlebell__template.specs.Scanning use
+    all_start, comment_after, end_tag, has_unsafe, in_part, in_tag, is_about_less_than, is_name_end, is_plain_text,
+    is_same, is_script_text, markup_after, markup_place, name_discrete, name_with, new_name, opened, opening_after,
+    past_value, read_text, reads_on, start_tag, text_after, traits_after, united, url_names, with_opening
+from Rattle.rattlebell__template.specs.Texts use is_same_text, is_text_of
+from Rattle.rattlebell__template.types use
+    AfterJoinedName, AfterName, AttributeName, BeforeValue, BogusComment, CommentBang, CommentDash, CommentInScript,
+    DeclarationDash, DeclarationOpen, Element, Elements, EndBang, EndDash, EndTag, EndTagOpen, Escape, JavaScript,
+    JoinedName, LessThan, MarkupInText, Outside, Quoted, Raw, Refused, Space, StartDash, TagOpen, Unquoted, UrlPart,
+    UrlScheme, error-ParseErrorKind, error-UnsafePlace, markup-Comment, markup-Element, markup-ElementText,
+    markup-JsonPlace, markup-Markup, markup-Opening, markup-place-Place, markup-place-StaticText,
+    markup-place-TextPlace, markup-tag-Attribute, markup-tag-Part
+from Rattle.rattlebell__url.specs.Chars use is_one_of
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb
+from package.text.TextBytes use bytes
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.rattlebell__template.specs.Lemmas.Names use all_kept, kept, kept_with, raw_is_kept, same_name
+from Rattle.rattlebell__template.specs.Lemmas.Standing use
+    InComment, InOpening, InPart, Stands, StandsAfter, is_text_attribute, kind_of_text, refused, steps_to
+from Rattle.rattlebell__template.specs.Lemmas.Told use is_told, tells_same
+from Rattle.rattlebell__template.specs.Lemmas.Tags use tag_reads
+
+itself : (text : List ℕ) → is_same_text text text ≡ true
+itself text = list_eq_itself eqb text (λ _. grind)
+
+comment_reads : (part : markup-Comment) (state : State) (byte : ℕ) → InComment part state
+    → StandsAfter (markup_after (markup-Markup.Comment part) byte) (tokenized state byte)
+comment_reads part state byte stands = by_part part stands where
+  Reads : markup-Comment → Type 0
+  Reads part = StandsAfter (markup_after (markup-Markup.Comment part) byte) (tokenized state byte)
+
+  ended : (part : markup-Comment) → comment_after part byte ≡ none → tokenized state byte ≡ data_state → Reads part
+  ended part is goes = steps_to (markup-Markup.Comment part) state byte markup-Markup.Text (grind only is) goes
+
+  goes_on : (part next : markup-Comment) → comment_after part byte ≡ some next → InComment next (tokenized state byte)
+      → Reads part
+  goes_on part next is stands =
+      steps_to (markup-Markup.Comment part) state byte (markup-Markup.Comment next) (grind only is) stands
+
+  -- What stands in the comment, where a `-` counts for nothing yet.
+  in_text : (part : markup-Comment) → tokenized state byte ≡ in_comment byte → eqb byte 0x2d ≡ false
+      → comment_after part byte ≡ some markup-Comment.Text → Reads part
+  in_text part goes no_dash is =
+      goes_on part markup-Comment.Text is (by_bool (eqb byte 0x3c)
+        (λ less. inr (inl (grind only (goes, less))))
+        (λ other. inl (grind only (goes, no_dash, other))))
+
+  by_part : (part : markup-Comment) → InComment part state → Reads part
+  by_part markup-Comment.Start is =
+      by_bool (eqb byte 0x3e) (λ closing. ended markup-Comment.Start (grind only closing) (grind only (is, closing)))
+      λ no_closing.
+      by_bool (eqb byte 0x2d)
+        (λ dash. goes_on markup-Comment.Start StartDash (grind only (no_closing, dash))
+          (grind only (is, dash)))
+        (λ no_dash. in_text markup-Comment.Start (grind only (is, no_closing, no_dash)) no_dash
+          (grind only (no_closing, no_dash)))
+  by_part StartDash is =
+      by_bool (eqb byte 0x3e)
+          (λ closing. ended StartDash (grind only closing) (grind only (is, closing)))
+      λ no_closing.
+      by_bool (eqb byte 0x2d)
+        (λ dash. goes_on StartDash markup-Comment.End (grind only (no_closing, dash))
+          (inl (grind only (is, dash))))
+        (λ no_dash. in_text StartDash (grind only (is, no_closing, no_dash)) no_dash
+          (grind only (no_closing, no_dash)))
+  by_part markup-Comment.Text (inl is) =
+      by_bool (eqb byte 0x2d)
+        (λ dash. goes_on markup-Comment.Text EndDash (grind only dash) (inl (grind only (is, dash))))
+        (λ no_dash. in_text markup-Comment.Text (grind only is) no_dash (grind only no_dash))
+  by_part markup-Comment.Text (inr (inl is)) =
+      by_bool (eqb byte 0x2d)
+        (λ dash. goes_on markup-Comment.Text EndDash (grind only dash) (inl (grind only (is, dash))))
+      λ no_dash.
+      by_bool (eqb byte 0x21)
+        (λ bang. goes_on markup-Comment.Text markup-Comment.Text (grind only no_dash)
+          (inr (inr (grind only (is, bang)))))
+        (λ no_bang. in_text markup-Comment.Text (grind (is, no_bang)) no_dash (grind only no_dash))
+  by_part markup-Comment.Text (inr (inr is)) =
+      by_bool (eqb byte 0x2d)
+        (λ dash. goes_on markup-Comment.Text EndDash (grind only dash) (inr (grind only (is, dash))))
+        (λ no_dash. in_text markup-Comment.Text (grind only (is, no_dash)) no_dash (grind only no_dash))
+  by_part EndDash (inl is) =
+      by_bool (eqb byte 0x2d)
+        (λ dash. goes_on EndDash markup-Comment.End (grind only dash) (inl (grind only (is, dash))))
+        (λ no_dash. in_text EndDash (grind only (is, no_dash)) no_dash (grind only no_dash))
+  by_part EndDash (inr is) =
+      by_bool (eqb byte 0x2d)
+        (λ dash. goes_on EndDash markup-Comment.End (grind only dash) (inr (grind only (is, dash))))
+        (λ no_dash. in_text EndDash (grind only (is, no_dash)) no_dash (grind only no_dash))
+  by_part markup-Comment.End is = by_end (goes is) where
+    goes : InComment markup-Comment.End state → tokenized state byte ≡ in_comment_end byte
+    goes (inl is) = grind only is
+    goes (inr is) = grind only is
+
+    by_end : tokenized state byte ≡ in_comment_end byte → Reads markup-Comment.End
+    by_end goes =
+        by_bool (eqb byte 0x3e) (λ closing. ended markup-Comment.End (grind only closing) (grind only (goes, closing)))
+        λ no_closing.
+        by_bool (eqb byte 0x2d)
+          (λ dash. goes_on markup-Comment.End markup-Comment.End (grind only dash) (inl (grind only (goes, dash))))
+        λ no_dash.
+        by_bool (eqb byte 0x21)
+          (λ bang. goes_on markup-Comment.End EndBang (grind only bang) (grind only (goes, bang)))
+          (λ no_bang. in_text markup-Comment.End (grind only (goes, no_closing, no_dash, no_bang)) no_dash
+            (grind only (no_closing, no_dash, no_bang)))
+  by_part EndBang is =
+      by_bool (eqb byte 0x3e) (λ closing. ended EndBang (grind only closing) (grind only (is, closing)))
+      λ no_closing.
+      by_bool (eqb byte 0x2d)
+        (λ dash. goes_on EndBang EndDash (grind only (no_closing, dash))
+          (inl (grind only (is, dash))))
+        (λ no_dash. in_text EndBang (grind only (is, no_closing, no_dash)) no_dash
+          (grind only (no_closing, no_dash)))
+
+element_reads : (element : markup-Element) (state : State) (byte : ℕ) → Stands (Element element) state
+    → StandsAfter (markup_after (Element element) byte) (tokenized state byte)
+element_reads element state byte (name, is_name, is_kind, stands) = by_opening element.opening refl stands where
+  kind : RawKind
+  kind = kind_of_text element.text
+
+  changed : markup-Element
+  changed = record { name = element.name; text = text_after element.text byte; opening = element.opening }
+
+  Reads : Type 0
+  Reads = StandsAfter (markup_after (Element element) byte) (tokenized state byte)
+
+  -- The text goes on in its strings, which no browser tells apart here.
+  same_kind : kind_of_text changed.text ≡ kind
+  same_kind = by_text element.text where
+    by_text : (text : markup-ElementText) → kind_of_text (text_after text byte) ≡ kind_of_text text
+    by_text markup-ElementText.Plain = refl
+    by_text Raw = refl
+    by_text JavaScript = refl
+    by_text (markup-ElementText.Json _) = refl
+
+  is_script_kind : is_script_text changed.text ≡ is_script kind
+  is_script_kind = by_text element.text where
+    by_text : (text : markup-ElementText) → is_script_text (text_after text byte) ≡ is_script (kind_of_text text)
+    by_text markup-ElementText.Plain = refl
+    by_text Raw = refl
+    by_text JavaScript = refl
+    by_text (markup-ElementText.Json _) = refl
+
+  of_script : (kind : RawKind) → is_script kind ≡ true → kind ≡ script
+  of_script script _ = refl
+  of_script rcdata is = absurd (grind only is)
+  of_script rawtext is = absurd (grind only is)
+
+  goes_on : (opening : markup-Opening) → opening_after changed byte ≡ Ok (some opening)
+      → InOpening opening kind name (tokenized state byte) → Reads
+  goes_on opening is stands =
+      steps_to (Element element) state byte (Element (with_opening changed opening)) (grind only is)
+        (name, is_name, grind only (is_kind, same_kind),
+         subst (λ it. InOpening opening it name (tokenized state byte)) (sym same_kind) stands)
+
+  stops : (fault : error-ParseErrorKind) → opening_after changed byte ≡ Err fault → Reads
+  stops fault is = refused {result = markup_after (Element element) byte} {kind = fault} (grind only is)
+
+  -- Where the byte belongs to the text again.
+  in_text : opening_after changed byte ≡ Ok (some (opened byte)) → tokenized state byte ≡ in_raw kind name byte → Reads
+  in_text is goes =
+      by_bool (eqb byte 0x3c)
+        (λ less. goes_on LessThan (grind only (is, less)) (grind only (goes, less)))
+        (λ other. goes_on markup-Opening.None (grind only (is, other)) (grind only (goes, other)))
+
+  by_opening : (opening : markup-Opening) → element.opening ≡ opening → InOpening opening kind name state → Reads
+  by_opening markup-Opening.None opens is = in_text (grind only opens) (grind only is)
+  by_opening LessThan opens is =
+      by_bool (eqb byte 0x2f)
+        (λ slash. goes_on (EndTag new_name) (grind only (opens, slash))
+          (inl (grind only (is, slash), refl)))
+      λ no_slash.
+      by_bool (is_plain_text changed.text && (is_ascii_alphabetic byte || is_one_of [ 0x21, 0x3f ] byte))
+        (λ markup. stops MarkupInText (grind only (opens, no_slash, markup)))
+      λ no_markup.
+      by_bool (is_script_text changed.text && eqb byte 0x21)
+        (λ bang. goes_on CommentBang (grind only (opens, no_slash, no_markup, bang))
+          (of_script kind (grind only (bang, is_script_kind)), grind only (is, no_slash, bang, is_script_kind)))
+        (λ no_bang. in_text (grind only (opens, no_slash, no_markup, no_bang))
+          (grind only (is, no_slash, no_bang, is_script_kind)))
+  by_opening (EndTag found) opens (inl (is, is_new)) =
+      by_bool (is_ascii_alphabetic byte)
+        (λ letter. goes_on (EndTag (name_with byte found)) (grind only (opens, letter))
+          (inr ([ to_ascii_lowercase byte ], grind only (is, letter), grind only (is_new, kept_with [] byte))))
+      λ no_letter.
+      by_bool (is_same name_discrete found element.name)
+        (λ same. absurd (not_empty (grind only (is_told name_discrete found element.name same, is_new, is_name))))
+      λ other.
+      by_bool (is_plain_text changed.text)
+        (λ plain. stops MarkupInText (grind only (opens, no_letter, other, plain)))
+        (λ raw. in_text (grind only (opens, no_letter, other, raw)) (grind only (is, no_letter)))
+    where
+    not_empty : kept name ≡ new_name → ⊥
+    not_empty = by_name name (raw_is_kept name kind is_kind) where
+      by_name : (it : List ℕ) → all_kept [ it ] ≡ true → kept it ≡ new_name → ⊥
+      by_name [] is_kept _ = grind only is_kept
+      by_name (_ ∷ _) _ is = grind only is
+  by_opening (EndTag found) opens (inr (read, is, is_kept)) =
+      by_bool (is_ascii_alphabetic byte)
+        (λ letter. goes_on (EndTag (name_with byte found)) (grind only (opens, letter))
+          (inr (read ++ [ to_ascii_lowercase byte ], grind only (is, letter),
+            grind only (is_kept, kept_with read byte))))
+      λ no_letter.
+      by_bool (is_name_end byte && is_same name_discrete found element.name)
+        (λ ends. ended (is_told name_discrete found element.name (grind only ends)) (grind only ends) ends no_letter)
+      λ goes.
+      by_bool (is_plain_text changed.text)
+        (λ plain. stops MarkupInText (grind only (opens, no_letter, goes, plain)))
+        (λ raw. in_text (grind only (opens, no_letter, goes, raw)) (grind only (is, no_letter, not_its_end goes)))
+    where
+    its_end : Token
+    its_end = record { is_end = true; name = read }
+
+    ended : found ≡ element.name → is_name_end byte ≡ true
+        → (is_name_end byte && is_same name_discrete found element.name) ≡ true → is_ascii_alphabetic byte ≡ false
+        → Reads
+    ended same ends_name ends no_letter =
+        let whole_name : read ≡ name =
+            same_name read name (grind only (same, is_kept, is_name)) (raw_is_kept name kind is_kind) in
+        let its_name : element.name ≡ kept read = grind only (same, is_kept) in
+        let same_text : is_same_text read name ≡ true =
+            subst (λ it. is_same_text it name ≡ true) (sym whole_name) (itself name) in
+        let goes : tokenized state byte ≡ in_tag_name its_end byte = grind only (is, ends_name, same_text, no_letter) in
+        let leaves : markup_after (Element element) byte ≡ in_tag (end_tag element.name) byte =
+            grind only (opens, ends, no_letter) in
+        subst (λ it. StandsAfter it (tokenized state byte)) (sym leaves)
+          (subst (StandsAfter (in_tag (end_tag element.name) byte)) (sym goes)
+            (tag_reads (end_tag element.name) its_end (tag_name its_end) byte (its_name, refl) refl))
+
+    not_its_end : (is_name_end byte && is_same name_discrete found element.name) ≡ false
+        → (is_name_end byte && is_same_text read name) ≡ false
+    not_its_end goes =
+        by_bool (is_same_text read name)
+          (λ same.
+            let whole_name : read ≡ name = same_if_list_eq eqb read name same (λ _ _ it. grind only it) in
+            let same_kept : is_same name_discrete found element.name ≡ true =
+                tells_same name_discrete found element.name (grind only (whole_name, is_kept, is_name)) in
+            grind only (goes, same_kept))
+          (λ other. grind only other)
+  by_opening CommentBang opens (of, is) =
+      by_bool (eqb byte 0x2d)
+        (λ dash. goes_on CommentDash (grind only (opens, dash)) (of, grind only (is, dash)))
+        (λ no_dash. in_text (grind only (opens, no_dash)) (grind only (is, of, no_dash)))
+  by_opening CommentDash opens (of, is) =
+      by_bool (eqb byte 0x2d)
+        (λ dash. stops CommentInScript (grind only (opens, dash)))
+        (λ no_dash. in_text (grind only (opens, no_dash)) (grind only (is, of, no_dash)))
+
+pub byte_reads : (markup : markup-Markup) (state : State) (byte : ℕ) → Stands markup state
+    → StandsAfter (markup_after markup byte) (tokenized state byte)
+byte_reads markup-Markup.Text state byte is =
+    by_bool (eqb byte 0x3c)
+      (λ less. steps_to markup-Markup.Text state byte TagOpen (grind only less) (grind only (is, less)))
+      (λ other. steps_to markup-Markup.Text state byte markup-Markup.Text (grind only other) (grind only (is, other)))
+byte_reads TagOpen state byte is =
+    by_bool (is_ascii_alphabetic byte)
+      (λ letter.
+        let opens : Token = record { is_end = false; name = [] } in
+        let goes : tokenized state byte ≡ in_tag_name opens byte = grind only (is, letter) in
+        let enters : markup_after TagOpen byte ≡ in_tag start_tag byte = grind only letter in
+        subst (λ it. StandsAfter it (tokenized state byte)) (sym enters)
+          (subst (StandsAfter (in_tag start_tag byte)) (sym goes)
+            (tag_reads start_tag opens (tag_name opens) byte (refl, refl) refl)))
+    λ no_letter.
+    by_bool (eqb byte 0x21) (λ bang. to DeclarationOpen (grind only (no_letter, bang)) (grind only (is, bang)))
+    λ no_bang.
+    by_bool (eqb byte 0x2f) (λ slash. to EndTagOpen (grind only (no_letter, slash)) (grind only (is, slash)))
+    λ no_slash.
+    by_bool (eqb byte 0x3f) (λ asks. to BogusComment (grind only (no_letter, asks)) (grind only (is, no_letter, asks)))
+    λ no_mark.
+    by_bool (eqb byte 0x3c)
+      (λ less. to TagOpen (grind only (no_letter, less)) (grind only (is, no_letter, less)))
+      (λ other. to markup-Markup.Text (grind only (no_letter, no_bang, no_slash, no_mark, other))
+        (grind only (is, no_letter, no_bang, no_slash, no_mark, other)))
+  where
+  to : (next : markup-Markup) → markup_after TagOpen byte ≡ Ok next → Stands next (tokenized state byte)
+      → StandsAfter (markup_after TagOpen byte) (tokenized state byte)
+  to = steps_to TagOpen state byte
+byte_reads EndTagOpen state byte is =
+    by_bool (is_ascii_alphabetic byte)
+      (λ letter.
+        let closes : Token = record { is_end = true; name = [] } in
+        let goes : tokenized state byte ≡ in_tag_name closes byte = grind only (is, letter) in
+        let enters : markup_after EndTagOpen byte ≡ in_tag (end_tag new_name) byte = grind only letter in
+        subst (λ it. StandsAfter it (tokenized state byte)) (sym enters)
+          (subst (StandsAfter (in_tag (end_tag new_name) byte)) (sym goes)
+            (tag_reads (end_tag new_name) closes (tag_name closes) byte (refl, refl) refl)))
+    λ no_letter.
+    by_bool (eqb byte 0x3e)
+      (λ closing. to markup-Markup.Text (grind only (no_letter, closing)) (grind only (is, no_letter, closing)))
+      (λ other. to BogusComment (grind only (no_letter, other)) (grind only (is, no_letter, other)))
+  where
+  to : (next : markup-Markup) → markup_after EndTagOpen byte ≡ Ok next → Stands next (tokenized state byte)
+      → StandsAfter (markup_after EndTagOpen byte) (tokenized state byte)
+  to = steps_to EndTagOpen state byte
+byte_reads DeclarationOpen state byte is =
+    by_bool (eqb byte 0x3e) (λ closing. to markup-Markup.Text (grind only closing) (grind only (is, closing)))
+    λ no_closing.
+    by_bool (eqb byte 0x2d)
+      (λ dash. to DeclarationDash (grind only dash) (grind only (is, dash)))
+      (λ other. to BogusComment (grind only (no_closing, other)) (grind only (is, no_closing, other)))
+  where
+  to : (next : markup-Markup) → markup_after DeclarationOpen byte ≡ Ok next → Stands next (tokenized state byte)
+      → StandsAfter (markup_after DeclarationOpen byte) (tokenized state byte)
+  to = steps_to DeclarationOpen state byte
+byte_reads DeclarationDash state byte is =
+    by_bool (eqb byte 0x3e) (λ closing. to markup-Markup.Text (grind only closing) (grind only (is, closing)))
+    λ no_closing.
+    by_bool (eqb byte 0x2d)
+      (λ dash. to (markup-Markup.Comment markup-Comment.Start) (grind only dash) (grind only (is, dash)))
+      (λ other. to BogusComment (grind only (no_closing, other)) (grind only (is, no_closing, other)))
+  where
+  to : (next : markup-Markup) → markup_after DeclarationDash byte ≡ Ok next → Stands next (tokenized state byte)
+      → StandsAfter (markup_after DeclarationDash byte) (tokenized state byte)
+  to = steps_to DeclarationDash state byte
+byte_reads BogusComment state byte is =
+    by_bool (eqb byte 0x3e)
+      (λ closing. to markup-Markup.Text (grind only closing) (grind only (is, closing)))
+      (λ other. to BogusComment (grind only other) (grind only (is, other)))
+  where
+  to : (next : markup-Markup) → markup_after BogusComment byte ≡ Ok next → Stands next (tokenized state byte)
+      → StandsAfter (markup_after BogusComment byte) (tokenized state byte)
+  to = steps_to BogusComment state byte
+byte_reads (markup-Markup.Comment part) state byte stands = comment_reads part state byte stands
+byte_reads (markup-Markup.Tag tag) state byte (read, is_tag, stands) = tag_reads tag read state byte is_tag stands
+byte_reads (Element element) state byte stands = element_reads element state byte stands
+
+-- The states of a browser over a static text go with those of the scanner, wherever the scanner reads it.
+pub text_reads : (markup : markup-Markup) (state : State) (text : List ℕ) → Stands markup state
+    → OnOk (λ read. Stands read.1 (tokenized_text state text)) (read_text markup text)
+text_reads markup state text = go markup state 0 0 (record { has_markup = false; drops_line_feed = false }) text where
+  go : (markup : markup-Markup) (state : State) (offset last : ℕ) (traits : markup-place-StaticText) (text : List ℕ)
+      → Stands markup state
+      → OnOk (λ read. Stands read.1 (tokenized_text state text)) (reads_on markup offset last traits text)
+  go _ _ _ _ _ [] stands = stands
+  go markup state offset last traits (byte ∷ rest) stands =
+      by_step (markup_after markup byte) (byte_reads markup state byte stands)
+        (λ next. go next (tokenized state byte) (offset + 1) (cond (eqb byte 0x3c) offset last)
+          (traits_after traits markup byte next) rest)
+    where
+    Reads : Result (markup-place-StaticText × markup-Markup) (ℕ × error-ParseErrorKind) → Type 0
+    Reads = OnOk (λ read. Stands read.1 (tokenized_text (tokenized state byte) rest))
+
+    reads_from : markup-Markup → Result (markup-place-StaticText × markup-Markup) (ℕ × error-ParseErrorKind)
+    reads_from next =
+        reads_on next (offset + 1) (cond (eqb byte 0x3c) offset last) (traits_after traits markup byte next) rest
+
+    by_step : (step : Result markup-Markup error-ParseErrorKind) → StandsAfter step (tokenized state byte)
+        → ((next : markup-Markup) → Stands next (tokenized state byte) → Reads (reads_from next))
+        → Reads (elim step [
+              Err kind ↦ Err (cond (is_about_less_than kind) last offset, kind)
+            | Ok next ↦ reads_from next
+            ])
+    by_step (Err _) _ _ = tt
+    by_step (Ok next) stands goes_on = goes_on next stands
+
+-- ---- A value
+
+-- The states of a browser that a place of the scanner is for.
+abbrev pub IsPlace : markup-place-Place → State → Type 0
+IsPlace (markup-place-Place.Text Elements) state = state ≡ data_state
+IsPlace (markup-place-Place.Text markup-place-TextPlace.Plain) state =
+    ((element : List ℕ) × (state ≡ raw rcdata element))
+    ⊎ ((quote : ℕ) × (tag : Token) × (name : List ℕ) × (state ≡ quoted_value quote tag name)
+      × (is_one_of [ 0x22, 0x27 ] quote ≡ true) × (is_text_attribute tag.name name ≡ true))
+IsPlace markup-place-Place.Json state = (state ≡ raw script (bytes "script"))
+IsPlace _ state =
+    (quote : ℕ) × (tag : Token) × (name : List ℕ) × (state ≡ quoted_value quote tag name)
+    × (is_one_of [ 0x22, 0x27 ] quote ≡ true) × (is_text_of url_names name ≡ true)
+
+abbrev Placed : Type 0
+Placed = Result (markup-place-Place × markup-Markup) error-UnsafePlace
+
+placed : (state : State) {result : Placed} (place : markup-place-Place) (next : markup-Markup)
+    → result ≡ Ok (place, next)
+    → IsPlace place state × Stands next state → OnOk (λ it. IsPlace it.0 state × Stands it.1 state) result
+placed state _ _ is fits = subst (OnOk (λ it. IsPlace it.0 state × Stands it.1 state)) (sym is) fits
+
+placed_none : (state : State) {fault : error-UnsafePlace} {result : Placed} → result ≡ Err fault
+    → OnOk (λ it. IsPlace it.0 state × Stands it.1 state) result
+placed_none state is = subst (OnOk (λ it. IsPlace it.0 state × Stands it.1 state)) (sym is) tt
+
+-- Where the scanner lets a value stand, a browser is in a state of its place, and the HTML past the value stands for
+-- that state too.
+pub place_reads : (markup : markup-Markup) (state : State) → Stands markup state
+    → OnOk (λ it. IsPlace it.0 state × Stands it.1 state) (markup_place markup)
+place_reads markup-Markup.Text _ is = (is, is)
+place_reads TagOpen _ _ = tt
+place_reads EndTagOpen _ _ = tt
+place_reads DeclarationOpen _ _ = tt
+place_reads DeclarationDash _ _ = tt
+place_reads BogusComment _ _ = tt
+place_reads (markup-Markup.Comment _) _ _ = tt
+place_reads (markup-Markup.Tag tag) state (read, is_tag, stands) = by_part tag.part stands where
+  by_part : (part : markup-tag-Part) → InPart part read state
+      → OnOk (λ it. IsPlace it.0 state × Stands it.1 state) (markup_place (markup-Markup.Tag (in_part tag part)))
+  by_part markup-tag-Part.TagName _ = tt
+  by_part Space _ = tt
+  by_part (AttributeName _) _ = tt
+  by_part (AfterName _) _ = tt
+  by_part JoinedName _ = tt
+  by_part AfterJoinedName _ = tt
+  by_part (BeforeValue _) _ = tt
+  by_part (Unquoted _) _ = tt
+  by_part (Quoted quote markup-tag-Attribute.Plain) (its_name, is, is_quote, names) =
+      (inr (quote, read, its_name, is, is_quote, names), (read, is_tag, (its_name, is, is_quote, names)))
+  by_part (Quoted _ markup-tag-Attribute.ScriptType) _ = tt
+  by_part (Quoted _ (Refused _)) _ = tt
+  by_part (Quoted quote (markup-tag-Attribute.Url url)) (its_name, is, is_quote, names) =
+      by_url (has_unsafe url.possibilities) refl
+    where
+    after_value : markup-Markup
+    after_value = markup-Markup.Tag (in_part tag (Quoted quote (markup-tag-Attribute.Url
+        (record { possibilities = united (map past_value url.possibilities) }))))
+
+    fits : IsPlace markup-place-Place.Url state × Stands after_value state
+    fits = ((quote, read, its_name, is, is_quote, names), (read, is_tag, (its_name, is, is_quote, names)))
+
+    by_url : (is_bad : Bool) → has_unsafe url.possibilities ≡ is_bad
+        → OnOk (λ it. IsPlace it.0 state × Stands it.1 state)
+          (markup_place (markup-Markup.Tag (in_part tag (Quoted quote (markup-tag-Attribute.Url url)))))
+    by_url true is_bad = placed_none state {fault = UrlScheme} (grind only is_bad)
+    by_url false is_bad =
+        by_bool (all_start url.possibilities)
+          (λ starts. placed state markup-place-Place.Url after_value (grind only (is_bad, starts)) fits)
+          (λ goes_on. placed state UrlPart after_value (grind only (is_bad, goes_on)) fits)
+place_reads (Element element) state (name, is_name, is_kind, stands) =
+    by_parts element.text element.opening is_kind stands
+  where
+  by_parts : (text : markup-ElementText) (opening : markup-Opening) → raw_kind name ≡ some (kind_of_text text)
+      → InOpening opening (kind_of_text text) name state
+      → OnOk (λ it. IsPlace it.0 state × Stands it.1 state)
+        (markup_place (Element (record { name = element.name; text = text; opening = opening })))
+  by_parts Raw _ _ _ = tt
+  by_parts JavaScript _ _ _ = tt
+  by_parts markup-ElementText.Plain markup-Opening.None is_kind is = (inl (name, is), (name, is_name, is_kind, is))
+  by_parts markup-ElementText.Plain LessThan _ _ = tt
+  by_parts markup-ElementText.Plain (EndTag _) _ _ = tt
+  by_parts markup-ElementText.Plain CommentBang _ _ = tt
+  by_parts markup-ElementText.Plain CommentDash _ _ = tt
+  by_parts (markup-ElementText.Json Outside) markup-Opening.None is_kind is =
+      let its_name : name ≡ bytes "script" = named is_kind in
+      (is ∙ ap (raw script) its_name, (name, is_name, is_kind, is))
+    where
+    named : raw_kind name ≡ some script → name ≡ bytes "script"
+    named is_kind = same_if_list_eq eqb name (bytes "script") (grind is_kind) (λ _ _ it. grind only it)
+  by_parts (markup-ElementText.Json markup-JsonPlace.String) markup-Opening.None _ _ = tt
+  by_parts (markup-ElementText.Json Escape) markup-Opening.None _ _ = tt
+  by_parts (markup-ElementText.Json _) LessThan _ _ = tt
+  by_parts (markup-ElementText.Json _) (EndTag _) _ _ = tt
+  by_parts (markup-ElementText.Json _) CommentBang _ _ = tt
+  by_parts (markup-ElementText.Json _) CommentDash _ _ = tt

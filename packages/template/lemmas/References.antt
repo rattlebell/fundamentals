@@ -1,0 +1,265 @@
+-- A browser reads back what the writer writes: the text before a value keeps its references, and the value is its text.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Rattle.core.specs.Lemmas.Numbers.Decimal use is_numeral
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Numbers.Decimal use AreDigits, of_natural
+from Rattle.rattlebell__template.specs.Escapes use
+    escaped, goes_on, html_after, html_escapes, is_in_reference, last_outside, seam_after
+from Rattle.rattlebell__template.specs.References use IsTable, Table, longest, resolved, resolved_past
+from Rattle.rattlebell__template.specs.Writing use seam_past
+from Rattle.rattlebell__template.types use Closed, DroppedLineFeed, OpenReference, markup-place-StaticText, write-Seam
+from native.Bool use eqb
+from native.List use length
+from package.text.TextBytes use bytes
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ---- A byte of a value
+
+abbrev pub html_byte : ℕ → List ℕ
+html_byte byte = cond (eqb byte 0x26) (bytes "&amp;") (
+    cond (eqb byte 0x3c) (bytes "&lt;") (
+    cond (eqb byte 0x3e) (bytes "&gt;") (
+    cond (eqb byte 0x22) (bytes "&quot;") (
+    cond (eqb byte 0x27) (bytes "&#39;") [ byte ]))))
+
+pub html_by_byte : (byte : ℕ) (rest : List ℕ)
+    → escaped html_escapes (byte ∷ rest) ≡ html_byte byte ++ escaped html_escapes rest
+html_by_byte byte rest = grind
+
+abbrev pub AreInReference : List ℕ → Type 0
+AreInReference [] = Unit {0}
+AreInReference (byte ∷ rest) = (is_in_reference byte ≡ true) × AreInReference rest
+
+digits_in_reference : (digits : List ℕ) → AreDigits digits → AreInReference digits
+digits_in_reference [] _ = tt
+digits_in_reference (byte ∷ rest) are = (grind only are, digits_in_reference rest are.1)
+
+-- Whether a text ends in a reference that could go on.
+abbrev pub is_open : (text : List ℕ) → Bool
+is_open text = elim (last_outside text) [ none ↦ false | some byte ↦ eqb byte 0x26 ]
+
+-- Whether a text starts with what a reference could go on with.
+abbrev pub starts_inside : (text : List ℕ) → Bool
+starts_inside [] = false
+starts_inside (first ∷ _) = goes_on first
+
+abbrev pub is_reference : write-Seam → Bool
+is_reference OpenReference = true
+is_reference _ = false
+
+-- What a seam says of the text before it: an open reference is known.
+abbrev pub Fits : write-Seam → (before : List ℕ) → Type 0
+Fits seam before = (is_open before && not (is_reference seam)) ≡ false
+
+-- What a browser keeps of the text after a seam: a start tag that drops a line feed takes one away.
+abbrev pub kept_after : write-Seam → (written : List ℕ) → List ℕ
+kept_after DroppedLineFeed (first ∷ rest) = cond (eqb first 0x0a) rest (first ∷ rest)
+kept_after _ written = written
+
+-- ---- The seam past a text
+
+both_outside : (one two : List ℕ)
+    → last_outside (one ++ two) ≡ elim (last_outside two) [ none ↦ last_outside one | some it ↦ some it ]
+both_outside [] two = grind only
+both_outside (byte ∷ one) two = grind only (both_outside one two)
+
+closed_byte : (byte : ℕ) → is_open (html_byte byte) ≡ false
+closed_byte byte = grind
+
+closed_text : (text : List ℕ) → is_open (escaped html_escapes text) ≡ false
+closed_text [] = refl
+closed_text (byte ∷ rest) =
+    grind only (html_by_byte byte rest, both_outside (html_byte byte) (escaped html_escapes rest), closed_byte byte,
+      closed_text rest)
+
+-- What the writer takes for the seam past a value is one.
+pub value_fits : (seam : write-Seam) (before text : List ℕ) → Fits seam before
+    → Fits (seam_past text seam) (before ++ html_after seam text)
+value_fits seam before [] fits = grind only (fits, append-nil)
+value_fits seam before (first ∷ rest) fits = grind only (both_outside before written, ends seam fits) where
+  written : List ℕ
+  written = html_after seam (first ∷ rest)
+  numbered_closes : last_outside (bytes "&#" ++ of_natural first ++ bytes ";" ++ escaped html_escapes rest)
+      ≡ elim (last_outside (escaped html_escapes rest)) [ none ↦ some 0x3b | some it ↦ some it ]
+  numbered_closes =
+      grind (both_outside (bytes "&#" ++ of_natural first ++ bytes ";") (escaped html_escapes rest),
+        both_outside (bytes "&#" ++ of_natural first) (bytes ";"))
+  ends : (seam : write-Seam) → Fits seam before
+      → elim (last_outside (html_after seam (first ∷ rest))) [ none ↦ is_open before | some it ↦ eqb it 0x26 ] ≡ false
+  ends Closed fits = grind only (fits, closed_text (first ∷ rest))
+  ends OpenReference _ =
+      by_bool (goes_on first)
+        (λ goes. grind only (goes, numbered_closes, closed_text rest))
+        (λ stops. grind (stops, closed_text (first ∷ rest), html_by_byte first rest,
+          both_outside (html_byte first) (escaped html_escapes rest)))
+  ends DroppedLineFeed fits = grind only (fits, closed_text (first ∷ rest))
+
+-- What the writer takes for the seam past a static text is one, as long as a text that drops a line feed ends in a tag.
+pub static_fits : (seam : write-Seam) (before text : List ℕ) (traits : markup-place-StaticText) → Fits seam before
+    → (traits.drops_line_feed ≡ true → last_outside text ≡ some 0x3e)
+    → Fits (seam_after seam text traits) (before ++ text)
+static_fits seam before text traits fits ends = grind (both_outside before text)
+
+mod _ (table : Table) (in_attribute : Bool) where
+  -- A reference that ends at a `;` is read whole.
+  walks : (read run more : List ℕ) (meaning : List ℕ) → AreInReference run
+      → table (read ++ run ++ [ 0x3b ]) ≡ some meaning
+      → longest table in_attribute read (run ++ 0x3b ∷ more) ≡ some (suc (length run), meaning)
+  walks read [] more meaning _ is = grind (is, append-nil)
+  walks read (byte ∷ run) more meaning are is =
+      let whole : table ((read ++ [ byte ]) ++ run ++ [ 0x3b ]) ≡ some meaning = grind only (append_assoc, is) in
+      let later = walks (read ++ [ byte ]) run more meaning are.1 whole in
+      grind only (are.0, later)
+
+  -- ---- What follows the text before
+
+  -- Whether a character reference that `before` leaves open could go on in what follows.
+  abbrev pub IsApart : (before written : List ℕ) → Type 0
+  IsApart before written = (starts_inside written ≡ false) ⊎ (is_open before ≡ false)
+
+  behind : (before : List ℕ) (byte : ℕ) (written : List ℕ) → IsApart (byte ∷ before) written → IsApart before written
+  behind _ _ _ (inl safe) = inl safe
+  behind before byte _ (inr closed) = inr (grind only closed)
+
+  -- A reference inside of `left` ends there.
+  ends_inside : (read left written : List ℕ) → IsApart (0x26 ∷ left) written
+      → longest table in_attribute read (left ++ written) ≡ longest table in_attribute read left
+  ends_inside read [] [] _ = refl
+  ends_inside read [] (first ∷ rest) (inl safe) = grind only safe
+  ends_inside read [] (first ∷ rest) (inr closed) = absurd (grind only closed)
+  ends_inside read (byte ∷ left) written apart =
+      by_kind (is_in_reference byte) refl
+          (λ is. ends_inside (read ++ [ byte ]) left written (still_apart written apart is))
+    where
+    still_apart : (written : List ℕ) → IsApart (0x26 ∷ byte ∷ left) written → is_in_reference byte ≡ true
+        → IsApart (0x26 ∷ left) written
+    still_apart _ (inl safe) _ = inl safe
+    still_apart _ (inr closed) is = inr (grind only (closed, is))
+    by_kind : (kind : Bool) → is_in_reference byte ≡ kind
+        → (is_in_reference byte ≡ true
+            → longest table in_attribute (read ++ [ byte ]) (left ++ written)
+              ≡ longest table in_attribute (read ++ [ byte ]) left)
+        → longest table in_attribute read (byte ∷ left ++ written) ≡ longest table in_attribute read (byte ∷ left)
+    by_kind false is _ = grind only is
+    by_kind true is later = grind only (is, later is)
+
+  no_longer : (read left : List ℕ) (found : ℕ × List ℕ) → longest table in_attribute read left ≡ some found
+      → found.0 ≤ length left
+  no_longer read [] found is = grind only is
+  no_longer read (byte ∷ left) found is =
+      by_later (longest table in_attribute (read ++ [ byte ]) left) refl (no_longer (read ++ [ byte ]) left)
+    where
+    by_later : (later : Option (ℕ × List ℕ)) → longest table in_attribute (read ++ [ byte ]) left ≡ later
+        → ((it : ℕ × List ℕ) → longest table in_attribute (read ++ [ byte ]) left ≡ some it → it.0 ≤ length left)
+        → found.0 ≤ suc (length left)
+    by_later none stands _ = grind only (is, stands)
+    by_later (some it) stands fits = grind only (is, stands, fits it stands)
+
+  -- What stands before a value is read as it is without the value.
+  apart_past : (covered : ℕ) (before written : List ℕ) → covered ≤ length before → IsApart before written
+      → resolved_past table in_attribute covered (before ++ written)
+        ≡ resolved_past table in_attribute covered before ++ resolved table in_attribute written
+  apart_past zero [] _ _ _ = refl
+  apart_past (suc _) [] _ fits _ = absurd (omega only fits)
+  apart_past (suc covered) (byte ∷ before) written fits apart =
+      apart_past covered before written (omega only fits) (behind before byte written apart)
+  apart_past zero (byte ∷ before) written _ apart =
+      by_byte (eqb byte 0x26) refl (λ covered fits.
+        apart_past covered before written fits (behind before byte written apart))
+    where
+    Later : Type 0
+    Later = (covered : ℕ) → covered ≤ length before
+        → resolved_past table in_attribute covered (before ++ written)
+          ≡ resolved_past table in_attribute covered before ++ resolved table in_attribute written
+    as_reference : eqb byte 0x26 ≡ true → IsApart (byte ∷ before) written → IsApart (0x26 ∷ before) written
+    as_reference is = subst (λ it. IsApart (it ∷ before) written) (same_byte is) where
+      same_byte : eqb byte 0x26 ≡ true → byte ≡ 0x26
+      same_byte is = grind only is
+    Due : Type 0
+    Due = resolved_past table in_attribute 0 (byte ∷ before ++ written)
+        ≡ resolved_past table in_attribute 0 (byte ∷ before) ++ resolved table in_attribute written
+    by_found : (found : Option (ℕ × List ℕ)) → longest table in_attribute [] before ≡ found
+        → eqb byte 0x26 ≡ true → Later → Due
+    by_found none stands is later =
+        let same = ends_inside [] before written (as_reference is apart) in
+        grind only (is, stands, same, later 0 (omega only))
+    by_found (some it) stands is later =
+        let same = ends_inside [] before written (as_reference is apart) in
+        grind only (is, stands, same, later it.0 (no_longer [] before it stands), append_assoc)
+    by_byte : (is_reference : Bool) → eqb byte 0x26 ≡ is_reference → Later → Due
+    by_byte false is later = grind only (is, later 0 (omega only))
+    by_byte true is later = by_found (longest table in_attribute [] before) refl is later
+
+  -- ---- The text of a value
+
+  one_reference : IsTable table → (run rest : List ℕ) (meaning : List ℕ) → AreInReference run
+      → table (run ++ [ 0x3b ]) ≡ some meaning
+      → resolved table in_attribute (0x26 ∷ run ++ 0x3b ∷ rest) ≡ meaning ++ resolved table in_attribute rest
+  one_reference is run rest meaning are stands =
+      grind only (walks [] run rest meaning are stands, passed run rest)
+    where
+    passed : (run rest : List ℕ)
+        → resolved_past table in_attribute (suc (length run)) (run ++ 0x3b ∷ rest) ≡ resolved table in_attribute rest
+    passed [] _ = refl
+    passed (_ ∷ run) rest = passed run rest
+
+  one_byte : IsTable table → (byte : ℕ) (rest : List ℕ)
+      → resolved table in_attribute (html_byte byte ++ rest) ≡ byte ∷ resolved table in_attribute rest
+  one_byte is byte rest =
+      let amp = one_reference is (bytes "amp") rest (bytes "&") (refl, (refl, (refl, tt))) is.amp in
+      let lt = one_reference is (bytes "lt") rest (bytes "<") (refl, (refl, tt)) is.lt in
+      let gt = one_reference is (bytes "gt") rest (bytes ">") (refl, (refl, tt)) is.gt in
+      let quot = one_reference is (bytes "quot") rest (bytes "\"") (refl, (refl, (refl, (refl, tt)))) is.quot in
+      let apostrophe = one_reference is (bytes "#39") rest (bytes "'") (refl, (refl, (refl, tt)))
+        (is.numbers 39 (omega only) (omega only)) in
+      grind only (amp, lt, gt, quot, apostrophe)
+
+  text_reads_back : IsTable table → (text : List ℕ) → resolved table in_attribute (escaped html_escapes text) ≡ text
+  text_reads_back _ [] = refl
+  text_reads_back is (byte ∷ rest) =
+      grind only (html_by_byte byte rest, one_byte is byte (escaped html_escapes rest), text_reads_back is rest)
+
+  numbered : IsTable table → (byte : ℕ) (rest : List ℕ) → goes_on byte ≡ true
+      → resolved table in_attribute (bytes "&#" ++ of_natural byte ++ bytes ";" ++ rest)
+        ≡ byte ∷ resolved table in_attribute rest
+  numbered is byte rest goes =
+      let digits = digits_in_reference (of_natural byte) (is_numeral byte).1 in
+      let whole : bytes "&#" ++ of_natural byte ++ bytes ";" ++ rest ≡ 0x26 ∷ (0x23 ∷ of_natural byte) ++ 0x3b ∷ rest =
+        grind only (append_assoc) in
+      ap (resolved table in_attribute) whole
+        ∙ one_reference is (0x23 ∷ of_natural byte) rest [ byte ] (refl, digits)
+            (is.numbers byte (grind only goes) (grind only goes))
+
+  -- What a browser reads of a value, whose text the writer wrote after `before`: its text, and nothing changes in what
+  -- stands before. This leaves out that a browser takes a carriage return for a line feed and drops a U+0000.
+  pub value_reads_back : IsTable table → (seam : write-Seam) (before text : List ℕ) → Fits seam before
+      → resolved table in_attribute (before ++ kept_after seam (html_after seam text))
+        ≡ resolved table in_attribute before ++ text
+  value_reads_back is seam before text fits =
+      grind only (
+        apart_past 0 before (kept_after seam (html_after seam text)) (omega only) (starts_apart seam before text fits),
+        written_reads_back seam text)
+    where
+    starts_apart : (seam : write-Seam) (before text : List ℕ) → Fits seam before
+        → IsApart before (kept_after seam (html_after seam text))
+    starts_apart Closed _ _ fits = inr (grind only fits)
+    starts_apart DroppedLineFeed _ _ fits = inr (grind only fits)
+    starts_apart OpenReference _ [] _ = inl refl
+    starts_apart OpenReference _ (first ∷ rest) _ = inl (grind (html_by_byte first rest))
+    written_reads_back : (seam : write-Seam) (text : List ℕ)
+        → resolved table in_attribute (kept_after seam (html_after seam text)) ≡ text
+    written_reads_back Closed [] = refl
+    written_reads_back OpenReference [] = refl
+    written_reads_back DroppedLineFeed [] = refl
+    written_reads_back Closed (first ∷ rest) = text_reads_back is (first ∷ rest)
+    written_reads_back OpenReference (first ∷ rest) =
+        by_bool (goes_on first)
+          (λ goes. grind only (goes, numbered is first (escaped html_escapes rest) goes, text_reads_back is rest))
+          (λ stops. grind only (stops, text_reads_back is (first ∷ rest)))
+    written_reads_back DroppedLineFeed (first ∷ rest) =
+        grind (text_reads_back is (first ∷ rest), html_by_byte first rest)

@@ -32,7 +32,7 @@ const JSON_ESCAPES: [(char, &str); 5] = [
 ];
 
 /// What the text so far ends in that a browser would read together with the start of a value after it.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 pub enum Seam {
     /// Nothing: a value stands for itself.
     Closed,
@@ -46,16 +46,37 @@ pub enum Seam {
 impl Seam {
     /// The seam once the static `text`, which has these `traits`, is written after this one. It reads
     /// back from the end of `text` alone, so it costs no more than the write.
-    fn after(self, text: &str, traits: StaticText) -> Seam {
+    fn after(self, text: &str, traits: StaticText) -> Seam
+        ensures { result ≡ specs.seam_after self text.now traits }
+    {
         if traits.drops_line_feed {
             return Seam::DroppedLineFeed;
         }
-        match text.bytes().rev().find(|byte| !byte.is_ascii_alphanumeric() && *byte != b'#') {
+        match last_outside(text) {
             Some(b'&') => Seam::OpenReference,
-            None if self == Seam::OpenReference => Seam::OpenReference,
+            None if matches!(self, Seam::OpenReference) => Seam::OpenReference,
             _ => Seam::Closed,
         }
     }
+}
+
+/// The last byte of `text` that no character reference holds.
+fn last_outside(text: &str) -> Option<u8>
+    ensures { result ≡ specs.last_outside text.now }
+{
+    for byte in text.bytes().rev() {
+        if !is_in_reference(byte) {
+            return Some(byte);
+        }
+    }
+    None
+}
+
+/// Whether a character reference with no `;` could go on with `byte`.
+fn is_in_reference(byte: u8) -> bool
+    ensures { result ≡ specs.is_in_reference byte }
+{
+    byte.is_ascii_alphanumeric() || byte == b'#'
 }
 
 /// Writes the static `text`, which has these `traits`, as it is.
@@ -64,7 +85,9 @@ pub fn write_static(
     traits: StaticText,
     seam: &mut Seam,
     meter: &mut Meter,
-) -> Result<(), RenderErrorKind> {
+) -> Result<(), RenderErrorKind>
+    ensures { specs.Becomes (specs.static_wrote text.now traits (seam.old, meter.old)) (seam.new, meter.new) result }
+{
     *seam = seam.after(text, traits);
     meter.write(text)
 }
@@ -76,7 +99,11 @@ pub fn write_value(
     nesting: Nesting,
     seam: &mut Seam,
     meter: &mut Meter,
-) -> Result<(), RenderErrorKind> {
+) -> Result<(), RenderErrorKind>
+    ensures {
+        specs.Becomes (specs.value_wrote place nesting.left value.now (seam.old, meter.old)) (seam.new, meter.new) result
+    }
+{
     match place {
         Place::Text(TextPlace::Elements) => match value {
             Value::Html(html) => {
@@ -103,7 +130,9 @@ pub fn write_value(
 }
 
 /// The text of a `value` that is written as text.
-fn text_of(value: &Value) -> Result<Cow<'_, str>, RenderErrorKind> {
+fn text_of(value: &Value) -> Result<Cow<'_, str>, RenderErrorKind>
+    ensures { specs.on_ok specs.contents result ≡ specs.text_of value.now }
+{
     match value {
         Value::Null => Ok(Cow::Borrowed("")),
         Value::Bool(true) => Ok(Cow::Borrowed("true")),
@@ -116,7 +145,9 @@ fn text_of(value: &Value) -> Result<Cow<'_, str>, RenderErrorKind> {
 
 /// Writes the `text` of a value with character references, and so that a browser reads its start apart
 /// from what stands before it. An empty text leaves the seam as it is.
-fn write_text(text: &str, seam: &mut Seam, meter: &mut Meter) -> Result<(), RenderErrorKind> {
+fn write_text(text: &str, seam: &mut Seam, meter: &mut Meter) -> Result<(), RenderErrorKind>
+    ensures { specs.Becomes (specs.text_wrote text.now (seam.old, meter.old)) (seam.new, meter.new) result }
+{
     let Some(&first) = text.as_bytes().first() else {
         return Ok(());
     };
@@ -124,7 +155,7 @@ fn write_text(text: &str, seam: &mut Seam, meter: &mut Meter) -> Result<(), Rend
     *seam = Seam::Closed;
     match before {
         // A `=` does not go on in a reference, but in an attribute it makes one with no `;` plain text.
-        Seam::OpenReference if first.is_ascii_alphanumeric() || matches!(first, b'#' | b';' | b'=') => {
+        Seam::OpenReference if is_in_reference(first) || matches!(first, b';' | b'=') => {
             meter.write(&format!("&#{};", first))?;
             return write_escaped(&text[1..], &HTML_ESCAPES, meter);
         }
@@ -137,10 +168,14 @@ fn write_text(text: &str, seam: &mut Seam, meter: &mut Meter) -> Result<(), Rend
 /// Writes `text` with the escape that stands beside a character in `escapes` in place of that character.
 fn write_escaped(text: &str, escapes: &[(char, &str)], meter: &mut Meter) -> Result<(), RenderErrorKind>
     requires { specs.is_utf8 text.now ≡ true }
+    requires characters { specs.AreScalars escapes.now }
+    ensures {
+        specs.Becomes (specs.wrote (specs.escaped (specs.escapes_of escapes.now) text.now) meter.old) meter.new result
+    }
 {
     let mut run = 0;
     for (index, character) in text.char_indices() {
-        if let Some((_, escape)) = escapes.iter().find(|entry| entry.0 == character) {
+        if let Some(escape) = escape_of(character, escapes) {
             meter.write(&text[run..index])?;
             meter.write(escape)?;
             run = index + character.len_utf8();
@@ -149,8 +184,22 @@ fn write_escaped(text: &str, escapes: &[(char, &str)], meter: &mut Meter) -> Res
     meter.write(&text[run..])
 }
 
+/// What stands beside `character` in `escapes`, if it stands there.
+fn escape_of<'a>(character: char, escapes: &[(char, &'a str)]) -> Option<&'a str>
+    ensures { specs.now_of result ≡ specs.escape_of escapes.now character }
+{
+    for (escaped, escape) in escapes {
+        if character == *escaped {
+            return Some(*escape);
+        }
+    }
+    None
+}
+
 /// Writes `value` as JSON that ends no `script` element around it.
-fn write_json(value: &Value, nesting: Nesting, meter: &mut Meter) -> Result<(), RenderErrorKind> {
+fn write_json(value: &Value, nesting: Nesting, meter: &mut Meter) -> Result<(), RenderErrorKind>
+    ensures { specs.Becomes (specs.json_wrote nesting.left value.now meter.old) meter.new result }
+{
     meter.step()?;
     match value {
         Value::Null => meter.write("null"),
@@ -162,10 +211,12 @@ fn write_json(value: &Value, nesting: Nesting, meter: &mut Meter) -> Result<(), 
         Value::List(items) => {
             let inside = nesting.deeper().ok_or(RenderErrorKind::DepthLimit)?;
             meter.write("[")?;
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
+            let mut is_first = true;
+            for item in items {
+                if !is_first {
                     meter.write(",")?;
                 }
+                is_first = false;
                 write_json(item, inside, meter)?;
             }
             meter.write("]")
@@ -173,10 +224,12 @@ fn write_json(value: &Value, nesting: Nesting, meter: &mut Meter) -> Result<(), 
         Value::Record(record) => {
             let inside = nesting.deeper().ok_or(RenderErrorKind::DepthLimit)?;
             meter.write("{")?;
-            for (index, (name, field)) in record.fields().iter().enumerate() {
-                if index > 0 {
+            let mut is_first = true;
+            for (name, field) in record.fields() {
+                if !is_first {
                     meter.write(",")?;
                 }
+                is_first = false;
                 write_json_text(name, meter)?;
                 meter.write(":")?;
                 write_json(field, inside, meter)?;
@@ -187,6 +240,8 @@ fn write_json(value: &Value, nesting: Nesting, meter: &mut Meter) -> Result<(), 
 }
 
 /// Writes `text` as a string of JSON.
-fn write_json_text(text: &str, meter: &mut Meter) -> Result<(), RenderErrorKind> {
+fn write_json_text(text: &str, meter: &mut Meter) -> Result<(), RenderErrorKind>
+    ensures { specs.Becomes (specs.wrote (specs.json_string text.now) meter.old) meter.new result }
+{
     write_escaped(rattlebell__json::Value::from(text).to_string().as_str(), &JSON_ESCAPES, meter)
 }

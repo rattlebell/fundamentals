@@ -6,7 +6,10 @@
 //! The states are those of the tokenizer of the HTML standard, section 13.2.5, read byte by byte, since
 //! every byte that decides is ASCII. The elements whose text is raw are those of section 13.2.6.4.
 
+use std::lang::rust::native::{Eq, PartialEq};
+
 use crate::error::{ParseErrorKind, UnsafePlace};
+use crate::texts::is_text_of;
 
 mod place;
 mod tag;
@@ -15,8 +18,17 @@ mod url;
 pub use place::{Place, StaticText, TextPlace};
 use tag::{is_name_end, Name, Tag};
 
+/// The elements that take a line feed right after their start tag away, by section 13.2.6.4.7 of the standard.
+const LINE_FEED_NAMES: [&[u8]; 3] = [b"pre", b"listing", b"textarea"];
+
+/// The elements whose text holds character references.
+const PLAIN_NAMES: [&[u8]; 2] = [b"title", b"textarea"];
+
+/// The elements, `script` aside, whose text holds none.
+const RAW_NAMES: [&[u8]; 5] = [b"style", b"xmp", b"iframe", b"noembed", b"noframes"];
+
 /// How far the HTML of a template has been read.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Markup {
     /// Between elements.
     Text,
@@ -40,14 +52,17 @@ pub enum Markup {
 
 impl Markup {
     /// The state between elements, where a template starts.
-    pub fn new() -> Markup {
+    pub fn new() -> Markup
+        ensures { result ≡ specs.new_markup }
+    {
         Markup::Text
     }
 
     /// Reads on over static `text`. A fault comes with its offset in `text`, or 0 when it started
     /// before.
     pub fn read(&mut self, text: &str) -> Result<StaticText, (usize, ParseErrorKind)>
-        ensures { specs.OnErr (λ it. it.0 < length text.now) result }
+        ensures { specs.Gives (specs.read_text self.old text.now) self.new result }
+        ensures in_text { specs.OnErr (λ it. it.0 < length text.now) result }
     {
         let mut last_less_than = 0;
         let mut read = StaticText { has_markup: false, drops_line_feed: false };
@@ -70,7 +85,9 @@ impl Markup {
     }
 
     /// The place of a value that stands here, and steps past it; or why no escaping is safe here.
-    pub fn take_value(&mut self) -> Result<Place, UnsafePlace> {
+    pub fn take_value(&mut self) -> Result<Place, UnsafePlace>
+        ensures { specs.Gives (specs.markup_place self.old) self.new result }
+    {
         match self {
             Markup::Text => Ok(Place::Text(TextPlace::Elements)),
             Markup::TagOpen | Markup::EndTagOpen => Err(UnsafePlace::TagName),
@@ -84,7 +101,9 @@ impl Markup {
 
     /// What a hole that stands here can hold, or `None` where none can stand. An include and a component
     /// stand at `Elements` alone.
-    pub fn text_place(&self) -> Option<TextPlace> {
+    pub fn text_place(&self) -> Option<TextPlace>
+        ensures { result ≡ specs.hole_place self.now }
+    {
         match self {
             Markup::Text => Some(TextPlace::Elements),
             Markup::Element(element) => match element.place() {
@@ -97,26 +116,34 @@ impl Markup {
 
     /// The state where a branch that ends in this state and one that ends in `other` meet, or `None`
     /// where they differ in a way that decides how the text after them is read.
-    pub fn join(self, other: Markup) -> Option<Markup> {
+    pub fn join(self, other: Markup) -> Option<Markup>
+        ensures { result ≡ specs.markup_join self other }
+    {
         match (self, other) {
-            (Markup::Tag(one), Markup::Tag(two)) => one.join(two).map(Markup::Tag),
-            (one, two) if one == two => Some(one),
+            (Markup::Tag(one), Markup::Tag(two)) => match one.join(two) {
+                Some(tag) => Some(Markup::Tag(tag)),
+                None => None,
+            },
+            (one, two) if one.eq(&two) => Some(one),
             _ => None,
         }
     }
 
-    /// Whether this is in the start tag of an element that takes a line feed right after the tag away, by
-    /// section 13.2.6.4.7 of the standard.
-    fn is_in_tag_before_line_feed(&self) -> bool {
+    /// Whether this is in the start tag of an element that takes a line feed right after the tag away.
+    fn is_in_tag_before_line_feed(&self) -> bool
+        ensures { result ≡ specs.can_drop_line_feed self.now }
+    {
         match self {
-            Markup::Tag(tag) => !tag.is_end() && matches!(tag.name().whole(), b"pre" | b"listing" | b"textarea"),
+            Markup::Tag(tag) => !tag.is_end() && is_text_of(tag.name().whole(), &LINE_FEED_NAMES),
             _ => false,
         }
     }
 
     /// Reads one byte. `MarkupInText` and `CommentInScript` are about the last `<` before the byte, every
     /// other fault about the byte itself.
-    fn read_byte(&mut self, byte: u8) -> Result<(), ParseErrorKind> {
+    fn read_byte(&mut self, byte: u8) -> Result<(), ParseErrorKind>
+        ensures { specs.Becomes (specs.markup_after self.old byte) self.new result }
+    {
         let next = match self {
             Markup::Text if byte == b'<' => Markup::TagOpen,
             Markup::Text => return Ok(()),
@@ -157,7 +184,9 @@ impl Markup {
     }
 
     /// The state once `tag`, which is still open, has read `byte`.
-    fn in_tag(mut tag: Tag, byte: u8) -> Result<Markup, ParseErrorKind> {
+    fn in_tag(mut tag: Tag, byte: u8) -> Result<Markup, ParseErrorKind>
+        ensures { result ≡ specs.in_tag tag byte }
+    {
         if tag.read(byte)? {
             Ok(Markup::after_tag(&tag))
         } else {
@@ -167,23 +196,30 @@ impl Markup {
 
     /// The state after the `>` of `tag`. A start tag that closes itself, as `<script/>`, opens its
     /// element all the same.
-    fn after_tag(tag: &Tag) -> Markup {
+    fn after_tag(tag: &Tag) -> Markup
+        ensures { result ≡ specs.after_tag tag.now }
+    {
         if tag.is_end() {
             return Markup::Text;
         }
-        let text = match tag.name().whole() {
-            b"title" | b"textarea" => ElementText::Plain,
-            b"style" | b"xmp" | b"iframe" | b"noembed" | b"noframes" => ElementText::Raw,
-            b"script" if tag.is_json() => ElementText::Json(JsonPlace::Outside),
-            b"script" => ElementText::JavaScript,
-            _ => return Markup::Text,
+        let name = tag.name().whole();
+        let text = if is_text_of(name, &PLAIN_NAMES) {
+            ElementText::Plain
+        } else if is_text_of(name, &RAW_NAMES) {
+            ElementText::Raw
+        } else if !is_text_of(name, &[b"script"]) {
+            return Markup::Text;
+        } else if tag.is_json() {
+            ElementText::Json(JsonPlace::Outside)
+        } else {
+            ElementText::JavaScript
         };
         Markup::Element(Element { name: tag.name().clone(), text, opening: Opening::None })
     }
 }
 
 /// How far a comment has been read.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Comment {
     /// Right after the `<!--`, where a `>` ends the comment.
     Start,
@@ -201,7 +237,9 @@ pub enum Comment {
 
 impl Comment {
     /// The state after `byte`, or `None` when it ends the comment.
-    fn after(self, byte: u8) -> Option<Comment> {
+    fn after(self, byte: u8) -> Option<Comment>
+        ensures { result ≡ specs.comment_after self byte }
+    {
         match (self, byte) {
             (Comment::Start | Comment::StartDash | Comment::End | Comment::EndBang, b'>') => None,
             (Comment::Start, b'-') => Some(Comment::StartDash),
@@ -214,7 +252,7 @@ impl Comment {
 }
 
 /// An element whose text a browser reads up to its own end tag, with no element inside.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Element {
     name: Name,
     text: ElementText,
@@ -222,7 +260,7 @@ pub struct Element {
 }
 
 /// How the text of an `Element` is read.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 enum ElementText {
     /// `title` and `textarea`: text with character references.
     Plain,
@@ -233,7 +271,7 @@ enum ElementText {
 }
 
 /// Where in the JSON of a `script` the next byte stands.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum JsonPlace {
     Outside,
     String,
@@ -242,7 +280,7 @@ enum JsonPlace {
 }
 
 /// What the bytes right before may open in the text of an `Element`.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Opening {
     None,
     /// After a `<`.
@@ -258,18 +296,20 @@ enum Opening {
 impl Element {
     /// Reads one `byte`, and answers the end tag of the element when the byte ends its name. The tag has
     /// not read that byte.
-    fn read(&mut self, byte: u8) -> Result<Option<Tag>, ParseErrorKind> {
+    fn read(&mut self, byte: u8) -> Result<Option<Tag>, ParseErrorKind>
+        ensures { specs.Gives (specs.element_after self.old byte) self.new result }
+    {
         if let ElementText::Json(place) = &mut self.text {
             *place = place.after(byte);
         }
-        let is_plain = self.text == ElementText::Plain;
+        let is_plain = matches!(self.text, ElementText::Plain);
         let is_script = matches!(self.text, ElementText::JavaScript | ElementText::Json(_));
         let next = match &mut self.opening {
             Opening::EndTag(name) if byte.is_ascii_alphabetic() => {
                 name.push(byte);
                 return Ok(None);
             }
-            Opening::EndTag(name) if is_name_end(byte) && *name == self.name => {
+            Opening::EndTag(name) if is_name_end(byte) && (*name).eq(&self.name) => {
                 return Ok(Some(Tag::end(name.clone())));
             }
             Opening::EndTag(_) if is_plain => return Err(ParseErrorKind::MarkupInText),
@@ -288,10 +328,12 @@ impl Element {
     }
 
     /// The place of a value that stands here, or why none is safe.
-    fn place(&self) -> Result<Place, UnsafePlace> {
+    fn place(&self) -> Result<Place, UnsafePlace>
+        ensures { result ≡ specs.element_place self.now }
+    {
         match &self.text {
             ElementText::Raw => Err(UnsafePlace::RawElement),
-            _ if self.opening != Opening::None => Err(UnsafePlace::TagName),
+            _ if !matches!(self.opening, Opening::None) => Err(UnsafePlace::TagName),
             ElementText::Plain => Ok(Place::Text(TextPlace::Plain)),
             ElementText::JavaScript => Err(UnsafePlace::Script),
             ElementText::Json(JsonPlace::Outside) => Ok(Place::Json),
@@ -302,7 +344,9 @@ impl Element {
 
 impl JsonPlace {
     /// The place after `byte`.
-    fn after(self, byte: u8) -> JsonPlace {
+    fn after(self, byte: u8) -> JsonPlace
+        ensures { result ≡ specs.json_after self byte }
+    {
         match (self, byte) {
             (JsonPlace::Outside, b'"') => JsonPlace::String,
             (JsonPlace::Outside, _) => JsonPlace::Outside,

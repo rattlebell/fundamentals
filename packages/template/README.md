@@ -18,15 +18,27 @@ brings the text of each template and sends the page.
   `{}`. Of a name it quotes, the contract leaves open which characters past ASCII are escaped.
 - `==` holds exactly for the same value, equal values hash alike, and a clone is the same value. Two sets of templates
   are compared by their names, texts, and limits alone, and hashed by them.
+- The scanner, which follows the HTML, and the writer do exactly what `specs/Scanning.antt` and `specs/Writing.antt`
+  say: which place a value stands in, which places are refused, and what is written for a value at its place.
 
 `lemmas/Laws.antt` holds what follows for the proofs of a caller. Import it from
 `Rattle.rattlebell__template.specs.Lemmas.Laws`:
 
 - After an `insert` or a `with`, `get` finds the new value under its name and what it found before under every other.
 - A collected record holds what its pairs leave, set one after the other, so of a repeated name the last value stays.
+- The scanner lets a value stand only where a browser is in a state of its place, by the tokenizer of the HTML standard,
+  and after the value the browser is in that state again, whatever the value holds. Only an `Html` has to end between
+  elements itself.
+- The text of a value holds no `<`, `>`, `"`, or `'`, and a browser reads it back as the text of the value, also right
+  after a static `&` or a `<pre>`; only a carriage return and a U+0000 come back as something else. The JSON of a value
+  holds no `<`, `>`, or `&`.
+- A value that is a whole URL has one of the four schemes or none, or it leads nowhere. After the start of a URL it is
+  one component, which decodes to the text of the value.
 
-Not proven: what `parse`, `Templates::get`, and `render` answer, and with it how a value is escaped, which is tested;
-the text of `Debug`; any text for a hole with options such as `{:>60}`; and that the memory and the stack suffice.
+Not proven: what `parse`, `Templates::get`, and `render` answer, so also that they hand every text and value to the
+scanner and the writer, which is tested; that `specs/Markup.antt`, `specs/References.antt`, and `specs/Schemes.antt` say
+what the standards say, which a reader has to compare; the text of `Debug`; any text for a hole with options such as
+`{:>60}`; and that the memory and the stack suffice.
 
 ## Example
 

@@ -1,0 +1,141 @@
+-- What a render writes for a static text and for a value at its place, and what refuses it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from RattleGenerated.Prelude use Err, Ok, Result
+from Rattle.rattlebell__json.specs.Writing use number_text, string_text
+from Rattle.rattlebell__template.specs.Escapes use escaped, html_after, json_escapes, seam_after
+from Rattle.rattlebell__template.specs.Results use and_then
+from Rattle.rattlebell__template.specs.Schemes use is_safe_url
+from Rattle.rattlebell__template.specs.Values use
+    Data, Datum, Fields, boolean, datum, field, fields, html, kind_of, list, no_data, no_fields, null, number, text
+from Rattle.rattlebell__template.types use
+    Closed, DepthLimit, Elements, Json, NotWritable, OutputLimit, StepLimit, Text, Url, UrlPart, error-RenderErrorKind,
+    markup-place-Place, markup-place-StaticText, meter-Meter, write-Seam
+from Rattle.rattlebell__url.specs.Percent use encoded
+from Rattle.rattlebell__url.types use Unreserved
+from native.Bool use leb, ltb
+from native.List use length
+from package.text.TextBytes use bytes
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- The meter
+
+abbrev pub Metered : Type 0
+Metered = Result meter-Meter error-RenderErrorKind
+
+abbrev pub stepped : meter-Meter → Metered
+stepped meter = cond (ltb meter.steps meter.limits.max_steps)
+    (Ok (record { limits = meter.limits; steps = meter.steps + 1; text = meter.text }))
+    (Err StepLimit)
+
+abbrev pub wrote : (written : List ℕ) → meter-Meter → Metered
+wrote written meter = cond (leb (length written) (meter.limits.max_output - length meter.text))
+    (Ok (record { limits = meter.limits; steps = meter.steps; text = meter.text ++ written }))
+    (Err OutputLimit)
+
+-- ---- A value as JSON
+
+-- A string of JSON that ends no `script` around it.
+abbrev pub json_string : (text : List ℕ) → List ℕ
+json_string its_text = escaped json_escapes (string_text its_text)
+
+abbrev pub comma_unless : (is_first : Bool) → List ℕ
+comma_unless is_first = cond is_first [] (bytes ",")
+
+-- Each value takes a step. `left` is how much deeper a list or a record may nest.
+abbrev mutual
+  pub json_wrote : (left : ℕ) → Datum → meter-Meter → Metered
+  json_wrote _ null meter = and_then (stepped meter) (wrote (bytes "null"))
+  json_wrote _ (boolean it) meter = and_then (stepped meter) (wrote (cond it (bytes "true") (bytes "false")))
+  json_wrote _ (number it) meter = and_then (stepped meter) (wrote (number_text it))
+  json_wrote _ (text it) meter = and_then (stepped meter) (wrote (json_string it))
+  json_wrote _ (html it) meter = and_then (stepped meter) (λ _. Err (NotWritable (kind_of (html it))))
+  json_wrote zero (list _) meter = and_then (stepped meter) (λ _. Err DepthLimit)
+  json_wrote (suc left) (list items) meter =
+      and_then (and_then (and_then (stepped meter) (wrote (bytes "["))) (json_wrote_items left true items))
+        (wrote (bytes "]"))
+  json_wrote zero (fields _) meter = and_then (stepped meter) (λ _. Err DepthLimit)
+  json_wrote (suc left) (fields all) meter =
+      and_then (and_then (and_then (stepped meter) (wrote (bytes "{"))) (json_wrote_fields left true all))
+        (wrote (bytes "}"))
+
+  pub json_wrote_items : (left : ℕ) (is_first : Bool) → Data → meter-Meter → Metered
+  json_wrote_items _ _ no_data meter = Ok meter
+  json_wrote_items left is_first (datum it rest) meter =
+      and_then (and_then (wrote (comma_unless is_first) meter) (json_wrote left it)) (json_wrote_items left false rest)
+
+  pub json_wrote_fields : (left : ℕ) (is_first : Bool) → Fields → meter-Meter → Metered
+  json_wrote_fields _ _ no_fields meter = Ok meter
+  json_wrote_fields left is_first (field name it rest) meter =
+      and_then
+        (and_then (wrote (comma_unless is_first ++ json_string name ++ bytes ":") meter) (json_wrote left it))
+        (json_wrote_fields left false rest)
+
+-- What stands for a value in the end, where no limit and no HTML refuses it.
+abbrev mutual
+  pub json_text : Datum → List ℕ
+  json_text null = bytes "null"
+  json_text (boolean it) = cond it (bytes "true") (bytes "false")
+  json_text (number it) = number_text it
+  json_text (text it) = json_string it
+  json_text (html _) = []
+  json_text (list items) = bytes "[" ++ json_items true items ++ bytes "]"
+  json_text (fields all) = bytes "{" ++ json_fields true all ++ bytes "}"
+
+  pub json_items : (is_first : Bool) → Data → List ℕ
+  json_items _ no_data = []
+  json_items is_first (datum it rest) = comma_unless is_first ++ json_text it ++ json_items false rest
+
+  pub json_fields : (is_first : Bool) → Fields → List ℕ
+  json_fields _ no_fields = []
+  json_fields is_first (field name it rest) =
+      comma_unless is_first ++ json_string name ++ bytes ":" ++ json_text it ++ json_fields false rest
+
+-- ---- A text and a value at its place
+
+-- What a render has written, and what the end of it leaves open.
+abbrev pub Written : Type 0
+Written = write-Seam × meter-Meter
+
+abbrev pub Writes : Type 0
+Writes = Result Written error-RenderErrorKind
+
+abbrev pub static_wrote : (written : List ℕ) → markup-place-StaticText → Written → Writes
+static_wrote its_text traits before =
+    and_then (wrote its_text before.1) (λ meter. Ok (seam_after before.0 its_text traits, meter))
+
+-- What a value that is written as text says, or why it is none.
+abbrev pub text_of : Datum → Result (List ℕ) error-RenderErrorKind
+text_of null = Ok []
+text_of (boolean it) = Ok (cond it (bytes "true") (bytes "false"))
+text_of (number it) = Ok (number_text it)
+text_of (text it) = Ok it
+text_of it = Err (NotWritable (kind_of it))
+
+-- No text leaves open what stood open before.
+abbrev pub seam_past : (text : List ℕ) → write-Seam → write-Seam
+seam_past [] seam = seam
+seam_past (_ ∷ _) _ = Closed
+
+abbrev pub text_wrote : (written : List ℕ) → Written → Writes
+text_wrote its_text before =
+    and_then (wrote (html_after before.0 its_text) before.1) (λ meter. Ok (seam_past its_text before.0, meter))
+
+-- A link that leads nowhere.
+abbrev pub unsafe_url : List ℕ
+unsafe_url = bytes "about:invalid#unsafe-url"
+
+abbrev pub linked_url : (url : List ℕ) → List ℕ
+linked_url url = cond (is_safe_url url) url unsafe_url
+
+abbrev pub html_wrote : (html : List ℕ) → Written → Writes
+html_wrote its_html before =
+    and_then (wrote its_html before.1) (λ meter. Ok (seam_past its_html before.0, meter))
+
+abbrev pub value_wrote : markup-place-Place → (left : ℕ) → Datum → Written → Writes
+value_wrote (Text Elements) _ (html it) before = html_wrote it before
+value_wrote (Text _) _ value before = and_then (text_of value) (λ it. text_wrote it before)
+value_wrote Url _ value before = and_then (text_of value) (λ it. text_wrote (linked_url it) before)
+value_wrote UrlPart _ value before = and_then (text_of value) (λ it. text_wrote (encoded Unreserved it) before)
+value_wrote Json left value before = and_then (json_wrote left value before.1) (λ meter. Ok (Closed, meter))

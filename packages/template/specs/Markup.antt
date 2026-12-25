@@ -1,0 +1,233 @@
+-- How a browser tells markup from text: the tokenizer of the HTML standard (https://html.spec.whatwg.org, section
+-- 13.2.5), byte by byte. The states bear the names of the standard and stand in its order.
+--
+-- - Every byte that decides is ASCII, so the bytes of UTF-8 stand for the characters.
+-- - `is_ascii_whitespace` holds a carriage return beside the whitespace of the standard, which reads it as a line feed.
+-- - A character reference takes no byte that a state asks for, so it counts as text of the state it returns to.
+-- - A name holds a U+0000 as it is, where the standard writes a U+FFFD: no name that anything asks for holds either.
+--
+-- Left out are `plaintext`, what stands in `svg` and `math`, and a `noscript` where scripts run: each is raw or has a
+-- `<![CDATA[` of its own, and only the tree around it says so.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Text.Char use is_ascii_alphabetic, is_ascii_whitespace, to_ascii_lowercase
+from Rattle.rattlebell__template.specs.Texts use is_same_text, is_text_of
+from Rattle.std.specs.Collections.BTree use is_some
+from native.Bool use eqb
+from package.text.TextBytes use bytes
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- How the text of an element is read that ends at its own end tag alone.
+pub data RawKind : Type 0 where
+  rcdata : RawKind
+  rawtext : RawKind
+  script : RawKind
+
+-- The name stands in lower case.
+pub record Token : Type 0 where
+  pub is_end : Bool
+  pub name : List ℕ
+
+pub data State : Type 0 where
+  data_state : State
+  -- RCDATA, RAWTEXT, or script data, in the element with this name.
+  raw : (kind : RawKind) (element : List ℕ) → State
+  tag_open : State
+  end_tag_open : State
+  tag_name : (tag : Token) → State
+  -- After a `<`, after a `</`, and in the name of an end tag there, of which so much is read.
+  raw_less_than : (kind : RawKind) (element : List ℕ) → State
+  raw_end_tag_open : (kind : RawKind) (element : List ℕ) → State
+  raw_end_tag_name : (kind : RawKind) (element read : List ℕ) → State
+  script_escape_start : (element : List ℕ) → State
+  script_escape_start_dash : (element : List ℕ) → State
+  -- The escaped and the double escaped states of script data as one, which nothing leaves here: the parse refuses a
+  -- text before it can come so far.
+  script_escaped : State
+  before_attribute_name : (tag : Token) → State
+  attribute_name : (tag : Token) (name : List ℕ) → State
+  after_attribute_name : (tag : Token) (name : List ℕ) → State
+  before_attribute_value : (tag : Token) (name : List ℕ) → State
+  -- Double-quoted or single-quoted, by the quote that ends the value.
+  quoted_value : (quote : ℕ) (tag : Token) (name : List ℕ) → State
+  unquoted_value : (tag : Token) (name : List ℕ) → State
+  after_quoted_value : (tag : Token) → State
+  self_closing : (tag : Token) → State
+  -- A bogus comment, a `<![CDATA[` between elements, and every state of a DOCTYPE and of a processing instruction. A
+  -- `>` leads out of each of them, and no other byte does.
+  until_greater_than : State
+  -- After `<!` and after `<!-`: the standard looks ahead here for `--`, `DOCTYPE`, and `[CDATA[`.
+  declaration_open : State
+  declaration_dash : State
+  comment_start : State
+  comment_start_dash : State
+  comment : State
+  comment_less_than : State
+  comment_less_than_bang : State
+  comment_less_than_bang_dash : State
+  comment_less_than_bang_dash_dash : State
+  comment_end_dash : State
+  comment_end : State
+  comment_end_bang : State
+
+-- ---- What the standard calls to reconsume a byte in a state
+
+abbrev pub in_data : (byte : ℕ) → State
+in_data byte = cond (eqb byte 0x3c) tag_open data_state
+
+abbrev pub in_raw : (kind : RawKind) (element : List ℕ) (byte : ℕ) → State
+in_raw kind element byte = cond (eqb byte 0x3c) (raw_less_than kind element) (raw kind element)
+
+-- The elements into whose text the start tag leads, by sections 13.2.6.4.4 and 13.2.6.4.7.
+abbrev pub raw_kind : (element : List ℕ) → Option RawKind
+raw_kind element =
+    cond (is_text_of [ bytes "title", bytes "textarea" ] element) (some rcdata) (
+    cond (is_text_of [ bytes "style", bytes "xmp", bytes "iframe", bytes "noembed", bytes "noframes" ] element)
+      (some rawtext) (
+    cond (is_same_text element (bytes "script")) (some script) none))
+
+-- The state once the tag stands whole.
+abbrev pub emitted : (tag : Token) → State
+emitted tag = cond tag.is_end data_state (elim (raw_kind tag.name) [
+      none ↦ data_state
+    | some kind ↦ raw kind tag.name
+    ])
+
+abbrev pub in_tag_name : (tag : Token) (byte : ℕ) → State
+in_tag_name tag byte =
+    cond (is_ascii_whitespace byte) (before_attribute_name tag) (
+    cond (eqb byte 0x2f) (self_closing tag) (
+    cond (eqb byte 0x3e) (emitted tag)
+      (tag_name (record { is_end = tag.is_end; name = tag.name ++ [ to_ascii_lowercase byte ] }))))
+
+-- After the name, a `>`, a `/`, and whitespace lead to the same state as from after the attribute name.
+abbrev pub in_attribute_name : (tag : Token) (name : List ℕ) (byte : ℕ) → State
+in_attribute_name tag name byte =
+    cond (is_ascii_whitespace byte) (after_attribute_name tag name) (
+    cond (eqb byte 0x2f) (self_closing tag) (
+    cond (eqb byte 0x3e) (emitted tag) (
+    cond (eqb byte 0x3d) (before_attribute_value tag name)
+      (attribute_name tag (name ++ [ to_ascii_lowercase byte ])))))
+
+abbrev pub before_an_attribute : (tag : Token) (byte : ℕ) → State
+before_an_attribute tag byte =
+    cond (is_ascii_whitespace byte) (before_attribute_name tag) (
+    cond (eqb byte 0x3d) (attribute_name tag [ byte ]) (in_attribute_name tag [] byte))
+
+abbrev pub in_unquoted_value : (tag : Token) (name : List ℕ) (byte : ℕ) → State
+in_unquoted_value tag name byte =
+    cond (is_ascii_whitespace byte) (before_attribute_name tag) (
+    cond (eqb byte 0x3e) (emitted tag) (unquoted_value tag name))
+
+abbrev pub in_comment : (byte : ℕ) → State
+in_comment byte = cond (eqb byte 0x3c) comment_less_than (cond (eqb byte 0x2d) comment_end_dash comment)
+
+abbrev pub in_comment_end_dash : (byte : ℕ) → State
+in_comment_end_dash byte = cond (eqb byte 0x2d) comment_end (in_comment byte)
+
+abbrev pub in_comment_end : (byte : ℕ) → State
+in_comment_end byte =
+    cond (eqb byte 0x3e) data_state (
+    cond (eqb byte 0x21) comment_end_bang (
+    cond (eqb byte 0x2d) comment_end (in_comment byte)))
+
+-- ---- The step
+
+abbrev pub is_script : RawKind → Bool
+is_script script = true
+is_script _ = false
+
+abbrev pub tokenized : State → (byte : ℕ) → State
+tokenized data_state byte = in_data byte
+tokenized (raw kind element) byte = in_raw kind element byte
+tokenized tag_open byte =
+    cond (eqb byte 0x21) declaration_open (
+    cond (eqb byte 0x2f) end_tag_open (
+    cond (is_ascii_alphabetic byte) (in_tag_name (record { is_end = false; name = [] }) byte) (
+    cond (eqb byte 0x3f) until_greater_than (in_data byte))))
+tokenized end_tag_open byte =
+    cond (is_ascii_alphabetic byte) (in_tag_name (record { is_end = true; name = [] }) byte) (
+    cond (eqb byte 0x3e) data_state until_greater_than)
+tokenized (tag_name tag) byte = in_tag_name tag byte
+tokenized (raw_less_than kind element) byte =
+    cond (eqb byte 0x2f) (raw_end_tag_open kind element) (
+    cond (is_script kind && eqb byte 0x21) (script_escape_start element) (in_raw kind element byte))
+tokenized (raw_end_tag_open kind element) byte =
+    cond (is_ascii_alphabetic byte) (raw_end_tag_name kind element [ to_ascii_lowercase byte ])
+        (in_raw kind element byte)
+tokenized (raw_end_tag_name kind element read) byte =
+    cond (is_ascii_alphabetic byte) (raw_end_tag_name kind element (read ++ [ to_ascii_lowercase byte ])) (
+    cond ((is_ascii_whitespace byte || eqb byte 0x2f || eqb byte 0x3e) && is_same_text read element)
+      (in_tag_name (record { is_end = true; name = read }) byte)
+      (in_raw kind element byte))
+tokenized (script_escape_start element) byte =
+    cond (eqb byte 0x2d) (script_escape_start_dash element) (in_raw script element byte)
+tokenized (script_escape_start_dash element) byte = cond (eqb byte 0x2d) script_escaped (in_raw script element byte)
+tokenized script_escaped _ = script_escaped
+tokenized (before_attribute_name tag) byte = before_an_attribute tag byte
+tokenized (attribute_name tag name) byte = in_attribute_name tag name byte
+tokenized (after_attribute_name tag name) byte =
+    cond (is_ascii_whitespace byte) (after_attribute_name tag name) (
+    cond (eqb byte 0x3d) (before_attribute_value tag name) (in_attribute_name tag [] byte))
+tokenized (before_attribute_value tag name) byte =
+    cond (is_ascii_whitespace byte) (before_attribute_value tag name) (
+    cond (eqb byte 0x22 || eqb byte 0x27) (quoted_value byte tag name) (in_unquoted_value tag name byte))
+tokenized (quoted_value quote tag name) byte =
+    cond (eqb byte quote) (after_quoted_value tag) (quoted_value quote tag name)
+tokenized (unquoted_value tag name) byte = in_unquoted_value tag name byte
+tokenized (after_quoted_value tag) byte = before_an_attribute tag byte
+tokenized (self_closing tag) byte = before_an_attribute tag byte
+tokenized until_greater_than byte = cond (eqb byte 0x3e) data_state until_greater_than
+tokenized declaration_open byte =
+    cond (eqb byte 0x2d) declaration_dash (cond (eqb byte 0x3e) data_state until_greater_than)
+tokenized declaration_dash byte =
+    cond (eqb byte 0x2d) comment_start (cond (eqb byte 0x3e) data_state until_greater_than)
+tokenized comment_start byte =
+    cond (eqb byte 0x2d) comment_start_dash (cond (eqb byte 0x3e) data_state (in_comment byte))
+tokenized comment_start_dash byte = cond (eqb byte 0x2d) comment_end (cond (eqb byte 0x3e) data_state (in_comment byte))
+tokenized comment byte = in_comment byte
+tokenized comment_less_than byte =
+    cond (eqb byte 0x21) comment_less_than_bang (cond (eqb byte 0x3c) comment_less_than (in_comment byte))
+tokenized comment_less_than_bang byte = cond (eqb byte 0x2d) comment_less_than_bang_dash (in_comment byte)
+tokenized comment_less_than_bang_dash byte =
+    cond (eqb byte 0x2d) comment_less_than_bang_dash_dash (in_comment_end_dash byte)
+tokenized comment_less_than_bang_dash_dash byte = in_comment_end byte
+tokenized comment_end_dash byte = in_comment_end_dash byte
+tokenized comment_end byte = in_comment_end byte
+tokenized comment_end_bang byte =
+    cond (eqb byte 0x2d) comment_end_dash (cond (eqb byte 0x3e) data_state (in_comment byte))
+
+-- The state that a browser stands in after a text, from the state before it.
+abbrev pub tokenized_text : State → (text : List ℕ) → State
+tokenized_text state [] = state
+tokenized_text state (byte ∷ rest) = tokenized_text (tokenized state byte) rest
+
+-- ---- The line feed after a start tag
+
+-- The tag that a state stands in.
+abbrev pub tag_of : State → Option Token
+tag_of (tag_name tag) = some tag
+tag_of (before_attribute_name tag) = some tag
+tag_of (attribute_name tag _) = some tag
+tag_of (after_attribute_name tag _) = some tag
+tag_of (before_attribute_value tag _) = some tag
+tag_of (quoted_value _ tag _) = some tag
+tag_of (unquoted_value tag _) = some tag
+tag_of (after_quoted_value tag) = some tag
+tag_of (self_closing tag) = some tag
+tag_of _ = none
+
+-- Whether a browser takes a line feed away that comes right after this tag, by section 13.2.6.4.7.
+abbrev pub is_before_line_feed : (tag : Token) → Bool
+is_before_line_feed tag = not tag.is_end && is_text_of [ bytes "pre", bytes "listing", bytes "textarea" ] tag.name
+
+-- Whether it does so after this text: its last byte is the `>` of such a tag.
+abbrev pub takes_line_feed : State → (text : List ℕ) → Bool
+takes_line_feed _ [] = false
+takes_line_feed state (byte ∷ rest) = elim rest [
+      [] ↦ eqb byte 0x3e && not (is_some (tag_of (tokenized state byte)))
+        && elim (tag_of state) [ none ↦ false | some tag ↦ is_before_line_feed tag ]
+    | _ ∷ _ ↦ takes_line_feed (tokenized state byte) rest
+    ]
