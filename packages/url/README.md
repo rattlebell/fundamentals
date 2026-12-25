@@ -29,7 +29,8 @@ assert_eq!(parse("http://a b/"), Err(ParseError::InvalidByte { part: Part::Host,
 ## API
 
 - `parse(text: &str) -> Result<Url, ParseError>`: an absolute URI or a relative reference; linear in the text.
-- `Url`, with `Display` and the lawful `Eq`, `Ord`, and `Hash` over the parts as written:
+- `Url`, with `Display` and the lawful `Eq`, `Ord`, and `Hash`; equality compares the parts as written, order goes part
+  by part, a host by its kind first and an address by its number:
   - `scheme()`, `user_info()`, `host_str()`, `query()`, `fragment()`: `Option<&str>`, `None` when the part is absent.
   - `has_authority() -> bool`, `host() -> Option<&Host>`, `port() -> Option<u16>`, `path() -> &str`.
   - `join(&self, reference: &Url) -> Url`: the strict resolution of section 5.2, dot segments removed by 5.2.4.
