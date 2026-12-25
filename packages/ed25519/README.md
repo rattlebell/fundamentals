@@ -41,8 +41,9 @@ assert_eq!(PublicKey::from_bytes(&[0xff; 32]), Err(KeyError::YNotReduced));
 
 ## What is proven
 
-`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/Rfc8032.antt`, a definition
-of the curve, its addition, the encoding of a point, and the challenge written from the RFC:
+`bell check` proves these claims, which the contracts in `src/` state. `specs/Lib.antt` says what they mean by a key, an
+error, and a signature, the equation of the check among it. It rests on `specs/Rfc8032.antt`, a definition of the curve,
+its addition, the encoding of a point, and the challenge written from the RFC:
 
 - Every function is total: none panics and each ends, so a `#[total]` caller can call them.
 - `from_bytes` returns `Ok` exactly for the 32 bytes that encode a point, and the key holds those bytes and that point.
@@ -56,12 +57,13 @@ of the curve, its addition, the encoding of a point, and the challenge written f
 
 `lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
 `Rattle.rattlebell__ed25519.specs.Lemmas.Laws`: a point and its encoding determine each other, 32 bytes have one result,
-a `y` that is not reduced and a negative zero are refused, and k may stand unreduced where `[L]A` is the neutral point.
+bytes that an error fits, such as a `y` that is not reduced or a negative zero, are refused with that error, and k may
+stand unreduced where `[L]A` is the neutral point.
 
-Not proven: that the specs say what the RFC says, which a reader has to compare; that L is the order of the base point;
-that `[k]A` and `[k mod L]A` are one for a key with a part of small order, which they need not be; that a signature is
-hard to forge; anything about timing; the text `Display` writes for a hole with options such as `{:>60}`, and the text
-`Debug` writes; and that the memory suffices.
+Not proven: that both files of `specs/` say what the RFC says, which a reader has to compare; that L is the order of the
+base point; that `[k]A` and `[k mod L]A` are one for a key with a part of small order, which they need not be; that a
+signature is hard to forge; anything about timing; the text `Display` writes for a hole with options such as `{:>60}`,
+and the text `Debug` writes; and that the memory suffices.
 
 ## Limits
 
