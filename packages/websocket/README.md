@@ -29,10 +29,11 @@ them, and takes messages and answers the bytes to write. Bad input is an `Err`, 
 `Rattle.rattlebell__websocket.specs.Lemmas.Laws`:
 
 - A message that one side sends is received by the other as it was, and exactly the bytes of its frame are taken, if
-  the receiver stands between two messages and the message is within its limits.
+  the receiver still reads, so is `Open` or `Closing`, stands between two messages, and has limits that hold the
+  message.
 - However the bytes are cut, calls of `receive` until `None` give the same messages, the same error, and the same
   connection.
-- A text that is no UTF-8 is refused at the first byte that no later byte can mend, and never before.
+- A text is refused with the first byte that no later byte can mend, and not before while more of the text is due.
 - A mask that is put on twice is off again.
 - A server reads the handshake that a client writes, with its whole offer, and the client takes the answer of the
   server: the first subprotocol of the offer that the server supports.
