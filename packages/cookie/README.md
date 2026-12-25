@@ -107,7 +107,8 @@ So a value signed for one cookie fails under the name of another.
   - `signed_verifies` and `retired_verifies`: a signed value verifies and gives its bytes back, also after a new key.
   - `verified_once`: `verify` has one answer for each name and text.
   - `message_injective`: no two pairs of name and value share the bytes under the tag.
-  - `signed_is_taken` and `length_signed`: `SetCookie::new` takes a signed text as a value, and how long that is.
+  - `signed_is_taken` and `length_signed`: `SetCookie::new` refuses no byte of a signed text, and how long that text is,
+    since the name and the value together have 4096 bytes at most.
 
 What it does not show:
 
@@ -117,6 +118,7 @@ What it does not show:
 - What `Debug` writes for a `SetCookie`, a `Jar`, or `Attributes`, the `***` for the value included, since the `Debug` of
   a `DateTime` states no text; a test holds the `***`.
 - What `Display` writes for a hole with options such as `{:>60}`.
+- That the memory suffices.
 - How long a call takes, that of `verify` included.
 
 ## Limits
