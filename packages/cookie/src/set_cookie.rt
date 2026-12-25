@@ -2,12 +2,13 @@
 
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::marker::Model;
 
 use rattlebell__datetime::DateTime;
 
 use crate::attributes::{Attributes, SameSite};
 use crate::chars::{is_av_octet, is_cookie_octet, is_token_byte};
-use crate::date::write_imf_fixdate;
+use crate::date::ImfFixdate;
 use crate::masked::Masked;
 
 /// The most bytes of name and value together that a browser keeps (section 5.6).
@@ -40,6 +41,14 @@ pub struct SetCookie {
     name: String,
     value: Masked<String>,
     attributes: Attributes,
+    ghost taken: { specs.IsTaken (specs.cookie_of name value.field-0 attributes) },
+}
+
+/// In a contract a change is the cookie it asks for.
+impl Model for SetCookie {
+    ghost Value = { specs.Cookie };
+    ghost SetCookie = { λ name value attributes. specs.cookie_of name value.field-0 attributes };
+    ghost facts = { specs.IsTaken };
 }
 
 /// Why a cookie cannot be set: the grammar of section 4.1.1 refuses it, or a browser would silently
@@ -99,7 +108,12 @@ impl SetCookie {
     /// The change that sets the cookie `name` to `value`.
     ///
     /// Anything a browser would refuse or ignore is a `SetCookieError`.
-    pub fn new(name: &str, value: &str, attributes: &Attributes) -> Result<SetCookie, SetCookieError> {
+    pub fn new(name: &str, value: &str, attributes: &Attributes) -> Result<SetCookie, SetCookieError>
+        ensures {
+            let cookie = specs.cookie_of name.now value.now attributes.now in
+            result ≡ specs.checked (specs.checks cookie) cookie
+        }
+    {
         check_name(name)?;
         check_value(value)?;
         let length = name.len() + value.len();
@@ -121,57 +135,71 @@ impl SetCookie {
     /// A browser deletes the cookie of the same name, path, domain, and partition, so give the attributes it
     /// was set with. `max_age` and `expires` in them are left out. A cookie set both with and without
     /// `partitioned` takes two removals in two responses, since a `Jar` holds one change for each name.
-    pub fn removal(name: &str, attributes: &Attributes) -> Result<SetCookie, SetCookieError> {
+    pub fn removal(name: &str, attributes: &Attributes) -> Result<SetCookie, SetCookieError>
+        ensures {
+            let cookie = specs.cookie_of name.now [] (specs.expired attributes.now) in
+            result ≡ specs.checked (specs.checks cookie) cookie
+        }
+    {
         let expired = Attributes { max_age: None, expires: Some(DateTime::UNIX_EPOCH), ..attributes.clone() };
         SetCookie::new(name, "", &expired)
     }
 
     /// The name.
-    pub fn name(&self) -> &str {
+    pub fn name(&self) -> &str
+        ensures { result.now ≡ self.now.name }
+    {
         self.name.as_str()
     }
 
     /// The value, empty for a removal.
-    pub fn value(&self) -> &str {
+    pub fn value(&self) -> &str
+        ensures { result.now ≡ self.now.value }
+    {
         self.value.0.as_str()
     }
 }
 
 /// The value of a `Set-Cookie` header, the attributes in the order of the grammar of section 4.1.1.
 impl fmt::Display for SetCookie {
+    ghost shows = { λ cookie. Some (specs.exactly (specs.written cookie)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let attributes = &self.attributes;
-        write!(f, "{}={}", self.name, self.value.0)?;
-        if let Some(expires) = &attributes.expires {
-            f.write_str("; Expires=")?;
-            write_imf_fixdate(f, expires)?;
+        write!(
+            f,
+            "{}={}{}{}{}{}{}{}{}{}",
+            self.name,
+            self.value.0,
+            Attribute("; Expires=", attributes.expires.as_ref().map(ImfFixdate)),
+            Attribute("; Max-Age=", attributes.max_age),
+            Attribute("; Domain=", attributes.domain.as_deref()),
+            Attribute("; Path=", attributes.path.as_deref()),
+            Attribute("; Secure", attributes.secure.then_some("")),
+            Attribute("; HttpOnly", attributes.http_only.then_some("")),
+            Attribute("; SameSite=", attributes.same_site.map(SameSite::as_str)),
+            Attribute("; Partitioned", attributes.partitioned.then_some(""))
+        )
+    }
+}
+
+/// An attribute as its start and its value, which writes nothing when it is not asked for.
+struct Attribute<T>(&'static str, Option<T>);
+
+impl<T: fmt::Display> fmt::Display for Attribute<T> {
+    ghost shows = { λ it. specs.attribute_shows T-Display.shows it.field-0.now it.field-1 };
+
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.1 {
+            Some(value) => write!(f, "{}{}", self.0, value),
+            None => Ok(()),
         }
-        if let Some(max_age) = attributes.max_age {
-            write!(f, "; Max-Age={}", max_age)?;
-        }
-        if let Some(domain) = &attributes.domain {
-            write!(f, "; Domain={}", domain)?;
-        }
-        if let Some(path) = &attributes.path {
-            write!(f, "; Path={}", path)?;
-        }
-        if attributes.secure {
-            f.write_str("; Secure")?;
-        }
-        if attributes.http_only {
-            f.write_str("; HttpOnly")?;
-        }
-        if let Some(same_site) = attributes.same_site {
-            write!(f, "; SameSite={}", same_site.as_str())?;
-        }
-        if attributes.partitioned {
-            f.write_str("; Partitioned")?;
-        }
-        Ok(())
     }
 }
 
 impl fmt::Display for SetCookieError {
+    ghost shows = { λ error. Some (specs.exactly (specs.set_cookie_error_text error)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SetCookieError::EmptyName => f.write_str("the cookie has no name"),
@@ -204,7 +232,9 @@ impl fmt::Display for SetCookieError {
     }
 }
 
-fn check_name(name: &str) -> Result<(), SetCookieError> {
+fn check_name(name: &str) -> Result<(), SetCookieError>
+    ensures { result ≡ specs.checked (specs.name_checks name.now) tt }
+{
     if name.is_empty() {
         return Err(SetCookieError::EmptyName);
     }
@@ -214,27 +244,29 @@ fn check_name(name: &str) -> Result<(), SetCookieError> {
     }
 }
 
-fn check_value(value: &str) -> Result<(), SetCookieError> {
+fn check_value(value: &str) -> Result<(), SetCookieError>
+    ensures { result ≡ specs.checked (specs.fault_at types.InvalidValue (specs.value_fault value.now)) tt }
+{
     let bytes = value.as_bytes();
     let is_quoted = bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"';
-    for (index, &byte) in bytes.iter().enumerate() {
-        let is_outer_quote = is_quoted && (index == 0 || index == bytes.len() - 1);
-        if !is_outer_quote && !is_cookie_octet(byte) {
-            return Err(SetCookieError::InvalidValue { index });
-        }
+    let (start, inner) = if is_quoted { (1, &bytes[1..bytes.len() - 1]) } else { (0, bytes) };
+    match inner.iter().position(|byte| !is_cookie_octet(*byte)) {
+        Some(index) => Err(SetCookieError::InvalidValue { index: start + index }),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Checks each attribute alone, in the order of `SetCookieError`.
-fn check_attributes(attributes: &Attributes) -> Result<(), SetCookieError> {
+fn check_attributes(attributes: &Attributes) -> Result<(), SetCookieError>
+    ensures { result ≡ specs.checked (specs.attribute_checks attributes.now) tt }
+{
     if let Some(domain) = &attributes.domain {
         check_domain(domain)?;
     }
     if let Some(path) = &attributes.path {
         check_path(path)?;
     }
-    if attributes.max_age == Some(0) {
+    if matches!(attributes.max_age, Some(0)) {
         return Err(SetCookieError::ZeroMaxAge);
     }
     match &attributes.expires {
@@ -243,7 +275,9 @@ fn check_attributes(attributes: &Attributes) -> Result<(), SetCookieError> {
     }
 }
 
-fn check_domain(domain: &str) -> Result<(), SetCookieError> {
+fn check_domain(domain: &str) -> Result<(), SetCookieError>
+    ensures { result ≡ specs.checked (specs.fault_at types.InvalidDomain (specs.domain_fault 0 0 domain.now)) tt }
+{
     let bytes = domain.as_bytes();
     let mut label_start = 0;
     for (index, &byte) in bytes.iter().enumerate() {
@@ -269,17 +303,20 @@ fn check_domain(domain: &str) -> Result<(), SetCookieError> {
     Ok(())
 }
 
-fn check_path(path: &str) -> Result<(), SetCookieError> {
+fn check_path(path: &str) -> Result<(), SetCookieError>
+    ensures { result ≡ specs.checked (specs.path_checks path.now) tt }
+{
     let bytes = path.as_bytes();
-    if !path.starts_with('/') {
+    if bytes.is_empty() || bytes[0] != b'/' {
         return Err(SetCookieError::InvalidPath { index: 0 });
     }
-    for (index, &byte) in bytes.iter().enumerate() {
-        // A browser drops a space at the end, and would keep the cookie for another path.
-        let is_last_space = byte == b' ' && index + 1 == bytes.len();
-        if is_last_space || !is_av_octet(byte) {
-            return Err(SetCookieError::InvalidPath { index });
-        }
+    if let Some(index) = bytes.iter().position(|byte| !is_av_octet(*byte)) {
+        return Err(SetCookieError::InvalidPath { index });
+    }
+    // A browser drops a space at the end, and would keep the cookie for another path.
+    let last = bytes.len() - 1;
+    if bytes[last] == b' ' {
+        return Err(SetCookieError::InvalidPath { index: last });
     }
     if bytes.len() > MAX_PATH_LENGTH {
         return Err(SetCookieError::PathTooLong { length: bytes.len() });
@@ -288,10 +325,12 @@ fn check_path(path: &str) -> Result<(), SetCookieError> {
 }
 
 /// Sections 5.4 and 5.7: what a browser takes only with `Secure`.
-fn check_secure(name: &str, attributes: &Attributes) -> Result<(), SetCookieError> {
+fn check_secure(name: &str, attributes: &Attributes) -> Result<(), SetCookieError>
+    ensures { result ≡ specs.checked (specs.secure_checks name.now attributes.now) tt }
+{
     let needs_secure = has_prefix(name, SECURE_PREFIX)
         || has_prefix(name, HOST_PREFIX)
-        || attributes.same_site == Some(SameSite::None)
+        || matches!(attributes.same_site, Some(SameSite::None))
         || attributes.partitioned;
     if needs_secure && !attributes.secure {
         return Err(SetCookieError::SecureRequired);
@@ -300,11 +339,18 @@ fn check_secure(name: &str, attributes: &Attributes) -> Result<(), SetCookieErro
 }
 
 /// Section 4.1.3.2: a cookie with `__Host-` belongs to one host and its whole site.
-fn check_host_prefix(name: &str, attributes: &Attributes) -> Result<(), SetCookieError> {
+fn check_host_prefix(name: &str, attributes: &Attributes) -> Result<(), SetCookieError>
+    ensures { result ≡ specs.checked (specs.host_checks name.now attributes.now) tt }
+{
     if !has_prefix(name, HOST_PREFIX) {
         return Ok(());
     }
-    if attributes.path.as_deref() != Some("/") {
+    let is_root = match attributes.path.as_deref() {
+        // The lawful `eq`, since `==` of this dialect states no answer.
+        Some(path) => path.eq("/"),
+        None => false,
+    };
+    if !is_root {
         return Err(SetCookieError::HostPrefixPath);
     }
     if attributes.domain.is_some() {
@@ -314,6 +360,8 @@ fn check_host_prefix(name: &str, attributes: &Attributes) -> Result<(), SetCooki
 }
 
 /// Whether `name` starts with `prefix` in any case, as browsers match it (section 5.4).
-fn has_prefix(name: &str, prefix: &str) -> bool {
+fn has_prefix(name: &str, prefix: &str) -> bool
+    ensures { result ≡ specs.has_prefix prefix.now name.now }
+{
     name.len() >= prefix.len() && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
