@@ -9,8 +9,9 @@ Its functions are total: `bell check` proves that none panics and that each ends
 them. It also proves what they return:
 
 - `Version::parse` returns a version exactly for the text of a valid version, which is the text `Display` writes for
-  it, and names the first fault of any other text. `cmp_precedence` is `precedence` in `specs/Versions.antt`, section
-  11 written out, and `lemmas/Laws.antt` proves that it is a total order.
+  it, and names the fault `specs/Reading.antt` states for any other text: the first one, but a missing identifier of
+  the prerelease before a number at fault that stands left of it. `cmp_precedence` is `precedence` in
+  `specs/Versions.antt`, section 11 written out, and `lemmas/Laws.antt` proves that it is a total order.
 - `Range::parse` returns what `specs/RangeReading.antt` states step by step, `matches` holds exactly when the
   comparators say so, as `satisfies` in `specs/Ranges.antt` does, and `greatest_match` returns the first of the
   greatest matches. The text `Display` writes for a range and for each error is stated in full.
