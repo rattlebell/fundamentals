@@ -6,7 +6,58 @@ direction before the certificate chain of the server, its signature, and its Fin
 nothing turns one of these checks off. No input aborts, and no function does IO, reads a clock, or
 makes a random number.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- `Client::new` answers exactly the connection that `specs/Connections.antt` starts, with exactly the
+  ClientHello of `specs/ClientHello.antt` in its output, or the error that fits.
+- `receive` goes through the bytes by the steps of `specs/Connections.antt`: it takes each record as
+  `specs/Records.antt` reads it, each message as `specs/Messages.antt` reads it, and each step of the
+  handshake as `specs/Handshakes.antt` allows it. It answers the error of the first step that fails, and
+  leaves its alert in the output.
+- `send`, `update_keys`, `close`, and `end_of_stream` answer exactly what `specs/Connections.antt` says,
+  and leave exactly the connection and the bytes to write that it and `specs/Sending.antt` give.
+  `take_output` and `take_plaintext` hand over all there is, and `state` and `alpn_protocol` answer
+  exactly where the connection stands.
+- Each function of `ClientConfig` and `Limits` answers exactly the value or the error of
+  `specs/Settings.antt`, and `TlsError::alert` exactly the alert of `specs/Errors.antt`.
+- `code`, `from_code`, and `name` answer exactly the rows of `specs/Codes.antt`, and `Display` writes
+  exactly the text of `specs/Texts.antt` for a plain `{}`.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
+`Rattle.rattlebell__tls.specs.Lemmas.Laws`. The laws speak of every client that calls lead to from
+`new`, whatever the server sends:
+
+- **Proven first.** A client that is connected or holds plaintext took a Certificate whose chain
+  `rattlebell__x509` accepts for its anchors, its server name, and its time, right after it a
+  CertificateVerify that the key of that certificate signed over the handshake so far, and right after
+  that the Finished that the key exchange and the handshake so far give. It holds for a client that was
+  aborted later, too (`proven_first`).
+- **Nothing before that.** While the handshake runs, there is no plaintext, and `send` and `update_keys`
+  are refused (`silent_handshake`).
+- **In order.** The handshake takes the arrows of RFC 8446, appendix A.1, one after another, and no other
+  way (`in_order`).
+- **Any cut.** Where the bytes of a stream are cut into two calls of `receive` changes neither the last
+  answer nor the connection (`cut_anywhere`).
+- **No byte is lost.** Until the server closes its direction, the bytes received are the records that
+  were read, in order, and the bytes that are held for the next call (`no_byte_lost`).
+- **The limits hold.** Between two calls the client holds less than one record that is not read, fewer
+  than 2^14 + 261 bytes, and less than one handshake message, fewer than `max_handshake_message_bytes`
+  + 4 bytes. The records without content and the messages without data stay within their limits
+  (`held_within`). While a client is connected, its present key has protected fewer records than its
+  suite and `max_records_per_key` allow, so one is left for the KeyUpdate (`keys_within`).
+- **An error stays.** An error of `receive` ends the connection, and every later `receive`,
+  `end_of_stream`, `send`, `update_keys`, and `close` answers it and changes nothing (`error_ends`,
+  `ended_for_good`).
+
+Not proven: that `specs/` says what RFC 8446 says, which a reader has to compare; that nobody forges a
+signature or a record, reads one without its key, or guesses a secret; anything about timing; that the
+contract of `receive`, a relation as those of `rattlebell__x509` and `rattlebell__tls_keys` are, leaves
+one result; that no cipher refuses a record, upon which the client would end its direction, since only a
+reader sees that each part is far shorter than what a cipher refuses; the text that `Display` writes for a
+hole with options such as `{:>60}`, and the text that `Debug` writes; and that the memory suffices.
 
 ## Example
 
