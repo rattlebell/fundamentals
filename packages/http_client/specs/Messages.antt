@@ -7,14 +7,15 @@ from Rattle.core.specs.Numbers.Radix use value_after
 from Rattle.core.specs.Sequences.Slice.Nested use flattened
 from Rattle.core.specs.Text.Char use is_ascii_hexdigit
 from Rattle.core.specs.Text.Str use in_lowercase
-from Rattle.rattlebell__http_client.specs.Headers use new_field
+from Rattle.rattlebell__http_client.specs.Headers use is_empty, new_field, no_headers
 from Rattle.rattlebell__http_client.specs.Syntax use
     chunk_text, is_blank, is_field_text, is_field_value, is_token, line_end, padded_line
 from Rattle.rattlebell__http_client.types use head-DeclaredBody, headers-Headers, limits-Limits, response-ResponseHead
+from RattleGenerated.Prelude use ⊤
 from RattleLanguage.Options use all
 from native.Bool use eqb, leb
 from native.List use length
-from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -83,20 +84,17 @@ abbrev pub is_size : (digits : List ℕ) (size : ℕ) → Bool
 is_size [] size = false
 is_size (x ∷ digits) size = all is_ascii_hexdigit (x ∷ digits) && eqb (value_after 16 0 (x ∷ digits)) size
 
--- Nothing, or a `;` with blanks before it and any field text after it.
+-- A `;` with blanks before it and any field text after it.
+abbrev pub starts_extension : List ℕ → Bool
+starts_extension [] = false
+starts_extension (x ∷ text) = (eqb x 0x3b && is_field_text text) || (is_blank x && starts_extension text)
+
 abbrev pub is_written_extension : List ℕ → Bool
 is_written_extension [] = true
-is_written_extension (x ∷ text) = begins (x ∷ text)
-  where
-  begins : List ℕ → Bool
-  begins [] = false
-  begins (x ∷ text) = (eqb x 0x3b && is_field_text text) || (is_blank x && begins text)
+is_written_extension (x ∷ text) = starts_extension (x ∷ text)
 
 abbrev pub is_written_chunk : WrittenChunk → Bool
 is_written_chunk it = is_size it.digits (length it.content) && is_written_extension it.extension
-
-abbrev pub has_content : WrittenChunk → Bool
-has_content it = elim it.content [ [] ↦ false | _ ∷ _ ↦ true ]
 
 abbrev pub size_line : WrittenChunk → List ℕ
 size_line it = it.digits ++ it.extension
@@ -122,16 +120,24 @@ content_of (until_close content) = content
 
 abbrev pub trailers_of : WrittenBody → headers-Headers
 trailers_of (in_chunks _ _ trailers) = said trailers
-trailers_of _ = record { fields = [] }
+trailers_of _ = no_headers
 
--- The body is framed as its head declares.
-abbrev pub IsWrittenAs : WrittenBody → head-DeclaredBody → Type 0
-IsWrittenAs (of_length content) declared = declared ≡ head-DeclaredBody.Length (length content)
-IsWrittenAs (in_chunks chunks last trailers) declared =
-    (declared ≡ head-DeclaredBody.Chunked)
-      × (all (λ it. is_written_chunk it && has_content it) chunks ≡ true)
-      × (last.content ≡ []) × (is_written_chunk last ≡ true) × (all is_written_field trailers ≡ true)
-IsWrittenAs (until_close content) declared = declared ≡ head-DeclaredBody.Undeclared
+-- What its head has to declare for it.
+abbrev pub declared_by : WrittenBody → head-DeclaredBody
+declared_by (of_length content) = head-DeclaredBody.Length (length content)
+declared_by (in_chunks _ _ _) = head-DeclaredBody.Chunked
+declared_by (until_close _) = head-DeclaredBody.Undeclared
+
+abbrev pub is_written_body : WrittenBody → Bool
+is_written_body (in_chunks chunks last trailers) =
+    all (λ it. is_written_chunk it && not (is_empty it.content)) chunks && is_written_chunk last
+      && is_empty last.content && all is_written_field trailers
+is_written_body _ = true
+
+-- What may follow the body: nothing, where the server ends it by closing its side.
+abbrev pub EndsBefore : WrittenBody → (behind : List ℕ) (closes : Bool) → Type 0
+EndsBefore (until_close _) behind closes = (behind ≡ []) × (closes ≡ true)
+EndsBefore _ behind closes = ⊤
 
 -- ---- The limits of a reader
 
@@ -141,14 +147,13 @@ fits_head limits text fields = leb (length text) limits.max_head_bytes && leb (l
 abbrev pub fits_line : limits-Limits → WrittenChunk → Bool
 fits_line limits it = leb (length (size_line it) + 2) limits.max_chunk_line_bytes
 
-abbrev pub fits_body : limits-Limits → WrittenBody → Bool
-fits_body limits body = leb (length (content_of body)) limits.max_body_bytes && fits_framing body
-  where
-  fits_framing : WrittenBody → Bool
-  fits_framing (in_chunks chunks last trailers) =
-      all (fits_line limits) chunks && fits_line limits last && fits_head limits (fields_text trailers) trailers
-  fits_framing _ = true
+-- The lines of the chunks and the trailers, apart from the content.
+abbrev pub fits_framing : limits-Limits → WrittenBody → Bool
+fits_framing limits (in_chunks chunks last trailers) =
+    all (fits_line limits) chunks && fits_line limits last && fits_head limits (fields_text trailers) trailers
+fits_framing limits _ = true
 
-abbrev pub FitsIn : limits-Limits → WrittenHead → WrittenBody → Type 0
-FitsIn limits head body =
-    (fits_head limits (written_head head) head.fields ≡ true) × (fits_body limits body ≡ true)
+abbrev pub fits_in : limits-Limits → WrittenHead → WrittenBody → Bool
+fits_in limits head body =
+    fits_head limits (written_head head) head.fields && leb (length (content_of body)) limits.max_body_bytes
+      && fits_framing limits body
