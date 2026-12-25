@@ -1,1 +1,658 @@
--- That it changes nothing where the bytes of a stream are cut, that no byte is lost, and that an error and the end stay.
+-- That it changes nothing where the bytes of a stream are cut, and that an error and the end stay.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.rattlebell__http_client.specs.Exchange use
+    Answers, Exchange, Outcome, Turn, answers, chunk_end_turn, chunk_line_turn, closed, data_turn, fails, framed, gives,
+    gives_part, gives_until_close, goes, head_turn, left_with, next_event, received, settles, size_turn,
+    starved_outcome, trailers_turn, turn, turn_at, turned, until_close_turn
+from Rattle.rattlebell__http_client.specs.Framing use chunk_end_of, chunk_size, frame
+from Rattle.rattlebell__http_client.specs.Headers use no_headers
+from Rattle.rattlebell__http_client.specs.Lemmas.Lines use broken_grows, too_long_grows, whole_grows
+from Rattle.rattlebell__http_client.specs.Lemmas.Reading use fields_grow, grown, head_grows
+from Rattle.rattlebell__http_client.specs.Lemmas.Turns use
+    Keeps, OutcomeKeeps, Settled, TurnKeeps, by_turns, data_is, next_keeps, next_turn, turn_keeps
+from Rattle.rattlebell__http_client.specs.Responses use
+    Line, Read, broken, line_of, new_head_reader, read_fields, read_head, reads, refuses, too_long, unended, waits,
+    whole
+from Rattle.rattlebell__http_client.types use
+    BodyTooLarge, ChunkEnd, ChunkLine, ClosedBeforeResponse, ClosedInsideResponse, Data, Ended, Failed, Interim,
+    InvalidChunk, TooManyInterimResponses, Trailers, UntilClose, error-ResponseError, exchange-Event, exchange-Reading,
+    framing-Framing, headers-Headers, response-FieldReader, response-HeadReader, response-ResponseHead
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from native.Bool use eqb, ltb
+from native.List use
+    drop, drop-append, drop-append_of_le, drop_of_length-le, length, lengths, take, take-append, take-append_of_le,
+    take-nil, take_of_length-le
+from std.Bool use Bool, cond, false, or-false, or-true, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- More bytes
+
+abbrev pub has_bytes : List ℕ → Bool
+has_bytes [] = false
+has_bytes (_ ∷ _) = true
+
+-- The exchange once `more` has come, and the server has closed its side where `closes` says so.
+abbrev pub arrived : Exchange → (more : List ℕ) (closes : Bool) → Exchange
+arrived it more closes = record it {
+  inbox = record { text = it.inbox.text ++ more; has_received = it.inbox.has_received || has_bytes more };
+  is_closed = it.is_closed || closes
+}
+
+mod _ (more : List ℕ) (closes : Bool) where
+  abbrev later : Exchange → Exchange
+  later it = arrived it more closes
+
+  -- What a turn says of the turn once more has come. A part of a body may go on with the bytes that came, which are
+  -- then those that the next turn would give.
+  abbrev Longer : Turn → Turn → Type 0
+  Longer (goes next) long = long ≡ goes (later next)
+  Longer (fails error) long = long ≡ fails error
+  Longer (answers none next) long = long ≡ turn (later next)
+  Longer (answers (some (exchange-Event.Body content)) next) long =
+      (part : List ℕ) × (last : Exchange) × (long ≡ answers (some (exchange-Event.Body (content ++ part))) last)
+        × (((part ≡ []) × (last ≡ later next)) ⊎ (turn (later next) ≡ answers (some (exchange-Event.Body part)) last))
+  Longer (answers (some event) next) long = long ≡ answers (some event) (later next)
+
+  starves_open : (it : Exchange) → it.is_closed ≡ false → settles (starved_outcome it) ≡ answers none it
+  starves_open it is_open = ap (λ is_closed. settles (cond is_closed
+    (Err (cond it.inbox.has_received ClosedInsideResponse ClosedBeforeResponse)) (Ok (none, it)))) is_open
+
+  waits_longer : (it : Exchange) (long : Turn) → it.is_closed ≡ false → long ≡ turn (later it)
+      → Longer (settles (starved_outcome it)) long
+  waits_longer it long is_open is = subst (λ made. Longer made long) (sym (starves_open it is_open)) is
+
+  -- The head that a turn has read of a text says the same whatever the exchange read before it.
+  head_alike : (it : Exchange) (reading : exchange-Reading) (text : List ℕ)
+      (read : Read response-HeadReader response-ResponseHead)
+      → head_turn (left_with it reading text) read ≡ head_turn it read
+  head_alike it reading text (refuses error) = refl
+  head_alike it reading text (waits next rest) = refl
+  head_alike it reading text (reads head rest) = by_frame (frame it.asked head)
+    where
+    by_frame : (framing : Result framing-Framing error-ResponseError)
+        → settles (framed (left_with it reading rest) head.response framing)
+          ≡ settles (framed (left_with it it.reading rest) head.response framing)
+    by_frame (Err error) = refl
+    by_frame (Ok framing-Framing.Interim) = refl
+    by_frame (Ok framing-Framing.HandOver) = refl
+    by_frame (Ok (framing-Framing.Final body persists)) = refl
+
+  head_longer : (it : Exchange) (read : Read response-HeadReader response-ResponseHead) → it.is_closed ≡ false
+      → Longer (head_turn it read) (head_turn (later it) (grown read_head more read))
+  head_longer it (refuses error) _ = refl
+  head_longer it (waits next rest) is_open =
+      let after = left_with it (exchange-Reading.Head next) rest in
+      waits_longer after _ is_open
+        (sym (head_alike (later it) (exchange-Reading.Head next) (rest ++ more) (read_head next (rest ++ more))))
+  head_longer it (reads head rest) _ = by_frame (frame it.asked head)
+    where
+    by_left : (full : Bool)
+        → Longer (settles (cond full (Err TooManyInterimResponses) (Ok (some (Interim head.response),
+          record (left_with it it.reading rest) {
+            reading = exchange-Reading.Head (new_head_reader it.limits);
+            interim_responses_left = it.interim_responses_left - 1
+          }))))
+          (settles (cond full (Err TooManyInterimResponses) (Ok (some (Interim head.response),
+          record (left_with (later it) it.reading (rest ++ more)) {
+            reading = exchange-Reading.Head (new_head_reader it.limits);
+            interim_responses_left = it.interim_responses_left - 1
+          }))))
+    by_left true = refl
+    by_left false = refl
+
+    by_frame : (framing : Result framing-Framing error-ResponseError)
+        → Longer (settles (framed (left_with it it.reading rest) head.response framing))
+          (settles (framed (left_with (later it) it.reading (rest ++ more)) head.response framing))
+    by_frame (Err error) = refl
+    by_frame (Ok framing-Framing.Interim) = by_left (eqb it.interim_responses_left 0)
+    by_frame (Ok framing-Framing.HandOver) = refl
+    by_frame (Ok (framing-Framing.Final body persists)) = refl
+
+  trailers_longer : (it : Exchange) (read : Read response-FieldReader headers-Headers) → it.is_closed ≡ false
+      → Longer (trailers_turn it read) (trailers_turn (later it) (grown read_fields more read))
+  trailers_longer it (refuses error) _ = refl
+  trailers_longer it (waits next rest) is_open = waits_longer (left_with it (Trailers next) rest) _ is_open refl
+  trailers_longer it (reads trailers rest) _ = refl
+
+  -- The exchange after a part of a body, of `most` bytes at most.
+  abbrev with_left : Exchange → exchange-Reading → (text : List ℕ) (left : ℕ) → Exchange
+  with_left it reading text left = record (left_with it reading text) { body_bytes_left = left }
+
+  -- A part of a body or of a chunk, where `after` is the reading once so many bytes are given: the part that comes
+  -- with more bytes, and what the next turn gives of them.
+  part_longer : (it : Exchange) (after : ℕ → exchange-Reading) (most x : ℕ) (text : List ℕ)
+      → it.inbox.text ≡ x ∷ text
+      → ((y : ℕ) (rest : List ℕ) → take (most - length (x ∷ text)) more ≡ y ∷ rest → length (x ∷ text) < most
+        → turn (with_left (later it) (after (length (x ∷ text))) more (it.body_bytes_left - length (x ∷ text)))
+          ≡ answers (some (exchange-Event.Body (y ∷ rest)))
+            (with_left (later it) (after (length (x ∷ text) + length (y ∷ rest))) (drop (length (y ∷ rest)) more)
+              (it.body_bytes_left - length (x ∷ text) - length (y ∷ rest))))
+      → Longer (gives it (after (length (take most (x ∷ text)))) (take most (x ∷ text)))
+        (gives (later it) (after (length (take most (x ∷ text ++ more)))) (take most (x ∷ text ++ more)))
+  part_longer it after most x text is on = by_bool (ltb (length whole) most)
+      (λ short. beyond (grind only short)) (λ within. inside (grind only within))
+    where
+    whole : List ℕ
+    whole = x ∷ text
+
+    Gives : (content longer : List ℕ) → Type 0
+    Gives content longer = Longer (gives it (after (length content)) content)
+      (gives (later it) (after (length longer)) longer)
+
+    inside : most ≤ length whole → Gives (take most whole) (take most (whole ++ more))
+    inside fits =
+        let content = take most whole in
+        let same : take most (whole ++ more) ≡ content = take-append_of_le most whole more fits in
+        let short : length content ≤ length whole = grind only (lengths) in
+        let behind : drop (length content) (it.inbox.text ++ more) ≡ drop (length content) it.inbox.text ++ more =
+          drop-append_of_le (length content) it.inbox.text more (grind only (is, short)) in
+        ([], later (with_left it (after (length content)) (drop (length content) it.inbox.text)
+          (it.body_bytes_left - length content)),
+          ap (λ longer. gives (later it) (after (length longer)) longer) same
+            ∙ (λ i. answers (some (exchange-Event.Body (sym (append-nil content) i)))
+              (with_left (later it) (after (length content)) (behind i) (it.body_bytes_left - length content))),
+          inl (refl, refl))
+
+    beyond : length whole < most → Gives (take most whole) (take most (whole ++ more))
+    beyond short = subst (λ content. Gives content (take most (whole ++ more))) (sym all)
+        (subst (Gives whole) (sym longer) (by_part (take (most - length whole) more) refl))
+      where
+      all : take most whole ≡ whole
+      all = take_of_length-le whole (omega only short)
+
+      longer : take most (whole ++ more) ≡ whole ++ take (most - length whole) more
+      longer = take-append most whole more ∙ ap (λ it. it ++ take (most - length whole) more) all
+
+      last : (part : List ℕ) → Exchange
+      last part = with_left (later it) (after (length whole + length part)) (drop (length part) more)
+        (it.body_bytes_left - length whole - length part)
+
+      gone : drop (length whole) it.inbox.text ≡ []
+      gone = drop_of_length-le it.inbox.text {i = length whole} (grind only is)
+
+      -- The part with the bytes that came, in the words of the turn after it.
+      joined : (part : List ℕ) → gives (later it) (after (length (whole ++ part))) (whole ++ part)
+        ≡ answers (some (exchange-Event.Body (whole ++ part))) (last part)
+      joined part =
+          let count : length (whole ++ part) ≡ length whole + length part = grind only (lengths) in
+          let behind : drop (length (whole ++ part)) (it.inbox.text ++ more) ≡ drop (length part) more =
+            ap (λ text. drop (length (whole ++ part)) (text ++ more)) is
+              ∙ drop-append (length (whole ++ part)) whole more
+              ∙ (λ i. drop_of_length-le whole {i = length (whole ++ part)} (omega only count) i
+                ++ drop (over count i) more) in
+          let left : it.body_bytes_left - length (whole ++ part) ≡ it.body_bytes_left - length whole - length part =
+            omega only count in
+          λ i. answers (some (exchange-Event.Body (whole ++ part))) (with_left (later it) (after (count i)) (behind i)
+            (left i))
+        where
+        over : length (whole ++ part) ≡ length whole + length part
+            → length (whole ++ part) - length whole ≡ length part
+        over count = omega only count
+
+      next_is : later (with_left it (after (length whole)) (drop (length whole) it.inbox.text)
+          (it.body_bytes_left - length whole))
+        ≡ with_left (later it) (after (length whole)) more (it.body_bytes_left - length whole)
+      next_is = ap (λ text. with_left (later it) (after (length whole)) (text ++ more)
+        (it.body_bytes_left - length whole)) gone
+
+      by_part : (part : List ℕ) → take (most - length whole) more ≡ part → Gives whole (whole ++ part)
+      by_part [] is_part =
+          let count : length whole + 0 ≡ length whole = omega in
+          let left : it.body_bytes_left - length whole - 0 ≡ it.body_bytes_left - length whole = omega in
+          ([], last [], joined [],
+            inl (refl, (λ i. with_left (later it) (after (count i)) more (left i)) ∙ sym next_is))
+      by_part (y ∷ rest) is_part =
+          (y ∷ rest, last (y ∷ rest), joined (y ∷ rest),
+            inr (ap turn next_is ∙ on y rest is_part short))
+
+  longer_by : {made made' long long' : Turn} → made ≡ made' → long ≡ long' → Longer made' long' → Longer made long
+  longer_by {made' = made'} {long = long} same same' it =
+      subst (λ made. Longer made long) (sym same) (subst (Longer made') (sym same') it)
+
+  turn_longer : (it : Exchange) → it.is_closed ≡ false → Longer (turn it) (turn (later it))
+  turn_longer it is_open = by_reading it.reading it.inbox.text
+    where
+    data_gives : (it : Exchange) (left : ℕ) (is_chunk : Bool) (y : ℕ) (rest : List ℕ)
+        → 0 < left → left ≤ it.body_bytes_left → take left it.inbox.text ≡ y ∷ rest
+        → data_turn it left is_chunk ≡ gives it (Data (left - length (y ∷ rest)) is_chunk) (y ∷ rest)
+    data_gives it zero is_chunk y rest some_left _ _ = absurd (omega only some_left)
+    data_gives it (suc left) is_chunk y rest _ fits is =
+        let room : ltb it.body_bytes_left (suc left) ≡ false = grind only fits in
+        data_is it left is_chunk
+          ∙ ap (λ is_over. cond is_over (fails BodyTooLarge)
+            (gives_part it (suc left) is_chunk (take (suc left) it.inbox.text))) room
+          ∙ ap (gives_part it (suc left) is_chunk) is
+
+    until_gives : (it : Exchange) (y : ℕ) (rest : List ℕ) → take it.body_bytes_left it.inbox.text ≡ y ∷ rest
+        → until_close_turn it ≡ gives it UntilClose (y ∷ rest)
+    until_gives it y rest is = ap (λ content. gives_until_close it content it.inbox.text) is
+
+    no_end : (x : ℕ) (text : List ℕ) → eqb x 0x0d ≡ false → chunk_end_of (x ∷ text) ≡ Err InvalidChunk
+    no_end x [] is = grind only is
+    no_end x (y ∷ text) is = grind only is
+
+    by_reading : (reading : exchange-Reading) (text : List ℕ)
+        → Longer (turn (left_with it reading text)) (turn (later (left_with it reading text)))
+    by_reading (exchange-Reading.Head reader) text =
+        let now = left_with it (exchange-Reading.Head reader) text in
+        longer_by refl (ap (head_turn (later now)) (head_grows reader text more))
+          (head_longer now (read_head reader text) is_open)
+    by_reading (Data zero true) text = refl
+    by_reading (Data zero false) text = refl
+    by_reading (Data (suc left) is_chunk) text = by_bool (ltb it.body_bytes_left (suc left))
+        (λ over. longer_by (data_is now left is_chunk ∙ ap (λ is_over. cond is_over (fails BodyTooLarge)
+            (gives_part now (suc left) is_chunk (take (suc left) text))) over)
+          (data_is (later now) left is_chunk ∙ ap (λ is_over. cond is_over (fails BodyTooLarge)
+            (gives_part (later now) (suc left) is_chunk (take (suc left) (text ++ more)))) over) refl)
+        (λ within. by_text text within (grind only within))
+      where
+      now : Exchange
+      now = left_with it (Data (suc left) is_chunk) text
+
+      by_text : (text : List ℕ) → ltb it.body_bytes_left (suc left) ≡ false → suc left ≤ it.body_bytes_left
+          → let now = left_with it (Data (suc left) is_chunk) text in Longer (turn now) (turn (later now))
+      by_text [] within _ =
+          let now = left_with it (Data (suc left) is_chunk) [] in
+          longer_by (data_is now left is_chunk ∙ ap (λ is_over. cond is_over (fails BodyTooLarge)
+            (gives_part now (suc left) is_chunk [])) within) refl (waits_longer now (turn (later now)) is_open refl)
+      by_text (x ∷ text) _ fits =
+          let now = left_with it (Data (suc left) is_chunk) (x ∷ text) in
+          longer_by (data_gives now (suc left) is_chunk x (take left text) omega fits refl)
+            (data_gives (later now) (suc left) is_chunk x (take left (text ++ more)) omega fits refl)
+            (part_longer now (λ count. Data (suc left - count) is_chunk) (suc left) x text refl
+              λ y rest is short.
+                let left_now = suc left - length (x ∷ text) in
+                let same : left_now - length (y ∷ rest) ≡ suc left - (length (x ∷ text) + length (y ∷ rest)) =
+                  omega in
+                data_gives (with_left (later now) (Data left_now is_chunk) more
+                    (it.body_bytes_left - length (x ∷ text)))
+                  left_now is_chunk y rest (omega only short) (omega only fits) is
+                  ∙ ap (λ count. answers (some (exchange-Event.Body (y ∷ rest)))
+                    (with_left (later now) (Data count is_chunk) (drop (length (y ∷ rest)) more)
+                      (it.body_bytes_left - length (x ∷ text) - length (y ∷ rest)))) same)
+    by_reading UntilClose [] =
+        let now = left_with it UntilClose [] in
+        longer_by (ap (λ content. gives_until_close now content []) (take-nil it.body_bytes_left)
+            ∙ ap (λ is_closed. cond is_closed (goes (record now { reading = Ended no_headers })) (answers none now))
+              is_open) refl refl
+    by_reading UntilClose (x ∷ text) = by_left it.body_bytes_left refl
+      where
+      now : Exchange
+      now = left_with it UntilClose (x ∷ text)
+
+      by_left : (left : ℕ) → it.body_bytes_left ≡ left → Longer (turn now) (turn (later now))
+      by_left zero none_left =
+          longer_by (ap (λ left. gives_until_close now (take left (x ∷ text)) (x ∷ text)) none_left)
+            (ap (λ left. gives_until_close (later now) (take left (x ∷ text ++ more)) (x ∷ text ++ more)) none_left)
+            refl
+      by_left (suc left) some_left =
+          longer_by (until_gives now x (take left text) (ap (λ left. take left (x ∷ text)) some_left))
+            (until_gives (later now) x (take left (text ++ more))
+              (ap (λ left. take left (x ∷ text ++ more)) some_left))
+            (part_longer now (λ _. UntilClose) (suc left) x text refl λ y rest is _.
+              until_gives (with_left (later now) UntilClose more (it.body_bytes_left - length (x ∷ text))) y rest
+                (ap (λ left. take (left - length (x ∷ text)) more) some_left ∙ is))
+    by_reading ChunkLine text = by_line (line_of most text) refl
+      where
+      most : ℕ
+      most = it.limits.max_chunk_line_bytes
+
+      now : Exchange
+      now = left_with it ChunkLine text
+
+      by_size : (size : Result ℕ error-ResponseError) (rest : List ℕ)
+          → Longer (size_turn now size rest) (size_turn (later now) size (rest ++ more))
+      by_size (Err error) rest = refl
+      by_size (Ok size) rest = refl
+
+      by_line : (line : Line) → line_of most text ≡ line → Longer (turn now) (turn (later now))
+      by_line unended is =
+          longer_by (ap (chunk_line_turn now) is) refl (waits_longer now (turn (later now)) is_open refl)
+      by_line too_long is =
+          longer_by (ap (chunk_line_turn now) is)
+            (ap (chunk_line_turn (later now)) (too_long_grows most text more is)) refl
+      by_line broken is =
+          longer_by (ap (chunk_line_turn now) is)
+            (ap (chunk_line_turn (later now)) (broken_grows most text more is)) refl
+      by_line (whole line rest) is =
+          longer_by (ap (chunk_line_turn now) is)
+            (ap (chunk_line_turn (later now)) (whole_grows most text more line rest is))
+            (by_size (chunk_size line) rest)
+    by_reading ChunkEnd [] =
+        let now = left_with it ChunkEnd [] in waits_longer now (turn (later now)) is_open refl
+    by_reading ChunkEnd (x ∷ []) = by_bool (eqb x 0x0d)
+        (λ is. longer_by (ap (λ is_return. chunk_end_turn now (cond is_return (Ok none) (Err InvalidChunk))) is) refl
+          (waits_longer now (turn (later now)) is_open refl))
+        (λ is. longer_by (ap (chunk_end_turn now) (no_end x [] is))
+          (ap (chunk_end_turn (later now)) (no_end x more is)) refl)
+      where
+      now : Exchange
+      now = left_with it ChunkEnd [ x ]
+    by_reading ChunkEnd (x ∷ y ∷ rest) = by_both (eqb x 0x0d && eqb y 0x0a)
+      where
+      now : Exchange
+      now = left_with it ChunkEnd (x ∷ y ∷ rest)
+
+      by_both : (are_both : Bool)
+          → Longer (chunk_end_turn now (cond are_both (Ok (some rest)) (Err InvalidChunk)))
+            (chunk_end_turn (later now) (cond are_both (Ok (some (rest ++ more))) (Err InvalidChunk)))
+      by_both true = refl
+      by_both false = refl
+    by_reading (Trailers reader) text =
+        let now = left_with it (Trailers reader) text in
+        longer_by refl (ap (trailers_turn (later now)) (fields_grow reader text more))
+          (trailers_longer now (read_fields reader text) is_open)
+    by_reading (Ended trailers) text = refl
+    by_reading (Failed error) text = refl
+
+  -- The same of the next event.
+  abbrev LongerOutcome : Outcome → Outcome → Type 0
+  LongerOutcome (Err error) long = long ≡ Err error
+  LongerOutcome (Ok (none, next)) long = long ≡ next_event (later next)
+  LongerOutcome (Ok (some (exchange-Event.Body content), next)) long =
+      (part : List ℕ) × (last : Exchange) × (long ≡ Ok (some (exchange-Event.Body (content ++ part)), last))
+        × (((part ≡ []) × (last ≡ later next))
+          ⊎ (next_event (later next) ≡ Ok (some (exchange-Event.Body part), last)))
+  LongerOutcome (Ok (some event, next)) long = long ≡ Ok (some event, later next)
+
+  next_longer : (it : Exchange) → it.is_closed ≡ false → LongerOutcome (next_event it) (next_event (later it))
+  next_longer = by_turns (λ it outcome. it.is_closed ≡ false → LongerOutcome outcome (next_event (later it)))
+      (λ it next outcome is rest is_open.
+        let first : Keeps it next none = subst (TurnKeeps it) is (turn_keeps it) in
+        subst (LongerOutcome outcome) (sym (by_turn it (after it (goes next) is is_open)))
+          (rest (first.same_end ∙ is_open)))
+      (λ it next event is is_open. by_event it next event (after it (answers event next) is is_open))
+      (λ it error is is_open. by_turn it (after it (fails error) is is_open))
+    where
+    after : (it : Exchange) (made : Turn) → turn it ≡ made → it.is_closed ≡ false → Longer made (turn (later it))
+    after it made is is_open = subst (λ made. Longer made (turn (later it))) is (turn_longer it is_open)
+
+    by_turn : (it : Exchange) {made : Turn} → turn (later it) ≡ made
+        → next_event (later it) ≡ turned next_event made
+    by_turn it is = next_turn (later it) ∙ ap (turned next_event) is
+
+    by_event : (it next : Exchange) (event : Option exchange-Event) → Longer (answers event next) (turn (later it))
+        → LongerOutcome (Ok (event, next)) (next_event (later it))
+    by_event it next none long = by_turn it long ∙ sym (next_turn (later next))
+    by_event it next (some (exchange-Event.Body content)) (part, last, long, way) =
+        (part, last, by_turn it long, elim way [
+          | inl same ↦ inl same
+          | inr on ↦ inr (by_turn next on)
+        ])
+    by_event it next (some (Interim _)) long = by_turn it long
+    by_event it next (some (exchange-Event.Response _)) long = by_turn it long
+    by_event it next (some (exchange-Event.End _)) long = by_turn it long
+
+-- ---- Any calls
+
+-- The events of a response, each byte of its body for itself, since the parts of a body say nothing.
+abbrev pub by_byte : exchange-Event → List exchange-Event
+by_byte (exchange-Event.Body content) = map (λ byte. exchange-Event.Body [ byte ]) content
+by_byte event = [ event ]
+
+-- What the answer of one call adds to them. The end adds none: it ends them.
+abbrev pub told : Result (Option exchange-Event) error-ResponseError → List exchange-Event
+told (Ok (some (exchange-Event.End _))) = []
+told (Ok (some event)) = by_byte event
+told _ = []
+
+-- Calls of `receive`, `receive_end`, and `next_event` in any order and number, by what their contracts ensure, but no
+-- bytes after the end: the bytes received in all, whether the server closed its side, and the events answered in all.
+pub data Uses : (old new : Exchange) (content : List ℕ) (closes : Bool) (events : List exchange-Event) → Type 0 where
+  idle : {it : Exchange} → Uses it it [] false []
+  receives : {old next new : Exchange} {content : List ℕ} {closes : Bool} {events : List exchange-Event}
+      (part : List ℕ) → next ≡ received old part → Uses next new content closes events
+      → Uses old new (part ++ content) closes events
+  ends : {old next new : Exchange} {closes : Bool} {events : List exchange-Event}
+      → next ≡ closed old → Uses next new [] closes events → Uses old new [] true events
+  asks : {old next new : Exchange} {content : List ℕ} {closes : Bool} {events : List exchange-Event}
+      (answer : Result (Option exchange-Event) error-ResponseError)
+      → Answers (next_event old) old answer next → Uses next new content closes events
+      → Uses old new content closes (told answer ++ events)
+
+-- An answer after which a caller learns nothing more from the bytes there.
+abbrev pub Stops : Outcome → Type 0
+Stops (Err _) = ⊤
+Stops (Ok (none, _)) = ⊤
+Stops (Ok (some (exchange-Event.End _), _)) = ⊤
+Stops _ = ⊥
+
+-- What an exchange answers from here, call after call, up to the outcome that stops it.
+pub data ReadsTo : Exchange → (events : List exchange-Event) → Outcome → Type 0 where
+  stops : {it : Exchange} (outcome : Outcome) → next_event it ≡ outcome → Stops outcome → ReadsTo it [] outcome
+  gives_on : {it next : Exchange} {events : List exchange-Event} {outcome : Outcome} (event : exchange-Event)
+      → next_event it ≡ Ok (some event, next) → (Stops (Ok (some event, next)) → ⊥) → ReadsTo next events outcome
+      → ReadsTo it (by_byte event ++ events) outcome
+
+-- ---- An error and the end stay
+
+pub failed_answers : (it : Exchange) (error : error-ResponseError) → it.reading ≡ Failed error
+    → next_event it ≡ Err error
+failed_answers it error is = next_turn it ∙ ap (λ reading. turned next_event (turn_at reading it)) is
+
+pub ended_answers : (it : Exchange) (trailers : headers-Headers) → it.reading ≡ Ended trailers
+    → next_event it ≡ Ok (some (exchange-Event.End trailers), it)
+ended_answers it trailers is = next_turn it ∙ ap (λ reading. turned next_event (turn_at reading it)) is
+
+-- After an error no call answers an event, whatever a caller does.
+pub error_stays : {it last : Exchange} {content : List ℕ} {closes : Bool} {events : List exchange-Event}
+    (error : error-ResponseError)
+    → Uses it last content closes events → it.reading ≡ Failed error
+    → (events ≡ []) × (last.reading ≡ Failed error)
+error_stays error idle is = (refl, is)
+error_stays error (receives part next_is uses) is =
+    error_stays error uses (ap (λ (it : Exchange). it.reading) next_is ∙ is)
+error_stays error (ends next_is uses) is =
+    error_stays error uses (ap (λ (it : Exchange). it.reading) next_is ∙ is)
+error_stays {it = it} error (asks {next = next} {events = events} answer says uses) is =
+    let says : Answers (Err error) it answer next =
+      subst (λ outcome. Answers outcome it answer next) (failed_answers it error is) says in
+    let (none_later, failed) = error_stays error uses says.1 in
+    (ap (λ answer. told answer ++ events) says.0 ∙ none_later, failed)
+
+-- The end comes again at each later call.
+pub end_stays : (it next : Exchange) (trailers : headers-Headers)
+    → next_event it ≡ Ok (some (exchange-Event.End trailers), next)
+    → next_event next ≡ Ok (some (exchange-Event.End trailers), next)
+end_stays it next trailers is = ended_answers next trailers (subst (OutcomeKeeps it) is (next_keeps it)).1
+
+-- More bytes are due only while the server has not closed its side.
+pub waits_open : (it next : Exchange) → next_event it ≡ Ok (none, next) → it.is_closed ≡ false
+waits_open it next is = (subst (OutcomeKeeps it) is (next_keeps it)).1
+
+-- ---- Where the bytes are cut
+
+-- A caller hands over no bytes once the server has closed its side.
+abbrev MayCome : Exchange → (content : List ℕ) → Type 0
+MayCome it content = (it.is_closed ≡ false) ⊎ (content ≡ [])
+
+none_came : (it : Exchange) → arrived it [] false ≡ it
+none_came it = λ i. record it {
+  inbox = record { text = append-nil it.inbox.text i; has_received = or-false it.inbox.has_received i };
+  is_closed = or-false it.is_closed i
+}
+
+came_later : (it : Exchange) (part content : List ℕ) (closes : Bool)
+    → arrived (received it part) content closes ≡ arrived it (part ++ content) closes
+came_later it [] content closes = refl
+came_later it (x ∷ part) content closes = λ i. record it {
+  inbox = record {
+    text = append_assoc it.inbox.text (x ∷ part) content i;
+    has_received = sym (or-true it.inbox.has_received) i
+  };
+  is_closed = it.is_closed || closes
+}
+
+closed_later : (it : Exchange) (closes : Bool) → arrived (closed it) [] closes ≡ arrived it [] true
+closed_later it closes = λ i. record (arrived it [] true) { is_closed = sym (or-true it.is_closed) i }
+
+none_after_close : (it : Exchange) (closes : Bool) → it.is_closed ≡ true → arrived it [] closes ≡ it
+none_after_close it closes is_closed = λ i. record it {
+  inbox = record { text = append-nil it.inbox.text i; has_received = or-false it.inbox.has_received i };
+  is_closed = (ap (λ is_it. is_it || closes) is_closed ∙ sym is_closed) i
+}
+
+came_longer : (it : Exchange) (content : List ℕ) (closes : Bool) → MayCome it content
+    → LongerOutcome content closes (next_event it) (next_event (arrived it content closes))
+came_longer it content closes (inl is_open) = next_longer content closes it is_open
+came_longer it content closes (inr none_came) =
+    subst (λ content. LongerOutcome content closes (next_event it) (next_event (arrived it content closes)))
+      (sym none_came) (by_bool it.is_closed
+        (λ is_closed. subst (λ now. LongerOutcome [] closes (next_event it) (next_event now))
+          (sym (none_after_close it closes is_closed)) (by_outcome is_closed (next_event it) (next_keeps it)))
+        (next_longer [] closes it))
+  where
+  by_outcome : it.is_closed ≡ true → (outcome : Outcome) → OutcomeKeeps it outcome
+      → LongerOutcome [] closes outcome outcome
+  by_outcome is_closed (Err error) _ = refl
+  by_outcome is_closed (Ok (event, next)) (keeps, settled) =
+      by_event event settled (sym (none_after_close next closes (keeps.same_end ∙ is_closed)))
+    where
+    by_event : (event : Option exchange-Event) → Settled it next event → next ≡ arrived next [] closes
+        → LongerOutcome [] closes (Ok (event, next)) (Ok (event, next))
+    by_event none is_open _ = absurd (grind only (is_open, is_closed))
+    by_event (some (exchange-Event.Body content)) _ same =
+        ([], next, (λ i. Ok (some (exchange-Event.Body (sym (append-nil content) i)), next)), inl (refl, same))
+    by_event (some (Interim response)) _ same = ap (λ now. Ok (some (Interim response), now)) same
+    by_event (some (exchange-Event.Response response)) _ same =
+        ap (λ now. Ok (some (exchange-Event.Response response), now)) same
+    by_event (some (exchange-Event.End trailers)) _ same =
+        ap (λ now. Ok (some (exchange-Event.End trailers), now)) same
+
+reads_alike : {it other : Exchange} {events : List exchange-Event} {outcome : Outcome}
+    → next_event it ≡ next_event other → ReadsTo other events outcome → ReadsTo it events outcome
+reads_alike same (stops outcome is stop) = stops outcome (same ∙ is) stop
+reads_alike same (gives_on event is on rest) = gives_on event (same ∙ is) on rest
+
+bytes_joined : (content part : List ℕ) (events : List exchange-Event)
+    → by_byte (exchange-Event.Body (content ++ part)) ++ events
+      ≡ by_byte (exchange-Event.Body content) ++ (by_byte (exchange-Event.Body part) ++ events)
+bytes_joined [] part events = refl
+bytes_joined (x ∷ content) part events =
+    ap (λ rest. exchange-Event.Body [ x ] ∷ rest) (bytes_joined content part events)
+
+-- What one call answers, and what the exchange after it reads, is what the exchange reads that has it all.
+answer_longer : (it next : Exchange) (event : Option exchange-Event) (content : List ℕ) (closes : Bool)
+    (events : List exchange-Event) (outcome : Outcome)
+    → Settled it next event
+    → LongerOutcome content closes (Ok (event, next)) (next_event (arrived it content closes))
+    → ReadsTo (arrived next content closes) events outcome
+    → ReadsTo (arrived it content closes) (told (Ok event) ++ events) outcome
+answer_longer it next none content closes events outcome _ long rest = reads_alike long rest
+answer_longer it next (some (exchange-Event.End trailers)) content closes events outcome ended long rest =
+    reads_alike (long ∙ sym (ended_answers (arrived next content closes) trailers ended)) rest
+answer_longer it next (some (Interim response)) content closes events outcome _ long rest =
+    gives_on (Interim response) long (λ stop. stop) rest
+answer_longer it next (some (exchange-Event.Response response)) content closes events outcome _ long rest =
+    gives_on (exchange-Event.Response response) long (λ stop. stop) rest
+answer_longer it next (some (exchange-Event.Body given)) content closes events outcome _ (part, last, long, way) rest =
+    elim way [
+      | inl (none_more, same) ↦
+          let whole : given ++ part ≡ given = ap (λ part. given ++ part) none_more ∙ append-nil given in
+          gives_on (exchange-Event.Body given)
+            (long ∙ (λ i. Ok (some (exchange-Event.Body (whole i)), same i))) (λ stop. stop) rest
+      | inr on ↦ by_next on rest
+    ]
+  where
+  by_next : {events : List exchange-Event} {outcome : Outcome}
+      → next_event (arrived next content closes) ≡ Ok (some (exchange-Event.Body part), last)
+      → ReadsTo (arrived next content closes) events outcome
+      → ReadsTo (arrived it content closes) (by_byte (exchange-Event.Body given) ++ events) outcome
+  by_next on (stops outcome is stop) = absurd (subst Stops (sym is ∙ on) stop)
+  by_next {outcome = outcome} on (gives_on {next = after} {events = events} event is _ rest) =
+      let same : Ok (some event, after) ≡ Ok (some (exchange-Event.Body part), last) = sym is ∙ on in
+      let same_event : event ≡ exchange-Event.Body part = grind only same in
+      let same_next : after ≡ last = grind only same in
+      subst (λ events. ReadsTo (arrived it content closes) events outcome)
+        (bytes_joined given part events
+          ∙ ap (λ event. by_byte (exchange-Event.Body given) ++ (by_byte event ++ events)) (sym same_event))
+        (gives_on (exchange-Event.Body (given ++ part)) long (λ stop. stop)
+          (subst (λ now. ReadsTo now events outcome) same_next rest))
+
+-- Whatever parts the bytes come in, and whenever a caller asks between them: the answers, and those that the exchange
+-- still gives, are those of an exchange that got all bytes at once.
+pub any_cut : {old new : Exchange} {content : List ℕ} {closes : Bool} {events rest : List exchange-Event}
+    {outcome : Outcome}
+    → MayCome old content → Uses old new content closes events → ReadsTo new rest outcome
+    → ReadsTo (arrived old content closes) (events ++ rest) outcome
+any_cut {old = old} {rest = rest} {outcome = outcome} _ idle reads_on =
+    subst (λ it. ReadsTo it rest outcome) (sym (none_came old)) reads_on
+any_cut {old = old} {closes = closes} {events = events} {rest = rest} {outcome = outcome} may
+    (receives {next = next} {content = content} part is uses) reads_on =
+    subst (λ it. ReadsTo it (events ++ rest) outcome)
+      (ap (λ it. arrived it content closes) is ∙ came_later old part content closes)
+      (any_cut (may_next may) uses reads_on)
+  where
+  may_next : MayCome old (part ++ content) → MayCome next content
+  may_next (inl is_open) = inl (ap (λ (it : Exchange). it.is_closed) is ∙ is_open)
+  may_next (inr none_left) = inr (second part none_left)
+    where
+    second : (part : List ℕ) → part ++ content ≡ [] → content ≡ []
+    second [] is = is
+    second (x ∷ part) is = absurd (grind only is)
+any_cut {old = old} {events = events} {rest = rest} {outcome = outcome} _ (ends {closes = closes} is uses) reads_on =
+    subst (λ it. ReadsTo it (events ++ rest) outcome)
+      (ap (λ it. arrived it [] closes) is ∙ closed_later old closes)
+      (any_cut (inr refl) uses reads_on)
+any_cut {old = old} {new = new} {content = content} {closes = closes} {rest = rest} {outcome = outcome} may
+    (asks {next = next} {events = events} answer says uses) reads_on =
+    by_outcome (next_event old) refl says (next_keeps old) (came_longer old content closes may)
+      (λ may_next. any_cut may_next uses reads_on)
+  where
+  Goal : List exchange-Event → Type 0
+  Goal events = ReadsTo (arrived old content closes) events outcome
+
+  failed : (error : error-ResponseError) → new.reading ≡ Failed error → {rest : List exchange-Event}
+      → {outcome : Outcome} → ReadsTo new rest outcome → (rest ≡ []) × (outcome ≡ Err error)
+  failed error is (stops outcome same _) = (refl, sym same ∙ failed_answers new error is)
+  failed error is (gives_on event same _ _) = absurd (grind only (sym same ∙ failed_answers new error is))
+
+  by_outcome : (reached : Outcome) → next_event old ≡ reached → Answers reached old answer next
+      → OutcomeKeeps old reached
+      → LongerOutcome content closes reached (next_event (arrived old content closes))
+      → (MayCome next content → ReadsTo (arrived next content closes) (events ++ rest) outcome)
+      → Goal ((told answer ++ events) ++ rest)
+  by_outcome (Err error) _ says _ long _ =
+      let (none_later, ended) = error_stays error uses says.1 in
+      let (none_left, same) = failed error ended reads_on in
+      let nothing : (told answer ++ events) ++ rest ≡ [] =
+        λ i. (told (says.0 i) ++ none_later i) ++ none_left i in
+      subst Goal (sym nothing) (stops outcome (long ∙ sym same) (subst Stops (sym same) tt))
+  by_outcome (Ok (event, after)) _ says (keeps, settled) long later =
+      let may_next : MayCome next content = elim may [
+        | inl is_open ↦ inl (ap (λ (it : Exchange). it.is_closed) says.1 ∙ keeps.same_end ∙ is_open)
+        | inr none_left ↦ inr none_left
+      ] in
+      let whole = answer_longer old after event content closes (events ++ rest) outcome settled long
+        (subst (λ it. ReadsTo (arrived it content closes) (events ++ rest) outcome) says.1 (later may_next)) in
+      subst Goal (ap (λ answer. told answer ++ (events ++ rest)) (sym says.0)
+        ∙ sym (append_assoc (told answer) events rest)) whole
+
+reads_once : {it : Exchange} {events others : List exchange-Event} {outcome other : Outcome}
+    → ReadsTo it events outcome → ReadsTo it others other → (events ≡ others) × (outcome ≡ other)
+reads_once (stops outcome is _) (stops other is' _) = (refl, sym is ∙ is')
+reads_once (stops outcome is stop) (gives_on event is' on _) = absurd (on (subst Stops (sym is ∙ is') stop))
+reads_once (gives_on event is on _) (stops other is' stop) = absurd (on (subst Stops (sym is' ∙ is) stop))
+reads_once (gives_on {next = next} {events = events} event is _ rest)
+    (gives_on {next = next'} {events = events'} {outcome = outcome'} event' is' _ rest') =
+    let same : Ok (some event, next) ≡ Ok (some event', next') = sym is ∙ is' in
+    let same_event : event ≡ event' = grind only same in
+    let same_next : next' ≡ next = grind only same in
+    let (later, end) = reads_once rest (subst (λ it. ReadsTo it events' outcome') same_next rest') in
+    ((λ i. by_byte (same_event i) ++ later i), end)
+
+-- So two callers of one stream learn the same, wherever each cuts it, and their exchanges end the same.
+pub cut_anywhere : {it one two : Exchange} {content : List ℕ} {closes : Bool} {events others : List exchange-Event}
+    → it.is_closed ≡ false
+    → Uses it one content closes events → Stops (next_event one)
+    → Uses it two content closes others → Stops (next_event two)
+    → (events ≡ others) × (next_event one ≡ next_event two)
+cut_anywhere {events = events} {others = others} is_open first end second end' =
+    let (same, same_end) =
+      reads_once (any_cut (inl is_open) first (stops _ refl end)) (any_cut (inl is_open) second (stops _ refl end')) in
+    (sym (append-nil events) ∙ same ∙ append-nil others, same_end)
