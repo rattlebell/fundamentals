@@ -32,8 +32,8 @@ the lawful `BTreeMap<String, _>`, of simple types or of such types again.
   allows its depth. The exceptions are a `Some` or a `Patch::Value` of what is written as null, which comes back as
   null, a member of a map that is left out, and an `f32` that is NaN.
 - What is read from a text nests no deeper than the limit.
-- Which input gives which error: a value of another kind, an integer out of range, the first element or member at fault
-  with its index or key in the path, a repeated key, and a list of another length than the tuple.
+- Which input gives which error: a value of another kind, an integer out of range, the first element of a list or member
+  of a map at fault with its index or key in the path, a repeated key, and a list of another length than the tuple.
 
 Not proven:
 
