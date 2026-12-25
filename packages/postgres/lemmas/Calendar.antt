@@ -1,1 +1,814 @@
 -- What the proofs of this package know of the words in `specs/Calendar.antt`, and the laws of days and instants.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Numbers.Decimal use few_digits, is_numeral
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Lemmas.Text.Str use test_ascii
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.core.specs.Numbers.Decimal use of_natural, value_after
+from Rattle.core.specs.Numbers.FloatDigits use last_digits
+from Rattle.core.specs.Numbers.Int use power
+from Rattle.core.specs.Text.Char use is_ascii_digit
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__datetime.specs.Calendar use
+    IsDate, date_checks, day_number, days_before_month, days_before_year, is_leap, last_day
+from Rattle.rattlebell__datetime.specs.Checks use checked
+from Rattle.rattlebell__datetime.specs.Instant use DateTime, IsFromUnix, IsInstant, date_time, unix_day, unix_seconds
+from Rattle.rattlebell__datetime.specs.Lemmas.Digits use leading_digit, next_digit
+from Rattle.rattlebell__datetime.specs.Lemmas.Laws use in_range, is_date, one_date, passes_date
+from Rattle.rattlebell__datetime.specs.Lemmas.Years use div_100, div_4, floor_div_split, floor_div_unique, next_year
+from Rattle.rattlebell__datetime.specs.Rfc3339 use digits_worth, fraction, fraction_digits
+from Rattle.rattlebell__datetime.types use datetime-RangeError as RangeError, field_error-FieldError as FieldError
+from Rattle.rattlebell__postgres.specs.Calendar use
+    Counted, IsDay, IsMoment, civil_of, clock_digits, cut_era, cut_offset, date_digits, date_time_of, dates, day_digits,
+    day_fields, epoch, era_of, era_text, instant_text, instant_to_date_time, instants, is_finite, microseconds_of_day,
+    month_and_day, new_date, number_below, of_binary, of_text, on_date, read_clock, read_day, read_fraction,
+    read_instant, read_time, time_digits, to_binary, to_text, two_digit_number, year_in_era, year_month_day, year_of
+from Rattle.rattlebell__postgres.specs.Lemmas.Texts use cut_first, cut_free, number_is
+from Rattle.rattlebell__postgres.specs.Texts use are_digits, cut_at, number_of, padded
+from Rattle.std.specs.System.Io.Streams use lacks
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use
+    floor_div, magnitude, modulo, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from RattleIntegers.Proofs.Integer use integers
+from RattleIntegers.Proofs.Modulo use modulo-lt
+from RattleLanguage.Options use all
+from native.Bool use eqb, ltb
+from native.List use drop, length, length-append, take, take-append-drop
+from native.Nat use
+    div-add-mod', mod-eq_of_lt, mod-lt, mul-add-mod_self_right, mul-div-mul_right, one-le-pow, pow-add, pow-suc
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- A day and its date
+
+-- The days before a year are its share of the 146097 days of 400 years, to less than two days.
+near_share : (year : ℤ) →
+    let before = year -ℤ pos 1 in
+    before *ℤ pos 146097 -ℤ pos 700 ≤ℤ days_before_year year *ℤ pos 400
+      × days_before_year year *ℤ pos 400 ≤ℤ before *ℤ pos 146097 +ℤ pos 396
+near_share year =
+    let before = year -ℤ pos 1 in
+    grind only (integers, div_4 before, div_100 before, floor_div_split before 400 omega, modulo-lt 400 omega before)
+
+pub year_holds : (day : ℤ) →
+    days_before_year (year_of day) ≤ℤ day +ℤ pos 719162
+      × day +ℤ pos 719162 <ℤ days_before_year (year_of day +ℤ pos 1)
+year_holds day =
+    let since = (day +ℤ pos 719162) *ℤ pos 400 in
+    let guess = floor_div since 146097 +ℤ pos 1 in
+    grind only (integers, floor_div_split since 146097 omega, modulo-lt 146097 omega since, near_share (guess -ℤ pos 1),
+      near_share guess, near_share (guess +ℤ pos 1), near_share (guess +ℤ pos 1 +ℤ pos 1))
+
+year_length : (year : ℤ) → days_before_month year 13 ≡ 365 + cond (is_leap year) 1 0
+year_length year = grind_qf
+
+-- The day of the year that a month and its day are stays the same, from month to month.
+walk_holds : (more : ℕ) (year : ℤ) (month day : ℕ) → month + more ≡ 12 → 1 ≤ month → 1 ≤ day
+    → days_before_month year month + day ≤ 365 + cond (is_leap year) 1 0
+    → let (month', day') = month_and_day more year month day in
+      IsDate year month' day' × (days_before_month year month' + day' ≡ days_before_month year month + day)
+walk_holds _ year zero day last low day_low fits = absurd (omega only low)
+walk_holds zero year (suc month) day last low day_low fits =
+    let is_last : month ≡ 11 = omega only last in
+    grind only (is_last, year_length year, day_low, fits)
+walk_holds (suc more) year (suc month) day last low day_low fits =
+    grind only (last, low, day_low, fits,
+      λ (over : last_day year (suc month) < day).
+        walk_holds more year (suc (suc month)) (day - last_day year (suc month)) (omega only last) omega
+          (omega only over)
+          (grind only (fits, over)))
+
+pub civil_holds : (day : ℤ) →
+    let (year, month, day') = civil_of day in
+    IsDate year month day' × (day_number year month day' ≡ day)
+civil_holds day =
+    let year = year_of day in
+    let in_year = magnitude (day -ℤ day_number year 1 1) + 1 in
+    let held = year_holds day in
+    let next = next_year year in
+    let counted : days_before_year year +ℤ pos in_year ≡ day +ℤ pos 719163 = grind only (integers, held) in
+    let (is_date, same) = walk_holds 11 year 1 in_year omega omega omega (grind only (integers, held, next, counted)) in
+    (is_date, grind only (integers, same, counted))
+
+-- So a date of this day is the one `civil_of` gives.
+pub civil_once : (day year : ℤ) (month day' : ℕ) → IsDate year month day' → day_number year month day' ≡ day
+    → (year, month, day') ≡ civil_of day
+civil_once day year month day' is_date counted =
+    let (held, same) = civil_holds day in
+    let (year_is, month_is, day_is) =
+      one_date year (civil_of day).0 month day' (civil_of day).1 (civil_of day).2 is_date held (counted ∙ sym same) in
+    grind only (year_is, month_is, day_is)
+
+-- ---- What `packages/datetime` makes of a day and of an instant
+
+day_and_second : (day : ℤ) (second : ℕ) → second < 86400 →
+    (floor_div (day *ℤ pos 86400 +ℤ pos second) 86400 ≡ day)
+      × (modulo (day *ℤ pos 86400 +ℤ pos second) 86400 ≡ second)
+day_and_second day second small =
+    let seconds = day *ℤ pos 86400 +ℤ pos second in
+    let day_is = floor_div_unique seconds day 86400 second small refl in
+    (day_is, grind only (integers, day_is, floor_div_split seconds 86400 omega))
+
+-- Seconds that `from_unix` refuses fall on a day of no year from 0 to 9999.
+outside_years : (seconds : ℤ) (nanosecond : ℕ) (error : RangeError)
+    → nanosecond < 10 ^ 9
+    → IsFromUnix seconds nanosecond (Err error)
+    → (year : ℤ) (month day : ℕ) → IsDate year month day → day_number year month day ≡ floor_div seconds 86400
+    → on_date (year, month, day) (modulo seconds 86400) nanosecond ≡ none
+outside_years _ _ _ _ _ (negsuc _) _ _ _ _ = refl
+outside_years seconds nanosecond error small refused (pos year) month day date counted =
+    let second = modulo seconds 86400 in
+    let at = date_time year month day (second / 3600) (second / 60 % 60) (second % 60) nanosecond in
+    let below = modulo-lt 86400 omega seconds in
+    let clock : second / 3600 * 3600 + second / 60 % 60 * 60 + second % 60 ≡ second = omega only below in
+    let same : unix_seconds at ≡ seconds =
+      grind only (integers, counted, clock, floor_div_split seconds 86400 omega) in
+    let never : year ≤ 9999 → ⊥ = λ fits.
+      let is_instant : IsInstant at = (fits, date, omega only below, omega, omega, small) in
+      grind only (in_range at is_instant, same, small, refused) in
+    grind only never
+
+-- `date_time_of` as the word for each result that `IsFromUnix` allows.
+pub from_unix_is : (seconds : ℤ) (nanosecond : ℕ) (made : Result DateTime RangeError)
+    → nanosecond < 10 ^ 9
+    → IsFromUnix seconds nanosecond made
+    → elim made [ Ok at ↦ some at | Err _ ↦ none ]
+      ≡ date_time_of (floor_div seconds 86400) (modulo seconds 86400) nanosecond
+from_unix_is seconds nanosecond (Ok at) small (is_instant, seconds_are, nanosecond_is) =
+    let (year, date, hour, minute, second, _) = is_instant in
+    let of_day = at.hour * 3600 + at.minute * 60 + at.second in
+    let (day_is, second_is) = day_and_second (unix_day at) of_day (omega only (hour, minute, second)) in
+    let split_day : floor_div seconds 86400 ≡ unix_day at = ap (λ it. floor_div it 86400) (sym seconds_are) ∙ day_is in
+    let split_second : modulo seconds 86400 ≡ of_day = ap (λ it. modulo it 86400) (sym seconds_are) ∙ second_is in
+    let civil_is = civil_once (unix_day at) (pos at.year) at.month at.day date refl in
+    let hour_is : of_day / 3600 ≡ at.hour = omega only (minute, second) in
+    let minute_is : of_day / 60 % 60 ≡ at.minute = omega only (minute, second) in
+    let last_is : of_day % 60 ≡ at.second = omega only second in
+    let written : some at ≡ on_date (pos at.year, at.month, at.day) of_day nanosecond =
+      grind only (year, hour_is, minute_is, last_is, nanosecond_is) in
+    written ∙ ap (λ it. on_date it of_day nanosecond) civil_is
+      ∙ ap (λ it. date_time_of it of_day nanosecond) (sym split_day)
+      ∙ ap (λ it. date_time_of (floor_div seconds 86400) it nanosecond) (sym split_second)
+from_unix_is seconds nanosecond (Err error) small refused =
+    let day = floor_div seconds 86400 in
+    let (date, counted) = civil_holds day in
+    let (year, month, day') = civil_of day in
+    sym (outside_years seconds nanosecond error small refused year month day' date counted)
+
+-- The seconds from 1970 of the microseconds from 2000, with what is left of a second.
+seconds_split : (microseconds : ℤ) →
+    let seconds = floor_div microseconds 1000000 +ℤ pos 946684800 in
+    let left = modulo microseconds microseconds_of_day in
+    (floor_div seconds 86400 ≡ floor_div microseconds microseconds_of_day +ℤ epoch)
+      × (modulo seconds 86400 ≡ left / 10 ^ 6) × (modulo microseconds 1000000 ≡ left % 10 ^ 6)
+seconds_split microseconds =
+    let seconds = floor_div microseconds 1000000 +ℤ pos 946684800 in
+    let day = floor_div microseconds microseconds_of_day in
+    let left = modulo microseconds microseconds_of_day in
+    let below : left < microseconds_of_day = modulo-lt microseconds_of_day omega microseconds in
+    let whole = floor_div_split microseconds microseconds_of_day omega in
+    let second_is : floor_div microseconds 1000000 ≡ day *ℤ pos 86400 +ℤ pos (left / 10 ^ 6) =
+      floor_div_unique microseconds _ 1000000 (left % 10 ^ 6) omega (grind only (integers, whole)) in
+    let left_is : modulo microseconds 1000000 ≡ left % 10 ^ 6 =
+      grind only (integers, whole, second_is, floor_div_split microseconds 1000000 omega) in
+    let seconds_are : seconds ≡ (day +ℤ epoch) *ℤ pos 86400 +ℤ pos (left / 10 ^ 6) = grind only (integers, second_is) in
+    let (day_is, of_day) = day_and_second (day +ℤ epoch) (left / 10 ^ 6) (omega only below) in
+    (ap (λ it. floor_div it 86400) seconds_are ∙ day_is, ap (λ it. modulo it 86400) seconds_are ∙ of_day, left_is)
+
+-- No year of an infinity is one of 0 to 9999.
+within_instants : (microseconds : ℤ) → IsMoment microseconds →
+    let left = modulo microseconds microseconds_of_day in
+    date_time_of (floor_div microseconds microseconds_of_day +ℤ epoch) (left / 10 ^ 6) (left % 10 ^ 6 * 1000)
+      ≡ instant_to_date_time microseconds
+within_instants microseconds (inl (low, high)) =
+    let finite : is_finite instants microseconds ≡ true = grind only (integers, low, high) in
+    rw finite refl
+within_instants microseconds (inr (inl first)) = rw first refl
+within_instants microseconds (inr (inr last)) = rw last refl
+
+pub instant_from_unix : (microseconds : ℤ) (made : Result DateTime RangeError)
+    → IsMoment microseconds
+    → IsFromUnix (floor_div microseconds 1000000 +ℤ pos 946684800) (modulo microseconds 1000000 * 1000) made
+    → elim made [ Ok at ↦ some at | Err _ ↦ none ] ≡ instant_to_date_time microseconds
+instant_from_unix microseconds made is_moment from =
+    let (day_is, second_is, left_is) = seconds_split microseconds in
+    let small : modulo microseconds 1000000 * 1000 < 10 ^ 9 =
+      omega only (modulo-lt 1000000 omega microseconds) in
+    from_unix_is _ _ made small from ∙ rw (day_is, second_is, left_is) (within_instants microseconds is_moment)
+
+-- ---- The digits of a text
+
+pub two_digits_small : (text : List ℕ) (number : ℕ) → two_digit_number text ≡ some number → number < 100
+two_digits_small [] number is = absurd (grind only is)
+two_digits_small (_ ∷ []) number is = absurd (grind only is)
+two_digits_small (first ∷ second ∷ []) number is = grind only is
+two_digits_small (_ ∷ _ ∷ _ ∷ _) number is = absurd (grind only is)
+
+-- Digits after others move those up by as many places.
+moved_up : (earlier : ℕ) (text : List ℕ) →
+    value_after earlier text ≡ earlier * 10 ^ length text + value_after 0 text
+moved_up earlier [] = omega
+moved_up earlier (byte ∷ rest) =
+    grind only (pow-suc 10 (length rest), moved_up (earlier * 10 + (byte - 48)) rest, moved_up (byte - 48) rest)
+
+value_small : (text : List ℕ) → are_digits text ≡ true → value_after 0 text < 10 ^ length text
+value_small [] _ = omega
+value_small (byte ∷ rest) digits =
+    grind only (digits, pow-suc 10 (length rest), moved_up (byte - 48) rest, value_small rest (grind only digits))
+
+-- The digits of a fraction are worth their number, with a zero for each place that is missing.
+worth_of : (places : ℕ) (text : List ℕ) → are_digits text ≡ true → length text ≤ suc places
+    → digits_worth (10 ^ places) text ≡ value_after 0 text * 10 ^ (suc places - length text)
+unfolding digits_worth
+worth_of _ [] _ _ = omega
+worth_of zero (byte ∷ []) digits _ = grind only digits
+worth_of zero (_ ∷ _ ∷ _) _ short = absurd (grind only short)
+worth_of (suc places) (byte ∷ rest) digits short =
+    let fits : length rest ≤ suc places = grind only short in
+    let tenth : 10 ^ suc places / 10 ≡ 10 ^ places = omega only (pow-suc 10 places) in
+    let whole : length rest + (suc places - length rest) ≡ suc places = omega only fits in
+    let joined : 10 ^ length rest * 10 ^ (suc places - length rest) ≡ 10 ^ suc places =
+      sym (pow-add 10 (length rest) (suc places - length rest)) ∙ ap (λ it. 10 ^ it) whole in
+    let later = worth_of places rest (grind only digits) fits in
+    grind only (digits, tenth, joined, later, moved_up (byte - 48) rest)
+
+pub power_of_ten : (count : ℕ) → power (pos 10) count ≡ pos (10 ^ count)
+power_of_ten zero = refl
+power_of_ten (suc count) = grind only (integers, pow-suc 10 count, power_of_ten count)
+
+-- While a digit of a fraction is left, so is a place for it.
+pub next_place : (places rest place : ℕ) → rest < 10 ^ places → place ≡ 10 ^ places / 10 → (rest ≡ 0 → ⊥)
+    → (after : ℕ) × (rest / place < 10) × rest % place < 10 ^ after × (place / 10 ≡ 10 ^ after / 10)
+      × (fraction_digits places rest ≡ (48 + rest / place) ∷ fraction_digits after (rest % place))
+next_place zero rest _ small _ is_left = absurd (is_left (omega only small))
+next_place (suc after) rest place small is is_left =
+    let place_is : place ≡ 10 ^ after = omega only (is, pow-suc 10 after) in
+    (after, grind only (place_is, leading_digit after rest small),
+      grind only (place_is, mod-lt rest (one-le-pow after 10 omega)), ap (λ it. it / 10) place_is,
+      grind only (place_is, next_digit after rest is_left))
+
+pub fraction_worth : (text : List ℕ) (number : ℕ) → are_digits text ≡ true → number_of text ≡ some number
+    → length text ≤ 6
+    → (read_fraction text ≡ some (number * 10 ^ (6 - length text))) × number * 10 ^ (6 - length text) < 10 ^ 6
+fraction_worth [] number _ is _ = absurd (grind only is)
+fraction_worth (first ∷ rest) number digits is short =
+    let text = first ∷ rest in
+    let places : length text + (6 - length text) ≡ 6 = omega only short in
+    let joined : 10 ^ length text * 10 ^ (6 - length text) ≡ 10 ^ 6 =
+      sym (pow-add 10 (length text) (6 - length text)) ∙ ap (λ it. 10 ^ it) places in
+    (grind only (is, digits, short, worth_of 5 text digits short),
+      grind only (is, digits, joined, value_small text digits))
+
+-- ---- The bytes of a written text
+
+all_joined : (test : ℕ → Bool) (front back : List ℕ)
+    → all test front ≡ true → all test back ≡ true → all test (front ++ back) ≡ true
+all_joined _ [] _ _ holds = holds
+all_joined test (_ ∷ front) back held holds = grind only (held, all_joined test front back (grind only held) holds)
+
+-- A test that every digit passes.
+abbrev OfDigits : (test : ℕ → Bool) → Type 0
+OfDigits test = (byte : ℕ) → is_ascii_digit byte ≡ true → test byte ≡ true
+
+digits_pass : (test : ℕ → Bool) (text : List ℕ) → OfDigits test → are_digits text ≡ true → all test text ≡ true
+digits_pass _ [] _ _ = refl
+digits_pass test (byte ∷ text) passes digits =
+    grind only (digits, passes byte (grind only digits), digits_pass test text passes (grind only digits))
+
+abbrev is_other : (byte : ℕ) → ℕ → Bool
+is_other byte it = not (eqb it byte)
+
+other_digits : (byte : ℕ) → is_ascii_digit byte ≡ false → OfDigits (is_other byte)
+other_digits byte no_digit it digit = grind only (no_digit, digit)
+
+lacks_all : (byte : ℕ) (text : List ℕ) → all (is_other byte) text ≡ true → lacks byte text ≡ true
+lacks_all _ [] _ = refl
+lacks_all byte (_ ∷ text) others = grind only (others, lacks_all byte text (grind only others))
+
+digits_lack : (byte : ℕ) (text : List ℕ) → is_ascii_digit byte ≡ false → are_digits text ≡ true
+    → lacks byte text ≡ true
+digits_lack byte text no_digit digits =
+    lacks_all byte text (digits_pass (is_other byte) text (other_digits byte no_digit) digits)
+
+abbrev is_ascii : ℕ → Bool
+is_ascii byte = ltb byte 128
+
+ascii_digits : OfDigits is_ascii
+ascii_digits byte digit = grind only digit
+
+ascii_utf8 : (text : List ℕ) → all is_ascii text ≡ true → is_utf8 text ≡ true
+ascii_utf8 [] _ = refl
+ascii_utf8 (byte ∷ text) small =
+    test_ascii byte text (grind only small) ∙ ascii_utf8 text (grind only small)
+
+abbrev begins_with_digit : List ℕ → Bool
+begins_with_digit [] = false
+begins_with_digit (byte ∷ _) = is_ascii_digit byte
+
+begins_joined : (front back : List ℕ) → are_digits front ≡ true → 1 ≤ length front
+    → begins_with_digit (front ++ back) ≡ true
+begins_joined [] _ _ is_long = absurd (omega only is_long)
+begins_joined (_ ∷ _) _ digits _ = grind only digits
+
+-- ---- A number reads back from its digits
+
+value_joined : (earlier : ℕ) (front back : List ℕ)
+    → value_after earlier (front ++ back) ≡ value_after (value_after earlier front) back
+value_joined _ [] _ = refl
+value_joined earlier (byte ∷ front) back = value_joined (earlier * 10 + (byte - 48)) front back
+
+left_over : (above part left : ℕ) → left < part → (above * part + left) % part ≡ left
+left_over above part left small = mul-add-mod_self_right above part left ∙ mod-eq_of_lt small
+
+one_more_digit : (count n : ℕ) → n % 10 ^ suc count ≡ n / 10 % 10 ^ count * 10 + n % 10
+one_more_digit count n =
+    let above = n / 10 / 10 ^ count in
+    let left = n / 10 % 10 ^ count * 10 + n % 10 in
+    let small : left < 10 ^ suc count =
+      omega only (pow-suc 10 count, mod-lt (n / 10) (one-le-pow count 10 omega), mod-lt n {m = 10} omega) in
+    let whole : n ≡ above * 10 ^ suc count + left =
+      grind only (pow-suc 10 count, div-add-mod' n 10, div-add-mod' (n / 10) (10 ^ count)) in
+    ap (λ it. it % 10 ^ suc count) whole ∙ left_over above (10 ^ suc count) left small
+
+last_digits_hold : (count earlier n : ℕ) →
+    (are_digits (last_digits count n) ≡ true) × (length (last_digits count n) ≡ count)
+      × (value_after earlier (last_digits count n) ≡ earlier * 10 ^ count + n % 10 ^ count)
+last_digits_hold zero earlier n = (refl, refl, omega)
+last_digits_hold (suc count) earlier n =
+    let front = last_digits count (n / 10) in
+    let (digits, counted, worth) = last_digits_hold count earlier (n / 10) in
+    let split = one_more_digit count n in
+    (all_joined is_ascii_digit front [ 48 + n % 10 ] digits (grind only (mod-lt n {m = 10} omega)),
+      length-append front [ 48 + n % 10 ] ∙ omega only counted,
+      value_joined earlier front [ 48 + n % 10 ] ∙ grind only (worth, split, pow-suc 10 count))
+
+natural_holds : (n : ℕ) → (are_digits (of_natural n) ≡ true) × (1 ≤ length (of_natural n))
+    × (value_after 0 (of_natural n) ≡ n)
+natural_holds n = parts (of_natural n) ((number_is (of_natural n) n).1 (is_numeral n))
+  where
+    parts : (text : List ℕ) → number_of text ≡ some n
+        → (are_digits text ≡ true) × (1 ≤ length text) × (value_after 0 text ≡ n)
+    parts [] is = absurd (grind only is)
+    parts (_ ∷ _) is = (grind only is, omega, grind only is)
+
+number_worth : (text : List ℕ) → are_digits text ≡ true → 1 ≤ length text → number_of text ≡ some (value_after 0 text)
+number_worth [] _ is_long = absurd (omega only is_long)
+number_worth (_ ∷ _) digits _ = grind only digits
+
+abbrev IsPadded : (more n : ℕ) → List ℕ → Type 0
+IsPadded more n text = (are_digits text ≡ true) × (suc more ≤ length text) × (number_of text ≡ some n)
+
+parts_hold : (more n : ℕ) → IsPadded more n (of_natural (n / 10 ^ more) ++ last_digits more n)
+parts_hold more n =
+    let high = n / 10 ^ more in
+    let text = of_natural high ++ last_digits more n in
+    let (digits, some_digits, worth) = natural_holds high in
+    let (low_digits, counted, low_worth) = last_digits_hold more high n in
+    let all_digits = all_joined is_ascii_digit (of_natural high) (last_digits more n) digits low_digits in
+    let long : suc more ≤ length text =
+      omega only (length-append (of_natural high) (last_digits more n), some_digits, counted) in
+    let whole : value_after 0 text ≡ n =
+      value_joined 0 (of_natural high) (last_digits more n)
+        ∙ ap (λ it. value_after it (last_digits more n)) worth ∙ low_worth ∙ div-add-mod' n (10 ^ more) in
+    (all_digits, long, number_worth text all_digits (omega only long) ∙ ap (λ it. some it) whole)
+
+padded_holds : (more n : ℕ) → IsPadded more n (padded (suc more) n)
+padded_holds more n =
+    let one_less : more ≡ suc more - 1 = omega only in
+    subst (λ it. IsPadded more n (of_natural (n / 10 ^ it) ++ last_digits it n)) one_less (parts_hold more n)
+
+two_digits_hold : (n : ℕ) → n < 100 → (length (padded 2 n) ≡ 2) × (two_digit_number (padded 2 n) ≡ some n)
+two_digits_hold n small =
+    let (_, _, number) = padded_holds 1 n in
+    let one : of_natural (n / 10) ≡ [ 48 + n / 10 ] = few_digits 0 (n / 10) (omega only small) in
+    let two : length (padded 2 n) ≡ 2 = ap (λ it. length (it ++ last_digits 1 n)) one in
+    (two, grind only (two, number))
+
+below_read : (limit n : ℕ) → n < limit → limit ≤ 100 → number_below limit (padded 2 n) ≡ some n
+below_read limit n small fits = grind only (small, (two_digits_hold n (omega only (small, fits))).1)
+
+-- ---- A day reads back from its text
+
+date_passes : (test : ℕ → Bool) (year : ℤ) (month day : ℕ) → OfDigits test → test 45 ≡ true
+    → all test (date_digits (year, month, day)) ≡ true
+date_passes test year month day digits dash =
+    let years = padded 4 (year_in_era year) in
+    let pass = λ (more n : ℕ). digits_pass test (padded (suc more) n) digits (padded_holds more n).0 in
+    let mark : all test [ 45 ] ≡ true = grind only dash in
+    let of_month = all_joined test (years ++ [ 45 ]) (padded 2 month)
+      (all_joined test years [ 45 ] (pass 3 (year_in_era year)) mark) (pass 1 month) in
+    all_joined test (years ++ [ 45 ] ++ padded 2 month ++ [ 45 ]) (padded 2 day)
+      (all_joined test (years ++ [ 45 ] ++ padded 2 month) [ 45 ] of_month mark) (pass 1 day)
+
+day_passes : (test : ℕ → Bool) (day : ℤ) → OfDigits test → test 45 ≡ true → all test (day_digits day) ≡ true
+day_passes test day =
+    let date = civil_of (day +ℤ epoch) in
+    date_passes test date.0 date.1 date.2
+
+date_parts : (year : ℤ) (month day : ℕ) →
+    date_digits (year, month, day)
+      ≡ padded 4 (year_in_era year) ++ (45 ∷ (padded 2 month ++ (45 ∷ padded 2 day)))
+date_parts year month day =
+    let years = padded 4 (year_in_era year) in
+    append_assoc (years ++ [ 45 ] ++ padded 2 month) [ 45 ] (padded 2 day)
+      ∙ append_assoc (years ++ [ 45 ]) (padded 2 month) (45 ∷ padded 2 day)
+      ∙ append_assoc years [ 45 ] (padded 2 month ++ (45 ∷ padded 2 day))
+
+date_begins : (year : ℤ) (month day : ℕ) (back : List ℕ)
+    → begins_with_digit (date_digits (year, month, day) ++ back) ≡ true
+date_begins year month day back =
+    let digits = padded 4 (year_in_era year) in
+    let rest = 45 ∷ (padded 2 month ++ (45 ∷ padded 2 day)) in
+    let (are, long, _) = padded_holds 3 (year_in_era year) in
+    ap (λ it. begins_with_digit (it ++ back)) (date_parts year month day)
+      ∙ ap begins_with_digit (append_assoc digits rest back)
+      ∙ begins_joined digits (rest ++ back) are (omega only long)
+
+abbrev is_before_christ : (year : ℤ) → Bool
+is_before_christ (pos zero) = true
+is_before_christ (pos (suc _)) = false
+is_before_christ (negsuc _) = true
+
+drop_front : (front back : List ℕ) → drop (length front) (front ++ back) ≡ back
+drop_front [] _ = refl
+drop_front (_ ∷ front) back = drop_front front back
+
+take_front : (front back : List ℕ) → take (length front) (front ++ back) ≡ front
+take_front [] _ = refl
+take_front (byte ∷ front) back = ap (byte ∷◌) (take_front front back)
+
+marked : (text : List ℕ) → cut_era (text ++ bytes " BC") ≡ (text, true)
+marked text =
+    let front : length (text ++ bytes " BC") - 3 ≡ length text = omega only (length-append text (bytes " BC")) in
+    rw (front, drop_front text (bytes " BC"), take_front text (bytes " BC")) refl
+
+unmarked : (front : List ℕ) (last : ℕ) → last ≢ 67 → cut_era (front ++ [ last ]) ≡ (front ++ [ last ], false)
+unmarked front last other =
+    let text = front ++ [ last ] in
+    let start = length text - 3 in
+    let never : text_eq (drop start text) (bytes " BC") ≡ true → ⊥ = λ same.
+      let whole : text ≡ take start text ++ bytes " BC" =
+        sym (take-append-drop start text) ∙ ap (take start text ++◌) ((text_eq-eq _ _).0 same) in
+      other (last_is front (take start text) last whole) in
+    grind only never
+  where
+    last_is : (front other : List ℕ) (last : ℕ) → front ++ [ last ] ≡ other ++ bytes " BC" → last ≡ 67
+    last_is [] [] _ same = absurd (grind only same)
+    last_is [] (_ ∷ []) _ same = absurd (grind only same)
+    last_is [] (_ ∷ _ ∷ _) _ same = absurd (grind only same)
+    last_is (_ ∷ []) [] _ same = absurd (grind only same)
+    last_is (_ ∷ _ ∷ []) [] _ same = grind only same
+    last_is (_ ∷ _ ∷ _ ∷ []) [] _ same = absurd (grind only same)
+    last_is (_ ∷ _ ∷ _ ∷ _ ∷ _) [] _ same = absurd (grind only same)
+    last_is (_ ∷ front) (_ ∷ other) last same = last_is front other last (grind only same)
+
+-- The mark of the era comes off a text that ends in no `C` itself.
+era_read : (year : ℤ) (front : List ℕ) (last : ℕ) → last ≢ 67
+    → cut_era ((front ++ [ last ]) ++ era_text year) ≡ (front ++ [ last ], is_before_christ year)
+era_read (pos zero) front last _ = marked (front ++ [ last ])
+era_read (negsuc _) front last _ = marked (front ++ [ last ])
+era_read (pos (suc _)) front last other = ap cut_era (append-nil (front ++ [ last ])) ∙ unmarked front last other
+
+year_read : (year : ℤ) →
+    cond (is_before_christ year) (pos 1 -ℤ pos (year_in_era year)) (pos (year_in_era year)) ≡ year
+year_read (pos zero) = refl
+year_read (pos (suc _)) = refl
+year_read (negsuc _) = grind only integers
+
+year_small : (day : ℤ) → is_finite dates day ≡ true → year_in_era (year_of (day +ℤ epoch)) ≤ 2 ^ 31 - 1
+year_small day finite =
+    let year = year_of (day +ℤ epoch) in
+    let (began, ends) = year_holds (day +ℤ epoch) in
+    let (low, _) = near_share year in
+    let (_, high) = near_share (year +ℤ pos 1) in
+    by_era year (grind only (integers, finite, began, low)) (grind only (integers, finite, ends, high))
+  where
+    by_era : (year : ℤ) → year ≤ℤ pos 6000000 → pos 0 -ℤ pos 6000000 ≤ℤ year → year_in_era year ≤ 2 ^ 31 - 1
+    by_era (pos zero) _ _ = omega
+    by_era (pos (suc before)) high _ = grind only (integers, high)
+    by_era (negsuc after) _ low = grind only (integers, low)
+
+year_counts : (year : ℤ) → eqb (year_in_era year) 0 ≡ false
+year_counts (pos zero) = refl
+year_counts (pos (suc before)) = grind
+year_counts (negsuc after) = grind
+
+last_day_small : (year : ℤ) (month : ℕ) → last_day year month ≤ 31
+last_day_small year month = grind
+
+fields_read : (year : ℤ) (month day : ℕ) → IsDate year month day
+    → day_fields (date_digits (year, month, day)) ≡ some (year_in_era year, month, day)
+fields_read year month day (_, month_high, _, day_high) =
+    let (year_digits, long, year_is) = padded_holds 3 (year_in_era year) in
+    let year_cut = cut_first 45 (padded 4 (year_in_era year)) (padded 2 month ++ (45 ∷ padded 2 day))
+      (digits_lack 45 (padded 4 (year_in_era year)) refl year_digits) in
+    let month_cut = cut_first 45 (padded 2 month) (padded 2 day)
+      (digits_lack 45 (padded 2 month) refl (padded_holds 1 month).0) in
+    let month_is = (two_digits_hold month (omega only month_high)).1 in
+    let day_is = (two_digits_hold day (omega only (day_high, last_day_small year month))).1 in
+    ap day_fields (date_parts year month day)
+      ∙ grind only (year_cut, month_cut, long, year_is, year_counts year, month_is, day_is)
+
+date_read : (year : ℤ) (month day : ℕ) → IsDate year month day → year_in_era year ≤ 2 ^ 31 - 1
+    → read_day (is_before_christ year) (date_digits (year, month, day)) ≡ Ok (day_number year month day -ℤ epoch)
+date_read year month day is_date small =
+    let passed = passes_date year month day tt is_date in
+    grind only (fields_read year month day is_date, year_read year, small, passed)
+
+day_read : (day : ℤ) → is_finite dates day ≡ true →
+    read_day (is_before_christ (civil_of (day +ℤ epoch)).0) (day_digits day) ≡ Ok day
+day_read day finite =
+    let (year, month, day') = civil_of (day +ℤ epoch) in
+    let (is_date, counted) = civil_holds (day +ℤ epoch) in
+    let back : day_number year month day' -ℤ epoch ≡ day = grind only (integers, counted) in
+    date_read year month day' is_date (year_small day finite) ∙ ap (λ it. Ok it) back
+
+date_ends : (year : ℤ) (month day : ℕ) →
+    (front : List ℕ) × (last : ℕ) × (date_digits (year, month, day) ≡ front ++ [ last ]) × (last ≢ 67)
+date_ends year month day =
+    let front = padded 4 (year_in_era year) ++ [ 45 ] ++ padded 2 month ++ [ 45 ] in
+    let tens = of_natural (day / 10) in
+    let last = 48 + day % 10 in
+    (front ++ tens, last, sym (append_assoc front tens [ last ]), omega only (mod-lt day {m = 10} omega))
+
+era_ascii : (year : ℤ) → all is_ascii (era_text year) ≡ true
+era_ascii (pos zero) = refl
+era_ascii (pos (suc _)) = refl
+era_ascii (negsuc _) = refl
+
+-- ---- The time of a day reads back from its text
+
+-- Microseconds have no digit in the last three places of the nanoseconds.
+fraction_shorter : (places rest : ℕ) → rest < 10 ^ places
+    → fraction_digits (places + 3) (rest * 1000) ≡ fraction_digits places rest
+fraction_shorter zero zero _ = refl
+fraction_shorter zero (suc _) small = absurd (omega only small)
+fraction_shorter (suc after) rest small =
+    let part = 10 ^ after in
+    let long : suc after + 3 ≡ suc (after + 3) = omega only in
+    let part_is : 10 ^ (after + 3) ≡ part * 1000 = pow-add 10 after 3 in
+    let split : rest * 1000 ≡ rest / part * (part * 1000) + rest % part * 1000 = grind only (div-add-mod' rest part) in
+    let below : rest % part * 1000 < part * 1000 = omega only (mod-lt rest (one-le-pow after 10 omega)) in
+    let left : rest * 1000 % 10 ^ (after + 3) ≡ rest % part * 1000 =
+      ap (λ it. rest * 1000 % it) part_is ∙ ap (λ it. it % (part * 1000)) split
+        ∙ left_over (rest / part) (part * 1000) (rest % part * 1000) below in
+    let first : rest * 1000 / 10 ^ (after + 3) ≡ rest / part =
+      ap (λ it. rest * 1000 / it) part_is ∙ mul-div-mul_right rest part omega in
+    let later = fraction_shorter after (rest % part) (mod-lt rest (one-le-pow after 10 omega)) in
+    ap (λ it. fraction_digits it (rest * 1000)) long ∙ grind only (left, first, later)
+
+abbrev IsFractionOf : (places rest : ℕ) → List ℕ → Type 0
+IsFractionOf places rest text = (are_digits text ≡ true) × (length text ≤ places)
+    × (digits_worth (10 ^ places / 10) text ≡ rest)
+
+fraction_holds : (places rest : ℕ) → rest < 10 ^ places → IsFractionOf places rest (fraction_digits places rest)
+unfolding digits_worth
+fraction_holds zero rest small = (refl, omega, omega only small)
+fraction_holds (suc after) zero _ = (refl, omega, refl)
+fraction_holds (suc after) (suc before) small =
+    let rest = suc before in
+    let part = 10 ^ after in
+    let place : 10 ^ suc after / 10 ≡ part = omega only (pow-suc 10 after) in
+    let digit_small = leading_digit after rest small in
+    let (digits, short, worth) = fraction_holds after (rest % part) (mod-lt rest (one-le-pow after 10 omega)) in
+    let next = next_digit after rest (λ is. absurd (omega only is)) in
+    subst (IsFractionOf (suc after) rest) (sym next)
+      (grind only (digits, digit_small), omega only short,
+        grind only (place, digit_small, worth, div-add-mod' rest part))
+
+fraction_read : (microsecond : ℕ) → microsecond < 10 ^ 6 → (microsecond ≡ 0 → ⊥)
+    → let digits = fraction_digits 6 microsecond in
+      (fraction (microsecond * 1000) ≡ 46 ∷ digits) × (are_digits digits ≡ true)
+        × (read_fraction digits ≡ some microsecond)
+fraction_read microsecond small is_left =
+    let digits = fraction_digits 6 microsecond in
+    let (are, short, worth) = fraction_holds 6 microsecond small in
+    let written : fraction (microsecond * 1000) ≡ 46 ∷ fraction_digits 9 (microsecond * 1000) = grind only is_left in
+    let some_digit = next_digit 5 microsecond is_left in
+    (written ∙ ap (46 ∷◌) (fraction_shorter 6 microsecond small), are,
+      ap read_fraction some_digit
+        ∙ grind only (some_digit, are, short, worth))
+
+clock_parts : (second : ℕ) →
+    clock_digits second
+      ≡ padded 2 (second / 3600) ++ (58 ∷ (padded 2 (second / 60 % 60) ++ (58 ∷ padded 2 (second % 60))))
+clock_parts second =
+    let hour = padded 2 (second / 3600) in
+    let minute = padded 2 (second / 60 % 60) in
+    let last = padded 2 (second % 60) in
+    append_assoc (hour ++ [ 58 ] ++ minute) [ 58 ] last ∙ append_assoc (hour ++ [ 58 ]) minute (58 ∷ last)
+      ∙ append_assoc hour [ 58 ] (minute ++ (58 ∷ last))
+
+clock_read : (second : ℕ) → second < 86400
+    → (length (clock_digits second) ≡ 8) × (read_clock (clock_digits second) ≡ some second)
+clock_read second small =
+    let hour = second / 3600 in
+    let minute = second / 60 % 60 in
+    let last = second % 60 in
+    let (hour_long, _) = two_digits_hold hour (omega only small) in
+    let (minute_long, _) = two_digits_hold minute omega in
+    let (last_long, _) = two_digits_hold last omega in
+    let hour_cut = cut_first 58 (padded 2 hour) (padded 2 minute ++ (58 ∷ padded 2 last))
+      (digits_lack 58 (padded 2 hour) refl (padded_holds 1 hour).0) in
+    let minute_cut = cut_first 58 (padded 2 minute) (padded 2 last)
+      (digits_lack 58 (padded 2 minute) refl (padded_holds 1 minute).0) in
+    let hour_is = below_read 24 hour (omega only small) omega in
+    let minute_is = below_read 60 minute omega omega in
+    let last_is = below_read 60 last omega omega in
+    let whole : hour * 3600 + minute * 60 + last ≡ second = omega only in
+    (ap length (clock_parts second)
+        ∙ omega only (length-append (padded 2 hour) (58 ∷ (padded 2 minute ++ (58 ∷ padded 2 last))),
+            length-append (padded 2 minute) (58 ∷ padded 2 last), hour_long, minute_long, last_long),
+      ap read_clock (clock_parts second)
+        ∙ grind only (hour_cut, minute_cut, hour_is, minute_is, last_is, whole))
+
+clock_passes : (test : ℕ → Bool) (second : ℕ) → OfDigits test → test 58 ≡ true
+    → all test (clock_digits second) ≡ true
+clock_passes test second digits colon =
+    let hour = padded 2 (second / 3600) in
+    let minute = padded 2 (second / 60 % 60) in
+    let pass = λ (n : ℕ). digits_pass test (padded 2 n) digits (padded_holds 1 n).0 in
+    let mark : all test [ 58 ] ≡ true = grind only colon in
+    let of_minute = all_joined test (hour ++ [ 58 ]) minute
+      (all_joined test hour [ 58 ] (pass (second / 3600)) mark) (pass (second / 60 % 60)) in
+    all_joined test (hour ++ [ 58 ] ++ minute ++ [ 58 ]) (padded 2 (second % 60))
+      (all_joined test (hour ++ [ 58 ] ++ minute) [ 58 ] of_minute mark) (pass (second % 60))
+
+fraction_passes : (test : ℕ → Bool) (microsecond : ℕ) → microsecond < 10 ^ 6 → OfDigits test → test 46 ≡ true
+    → all test (fraction (microsecond * 1000)) ≡ true
+fraction_passes test zero _ _ _ = refl
+fraction_passes test (suc before) small digits point =
+    let microsecond = suc before in
+    let (written, are, _) = fraction_read microsecond small (λ is. absurd (omega only is)) in
+    ap (all test) written ∙ grind only (point, digits_pass test (fraction_digits 6 microsecond) digits are)
+
+-- The time without its offset.
+abbrev local_time : (microsecond : ℕ) → List ℕ
+local_time microsecond = clock_digits (microsecond / 10 ^ 6) ++ fraction (microsecond % 10 ^ 6 * 1000)
+
+local_passes : (test : ℕ → Bool) (microsecond : ℕ) → OfDigits test → test 58 ≡ true → test 46 ≡ true
+    → all test (local_time microsecond) ≡ true
+local_passes test microsecond digits colon point =
+    all_joined test (clock_digits (microsecond / 10 ^ 6)) (fraction (microsecond % 10 ^ 6 * 1000))
+      (clock_passes test (microsecond / 10 ^ 6) digits colon)
+      (fraction_passes test (microsecond % 10 ^ 6) omega digits point)
+
+local_read : (microsecond : ℕ) → microsecond < microseconds_of_day
+    → read_time (local_time microsecond) ≡ some microsecond
+local_read microsecond small = by_fraction (microsecond % 10 ^ 6) refl
+  where
+    second : ℕ
+    second = microsecond / 10 ^ 6
+    by_fraction : (left : ℕ) → microsecond % 10 ^ 6 ≡ left
+        → read_time (clock_digits second ++ fraction (microsecond % 10 ^ 6 * 1000)) ≡ some microsecond
+    by_fraction zero is =
+      let (long, clock) = clock_read second (omega only small) in
+      let free = cut_free 46 (clock_digits second)
+        (lacks_all 46 (clock_digits second) (clock_passes (is_other 46) second (other_digits 46 refl) refl)) in
+      let whole : second * 10 ^ 6 ≡ microsecond = omega only is in
+      let nothing : fraction (microsecond % 10 ^ 6 * 1000) ≡ [] = ap (λ it. fraction (it * 1000)) is in
+      ap (λ it. read_time (clock_digits second ++ it)) nothing
+        ∙ ap read_time (append-nil (clock_digits second)) ∙ grind only (long, clock, free, whole)
+    by_fraction (suc before) is =
+      let left = microsecond % 10 ^ 6 in
+      let (long, clock) = clock_read second (omega only small) in
+      let (written, _, read) = fraction_read left omega (λ none_left. absurd (omega only (none_left, is))) in
+      let cut = cut_first 46 (clock_digits second) (fraction_digits 6 left)
+        (lacks_all 46 (clock_digits second) (clock_passes (is_other 46) second (other_digits 46 refl) refl)) in
+      let whole : second * 10 ^ 6 + left ≡ microsecond = omega only in
+      ap (λ it. read_time (clock_digits second ++ it)) written ∙ grind only (long, clock, cut, read, whole)
+
+offset_read : (microsecond : ℕ) → cut_offset (time_digits microsecond) ≡ some (local_time microsecond, pos 0)
+offset_read microsecond =
+    let time = local_time microsecond in
+    let cut = cut_first 43 time (bytes "00")
+      (lacks_all 43 time (local_passes (is_other 43) microsecond (other_digits 43 refl) refl refl)) in
+    let utc : read_clock (bytes "00") ≡ some 0 = refl in
+    grind only (cut, utc)
+
+instant_read : (microseconds : ℤ) → is_finite dates (floor_div microseconds microseconds_of_day) ≡ true
+    → read_instant (instant_text microseconds) ≡ Ok microseconds
+instant_read microseconds finite =
+    let day = floor_div microseconds microseconds_of_day in
+    let left = modulo microseconds microseconds_of_day in
+    let small : left < microseconds_of_day = modulo-lt microseconds_of_day omega microseconds in
+    let year = (civil_of (day +ℤ epoch)).0 in
+    let start = day_digits day ++ [ 32 ] ++ local_time left ++ bytes "+0" in
+    let ends : day_digits day ++ [ 32 ] ++ time_digits left ≡ start ++ [ 48 ] =
+      append_assoc_back (day_digits day ++ [ 32 ]) (local_time left) in
+    let era : cut_era (instant_text microseconds)
+        ≡ (day_digits day ++ [ 32 ] ++ time_digits left, is_before_christ year) =
+      ap (λ it. cut_era (it ++ era_text year)) ends ∙ era_read year start 48 (λ e. grind only e)
+        ∙ ap (λ it. (it, is_before_christ year)) (sym ends) in
+    let cut : cut_at 32 (day_digits day ++ [ 32 ] ++ time_digits left) ≡ some (day_digits day, time_digits left) =
+      ap (cut_at 32) (append_assoc (day_digits day) [ 32 ] (time_digits left))
+        ∙ cut_first 32 (day_digits day) (time_digits left)
+            (lacks_all 32 (day_digits day) (day_passes (is_other 32) day (other_digits 32 refl) refl)) in
+    let whole : day *ℤ pos microseconds_of_day +ℤ (pos left -ℤ pos 0 *ℤ pos (10 ^ 6)) ≡ microseconds =
+      grind only (integers, floor_div_split microseconds microseconds_of_day omega) in
+    grind only (era, cut, offset_read left, local_read left small, day_read day finite, whole)
+  where
+    append_assoc_back : (front back : List ℕ) → front ++ (back ++ bytes "+00") ≡ front ++ back ++ bytes "+0" ++ [ 48 ]
+    append_assoc_back front back = grind only append_assoc
+
+-- ---- A value reads back from its text
+
+-- What `Display` writes of a count within the range is read back by way of its own text.
+finite_text_back : (counted : Counted) (count : ℤ) (text : List ℕ)
+    → all is_ascii text ≡ true → begins_with_digit text ≡ true
+    → counted.count_of text ≡ Ok count → is_finite counted count ≡ true
+    → of_text counted text ≡ Ok count
+finite_text_back counted count [] _ begins _ _ = absurd (grind only begins)
+finite_text_back counted count (first ∷ rest) small begins read finite =
+    grind only (ascii_utf8 (first ∷ rest) small, begins, read, finite)
+
+pub instant_text_back : (microseconds : ℤ) → IsMoment microseconds
+    → of_text instants (to_text instants microseconds) ≡ Ok microseconds
+instant_text_back microseconds (inr (inl first)) = rw first refl
+instant_text_back microseconds (inr (inr last)) = rw last refl
+instant_text_back microseconds (inl (low, high)) =
+    let day = floor_div microseconds microseconds_of_day in
+    let left = modulo microseconds microseconds_of_day in
+    let small : left < microseconds_of_day = modulo-lt microseconds_of_day omega microseconds in
+    let whole = floor_div_split microseconds microseconds_of_day omega in
+    let finite : is_finite instants microseconds ≡ true = grind only (integers, low, high) in
+    let day_finite : is_finite dates day ≡ true = grind only (integers, low, high, small, whole) in
+    let shown : to_text instants microseconds ≡ instant_text microseconds = grind only (integers, low, high) in
+    let (year, month, day') = civil_of (day +ℤ epoch) in
+    let rest = [ 32 ] ++ time_digits left ++ era_text year in
+    let begins : begins_with_digit (instant_text microseconds) ≡ true =
+      ap begins_with_digit (append_assoc (day_digits day ++ [ 32 ]) (time_digits left) (era_text year)
+          ∙ append_assoc (day_digits day) [ 32 ] (time_digits left ++ era_text year))
+        ∙ date_begins year month day' (32 ∷ (time_digits left ++ era_text year)) in
+    let of_time : all is_ascii (time_digits left) ≡ true =
+      all_joined is_ascii (local_time left) (bytes "+00") (local_passes is_ascii left ascii_digits refl refl) refl in
+    let of_day = all_joined is_ascii (day_digits day) [ 32 ] (day_passes is_ascii day ascii_digits refl) refl in
+    let small_bytes : all is_ascii (instant_text microseconds) ≡ true =
+      all_joined is_ascii (day_digits day ++ [ 32 ] ++ time_digits left) (era_text year)
+        (all_joined is_ascii (day_digits day ++ [ 32 ]) (time_digits left) of_day of_time) (era_ascii year) in
+    ap (of_text instants) shown
+      ∙ finite_text_back instants microseconds (instant_text microseconds) small_bytes begins
+          (instant_read microseconds day_finite) finite
+
+-- ---- A value reads back from its binary form
+
+pub date_binary_back : (day : ℤ) → IsDay day → of_binary dates (to_binary dates day) ≡ Ok day
+date_binary_back day is_day =
+    let fits : modulo day (2 ^ 32) < 2 ^ 32 = modulo-lt (2 ^ 32) omega day in
+    let bytes_back : of_big_endian (to_binary dates day) ≡ modulo day (2 ^ 32) = omega only fits in
+    grind only (integers, bytes_back, fits, floor_div_split day (2 ^ 32) omega, is_day)
+
+pub instant_binary_back : (microseconds : ℤ) → IsMoment microseconds
+    → of_binary instants (to_binary instants microseconds) ≡ Ok microseconds
+instant_binary_back microseconds is_moment =
+    let fits : modulo microseconds (2 ^ 64) < 2 ^ 64 = modulo-lt (2 ^ 64) omega microseconds in
+    let bytes_back : of_big_endian (to_binary instants microseconds) ≡ modulo microseconds (2 ^ 64) = omega only fits in
+    grind only (integers, bytes_back, fits, floor_div_split microseconds (2 ^ 64) omega, is_moment)
+
+-- ---- `new` and `year_month_day` are each other's way back
+
+pub date_made_back : (day : ℤ) (year : ℤ) (month day' : ℕ) → year_month_day day ≡ some (year, month, day')
+    → new_date year month day' ≡ Ok day
+date_made_back day year month day' is =
+    let finite : is_finite dates day ≡ true = grind only is in
+    let same : civil_of (day +ℤ epoch) ≡ (year, month, day') = grind only (is, finite) in
+    let (date, counted) = subst
+      (λ it. IsDate it.0 it.1 it.2 × (day_number it.0 it.1 it.2 ≡ day +ℤ epoch)) same (civil_holds (day +ℤ epoch)) in
+    let from_epoch : day_number year month day' -ℤ epoch ≡ day = grind only (integers, counted) in
+    grind only (passes_date year month day' (day_number year month day' -ℤ epoch) date, from_epoch, finite)
+
+pub date_parts_back : (year : ℤ) (month day' : ℕ) (day : ℤ) → new_date year month day' ≡ Ok day
+    → year_month_day day ≡ some (year, month, day')
+date_parts_back year month day' day made = checked_date refl
+  where
+    checked_date : {found : Result ℤ FieldError}
+        → checked (date_checks year month day') (day_number year month day' -ℤ epoch) ≡ found
+        → year_month_day day ≡ some (year, month, day')
+    checked_date {found = Err _} is = absurd (grind only (made, is))
+    checked_date {found = Ok count} is =
+      let (date, counted) = is_date year month day' (day_number year month day' -ℤ epoch) count is in
+      let finite : (is_finite dates count ≡ true) × (count ≡ day) = grind only (made, is) in
+      let same : day_number year month day' ≡ day +ℤ epoch = grind only (integers, counted, finite) in
+      grind only (finite, civil_once (day +ℤ epoch) year month day' date same)
+
+pub date_text_back : (day : ℤ) → IsDay day → of_text dates (to_text dates day) ≡ Ok day
+date_text_back day (inr (inl first)) = rw first refl
+date_text_back day (inr (inr last)) = rw last refl
+date_text_back day (inl (low, high)) =
+    let finite : is_finite dates day ≡ true = grind only (integers, low, high) in
+    let shown : to_text dates day ≡ day_digits day ++ era_of day = grind only (integers, low, high) in
+    let (year, month, day') = civil_of (day +ℤ epoch) in
+    let (front, last, ends, other) = date_ends year month day' in
+    let cut : cut_era (day_digits day ++ era_of day) ≡ (day_digits day, is_before_christ year) =
+      rw ends (era_read year front last other) in
+    let read : dates.count_of (day_digits day ++ era_of day) ≡ Ok day = rw cut (day_read day finite) in
+    ap (of_text dates) shown
+      ∙ finite_text_back dates day (day_digits day ++ era_of day)
+          (all_joined is_ascii (day_digits day) (era_of day) (day_passes is_ascii day ascii_digits refl)
+            (era_ascii year))
+          (date_begins year month day' (era_of day)) read finite

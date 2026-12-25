@@ -2,11 +2,15 @@
 
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::marker::Model;
+
+ghost { from Rattle.rattlebell__postgres.specs.Texts use cut_at };
+ghost { from RattleIntegers.Integer use ℤ };
 
 use rattlebell__datetime::{civil_from_days, days_from_civil, DateTime, FieldError};
 
 use crate::decode_error::DecodeErrorKind;
-use crate::scalar::{is_digits, read_array, read_utf8};
+use crate::scalar::{is_digits, push_padded, read_array, read_utf8};
 
 pub(crate) const SECONDS_PER_DAY: i64 = 86_400;
 /// The day the server counts from, 2000-01-01, in days from 1970-01-01.
@@ -27,6 +31,13 @@ const BEFORE_CHRIST: &str = " BC";
 pub struct Date {
     /// The days from 2000-01-01, where the ends of the type stand for the infinities.
     days: i32,
+    ghost in_range: { specs.IsDay days },
+}
+
+impl Model for Date {
+    ghost Value = { ℤ };
+    ghost Date = { λ days. days };
+    ghost facts = { specs.IsDay };
 }
 
 /// Why a year, a month, and a day are no `Date`.
@@ -39,6 +50,8 @@ pub enum DateError {
 }
 
 impl fmt::Display for DateError {
+    ghost shows = { λ error. Some (specs.exactly (specs.shown_date_error error)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DateError::Field(error) => write!(f, "{}", error),
@@ -54,29 +67,47 @@ impl Date {
     pub const INFINITY: Date = Date { days: i32::MAX };
 
     /// The day of the calendar. The year 0 is 1 BC, and the year -1 is 2 BC.
-    pub fn new(year: i32, month: u8, day: u8) -> Result<Date, DateError> {
-        let unix_days = days_from_civil(year, month, day).map_err(DateError::Field)?;
+    pub fn new(year: i32, month: u8, day: u8) -> Result<Date, DateError>
+        ensures { result ≡ specs.new_date year month day }
+    {
+        let unix_days = match days_from_civil(year, month, day) {
+            Ok(unix_days) => unix_days,
+            Err(error) => return Err(DateError::Field(error)),
+        };
         Date::from_days(unix_days - EPOCH_IN_UNIX_DAYS as i64).ok_or(DateError::OutOfRange)
     }
 
     /// The year, the month, and the day, or `None` for an infinity. The year 0 is 1 BC.
-    pub fn year_month_day(self) -> Option<(i32, u8, u8)> {
-        let is_finite = self != Date::NEGATIVE_INFINITY && self != Date::INFINITY;
-        is_finite.then(|| civil_of(self.days))
+    pub fn year_month_day(self) -> Option<(i32, u8, u8)>
+        ensures { result ≡ specs.year_month_day self }
+    {
+        match self {
+            Date::NEGATIVE_INFINITY | Date::INFINITY => None,
+            Date { days } => Some(civil_of(days)),
+        }
     }
 
     /// The first instant of the day in UTC, or `None` for an infinity and for a year `DateTime` does not
     /// hold, before 0 or after 9999.
-    pub fn to_datetime(self) -> Option<DateTime> {
+    pub fn to_datetime(self) -> Option<DateTime>
+        ensures { result ≡ specs.date_to_date_time self }
+    {
         let (year, month, day) = self.year_month_day()?;
         DateTime::new(u16::try_from(year).ok()?, month, day, 0, 0, 0, 0).ok()
     }
 
-    fn from_days(days: i64) -> Option<Date> {
-        (FIRST_DAY..=LAST_DAY).contains(&days).then(|| Date { days: days as i32 })
+    fn from_days(days: i64) -> Option<Date>
+        ensures { result ≡ cond (specs.is_finite specs.dates days) (Some days) None }
+    {
+        if days < FIRST_DAY || days > LAST_DAY {
+            return None;
+        }
+        Some(Date { days: days as i32 })
     }
 
-    pub(crate) fn from_binary(bytes: &[u8]) -> Result<Date, DecodeErrorKind> {
+    pub(crate) fn from_binary(bytes: &[u8]) -> Result<Date, DecodeErrorKind>
+        ensures { result ≡ specs.of_binary specs.dates bytes.now }
+    {
         match i32::from_be_bytes(read_array(bytes)?) {
             i32::MIN => Ok(Date::NEGATIVE_INFINITY),
             i32::MAX => Ok(Date::INFINITY),
@@ -84,11 +115,15 @@ impl Date {
         }
     }
 
-    pub(crate) fn to_binary(self) -> [u8; 4] {
+    pub(crate) fn to_binary(self) -> [u8; 4]
+        ensures { result ≡ specs.to_binary specs.dates self }
+    {
         self.days.to_be_bytes()
     }
 
-    pub(crate) fn from_text(bytes: &[u8]) -> Result<Date, DecodeErrorKind> {
+    pub(crate) fn from_text(bytes: &[u8]) -> Result<Date, DecodeErrorKind>
+        ensures { result ≡ specs.of_text specs.dates bytes.now }
+    {
         match read_utf8(bytes)? {
             "-infinity" => Ok(Date::NEGATIVE_INFINITY),
             "infinity" => Ok(Date::INFINITY),
@@ -102,6 +137,8 @@ impl Date {
 
 /// The day of an instant in UTC. Its time of day is dropped.
 impl From<DateTime> for Date {
+    ghost from_gives = { λ datetime date. date ≡ specs.date_of_date_time datetime };
+
     fn from(datetime: DateTime) -> Date {
         let unix_days = datetime.unix_seconds().div_euclid(SECONDS_PER_DAY);
         // The years 0 to 9999 of a `DateTime` stand far within the range.
@@ -110,6 +147,8 @@ impl From<DateTime> for Date {
 }
 
 impl fmt::Display for Date {
+    ghost shows = { λ date. Some (specs.exactly (specs.to_text specs.dates date)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Date::NEGATIVE_INFINITY => write!(f, "-infinity"),
@@ -123,19 +162,34 @@ impl fmt::Display for Date {
 }
 
 /// The year, the month, and the day of `days` from 2000-01-01, none of them near the ends of `i32`.
-fn civil_of(days: i32) -> (i32, u8, u8) {
+fn civil_of(days: i32) -> (i32, u8, u8)
+    requires { specs.is_finite specs.dates days ≡ true }
+    ensures { result ≡ specs.civil_of (days +ℤ specs.epoch) }
+{
     civil_from_days(days + EPOCH_IN_UNIX_DAYS)
 }
 
 /// The text of the day `days` from 2000-01-01, and what stands at the end of the whole text for its era.
-pub(crate) fn day_text(days: i32) -> (String, &'static str) {
+pub(crate) fn day_text(days: i32) -> (String, &'static str)
+    requires { specs.is_finite specs.dates days ≡ true }
+    ensures day { result.0 ≡ specs.day_digits days }
+    ensures era { result.1.now ≡ specs.era_of days }
+{
     let (year, month, day) = civil_of(days);
     let (year, era) = if year > 0 { (year, "") } else { (1 - year, BEFORE_CHRIST) };
-    (format!("{:04}-{:02}-{:02}", year, month, day), era)
+    let mut text = String::new();
+    push_padded(&mut text, 4, year as u32);
+    text.push('-');
+    push_padded(&mut text, 2, month as u32);
+    text.push('-');
+    push_padded(&mut text, 2, day as u32);
+    (text, era)
 }
 
 /// `text` without the mark of its era, and whether that is the one before the year 1.
-pub(crate) fn split_era(text: &str) -> (&str, bool) {
+pub(crate) fn split_era(text: &str) -> (&str, bool)
+    ensures { (result.0.now, result.1) ≡ specs.cut_era text.now }
+{
     match text.strip_suffix(BEFORE_CHRIST) {
         Some(text) => (text, true),
         None => (text, false),
@@ -144,15 +198,18 @@ pub(crate) fn split_era(text: &str) -> (&str, bool) {
 
 /// The days from 2000-01-01 of a text such as `2024-02-29`, whose year has four digits or more. The day
 /// may stand outside the range of the server.
-pub(crate) fn read_day(text: &str, is_before_christ: bool) -> Result<i64, DecodeErrorKind> {
+pub(crate) fn read_day(text: &str, is_before_christ: bool) -> Result<i64, DecodeErrorKind>
+    ensures { result ≡ specs.read_day is_before_christ text.now }
+    ensures range { (day : ℤ) → result ≡ Ok day → pos 0 -ℤ pos (2 ^ 40) ≤ℤ day × day ≤ℤ pos (2 ^ 40) }
+{
     let malformed = DecodeErrorKind::Malformed;
-    let mut fields = text.split('-');
-    let year = fields.next().filter(|year| year.len() >= 4 && is_digits(year)).ok_or(malformed)?;
-    let month = fields.next().and_then(two_digits).ok_or(malformed)?;
-    let day = fields.next().and_then(two_digits).ok_or(malformed)?;
-    if fields.next().is_some() {
+    let (year, rest) = cut(text, '-').ok_or(malformed)?;
+    let (month, day) = cut(rest, '-').ok_or(malformed)?;
+    if year.len() < 4 || !is_digits(year) {
         return Err(malformed);
     }
+    let month = two_digits(month).ok_or(malformed)?;
+    let day = two_digits(day).ok_or(malformed)?;
     let year: i32 = year.parse().map_err(|_| DecodeErrorKind::OutOfRange)?;
     if year == 0 {
         // The year before 1 is 1 BC in text.
@@ -163,8 +220,21 @@ pub(crate) fn read_day(text: &str, is_before_christ: bool) -> Result<i64, Decode
     Ok(unix_days - EPOCH_IN_UNIX_DAYS as i64)
 }
 
+/// What stands before the first `separator`, an ASCII character, and what stands behind it.
+pub(crate) fn cut(text: &str, separator: char) -> Option<(&str, &str)>
+    requires { separator < 128 }
+    ensures {
+        elim result [ Some (front, back) ↦ Some (front.now, back.now) | None ↦ None ] ≡ cut_at separator text.now
+    }
+{
+    text.split_once(separator)
+}
+
 /// The number of exactly two digits.
-pub(crate) fn two_digits(text: &str) -> Option<u8> {
+pub(crate) fn two_digits(text: &str) -> Option<u8>
+    ensures { result ≡ specs.two_digit_number text.now }
+    ensures range { (number : ℕ) → result ≡ Some number → number < 100 }
+{
     if text.len() == 2 && is_digits(text) {
         text.parse().ok()
     } else {
