@@ -21,12 +21,13 @@ and no function reads a clock or does IO.
 - `Display` of `DateTime` and of each error writes exactly its text for a plain `{}`, and fails only when its writer
   does.
 
-`lemmas/` holds what follows for the proofs of a caller, to import from `Rattle.rattlebell__datetime.specs.Lemmas`:
+`lemmas/Laws.antt` holds what follows for the proofs of a caller, to import from
+`Rattle.rattlebell__datetime.specs.Lemmas.Laws`:
 
-- `Calendar`: a date and its day give each other back, and dates come in the order of their days.
-- `Instant`: the order of two instants is that of their seconds and then of their nanoseconds, and `from_unix` gives
-  back the instant that `unix_seconds` and `nanosecond` describe.
-- `Rfc3339`: the text `Display` writes reads as the same instant.
+- A date and its day give each other back, and dates come in the order of their days.
+- The order of two instants is that of their seconds and then of their nanoseconds, and `from_unix` gives back the
+  instant that `unix_seconds` and `nanosecond` describe.
+- The text `Display` writes reads as the same instant.
 
 A proof about the order calls `a.cmp(&b)` or `a.lt(&b)` with `Ord` and `PartialOrd` of `std::lang::rust::native`. The
 operators `<` and `<=` of a module in the Rust dialect go through a trait that states no law, so nothing is known of
