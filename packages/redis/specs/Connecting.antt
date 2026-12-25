@@ -1,1 +1,574 @@
 -- What a connection does with the requests of its caller and the frames of its server.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌^◌
+from Rattle.core.specs.Sequences.Slice.Nested use flattened
+from Rattle.core.specs.Text.Char use is_whitespace
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Text.Str.Pattern use TrimsEnd
+from Rattle.rattlebell__redis.specs.Commands use handshake, script_by_digest, script_by_source
+from Rattle.rattlebell__redis.specs.Decoding use Answer, Decoder, Reads, fresh_decoder, received
+from Rattle.rattlebell__redis.specs.Equality use same_bytes
+from Rattle.rattlebell__redis.specs.Errors use shown_error, shown_fault
+from Rattle.rattlebell__redis.specs.Replies use integer_in, text_of
+from Rattle.rattlebell__redis.specs.Running use Runs
+from Rattle.rattlebell__redis.specs.Wire use Unread, sent, split_kind
+from Rattle.rattlebell__redis.types use
+    Conflict, Done, Ended, Executed, Handshaking, LeftOpen, NoChannels, Opening, PSubscribe, PUnsubscribe, Protocol,
+    Queueing, Reserved, Resp2, Resp3, Script, ScriptUnanswered, Subscribe, Subscription, Transaction,
+    TransactionOpen, UnexpectedReply, Unsubscribe, Waiting, connection-Connection, connection-ConnectionError,
+    connection-Pending, connection-Phase, connection-SendError, decode-Frame, error-ServerError, event-Event,
+    event-RequestId, options-Options, options-Protocol, reply-Reply, reply-Reply-list-view, script-Script,
+    subscription-FrameKind, subscription-Notice, subscription-SubscriptionKind, transaction-Execution,
+    transaction-Gathering, transaction-Progress, transaction-Stage
+from RattleGenerated.Prelude use Err, Ok, Result, ThisTarget
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use any, find
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- What a table gives for a name.
+abbrev pub named : {A : Type 0} → (name : List ℕ) → List (List ℕ × A) → Option A
+named _ [] = none
+named name ((known, it) ∷ rest) = cond (same_bytes name known) (some it) (named name rest)
+
+abbrev pub is_one_of : (name : List ℕ) → List (List ℕ) → Bool
+is_one_of name [] = Bool.false
+is_one_of name (known ∷ rest) = cond (same_bytes name known) Bool.true (is_one_of name rest)
+
+-- ---- Transactions
+
+abbrev pub gathering_of : (commands : ℕ) → transaction-Gathering
+gathering_of commands = record { commands = commands; stage = Opening }
+
+-- What each command of a transaction met: the error that refused it, or `none` where the server queued it.
+abbrev pub Refusals : Type 0
+Refusals = List (Option error-ServerError)
+
+abbrev pub queued : Refusals → ℕ
+queued [] = 0
+queued (none ∷ rest) = suc (queued rest)
+queued (some _ ∷ rest) = queued rest
+
+-- Each refusal in its place, and the replies of `EXEC` in those of the commands the server queued.
+abbrev pub in_places : Refusals → (replies : List reply-Reply) → List reply-Reply
+in_places [] _ = []
+in_places (some error ∷ rest) replies = reply-Reply.Error error ∷ in_places rest replies
+in_places (none ∷ rest) (reply ∷ replies) = reply ∷ in_places rest replies
+in_places (none ∷ rest) [] = in_places rest []
+
+abbrev pub first_refusal : (index : ℕ) → Refusals → Option (ℕ × error-ServerError)
+first_refusal _ [] = none
+first_refusal index (some error ∷ _) = some (index, error)
+first_refusal index (none ∷ rest) = first_refusal (suc index) rest
+
+abbrev pub refused : Refusals → (of_exec : error-ServerError) → transaction-Execution
+refused refusals of_exec = elim (first_refusal 0 refusals) [
+  | some (index, error) ↦ transaction-Execution.Refused (some index) error
+  | none ↦ transaction-Execution.Refused none of_exec
+]
+
+-- The codes with which a server refuses `EXEC` and ends the transaction.
+abbrev pub ends_transaction : (code : List ℕ) → Bool
+ends_transaction code = is_one_of code [
+    bytes "EXECABORT", bytes "ERR", bytes "MOVED", bytes "ASK", bytes "CROSSSLOT", bytes "TRYAGAIN",
+    bytes "CLUSTERDOWN"
+  ]
+
+-- What the reply to `EXEC` says, or `none` for one that `EXEC` cannot have.
+abbrev pub executed : Refusals → (of_exec : reply-Reply) → Option transaction-Progress
+executed refusals (reply-Reply.Array items) =
+    let replies = reply-Reply-list-view items in
+    cond (eqb (length replies) (queued refusals)) (some (Ended (Done (in_places refusals replies)))) none
+executed _ reply-Reply.Null = some (Ended Conflict)
+executed refusals (reply-Reply.Error error) =
+    some (cond (ends_transaction error.code) (Ended (refused refusals error)) (LeftOpen (refused refusals error) error))
+executed _ _ = none
+
+-- What the server says to a command inside `MULTI`: that it queued it, or the error that refused it.
+abbrev pub refusal_in : reply-Reply → Option (Option error-ServerError)
+refusal_in (reply-Reply.Error error) = some (some error)
+refusal_in (reply-Reply.Simple text) = cond (same_bytes text (bytes "QUEUED")) (some none) none
+refusal_in _ = none
+
+-- How a transaction stands after its next reply, or `none` for one that cannot stand there.
+abbrev pub progress : transaction-Gathering → reply-Reply → Option transaction-Progress
+progress it reply =
+    let on : transaction-Stage → Option transaction-Progress = λ stage. some (Waiting (record it { stage = stage })) in
+    elim it.stage [
+      | Opening ↦ elim reply [
+        | reply-Reply.Error error ↦ on (transaction-Stage.Separate error [])
+        | reply-Reply.Simple text ↦ cond (same_bytes text (bytes "OK")) (on (Queueing [])) none
+        | _ ↦ none
+      ]
+      | Queueing refusals ↦
+          cond (ltb (length refusals) it.commands)
+            (elim (refusal_in reply) [ some refusal ↦ on (Queueing (refusals ++ [ refusal ])) | none ↦ none ])
+            (executed refusals reply)
+      | transaction-Stage.Separate error replies ↦
+          cond (ltb (length replies) it.commands) (on (transaction-Stage.Separate error (replies ++ [ reply ])))
+            (elim reply [
+              | reply-Reply.Error _ ↦ some (Ended (transaction-Execution.Separate error replies))
+              | _ ↦ none
+            ])
+    ]
+
+-- ---- Publish and subscribe
+
+abbrev pub command_name : subscription-SubscriptionKind → List ℕ
+command_name Subscribe = bytes "SUBSCRIBE"
+command_name PSubscribe = bytes "PSUBSCRIBE"
+command_name Unsubscribe = bytes "UNSUBSCRIBE"
+command_name PUnsubscribe = bytes "PUNSUBSCRIBE"
+
+-- The kinds of frame, each with the first item that names it.
+abbrev pub frame_kinds : List (List ℕ × subscription-FrameKind)
+frame_kinds = [
+    (bytes "subscribe", subscription-FrameKind.Confirmation Subscribe),
+    (bytes "psubscribe", subscription-FrameKind.Confirmation PSubscribe),
+    (bytes "unsubscribe", subscription-FrameKind.Confirmation Unsubscribe),
+    (bytes "punsubscribe", subscription-FrameKind.Confirmation PUnsubscribe),
+    (bytes "message", subscription-FrameKind.Message),
+    (bytes "pmessage", subscription-FrameKind.PMessage)
+  ]
+
+abbrev pub frame_kind : (name : List ℕ) → Option subscription-FrameKind
+frame_kind name = named name frame_kinds
+
+abbrev pub count_in : reply-Reply → Option ℕ
+count_in reply = elim (integer_in reply) [ some (pos count) ↦ some count | _ ↦ none ]
+
+abbrev pub confirmation : subscription-SubscriptionKind → (items : List reply-Reply) → Option subscription-Notice
+confirmation kind (_ ∷ count ∷ []) =
+    elim (count_in count) [ some count ↦ some (subscription-Notice.Confirmation kind count) | none ↦ none ]
+confirmation _ _ = none
+
+-- The event of a message whose items are these texts.
+abbrev pub message : (texts : List (Option (List ℕ))) → Option event-Event
+message (some channel ∷ some payload ∷ []) = some (event-Event.Message none channel payload)
+message _ = none
+
+abbrev pub pattern_message : (texts : List (Option (List ℕ))) → Option event-Event
+pattern_message (some pattern ∷ some channel ∷ some payload ∷ []) =
+    some (event-Event.Message (some pattern) channel payload)
+pattern_message _ = none
+
+-- What a push says, or `none` for a confirmation that is not a channel and a count.
+abbrev pub notice_of : (kind : List ℕ) (items : List reply-Reply) → Option subscription-Notice
+notice_of kind items =
+    let or_push : Option event-Event → Option subscription-Notice =
+      λ event. some (subscription-Notice.Event (elim event [ some it ↦ it | none ↦ event-Event.Push kind items ])) in
+    elim (frame_kind kind) [
+      | some (subscription-FrameKind.Confirmation which) ↦ confirmation which items
+      | some subscription-FrameKind.Message ↦ or_push (message (map text_of items))
+      | some subscription-FrameKind.PMessage ↦ or_push (pattern_message (map text_of items))
+      | none ↦ or_push none
+    ]
+
+-- What an array of RESP2 says, or the items back where they are no frame of publish and subscribe.
+abbrev pub notice_in : (items : List reply-Reply) → Result (Option subscription-Notice) (List reply-Reply)
+notice_in items = elim (split_kind items) [
+  | some (kind, others) ↦ elim (frame_kind kind) [ some _ ↦ Ok (notice_of kind others) | none ↦ Err items ]
+  | none ↦ Err items
+]
+
+-- ---- The requests that wait for a reply, the oldest first
+
+-- One of them. A command is the list of its parts.
+abbrev pub Waiter : Type 0
+Waiter = connection-Pending (List (List ℕ))
+
+abbrev pub is_script : Waiter → Bool
+is_script (Script _ _) = true
+is_script _ = false
+
+abbrev pub is_subscription : Waiter → Bool
+is_subscription (Subscription _ _ _) = true
+is_subscription _ = false
+
+abbrev pub how_many : (Waiter → Bool) → List Waiter → ℕ
+how_many _ [] = 0
+how_many test (first ∷ rest) = cond (test first) 1 0 + how_many test rest
+
+abbrev pub has_any : (Waiter → Bool) → List Waiter → Bool
+has_any = any
+
+abbrev pub starts_with_subscription : List Waiter → Bool
+starts_with_subscription [] = false
+starts_with_subscription (oldest ∷ _) = is_subscription oldest
+
+abbrev pub TakesOldest : (before : List Waiter) → Option Waiter → (after : List Waiter) → Type 0
+TakesOldest before (some oldest) after = before ≡ oldest ∷ after
+TakesOldest before none after = (before ≡ []) × (after ≡ [])
+
+-- ---- The state of a connection
+
+abbrev pub Connection : Type 0
+Connection = connection-Connection (List Waiter) Unread
+
+abbrev pub is_resp2 : options-Protocol → Bool
+is_resp2 Resp2 = true
+is_resp2 Resp3 = false
+
+-- With no step of a handshake to wait for, the connection is ready, and its first event says so.
+abbrev pub fresh_connection : options-Options → Connection
+fresh_connection options =
+    let steps = handshake options in
+    record {
+      protocol = options.protocol;
+      phase = elim (length steps) [ zero ↦ connection-Phase.Ready | suc left ↦ Handshaking (suc left) [] none ];
+      decoder = fresh_decoder options.limits;
+      output = flattened (map sent steps);
+      queue = [];
+      next_request = 0;
+      subscriptions = 0;
+      ready = elim (length steps) [ zero ↦ some (event-Event.Ready none) | suc _ ↦ none ];
+    }
+
+-- A connection that ended keeps no request and has nothing to send.
+abbrev pub failed_connection : connection-ConnectionError → Connection → Connection
+failed_connection error it = record it { phase = connection-Phase.Failed error; queue = []; output = [] }
+
+-- The error it ended with.
+abbrev pub ended : connection-Phase → Option connection-ConnectionError
+ended (connection-Phase.Failed error) = some error
+ended _ = none
+
+-- ---- Requests
+
+abbrev pub Sent : Type 0
+Sent = Result event-RequestId connection-SendError × Connection
+
+-- The first reason not to take a request, if there is one.
+abbrev pub first_of : {A : Type 0} → List (Option A) → Option A
+first_of [] = none
+first_of (some it ∷ _) = some it
+first_of (none ∷ rest) = first_of rest
+
+abbrev pub unless : {Error : Type 0} → Option Error → Result (Unit {0}) Error
+unless (some error) = Err error
+unless none = Ok tt
+
+abbrev pub if_so : {A : Type 0} → Bool → A → Option A
+if_so test it = cond test (some it) none
+
+abbrev pub failed_before : Connection → Option connection-SendError
+failed_before it = elim (ended it.phase) [ some error ↦ some (connection-SendError.Failed error) | none ↦ none ]
+
+-- A server of RESP2 takes little from a connection with a subscription, or with one that is not confirmed yet.
+abbrev pub subscribed : Connection → Option connection-SendError
+subscribed it =
+    if_so (is_resp2 it.protocol && (ltb 0 it.subscriptions || has_any is_subscription it.queue))
+      connection-SendError.Subscribed
+
+-- The bytes go to the output, or to what the handshake holds back.
+abbrev pub written : (bytes : List ℕ) → Connection → Connection
+written bytes it = elim it.phase [
+  | Handshaking steps held hello ↦ record it { phase = Handshaking steps (held ++ bytes) hello }
+  | connection-Phase.Ready ↦ record it { output = it.output ++ bytes }
+  | connection-Phase.Failed _ ↦ it
+]
+
+-- The number of the next request, which wraps around after the last one.
+abbrev pub next_id : Connection → event-RequestId × Connection
+next_id it = (record { number = it.next_request }, record it { next_request = (it.next_request + 1) % 2 ^ 64 })
+
+-- A request that is refused leaves the connection as it was. One that is taken adds its bytes, and waits behind all
+-- others.
+abbrev pub request : (refusal : Option connection-SendError) → (bytes : List ℕ)
+    → (waits : event-RequestId → Waiter) → Connection → Sent
+request (some error) _ _ it = (Err error, it)
+request none bytes waits it =
+    let (id, numbered) = next_id (written bytes it) in
+    (Ok id, record numbered { queue = numbered.queue ++ [ waits id ] })
+
+abbrev pub same_but_case : (one other : List ℕ) → Bool
+same_but_case one other = same_bytes (in_lowercase one) (in_lowercase other)
+
+-- A name as the code holds it.
+abbrev pub constant : List ℕ → RefValue (List ℕ)
+constant name = record { now = name }
+
+-- The commands that change how many replies come, or of which form.
+abbrev pub reserved_names : List (RefValue (List ℕ))
+reserved_names = map constant [
+    bytes "HELLO", bytes "RESET", bytes "MULTI", bytes "EXEC", bytes "DISCARD", bytes "SUBSCRIBE",
+    bytes "PSUBSCRIBE", bytes "SSUBSCRIBE", bytes "UNSUBSCRIBE", bytes "PUNSUBSCRIBE", bytes "SUNSUBSCRIBE",
+    bytes "MONITOR", bytes "SYNC", bytes "PSYNC", bytes "REPLCONF"
+  ]
+
+abbrev pub name_of : (command : List (List ℕ)) → List ℕ
+name_of [] = []
+name_of (name ∷ _) = name
+
+abbrev pub is_client_reply : (command : List (List ℕ)) → Bool
+is_client_reply (name ∷ first ∷ _) = same_but_case name (bytes "CLIENT") && same_but_case first (bytes "REPLY")
+is_client_reply _ = false
+
+abbrev pub reserved : (command : List (List ℕ)) → Option (RefValue (List ℕ))
+reserved command =
+    cond (is_client_reply command) (some (constant (bytes "CLIENT REPLY")))
+      (find (λ name. same_but_case (name_of command) name.now) reserved_names)
+
+abbrev pub reserved_in_transaction : (command : List (List ℕ)) → Option (RefValue (List ℕ))
+reserved_in_transaction command =
+    first_of [
+      reserved command,
+      if_so (same_but_case (name_of command) (bytes "WATCH")) (constant (bytes "WATCH"))
+    ]
+
+abbrev pub refused_name : Option (RefValue (List ℕ)) → Option connection-SendError
+refused_name (some name) = some (Reserved name)
+refused_name none = none
+
+abbrev pub send : (command : List (List ℕ)) → Connection → Sent
+send command it =
+    request
+      (first_of [
+        failed_before it,
+        refused_name (reserved command),
+        cond (same_but_case (name_of command) (bytes "PING")) none (subscribed it)
+      ])
+      (sent command) connection-Pending.Command it
+
+abbrev pub send_transaction : (commands : List (List (List ℕ))) → Connection → Sent
+send_transaction commands it =
+    request
+      (first_of [ failed_before it,refused_name (first_of (map reserved_in_transaction commands)), subscribed it ])
+      (sent [ bytes "MULTI" ] ++ flattened (map sent commands) ++ sent [ bytes "EXEC" ])
+      (λ id. Transaction id (gathering_of (length commands))) it
+
+abbrev pub send_script : script-Script → (keys arguments : List (List ℕ)) → Connection → Sent
+send_script script keys arguments it =
+    request (first_of [ failed_before it,subscribed it ]) (sent (script_by_digest script keys arguments))
+      (λ id. Script id (script_by_source script keys arguments)) it
+
+abbrev pub adds_subscriptions : subscription-SubscriptionKind → Bool
+adds_subscriptions Subscribe = true
+adds_subscriptions PSubscribe = true
+adds_subscriptions _ = false
+
+abbrev pub is_empty : {A : Type 0} → List A → Bool
+is_empty [] = true
+is_empty (_ ∷ _) = false
+
+-- A script that waits may have to send its source, which a server of RESP2 refuses after a subscription.
+abbrev pub change_subscriptions : subscription-SubscriptionKind → (channels : List (List ℕ)) → Connection → Sent
+change_subscriptions kind channels it =
+    request
+      (first_of [
+        failed_before it,
+        if_so (is_empty channels) NoChannels,
+        if_so (adds_subscriptions kind && is_resp2 it.protocol && has_any is_script it.queue) ScriptUnanswered
+      ])
+      (sent (command_name kind ∷ channels)) (λ id. Subscription id kind (length channels)) it
+
+-- ---- What comes of a frame
+
+abbrev pub Outcome : Type 0
+Outcome = Result (Option event-Event) connection-ConnectionError
+
+pub data Coming : Type 0 where
+  -- It is no event, and the connection reads on.
+  goes_on_as : Connection → Coming
+  tells : event-Event → Connection → Coming
+  fails_with : connection-ConnectionError → Coming
+  -- The server refused the handshake with the error it wrote.
+  refuses : (written : error-ServerError) → Coming
+
+-- The valid frame read last fits nothing that was sent.
+abbrev pub unexpected_frame : Connection → connection-ConnectionError
+unexpected_frame it = Protocol (record { kind = UnexpectedReply; offset = it.decoder.last_frame_offset })
+
+abbrev pub is_no_script : reply-Reply → Bool
+is_no_script (reply-Reply.Error error) = same_bytes error.code (bytes "NOSCRIPT")
+is_no_script _ = false
+
+-- `reply` answers the request `oldest`, which `it` no longer holds. The source of a script that the server does not
+-- hold is sent as the newest command.
+abbrev pub answer : (oldest : Waiter) → reply-Reply → Connection → Coming
+answer (connection-Pending.Command id) reply it = tells (event-Event.Reply id reply) it
+answer (Script id by_source) reply it =
+    cond (is_no_script reply)
+      (goes_on_as (record (written (sent by_source) it) { queue = it.queue ++ [ connection-Pending.Command id ] }))
+      (tells (event-Event.Reply id reply) it)
+answer (Transaction id gathering) reply it = elim (progress gathering reply) [
+  | some (Waiting next) ↦ goes_on_as (record it { queue = Transaction id next ∷ it.queue })
+  | some (Ended execution) ↦ tells (Executed id execution) it
+  | some (LeftOpen execution error) ↦ tells (Executed id execution) (failed_connection (TransactionOpen error) it)
+  | none ↦ fails_with (unexpected_frame it)
+]
+answer (Subscription id _ _) reply it = elim reply [
+  | reply-Reply.Error error ↦ tells (event-Event.Reply id (reply-Reply.Error error)) it
+  | _ ↦ fails_with (unexpected_frame it)
+]
+
+abbrev pub answer_oldest : reply-Reply → Connection → Coming
+answer_oldest reply it = elim it.queue [
+  | oldest ∷ others ↦ answer oldest reply (record it { queue = others })
+  | [] ↦ fails_with (unexpected_frame it)
+]
+
+-- One step of the handshake is answered. With the last one the connection is ready, and sends what it held back.
+abbrev pub step_answered : (steps : ℕ) (held : List ℕ) (hello : Option reply-Reply) → Connection → Coming
+step_answered (suc (suc left)) held hello it = goes_on_as (record it { phase = Handshaking (suc left) held hello })
+step_answered _ held hello it =
+    tells (event-Event.Ready hello) (record it { phase = connection-Phase.Ready; output = it.output ++ held })
+
+-- Under RESP3 `HELLO` is the first step. A map answers it, and `OK` each other step.
+abbrev pub hello_is_due : options-Protocol → (hello : Option reply-Reply) → Bool
+hello_is_due Resp3 none = true
+hello_is_due _ _ = false
+
+abbrev pub take_reply : reply-Reply → Connection → Coming
+take_reply reply it = elim it.phase [
+  | Handshaking steps held hello ↦ elim reply [
+    | reply-Reply.Error error ↦ refuses error
+    | reply-Reply.Map pairs ↦
+        cond (hello_is_due it.protocol hello) (step_answered steps held (some (reply-Reply.Map pairs)) it)
+          (fails_with (unexpected_frame it))
+    | reply-Reply.Simple text ↦
+        cond (not (hello_is_due it.protocol hello) && same_bytes text (bytes "OK")) (step_answered steps held hello it)
+          (fails_with (unexpected_frame it))
+    | _ ↦ fails_with (unexpected_frame it)
+  ]
+  | connection-Phase.Ready ↦ answer_oldest reply it
+  | connection-Phase.Failed error ↦ fails_with error
+]
+
+abbrev pub same_kind : (one other : subscription-SubscriptionKind) → Bool
+same_kind one other = same_bytes (command_name one) (command_name other)
+
+-- The server confirmed one channel of the oldest request, which has to be of this kind. The last one answers it.
+abbrev pub confirm : subscription-SubscriptionKind → (count : ℕ) → Connection → Coming
+confirm confirmed count it = elim it.queue [
+  | Subscription id kind remaining ∷ others ↦
+      cond (same_kind kind confirmed)
+        (elim remaining [
+          | suc (suc left) ↦
+              goes_on_as (record it { subscriptions = count; queue = Subscription id kind (suc left) ∷ others })
+          | _ ↦ tells (event-Event.Subscribed id count) (record it { subscriptions = count; queue = others })
+        ])
+        (fails_with (unexpected_frame it))
+  | _ ↦ fails_with (unexpected_frame it)
+]
+
+abbrev pub take_notice : Option subscription-Notice → Connection → Coming
+take_notice notice it = elim it.phase [
+  | Handshaking _ _ _ ↦ fails_with (unexpected_frame it)
+  | connection-Phase.Ready ↦ elim notice [
+    | some (subscription-Notice.Event event) ↦ tells event it
+    | some (subscription-Notice.Confirmation kind count) ↦ confirm kind count it
+    | none ↦ fails_with (unexpected_frame it)
+  ]
+  | connection-Phase.Failed error ↦ fails_with error
+]
+
+-- Under RESP2 a message and a confirmation come as arrays, which only then stand for them.
+abbrev pub expects_messages : Connection → Bool
+expects_messages it =
+    is_resp2 it.protocol && (ltb 0 it.subscriptions || starts_with_subscription it.queue)
+
+abbrev pub take_array : (items : List reply-Reply) → (reply : reply-Reply) → Connection → Coming
+take_array items reply it = elim (cond (expects_messages it) (notice_in items) (Err items)) [
+  | Ok notice ↦ take_notice notice it
+  | Err _ ↦ take_reply reply it
+]
+
+abbrev pub take_frame : decode-Frame → Connection → Coming
+take_frame (decode-Frame.Push kind items) it = take_notice (notice_of kind items) it
+take_frame (decode-Frame.Reply reply) it = elim reply [
+  | reply-Reply.Array items ↦ take_array (reply-Reply-list-view items) (reply-Reply.Array items) it
+  | reply ↦ take_reply reply it
+]
+
+-- ---- A step
+
+-- One of `'`, `"`, and `` ` ``.
+abbrev pub is_quote : (byte : ℕ) → Bool
+is_quote byte = eqb byte 39 || eqb byte 34 || eqb byte 96
+
+abbrev pub before_quote : (message : List ℕ) → List ℕ
+before_quote [] = []
+before_quote (byte ∷ rest) = cond (is_quote byte) [] (byte ∷ before_quote rest)
+
+-- The message ends before the first quote mark, and before the spaces there.
+abbrev pub IsWithoutQuotes : (written shortened : error-ServerError) → Type 0
+IsWithoutQuotes written shortened =
+    (shortened.code ≡ written.code) × TrimsEnd is_whitespace (before_quote written.message) shortened.message
+
+-- An error ends the connection.
+abbrev pub closed_by : Outcome → Connection → Connection
+closed_by (Err error) it = failed_connection error it
+closed_by (Ok _) it = it
+
+abbrev pub Becomes : Coming → (before : Connection) → Outcome → (after : Connection) → Type 0
+Becomes (goes_on_as it) _ outcome after = (outcome ≡ Ok none) × (after ≡ it)
+Becomes (tells event it) _ outcome after = (outcome ≡ Ok (some event)) × (after ≡ it)
+Becomes (fails_with error) before outcome after =
+    (outcome ≡ Err error) × (after ≡ failed_connection error before)
+Becomes (refuses written) before outcome after =
+    (error : error-ServerError) × IsWithoutQuotes written error
+    × (outcome ≡ Err (connection-ConnectionError.Refused error))
+    × (after ≡ failed_connection (connection-ConnectionError.Refused error) before)
+
+-- A frame that is no event does not end the reading.
+abbrev pub told : Outcome → Option Outcome
+told (Ok none) = none
+told outcome = some outcome
+
+abbrev pub AfterReading : (read : Answer) → (before : Connection) → Option Outcome → (after : Connection) → Type 0
+AfterReading (Err error) before outcome after =
+    (outcome ≡ some (Err (Protocol error))) × (after ≡ failed_connection (Protocol error) before)
+AfterReading (Ok none) before outcome after = (outcome ≡ some (Ok none)) × (after ≡ before)
+AfterReading (Ok (some frame)) before outcome after =
+    (came : Outcome) × Becomes (take_frame frame before) before came after × (outcome ≡ told came)
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  -- The connection takes one frame of its decoder.
+  abbrev pub FrameStep : (before : Connection) → Option Outcome → (after : Connection) → Type 0
+  FrameStep before outcome after =
+      (read : Answer) × (decoder : Decoder) × Reads before.decoder read decoder
+      × AfterReading read (record before { decoder = decoder }) outcome after
+
+  -- A connection that ended answers its error again. Else the event that was ready comes first, and then the frames.
+  abbrev pub NextEvent : (before : Connection) → Outcome → (after : Connection) → Type 0
+  NextEvent before outcome after = elim (ended before.phase) [
+    | some error ↦ (outcome ≡ Err error) × (after ≡ before)
+    | none ↦ elim before.ready [
+      | some event ↦ (outcome ≡ Ok (some event)) × (after ≡ record before { ready = none })
+      | none ↦ Runs FrameStep before outcome after
+    ]
+  ]
+
+-- Each byte is handed out once.
+abbrev pub take_output : Connection → List ℕ × Connection
+take_output it = (it.output, record it { output = [] })
+
+abbrev pub receive : (bytes : List ℕ) → Connection → Result (Unit {0}) connection-ConnectionError × Connection
+receive bytes it = elim (ended it.phase) [
+  | some error ↦ (Err error, it)
+  | none ↦
+      let (result, decoder) = received bytes it.decoder in
+      (elim result [ Ok _ ↦ Ok tt | Err error ↦ Err (Protocol error) ], record it { decoder = decoder })
+]
+
+-- ---- Showing
+
+abbrev pub shown_connection_error : connection-ConnectionError → List ℕ
+shown_connection_error (Protocol error) = shown_fault error
+shown_connection_error (connection-ConnectionError.Refused error) = bytes "handshake refused: " ++ shown_error error
+shown_connection_error (TransactionOpen error) =
+    bytes "transaction left open by refused EXEC: " ++ shown_error error
+
+abbrev pub shown_send_error : connection-SendError → List ℕ
+shown_send_error (connection-SendError.Failed error) =
+    bytes "connection failed before: " ++ shown_connection_error error
+shown_send_error (Reserved name) = name.now ++ bytes " is reserved for the connection"
+shown_send_error connection-SendError.Subscribed = bytes "connection of RESP2 is subscribed"
+shown_send_error ScriptUnanswered = bytes "connection of RESP2 waits for a script"
+shown_send_error NoChannels = bytes "no channel or pattern"
