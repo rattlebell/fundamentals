@@ -23,6 +23,14 @@ an `Err`, never a panic, and no function does IO.
 - `Display` of the errors and of `StreamId` writes exactly their text for a plain `{}`, and fails only when its writer
   does.
 
+`lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
+`Rattle.rattlebell__redis.specs.Lemmas.Laws`:
+
+- The contracts that state a relation leave one result: for each state of a `Decoder` there is one answer of
+  `next_frame` and one state after it, and for each text of an error one `ServerError`.
+- `==` of two replies says that they are one value.
+- `StreamId::parse` gives back the id that its `Display` wrote.
+
 Not proven: that the specs say what the specification of RESP and the servers say, which a reader has to compare; the
 text `Display` writes for a hole with options such as `{:>60}`; the text `Debug` writes; and that the memory and the
 stack suffice. The `Debug` of `Reply`, `Frame`, `Event`, `Execution`, and `Decoder` is partial.
