@@ -1,0 +1,70 @@
+-- The two packets that end a command: OK and ERR.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from Rattle.core.specs.Numbers.FloatText use begins
+from Rattle.rattlebell__mysql.specs.Bits use has_bit
+from Rattle.rattlebell__mysql.specs.Text use lossy
+from Rattle.rattlebell__mysql.specs.Wire use
+    Reading, give, length_encoded_integer, length_encoded_text, malformed, take_byte, take_number, then, whole
+from Rattle.rattlebell__mysql.types use
+    ClosedByServer, ReadOnly, ReadWrite, error-ConnectionError, error-ProtocolError, error-ServerError, event-Completion,
+    event-TransactionState
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use leb
+from native.List use drop, length, take
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from text.TextBytes use bytes
+
+-- The first byte of an ERR, which starts no other packet.
+abbrev pub error_header : ℕ
+error_header = 0xff
+
+-- SERVER_STATUS_IN_TRANS and SERVER_STATUS_IN_TRANS_READONLY.
+abbrev pub transaction_state : (status : ℕ) → event-TransactionState
+transaction_state status =
+    cond (has_bit 0 status) (cond (has_bit 13 status) ReadOnly ReadWrite) event-TransactionState.None
+
+-- Both servers leave out an empty info whole.
+abbrev pub info : Reading (List ℕ)
+info [] = some ([], [])
+info (first ∷ rest) = length_encoded_text (first ∷ rest)
+
+-- SERVER_MORE_RESULTS_EXISTS is bit 3 of the status.
+abbrev pub ok_packet : Reading (event-Completion × event-TransactionState)
+ok_packet =
+    then take_byte λ _.
+    then length_encoded_integer λ affected_rows.
+    then length_encoded_integer λ last_insert_id.
+    then (take_number 2) λ status.
+    then (take_number 2) λ warnings.
+    then info λ text.
+    give (record {
+      affected_rows = affected_rows;
+      last_insert_id = last_insert_id;
+      warnings = warnings;
+      info = text;
+      has_more_results = has_bit 3 status;
+    }, transaction_state status)
+
+abbrev pub read_ok : (payload : List ℕ) → Result (event-Completion × event-TransactionState) error-ProtocolError
+read_ok = whole (bytes "OK packet") ok_packet
+
+-- Behind the number of the error stand a `#` and the five characters of the SQLSTATE, or the message at once, as
+-- before the login.
+abbrev pub sql_state_and_message : List ℕ → List ℕ × List ℕ
+sql_state_and_message rest =
+    cond (begins 35 rest && leb 6 (length rest)) (take 5 (drop 1 rest), drop 6 rest) (bytes "HY000", rest)
+
+abbrev pub read_error : (payload : List ℕ) → Result error-ServerError error-ProtocolError
+read_error (_ ∷ low ∷ high ∷ rest) =
+    let (sql_state, message) = sql_state_and_message rest in
+    Ok (record { code = low + 256 * high; sql_state = lossy sql_state; message = lossy message })
+read_error _ = Err (malformed (record { now = bytes "ERR packet" }))
+
+-- The end of a connection whose server sent this ERR in place of what was due.
+abbrev pub closed_by : (payload : List ℕ) → error-ConnectionError
+closed_by payload = elim (read_error payload) [
+  | Ok error ↦ ClosedByServer error
+  | Err error ↦ error-ConnectionError.Protocol error
+]

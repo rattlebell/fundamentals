@@ -1,0 +1,249 @@
+-- The login: what proves a password, the greeting of the server, the login packet, and each packet until the first OK.
+from Prim.Native.Nat use bit_xor, min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.core.specs.Numbers.FloatText use begins
+from Rattle.rattlebell__mysql.specs.Bits use has_bit
+from Rattle.rattlebell__mysql.specs.Lists use behind, is_empty, same_bytes
+from Rattle.rattlebell__mysql.specs.Replies use closed_by, error_header, read_ok
+from Rattle.rattlebell__mysql.specs.Text use lossy
+from Rattle.rattlebell__mysql.specs.Wire use
+    Reading, give, length_encoded, malformed, nul_terminated, nul_terminated_bytes, take_array, take_byte, take_bytes,
+    take_number, take_this, then, whole
+from Rattle.rattlebell__mysql.types use
+    Acceptance, Accepted, CachingSha2Password, Greeted, MissingCapabilities, MysqlNativePassword, PasswordNeedsTls, Send,
+    TlsUnavailable, Ungreeted, UnexpectedPacket, UnsupportedAuthentication, UnsupportedVersion, Verdict, Wait,
+    authentication-Method, error-ConnectionError, error-ProtocolError, login-Due, login-Greeting, login-Login, login-Step,
+    options-Options
+from Rattle.rattlebell__sha1.specs use sha1
+from Rattle.rattlebell__sha2.specs use sha256
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use all
+from native.Bool use eqb
+from native.List use length, replicate
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], zip_with, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+-- ---- Authentication
+
+abbrev pub method_name : authentication-Method → List ℕ
+method_name CachingSha2Password = bytes "caching_sha2_password"
+method_name MysqlNativePassword = bytes "mysql_native_password"
+
+abbrev pub method_named : (name : List ℕ) → Option authentication-Method
+method_named name =
+    cond (same_bytes (method_name CachingSha2Password) name) (some CachingSha2Password)
+      (cond (same_bytes (method_name MysqlNativePassword) name) (some MysqlNativePassword) none)
+
+-- The hash of the password, masked by a hash that the server can compute from the one it stores.
+abbrev pub scrambled : (hash with_nonce : List ℕ → List ℕ) (password : List ℕ) → List ℕ
+scrambled hash with_nonce password = zip_with bit_xor (hash password) (hash (with_nonce (hash (hash password))))
+
+-- An account without a password is told by a NUL alone, or by nothing.
+abbrev pub method_answer : authentication-Method → (password nonce : List ℕ) → List ℕ
+method_answer CachingSha2Password password nonce =
+    cond (is_empty password) [ 0 ] (scrambled sha256 (λ stored. stored ++ nonce) password)
+method_answer MysqlNativePassword password nonce =
+    cond (is_empty password) [] (scrambled sha1 (λ stored. nonce ++ stored) password)
+
+-- ---- The greeting
+
+abbrev pub greeting_part : List ℕ
+greeting_part = bytes "greeting"
+
+-- MariaDB before 11 puts this before its version, a mark for old replicas and no part of it.
+abbrev pub without_replica_mark : List ℕ → List ℕ
+without_replica_mark version = elim (behind (bytes "5.5.5-") version) [ | some rest ↦ rest | none ↦ version ]
+
+-- CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION, CLIENT_PLUGIN_AUTH, and CLIENT_DEPRECATE_EOF.
+abbrev pub required_bits : List ℕ
+required_bits = [ 9, 15, 19, 24 ]
+
+-- What stands behind the version of the protocol, up to the capabilities.
+abbrev pub greeting_start : Reading (login-Greeting × ℕ)
+greeting_start =
+    then nul_terminated_bytes λ version.
+    then (take_number 4) λ connection_id.
+    then (take_array 8) λ nonce_start.
+    then take_byte λ _.
+    then (take_number 2) λ low.
+    then (take_bytes 3) λ _.
+    then (take_number 2) λ high.
+    give (record {
+      server_version = lossy (without_replica_mark version.now);
+      connection_id = connection_id;
+      nonce = nonce_start;
+    }, low + 2 ^ 16 * high)
+
+-- The rest of the nonce stands behind its length, which counts a NUL, and ten bytes. The method of authentication that
+-- ends the greeting says nothing about the account.
+abbrev pub greeting_end : Reading (List ℕ)
+greeting_end =
+    then (take_this 21) λ _.
+    then (take_bytes 10) λ _.
+    then (take_array 12) λ nonce_end.
+    then (take_this 0) λ _.
+    then nul_terminated_bytes λ _.
+    give nonce_end
+
+abbrev pub with_nonce_end : login-Greeting → (nonce_end : List ℕ) → login-Greeting
+with_nonce_end it nonce_end = record it { nonce = it.nonce ++ nonce_end }
+
+abbrev pub read_greeting : (payload : List ℕ) → Result (login-Greeting × ℕ) error-ProtocolError
+read_greeting payload = elim (take_byte payload) [
+  | none ↦ Err (malformed (record { now = greeting_part }))
+  | some (version, start) ↦ cond (eqb version 10)
+      (elim (greeting_start start) [
+        | none ↦ Err (malformed (record { now = greeting_part }))
+        | some ((greeting, capabilities), rest) ↦ cond (all (λ bit. has_bit bit capabilities) required_bits)
+            (elim (whole greeting_part greeting_end rest) [
+              | Ok nonce_end ↦ Ok (with_nonce_end greeting nonce_end, capabilities)
+              | Err error ↦ Err error
+            ])
+            (Err MissingCapabilities)
+      ])
+      (Err (UnsupportedVersion version))
+]
+
+-- ---- The login packet
+
+abbrev pub with_bits : List ℕ → ℕ
+with_bits [] = 0
+with_bits (bit ∷ rest) = 2 ^ bit + with_bits rest
+
+-- Beside the required ones CLIENT_LONG_PASSWORD, CLIENT_LONG_FLAG, CLIENT_TRANSACTIONS, CLIENT_MULTI_RESULTS, and
+-- CLIENT_PS_MULTI_RESULTS, then CLIENT_CONNECT_WITH_DB where a database is named, and CLIENT_SSL for TLS.
+abbrev pub sent_capabilities : options-Options → ℕ
+sent_capabilities options =
+    with_bits (required_bits ++ [ 0, 2, 13, 17, 18 ])
+    + elim options.database [ | some _ ↦ 2 ^ 3 | none ↦ 0 ]
+    + cond options.demands_tls (2 ^ 11) 0
+
+-- The start of the login packet, which alone asks for TLS. 45 is the collation utf8mb4_general_ci.
+abbrev pub login_start : options-Options → List ℕ
+login_start options =
+    little_endian 4 (sent_capabilities options)
+    ++ little_endian 4 (min options.limits.max_packet_bytes (2 ^ 32 - 1))
+    ++ (45 ∷ replicate 23 0)
+
+abbrev pub login_packet : options-Options → (nonce : List ℕ) → List ℕ
+login_packet options nonce =
+    login_start options
+    ++ nul_terminated options.user
+    ++ length_encoded (method_answer CachingSha2Password options.password nonce)
+    ++ elim options.database [ | some database ↦ nul_terminated database | none ↦ [] ]
+    ++ nul_terminated (method_name CachingSha2Password)
+
+-- A server whose account has another method asks for that one once.
+abbrev pub first_verdict : login-Due
+first_verdict = Verdict CachingSha2Password true
+
+-- ---- Each packet of the server
+
+abbrev pub switch_part : List ℕ
+switch_part = bytes "switch of the authentication method"
+
+abbrev pub switch_nonce : Reading (List ℕ)
+switch_nonce = then (take_array 20) λ nonce. then (take_this 0) λ _. give nonce
+
+-- The method a server asks for, and its nonce. The name is judged first, since the nonce of an unknown method may have
+-- any form. Servers from before 4.1 name none, since they had one alone.
+abbrev pub read_switch : (payload : List ℕ) → Result (authentication-Method × List ℕ) error-ConnectionError
+read_switch payload =
+    cond (eqb (length payload) 1) (Err (UnsupportedAuthentication (bytes "mysql_old_password")))
+      (elim (then take_byte (λ _. nul_terminated_bytes) payload) [
+        | none ↦ Err (error-ConnectionError.Protocol (malformed (record { now = switch_part })))
+        | some (name, rest) ↦ elim (method_named name.now) [
+            | none ↦ Err (UnsupportedAuthentication (lossy name.now))
+            | some method ↦ elim (whole switch_part switch_nonce rest) [
+                | Ok nonce ↦ Ok (method, nonce)
+                | Err error ↦ Err (error-ConnectionError.Protocol error)
+              ]
+          ]
+      ])
+
+abbrev pub new_login : options-Options → login-Login
+new_login options = record { options = options; state = Ungreeted }
+
+-- What a packet of the server comes to, and the login behind it.
+abbrev pub LoginStep : Type 0
+LoginStep = Result (login-Step × login-Login) error-ConnectionError
+
+abbrev pub unexpected : error-ConnectionError
+unexpected = error-ConnectionError.Protocol UnexpectedPacket
+
+abbrev pub take_greeting : (payload : List ℕ) → login-Login → LoginStep
+take_greeting payload it = elim (read_greeting payload) [
+  | Err error ↦ Err (error-ConnectionError.Protocol error)
+  | Ok (greeting, capabilities) ↦ cond it.options.demands_tls
+      (cond (has_bit 11 capabilities)
+        (Ok (login-Step.StartTls (login_start it.options), record it { state = Greeted greeting login-Due.Tls }))
+        (Err TlsUnavailable))
+      (Ok (Send (login_packet it.options greeting.nonce), record it { state = Greeted greeting first_verdict }))
+]
+
+abbrev pub take_acceptance : login-Greeting → (payload : List ℕ) → login-Login → LoginStep
+take_acceptance greeting payload it = elim (read_ok payload) [
+  | Ok (_, transaction) ↦ Ok (Accepted greeting transaction, it)
+  | Err error ↦ Err (error-ConnectionError.Protocol error)
+]
+
+abbrev pub take_switch : login-Greeting → (payload : List ℕ) → login-Login → LoginStep
+take_switch greeting payload it = elim (read_switch payload) [
+  | Ok (method, nonce) ↦ Ok (
+      Send (method_answer method it.options.password nonce),
+      record it { state = Greeted greeting (Verdict method false) }
+    )
+  | Err error ↦ Err error
+]
+
+-- `caching_sha2_password` says 3 where its cache holds the password, and 4 where it needs the password itself, which
+-- goes through TLS alone.
+abbrev pub take_sha2_word : login-Greeting → (payload : List ℕ) → login-Login → LoginStep
+take_sha2_word greeting payload it =
+    let accepting = record it { state = Greeted greeting Acceptance } in
+    cond (same_bytes payload [ 1, 3 ]) (Ok (Wait, accepting))
+      (cond (same_bytes payload [ 1, 4 ])
+        (cond it.options.demands_tls (Ok (Send (nul_terminated it.options.password), accepting)) (Err PasswordNeedsTls))
+        (Err unexpected))
+
+abbrev pub take_verdict :
+    login-Greeting → authentication-Method → (may_switch : Bool) (payload : List ℕ) → login-Login → LoginStep
+take_verdict greeting method may_switch payload it =
+    cond (begins 0 payload) (take_acceptance greeting payload it)
+      (cond (may_switch && begins 0xfe payload) (take_switch greeting payload it)
+        (elim method [
+          | CachingSha2Password ↦ take_sha2_word greeting payload it
+          | MysqlNativePassword ↦ Err unexpected
+        ]))
+
+abbrev pub login_step : (payload : List ℕ) → login-Login → LoginStep
+login_step payload it =
+    cond (begins error_header payload) (Err (closed_by payload))
+      (elim it.state [
+        | Ungreeted ↦ take_greeting payload it
+        | Greeted greeting due ↦ elim due [
+            | login-Due.Tls ↦ Err unexpected
+            | Verdict method may_switch ↦ take_verdict greeting method may_switch payload it
+            | Acceptance ↦ cond (begins 0 payload) (take_acceptance greeting payload it) (Err unexpected)
+          ]
+      ])
+
+abbrev pub awaits_tls : login-Login → Bool
+awaits_tls it = elim it.state [
+  | Ungreeted ↦ false
+  | Greeted _ due ↦ elim due [ | login-Due.Tls ↦ true | Verdict _ _ ↦ false | Acceptance ↦ false ]
+]
+
+-- The login packet, once TLS stands, or nothing where the login does not wait for it.
+abbrev pub login_over_tls : login-Login → Option (List ℕ) × login-Login
+login_over_tls it = elim it.state [
+  | Ungreeted ↦ (none, it)
+  | Greeted greeting due ↦ elim due [
+      | login-Due.Tls ↦
+          (some (login_packet it.options greeting.nonce), record it { state = Greeted greeting first_verdict })
+      | Verdict _ _ ↦ (none, it)
+      | Acceptance ↦ (none, it)
+    ]
+]

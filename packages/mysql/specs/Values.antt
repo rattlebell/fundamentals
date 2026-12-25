@@ -1,0 +1,263 @@
+-- The values of a row in both protocols, and the parameters of an execute.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian, to_f32
+from Rattle.core.specs.Numbers.Decimal use minus, plus, value_after
+from Rattle.core.specs.Numbers.F64 use from_bits, to_bits
+from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from Rattle.core.specs.Numbers.FloatText use begins, binary32, binary64, float_of
+from Rattle.core.specs.Numbers.Int use negated, signed, unsigned
+from Rattle.core.specs.Numbers.Unsigned use div_ceil
+from Rattle.core.specs.Sequences.Slice.Nested use flattened
+from Rattle.core.specs.Text.Char use is_ascii_digit
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Traits.Iterator.Drained use kept
+from Rattle.rattlebell__mysql.specs.Bits use has_bit
+from Rattle.rattlebell__mysql.specs.Columns use float_type, kind
+from Rattle.rattlebell__mysql.specs.Lists use cut_at, is_empty, is_one_of
+from Rattle.rattlebell__mysql.specs.Moments use
+    accepted, date, date_time, hours, is_negative, microseconds, minutes, read_date, read_date_time, read_time, seconds,
+    time
+from Rattle.rattlebell__mysql.specs.Wire use
+    Reading, give, give_if, length_encoded, length_encoded_bytes, nullable_bytes, take_byte, take_bytes, take_number,
+    take_this, then, whole
+from Rattle.rattlebell__mysql.types use
+    column-Column, column-ValueKind, decimal-Decimal, error-InvalidValue, error-ProtocolError, temporal-Date,
+    temporal-DateTime, temporal-Time, value-Value
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIeee.Convert use rounded
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Options use all, bind, only_if
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, length, replicate, take
+from std.Bool use Bool, cond, false, not, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+-- ---- Numbers as text
+
+abbrev pub is_digits : List ℕ → Bool
+is_digits text = not (is_empty text) && all is_ascii_digit text
+
+-- The number of a text that is decimal digits alone, if it is no more than `most`.
+abbrev pub natural_of : (most : ℕ) (text : List ℕ) → Option ℕ
+natural_of most text = only_if (is_digits text && leb (value_after 0 text) most) (value_after 0 text)
+
+abbrev pub without_plus : List ℕ → List ℕ
+without_plus text = cond (begins plus text) (drop 1 text) text
+
+abbrev pub without_minus : List ℕ → List ℕ
+without_minus text = cond (begins minus text) (drop 1 text) text
+
+-- The number of a text that is decimal digits behind at most one sign, if an `i64` holds it.
+abbrev pub integer_of : (text : List ℕ) → Option ℤ
+integer_of text =
+    cond (begins minus text) (bind (natural_of (2 ^ 63) (drop 1 text)) λ n. some (negated (pos n)))
+      (bind (natural_of (2 ^ 63 - 1) (without_plus text)) λ n. some (pos n))
+
+-- A point has a digit on each side, and there are at most 81 of them.
+abbrev pub is_decimal : (text : List ℕ) → Bool
+is_decimal text =
+    let digits = without_minus text in
+    elim (cut_at 46 digits) [ | none ↦ is_digits digits | some (whole, fraction) ↦ is_digits whole && is_digits fraction ]
+    && leb (length (kept (λ byte. not (eqb byte 46)) digits)) 81
+
+abbrev pub decimal : (text : List ℕ) → Result decimal-Decimal error-InvalidValue
+decimal text = cond (is_decimal text) (Ok (record { text = text })) (Err error-InvalidValue.Decimal)
+
+-- ---- The text protocol
+
+-- Read as an `f64`, the text of a FLOAT, such as `0.1`, is another number than the `f32` it stands for.
+abbrev pub double_of : column-Column → (text : List ℕ) → Option value-Value
+double_of column text =
+    let value =
+      cond (eqb column.type_code float_type) (bind (float_of binary32 text) λ it. some (rounded binary64 it))
+        (float_of binary64 text) in
+    bind value λ it. only_if (is_finite it) (value-Value.Double it)
+
+-- The value of a text that is UTF-8.
+abbrev pub value_of_text : column-Column → (text : List ℕ) → Option value-Value
+value_of_text column text = elim (kind column) [
+  | column-ValueKind.Int ↦ bind (integer_of text) λ it. some (value-Value.Int it)
+  | column-ValueKind.UInt ↦ bind (natural_of (2 ^ 64 - 1) (without_plus text)) λ it. some (value-Value.UInt it)
+  | column-ValueKind.Double ↦ double_of column text
+  | column-ValueKind.Decimal ↦ bind (accepted (decimal text)) λ it. some (value-Value.Decimal it)
+  | column-ValueKind.Text ↦ some (value-Value.Text text)
+  | column-ValueKind.Bytes ↦ some (value-Value.Bytes text)
+  | column-ValueKind.Json ↦ some (value-Value.Json text)
+  | column-ValueKind.Date ↦ bind (read_date text) λ it. some (value-Value.Date it)
+  | column-ValueKind.Time ↦ bind (read_time text) λ it. some (value-Value.Time it)
+  | column-ValueKind.DateTime ↦ bind (read_date_time text) λ it. some (value-Value.DateTime it)
+]
+
+-- Of bytes that are no UTF-8, a text and a JSON are kept as bytes, and everything else is no value.
+abbrev pub value_of_bytes : column-Column → List ℕ → Option value-Value
+value_of_bytes column it = elim (kind column) [
+  | column-ValueKind.Text ↦ some (value-Value.Bytes it)
+  | column-ValueKind.Bytes ↦ some (value-Value.Bytes it)
+  | column-ValueKind.Json ↦ some (value-Value.Bytes it)
+  | _ ↦ none
+]
+
+abbrev pub text_value : column-Column → List ℕ → Option value-Value
+text_value column it = cond (is_utf8 it) (value_of_text column it) (value_of_bytes column it)
+
+abbrev pub text_field : column-Column → Reading value-Value
+text_field column = then nullable_bytes λ field. elim field [
+  | none ↦ give value-Value.Null
+  | some it ↦ give_if (text_value column it.now)
+]
+
+abbrev pub text_fields : List column-Column → Reading (List value-Value)
+text_fields [] = give []
+text_fields (column ∷ columns) =
+    then (text_field column) λ value.
+    then (text_fields columns) λ values.
+    give (value ∷ values)
+
+abbrev pub read_text_row : (payload : List ℕ) → List column-Column → Result (List value-Value) error-ProtocolError
+read_text_row payload columns = whole (bytes "row") (text_fields columns) payload
+
+-- ---- The binary protocol
+
+abbrev pub integer_width : column-Column → ℕ
+integer_width column =
+    let code = column.type_code in
+    cond (eqb code 1) 1 (cond (is_one_of code [ 2, 13 ]) 2 (cond (is_one_of code [ 3, 9 ]) 4 8))
+
+-- The bytes behind their count, which is one of `sizes`. Those up to `most` that the server leaves out are 0.
+abbrev pub filled_up : (sizes : List ℕ) (most : ℕ) → Reading (List ℕ)
+filled_up sizes most =
+    then take_byte λ size.
+    cond (is_one_of size sizes)
+      (then (take_bytes size) λ it. give (it.now ++ replicate (most - size) 0))
+      (λ _. none)
+
+abbrev pub number_at : (start width : ℕ) → List ℕ → ℕ
+number_at start width parts = of_little_endian (take width (drop start parts))
+
+abbrev pub date_time_of_parts : List ℕ → Option temporal-DateTime
+date_time_of_parts it =
+    bind (accepted (date (number_at 0 2 it) (number_at 2 1 it) (number_at 3 1 it))) λ date.
+    accepted (date_time date (number_at 4 1 it) (number_at 5 1 it) (number_at 6 1 it) (number_at 7 4 it))
+
+abbrev pub binary_date_time : Reading temporal-DateTime
+binary_date_time = then (filled_up [ 0, 4, 7, 11 ] 11) λ it. give_if (date_time_of_parts it)
+
+-- The days of a span stand apart from its hours.
+abbrev pub time_of_parts : List ℕ → Option temporal-Time
+time_of_parts it =
+    let hours = number_at 1 4 it * 24 + number_at 5 1 it in
+    accepted (time (not (eqb (number_at 0 1 it) 0)) hours (number_at 6 1 it) (number_at 7 1 it) (number_at 8 4 it))
+
+abbrev pub binary_time : Reading temporal-Time
+binary_time = then (filled_up [ 0, 8, 12 ] 12) λ it. give_if (time_of_parts it)
+
+-- A DECIMAL, a text, bytes, and a JSON have the form of the text protocol.
+abbrev pub binary_text_value : column-Column → Reading value-Value
+binary_text_value column = then length_encoded_bytes λ it. give_if (text_value column it.now)
+
+abbrev pub binary_value : column-Column → Reading value-Value
+binary_value column =
+    let width = integer_width column in
+    elim (kind column) [
+      | column-ValueKind.Int ↦ then (take_number width) λ it. give (value-Value.Int (signed (8 * width) it))
+      | column-ValueKind.UInt ↦ then (take_number width) λ it. give (value-Value.UInt it)
+      | column-ValueKind.Double ↦
+          cond (eqb column.type_code float_type)
+            (then (take_number 4) λ it. give (value-Value.Double (rounded binary64 (to_f32 it))))
+            (then (take_number 8) λ it. give (value-Value.Double (from_bits it)))
+      | column-ValueKind.Date ↦ then binary_date_time λ it. give (value-Value.Date it.date)
+      | column-ValueKind.Time ↦ then binary_time λ it. give (value-Value.Time it)
+      | column-ValueKind.DateTime ↦ then binary_date_time λ it. give (value-Value.DateTime it)
+      | column-ValueKind.Decimal ↦ binary_text_value column
+      | column-ValueKind.Text ↦ binary_text_value column
+      | column-ValueKind.Bytes ↦ binary_text_value column
+      | column-ValueKind.Json ↦ binary_text_value column
+    ]
+
+abbrev pub is_set : (bitmap : List ℕ) (bit : ℕ) → Bool
+is_set bitmap bit = elim (get_elem? bitmap (bit / 8)) [ | some byte ↦ has_bit (bit % 8) byte | none ↦ false ]
+
+abbrev pub binary_fields : (nulls : List ℕ) (bit : ℕ) → List column-Column → Reading (List value-Value)
+binary_fields _ _ [] = give []
+binary_fields nulls bit (column ∷ columns) =
+    then (cond (is_set nulls bit) (give value-Value.Null) (binary_value column)) λ value.
+    then (binary_fields nulls (bit + 1) columns) λ values.
+    give (value ∷ values)
+
+-- The bitmap of the values that are NULL has two bits before that of the first column.
+abbrev pub binary_row : List column-Column → Reading (List value-Value)
+binary_row columns =
+    then (take_this 0) λ _.
+    then (take_bytes (div_ceil (length columns + 2) 8)) λ nulls.
+    binary_fields nulls.now 2 columns
+
+abbrev pub read_binary_row : (payload : List ℕ) → List column-Column → Result (List value-Value) error-ProtocolError
+read_binary_row payload columns = whole (bytes "row") (binary_row columns) payload
+
+-- ---- Parameters
+
+-- A bit for each of up to eight parameters, the first one lowest, which says whether it is NULL.
+abbrev pub null_byte : List value-Value → ℕ
+null_byte [] = 0
+null_byte (value-Value.Null ∷ rest) = 1 + 2 * null_byte rest
+null_byte (_ ∷ rest) = 2 * null_byte rest
+
+abbrev pub null_bytes : (most : ℕ) → List value-Value → List ℕ
+null_bytes zero _ = []
+null_bytes (suc _) [] = []
+null_bytes (suc most) (first ∷ rest) =
+    null_byte (take 8 (first ∷ rest)) ∷ null_bytes most (drop 8 (first ∷ rest))
+
+abbrev pub null_bitmap : List value-Value → List ℕ
+null_bitmap parameters = null_bytes (length parameters) parameters
+
+-- The type code, and 0x80 for one that is unsigned.
+abbrev pub parameter_type : value-Value → List ℕ
+parameter_type value-Value.Null = [ 6, 0 ]
+parameter_type (value-Value.Int _) = [ 8, 0 ]
+parameter_type (value-Value.UInt _) = [ 8, 0x80 ]
+parameter_type (value-Value.Double _) = [ 5, 0 ]
+parameter_type (value-Value.Decimal _) = [ 246, 0 ]
+parameter_type (value-Value.Text _) = [ 253, 0 ]
+parameter_type (value-Value.Bytes _) = [ 252, 0 ]
+parameter_type (value-Value.Json _) = [ 253, 0 ]
+parameter_type (value-Value.Date _) = [ 10, 0 ]
+parameter_type (value-Value.Time _) = [ 11, 0 ]
+parameter_type (value-Value.DateTime _) = [ 12, 0 ]
+
+abbrev pub date_bytes : temporal-Date → List ℕ
+date_bytes it = little_endian 2 it.year ++ [ it.month, it.day ]
+
+abbrev pub time_bytes : temporal-Time → List ℕ
+time_bytes it =
+    [ 12, cond (is_negative it) 1 0 ]
+    ++ little_endian 4 (hours it / 24)
+    ++ [ hours it % 24, minutes it, seconds it ]
+    ++ little_endian 4 (microseconds it)
+
+abbrev pub date_time_bytes : temporal-DateTime → List ℕ
+date_time_bytes it =
+    11 ∷ (date_bytes it.date ++ [ it.hour, it.minute, it.second ] ++ little_endian 4 it.microsecond)
+
+abbrev pub value_bytes : value-Value → List ℕ
+value_bytes value-Value.Null = []
+value_bytes (value-Value.Int it) = little_endian 8 (unsigned 64 it)
+value_bytes (value-Value.UInt it) = little_endian 8 it
+value_bytes (value-Value.Double it) = little_endian 8 (to_bits it)
+value_bytes (value-Value.Decimal it) = length_encoded it.text
+value_bytes (value-Value.Text it) = length_encoded it
+value_bytes (value-Value.Bytes it) = length_encoded it
+value_bytes (value-Value.Json it) = length_encoded it
+value_bytes (value-Value.Date it) = 4 ∷ date_bytes it
+value_bytes (value-Value.Time it) = time_bytes it
+value_bytes (value-Value.DateTime it) = date_time_bytes it
+
+-- The 1 says that the types follow, instead of those of the execute before.
+abbrev pub parameter_bytes : List value-Value → List ℕ
+parameter_bytes [] = []
+parameter_bytes (first ∷ rest) =
+    let parameters = first ∷ rest in
+    null_bitmap parameters
+    ++ (1 ∷ (flattened (map parameter_type parameters) ++ flattened (map value_bytes parameters)))
