@@ -1,13 +1,14 @@
 -- One step of a decoder, over the record of its fields, and what the calls of a decoder do.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.rattlebell__redis.specs.Errors use IsServerError
 from Rattle.rattlebell__redis.specs.Running use Runs
 from Rattle.rattlebell__redis.specs.Wire use
     Element, Unread, aggregate, broken, element_of, failure, gathered, invalid, line_of, nothing_unread, parts, scalar,
     short, split_kind, string, text_of_kind, too_long, type_of, whole
 from Rattle.rattlebell__redis.types use
-    DepthLimit, ElementLimit, FrameLimit, InvalidLine, LineLimit, MissingTerminator, NestedPush, PushWithoutKind,
-    UnknownType, decode-Aggregate, decode-Announced, decode-Decoder, decode-Frame, decode-Open, decode-Text,
+    DepthLimit, ElementLimit, FrameLimit, Gives, Holds, InvalidLine, LineLimit, MissingTerminator, NestedPush, Opens,
+    PushWithoutKind, Scalar, UnknownType, Waits, decode-Aggregate, decode-Announced, decode-Decoder, decode-Element,
+    decode-Frame, decode-Move, decode-Open, decode-Text,
     error-ProtocolError, error-ProtocolErrorKind, error-ServerError, limits-Limits, reply-Reply
 from RattleGenerated.Prelude use Err, Ok, Result, ThisTarget, usize_bits
 from native.Bool use eqb, leb, ltb
@@ -60,6 +61,25 @@ innermost (first ∷ rest) = elim (innermost rest) [
   | none ↦ some ([], first)
 ]
 
+-- Each of them still waits for an element.
+abbrev pub AreUnfilled : List decode-Open → Type 0
+AreUnfilled [] = Unit {0}
+AreUnfilled (first ∷ rest) = (length first.items < first.count) × AreUnfilled rest
+
+-- The innermost is taken out if it has all its elements.
+abbrev pub full_taken : (open_ones : List decode-Open) → Option decode-Open × List decode-Open
+full_taken open_ones = elim (innermost open_ones) [
+  | some (around, last) ↦ cond (eqb (length last.items) last.count) (some last, around) (none, open_ones)
+  | none ↦ (none, open_ones)
+]
+
+-- A whole element goes into the innermost, or is given back where none is open.
+abbrev pub put_into : reply-Reply → (open_ones : List decode-Open) → Option reply-Reply × List decode-Open
+put_into reply open_ones = elim (innermost open_ones) [
+  | some (around, last) ↦ (none, around ++ [ record last { items = last.items ++ [ reply ] } ])
+  | none ↦ (some reply, open_ones)
+]
+
 -- ---- What it does next
 
 pub data Move : Type 0 where
@@ -109,6 +129,10 @@ mod _ ⦃this_target : ThisTarget⦄ where
   abbrev pub most_bytes : limits-Limits → ℕ
   most_bytes limits =
       let most = 2 ^ (usize_bits - 1) - 1 in cond (leb limits.max_frame_bytes most) limits.max_frame_bytes most
+
+  -- An announced string and its CRLF have no more than `most` bytes.
+  abbrev pub FitsIn : (most : ℕ) → Option decode-Announced → Type 0
+  FitsIn most announced = elim announced [ some it ↦ it.length + 2 ≤ most | none ↦ Unit {0} ]
 
   -- It waits for the string whose header it has read, if the frame may grow by it.
   abbrev pub announce : decode-Text → (size offset : ℕ) → Decoder → Move
@@ -193,6 +217,47 @@ Moves (gives frame next) _ answer after = (answer ≡ some (Ok (some frame))) ×
 -- One step, which answers or goes on. `Lemmas.Decoding.step_once` shows that a state has only one.
 abbrev pub Step : ⦃this_target : ThisTarget⦄ → (before : Decoder) → Option Answer → (after : Decoder) → Type 0
 Step before answer after = Moves (next_move before) before answer after
+
+-- ---- What the functions between two steps answer
+
+-- What `read_line` answers for an element. The text of an error is decoded there.
+abbrev pub Hears : Element → Result decode-Element error-ProtocolErrorKind → Type 0
+Hears (scalar reply) result = result ≡ Ok (Scalar reply)
+Hears (failure written) result =
+    (error : error-ServerError) × IsServerError written error × (result ≡ Ok (Scalar (reply-Reply.Error error)))
+Hears (string kind size) result = result ≡ Ok (decode-Element.Text kind size)
+Hears (aggregate kind count) result = result ≡ Ok (decode-Element.Aggregate kind count)
+Hears (invalid kind) result = result ≡ Err kind
+
+-- `after` with what the function answered done to it, which leaves only an element to be put where it stands.
+abbrev pub settled : decode-Move → (after : Decoder) → Decoder
+settled (Opens opened) after = record after { «open» = after.«open» ++ [ opened ] }
+settled _ after = after
+
+abbrev pub IsGoing : decode-Move → Type 0
+IsGoing decode-Move.Goes = Unit {0}
+IsGoing (Opens opened) = opened.items ≡ []
+IsGoing _ = ⊥
+
+-- A function that makes this move of `before` answers `result` and leaves `after`. After a fault, `next_frame` clears
+-- what is left.
+abbrev pub Comes : Move → (before : Decoder) → Result decode-Move error-ProtocolError → (after : Decoder) → Type 0
+Comes waits before result after = (result ≡ Ok Waits) × (after ≡ before)
+Comes (fails kind offset) before result after =
+    let error : error-ProtocolError = record { kind = kind; offset = offset } in
+    (result ≡ Err error) × (failed_decoder error after ≡ failed_decoder error before)
+Comes (goes next) _ result after =
+    (came_to : decode-Move) × (result ≡ Ok came_to) × IsGoing came_to × (settled came_to after ≡ next)
+Comes (holds reply next) _ result after = (result ≡ Ok (Holds reply)) × (after ≡ next)
+Comes (holds_error written next) _ result after =
+    (error : error-ServerError) × IsServerError written error
+    × (result ≡ Ok (Holds (reply-Reply.Error error))) × (after ≡ next)
+Comes (gives frame next) _ result after = (result ≡ Ok (Gives frame)) × (after ≡ next)
+
+-- What `next_frame` makes of the decoder that `read_frame` leaves.
+abbrev pub left : Answer → (after : Decoder) → Decoder
+left (Err error) after = failed_decoder error after
+left (Ok _) after = after
 
 -- ---- The calls
 
