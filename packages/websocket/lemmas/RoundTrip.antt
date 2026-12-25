@@ -1,1 +1,225 @@
 -- A frame that is written is read as the message it holds.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.rattlebell__base64.specs use AllBytes
+from Rattle.rattlebell__websocket.specs.Connections use Fits, IsWellFormed, is_too_long, kind_and_payload
+from Rattle.rattlebell__websocket.specs.Frames use
+    IsMask, close_of, close_payload, frame_of, has_key, header_of, is_control, is_masked, kind_in, length_in,
+    length_size, masked, most_from, opcode_of, written_length
+from Rattle.rattlebell__websocket.specs.Lemmas.Masking use length-masked, masked-masked
+from Rattle.rattlebell__websocket.specs.Lemmas.Streams use
+    between, header_ends, payload_taken, resumed, taken, taken_extends, within
+from Rattle.rattlebell__websocket.specs.Lemmas.Utf8 use whole_begins, whole_longest
+from Rattle.rattlebell__websocket.specs.Receiving use
+    after_header, finished, fresh_reader, gives, in_frame, is_broken, is_text, limit_fault, next
+from Rattle.rattlebell__websocket.types use
+    close-CloseReason, frame-Header, frame-MessageKind, limits-Limits, message-Message, reader-PartialFrame
+from RattleGenerated.Prelude use Ok
+from native.Bool use leb, ltb
+from native.List use drop, drop_left, length, lengths
+from native.Nat use sub-zero
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- The length.
+
+two_bytes : (count : ℕ) (rest : List ℕ) → count < 65536 → most_from 0 2 (big_endian 2 count ++ rest) ≡ count
+two_bytes count rest small = omega
+
+-- Each byte goes behind the number that the bytes before it make.
+eight_bytes : (count : ℕ) (rest : List ℕ) → count < 2 ^ 63 → most_from 0 8 (big_endian 8 count ++ rest) ≡ count
+eight_bytes count rest small =
+    let at_7 : 0 * 256 + count / 2 ^ 56 % 256 ≡ count / 2 ^ 56 = omega in
+    let at_6 : count / 2 ^ 56 * 256 + count / 2 ^ 48 % 256 ≡ count / 2 ^ 48 = omega only in
+    let at_5 : count / 2 ^ 48 * 256 + count / 2 ^ 40 % 256 ≡ count / 2 ^ 40 = omega only in
+    let at_4 : count / 2 ^ 40 * 256 + count / 2 ^ 32 % 256 ≡ count / 2 ^ 32 = omega only in
+    let at_3 : count / 2 ^ 32 * 256 + count / 2 ^ 24 % 256 ≡ count / 2 ^ 24 = omega only in
+    let at_2 : count / 2 ^ 24 * 256 + count / 2 ^ 16 % 256 ≡ count / 2 ^ 16 = omega only in
+    let at_1 : count / 2 ^ 16 * 256 + count / 2 ^ 8 % 256 ≡ count / 2 ^ 8 = omega only in
+    let at_0 : count / 2 ^ 8 * 256 + count / 2 ^ 0 % 256 ≡ count = omega only in
+    grind only (at_7, at_6, at_5, at_4, at_3, at_2, at_1, at_0)
+
+-- The second byte holds `short`, and `extra` are the bytes of the length behind it.
+record Written (has_key : Bool) (count : ℕ) : Type 0 where
+  short : ℕ
+  extra : List ℕ
+  is : written_length has_key count ≡ (cond has_key 128 0 + short) ∷ extra
+  below : short < 128
+  stays_short : count ≤ 125 → short ≤ 125
+  sized : length_size short ≡ length extra
+  reads : (rest : List ℕ) → length_in short (extra ++ rest) ≡ Ok (some count)
+
+length_read : (has_key : Bool) (count : ℕ) → count < 2 ^ 63 → Written has_key count
+length_read has_key count small = by_bool (ltb count 126)
+    (λ short. record {
+      short = count;
+      extra = [];
+      is = grind only short;
+      below = grind only short;
+      stays_short = λ it. it;
+      sized = grind only short;
+      reads = λ rest. grind only short;
+    })
+    λ long. by_bool (ltb count 65536)
+      (λ medium. record {
+        short = 126;
+        extra = big_endian 2 count;
+        is = grind only (long, medium);
+        below = omega only;
+        stays_short = λ it. absurd (grind only (long, it));
+        sized = refl;
+        reads = λ rest. grind only (two_bytes count rest (grind only medium), long, small);
+      })
+      λ large. record {
+        short = 127;
+        extra = big_endian 8 count;
+        is = grind only (long, large);
+        below = omega only;
+        stays_short = λ it. absurd (grind only (long, it));
+        sized = refl;
+        reads = λ rest. grind only (eight_bytes count rest small, large, small);
+      }
+
+second_read : (has_key : Bool) (short : ℕ) → short < 128
+    → (is_masked (cond has_key 128 0 + short) ≡ has_key) × ((cond has_key 128 0 + short) % 128 ≡ short)
+second_read true short below = (grind only below, omega)
+second_read false short below = (grind only below, omega)
+
+first_read : (kind : frame-MessageKind)
+    → (kind_in false (128 + opcode_of kind) ≡ Ok (some kind)) × (leb 128 (128 + opcode_of kind) ≡ true)
+first_read frame-MessageKind.Text = (refl, refl)
+first_read frame-MessageKind.Binary = (refl, refl)
+first_read frame-MessageKind.Close = (refl, refl)
+first_read frame-MessageKind.Ping = (refl, refl)
+first_read frame-MessageKind.Pong = (refl, refl)
+
+-- ---- The header.
+
+mod _ (kind : frame-MessageKind) (payload : List ℕ) where
+  abbrev header_with : (key : Option (List ℕ)) → frame-Header
+  header_with key =
+      record { is_final = true; kind = some kind; masking_key = key; payload_length = length payload }
+
+  -- What the header of `frame` says, and that the masked payload stands behind it.
+  abbrev HoldsHeader : (key : Option (List ℕ)) (rest frame : List ℕ) → Type 0
+  HoldsHeader key rest frame =
+      (size : ℕ)
+      × (header_of (record { is_masked = has_key key; is_continuation_due = false }) frame
+        ≡ Ok (some (header_with key, size)))
+      × (drop size frame ≡ masked key 0 payload ++ rest)
+
+  header_read : (key : Option (List ℕ)) (rest : List ℕ) → IsMask key → length payload < 2 ^ 63
+      → (is_control kind ≡ true → length payload ≤ 125) → HoldsHeader key rest (frame_of kind payload key ++ rest)
+  header_read key rest is_mask small control = by_key key is_mask (length_read (has_key key) (length payload) small)
+    where
+      by_key : (key : Option (List ℕ)) → IsMask key → Written (has_key key) (length payload)
+          → HoldsHeader key rest (frame_of kind payload key ++ rest)
+      by_key none _ written =
+          let behind = masked none 0 payload ++ rest in
+          let framed : frame_of kind payload none ++ rest
+              ≡ (128 + opcode_of kind) ∷ (0 + written.short) ∷ written.extra ++ behind =
+            grind only (written.is, append_assoc written.extra payload rest) in
+          let front = (128 + opcode_of kind) ∷ (0 + written.short) ∷ written.extra in
+          let size_is : 2 + length written.extra ≡ length front = grind lengths in
+          (2 + length written.extra,
+            ap (header_of (record { is_masked = false; is_continuation_due = false })) framed
+              ∙ grind only (first_read kind, second_read false written.short written.below, control,
+                written.stays_short, written.sized, written.reads behind),
+            ap (drop (2 + length written.extra)) framed
+              ∙ ap (λ it. drop it (front ++ behind)) size_is ∙ drop_left front behind)
+      by_key (some (a ∷ b ∷ c ∷ d ∷ [])) _ written =
+          let part = masked (some [ a, b, c, d ]) 0 payload in
+          let behind : List ℕ = a ∷ b ∷ c ∷ d ∷ part ++ rest in
+          let framed : frame_of kind payload (some [ a, b, c, d ]) ++ rest
+              ≡ (128 + opcode_of kind) ∷ (128 + written.short) ∷ written.extra ++ behind =
+            grind only (written.is, append_assoc written.extra (a ∷ b ∷ c ∷ d ∷ part) rest) in
+          let front = (128 + opcode_of kind) ∷ (128 + written.short) ∷ written.extra ++ [ a, b, c, d ] in
+          let joined : front ++ (part ++ rest)
+              ≡ (128 + opcode_of kind) ∷ (128 + written.short) ∷ written.extra ++ behind =
+            grind only (append_assoc written.extra [ a, b, c, d ] (part ++ rest)) in
+          let size_is : 2 + length written.extra + 4 ≡ length front = grind lengths in
+          (2 + length written.extra + 4,
+            ap (header_of (record { is_masked = true; is_continuation_due = false })) framed
+              ∙ grind only (first_read kind, second_read true written.short written.below, control,
+                written.stays_short, written.sized, written.reads behind, drop_left written.extra behind),
+            ap (drop (2 + length written.extra + 4)) (framed ∙ sym joined)
+              ∙ ap (λ it. drop it (front ++ (part ++ rest))) size_is ∙ drop_left front (part ++ rest))
+      by_key (some []) is_mask _ = absurd (grind only is_mask)
+      by_key (some (_ ∷ [])) is_mask _ = absurd (grind only is_mask)
+      by_key (some (_ ∷ _ ∷ [])) is_mask _ = absurd (grind only is_mask)
+      by_key (some (_ ∷ _ ∷ _ ∷ [])) is_mask _ = absurd (grind only is_mask)
+      by_key (some (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _)) is_mask _ = absurd (grind only is_mask)
+
+-- ---- The whole frame.
+
+  frame_read : (key : Option (List ℕ)) (rest : List ℕ) (limits : limits-Limits) (message : message-Message)
+      → IsMask key → length payload < 2 ^ 63 → (is_control kind ≡ true → length payload ≤ 125)
+      → AllBytes (frame_of kind payload key ++ rest) → limit_fault limits kind 0 (length payload) ≡ none
+      → (is_text kind ≡ true → is_utf8 payload ≡ true)
+      → ((checked : ℕ) → finished (record { kind = kind; payload = payload; checked = checked }) ≡ Ok message)
+      → next (has_key key) (fresh_reader limits) (frame_of kind payload key ++ rest)
+        ≡ (gives message (fresh_reader limits), rest)
+  frame_read key rest limits message is_mask small control are_bytes fits is_whole ends =
+      let (size, header_is, behind) = header_read key rest is_mask small control in
+      let header = header_with key in
+      let start : reader-PartialFrame =
+        record { header = header; received = 0; message = record { kind = kind; payload = []; checked = 0 } } in
+      let part = masked key 0 payload in
+      let begins : after_header (between limits none) header ≡ in_frame (between limits none) start =
+        grind only fits in
+      let (after_is, (kind_is, payload_is, _), _) = taken_extends part start (λ _. whole_longest [] refl) in
+      let all : (taken start part).message.payload ≡ payload = payload_is ∙ masked-masked key 0 payload in
+      let long : length part ≡ length payload = length-masked key 0 payload in
+      let unbroken : is_broken (taken start part).message ≡ false =
+        by_bool (is_text kind)
+          (λ text. grind only (kind_is, all, whole_begins payload (is_whole text)))
+          (λ other. grind only (kind_is, other)) in
+      let message_is : finished (taken start part).message ≡ Ok message =
+        ap (λ it. finished (record { kind = it; payload = (taken start part).message.payload; checked = 0 })) kind_is
+        ∙ ap (λ it. finished (record { kind = kind; payload = it; checked = 0 })) all ∙ ends 0 in
+      let input = frame_of kind payload key ++ rest in
+      header_ends (has_key key) limits none input [] header size are_bytes (omega only) header_is
+      ∙ ap (λ it. resumed (has_key key) (after_header (between limits none) header) (drop it input)) (sub-zero size)
+      ∙ ap (λ it. resumed (has_key key) it (drop size input)) begins
+      ∙ ap (within (has_key key) limits none start) behind
+      ∙ payload_taken (has_key key) limits none part rest start (λ _. whole_longest [] refl)
+        (omega only long) unbroken
+      ∙ grind only (after_is, long, unbroken, message_is)
+
+-- ---- Each message.
+
+close_read : (reason : Option close-CloseReason) → IsWellFormed (message-Message.Close reason)
+    → close_of (close_payload reason) ≡ Ok reason
+close_read none _ = refl
+close_read (some reason) (is_code, is_text) =
+    let small : reason.code.value < 65536 = grind only is_code in
+    let same : reason.code.value / 2 ^ 8 % 256 * 256 + reason.code.value / 2 ^ 0 % 256 ≡ reason.code.value =
+      omega in
+    grind only (is_code, is_text, same)
+
+pub message_read : (message : message-Message) (key : Option (List ℕ)) (rest : List ℕ) (limits : limits-Limits)
+    → IsWellFormed message → is_too_long message ≡ false → Fits limits message
+    → length (kind_and_payload message).1 < 2 ^ 63 → IsMask key
+    → let frame = frame_of (kind_and_payload message).0 (kind_and_payload message).1 key in
+      AllBytes (frame ++ rest)
+    → next (has_key key) (fresh_reader limits) (frame ++ rest) ≡ (gives message (fresh_reader limits), rest)
+message_read (message-Message.Text text) key rest limits is_text _ fits small is_mask are_bytes =
+    frame_read frame-MessageKind.Text text key rest limits _ is_mask small (λ control. absurd (grind only control))
+      are_bytes fits (λ _. is_text) λ _. grind only is_text
+message_read (message-Message.Binary bytes) key rest limits _ _ fits small is_mask are_bytes =
+    frame_read frame-MessageKind.Binary bytes key rest limits _ is_mask small
+      (λ control. absurd (grind only control)) are_bytes fits (λ other. absurd (grind only other)) λ _. refl
+message_read (message-Message.Close reason) key rest limits sound short fits small is_mask are_bytes =
+    frame_read frame-MessageKind.Close (close_payload reason) key rest limits _ is_mask small
+      (λ _. grind only short) are_bytes fits (λ other. absurd (grind only other))
+      λ _. grind only (close_read reason sound)
+message_read (message-Message.Ping bytes) key rest limits _ short fits small is_mask are_bytes =
+    frame_read frame-MessageKind.Ping bytes key rest limits _ is_mask small (λ _. grind only short) are_bytes fits
+      (λ other. absurd (grind only other)) λ _. refl
+message_read (message-Message.Pong bytes) key rest limits _ short fits small is_mask are_bytes =
+    frame_read frame-MessageKind.Pong bytes key rest limits _ is_mask small (λ _. grind only short) are_bytes fits
+      (λ other. absurd (grind only other)) λ _. refl

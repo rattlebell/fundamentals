@@ -1,1 +1,230 @@
--- The handshake of a client and a server that hear each other completes.
+-- The handshake of a client and a server that hear each other completes: what either writes, the other reads.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌^◌
+from Rattle.alloc.specs.Lists use joined
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__base64.specs use encoded, group_of, symbol
+from Rattle.rattlebell__base64.types use Standard
+from Rattle.rattlebell__websocket.specs.Fields use
+    AreFields, Fields, between_commas, elements, elements_in, has_token, is_blank, is_token, is_token_byte, onto_first,
+    optional, required, same_but_case, trimmed, values, without_blank_end, without_empty
+from Rattle.rattlebell__websocket.specs.Handshakes use
+    accept_name, accept_value, acceptance_fields, connection, extensions_name, first_in, holds, key_name, key_of,
+    offer_after, offer_field, offer_of, origin, protocol_field, protocol_name, request_fields, request_of,
+    response_of, upgrade, version, version_name, websocket, written
+from Rattle.rattlebell__websocket.specs.Lemmas.Fields use last_part, part_before
+from Rattle.rattlebell__websocket.types use client_handshake-ClientHandshake
+from Rattle.std.specs.System.Io.Streams use lacks
+from RattleGenerated.Prelude use Ok
+from RattleLanguage.Options use all
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, of_all_below
+from native.Nat use mod-lt
+from std.Bool use Bool, false, not, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- A text without blanks around it is the value it is read as.
+
+abbrev is_solid : (byte : ℕ) → Bool
+is_solid byte = not (is_blank byte)
+
+solid_end : (text : List ℕ) → all is_solid text ≡ true → without_blank_end text ≡ text
+solid_end [] _ = refl
+solid_end (_ ∷ []) solid = grind only solid
+solid_end (_ ∷ next ∷ rest) solid = grind only (solid, solid_end (next ∷ rest) (grind only solid))
+
+untrimmed : (text : List ℕ) → all is_solid text ≡ true → trimmed text ≡ text
+untrimmed [] _ = refl
+untrimmed (byte ∷ rest) solid = grind only (solid, solid_end (byte ∷ rest) solid)
+
+solid_symbol : (value : ℕ) → is_solid (symbol Standard (value % 64)) ≡ true
+unfolding symbol
+solid_symbol value = of_all_below 64 (λ v. is_solid (symbol Standard v)) refl (value % 64) (mod-lt _ grind)
+
+solid_base64 : (bytes : List ℕ) → all is_solid (encoded Standard true bytes) ≡ true
+unfolding encoded native.List.replicate
+solid_base64 [] = refl
+solid_base64 (a ∷ []) =
+    let group = group_of [ a ] in grind (solid_symbol (group / 2 ^ 18), solid_symbol (group / 2 ^ 12))
+solid_base64 (a ∷ b ∷ []) =
+    let group = group_of [ a, b ] in
+    grind (solid_symbol (group / 2 ^ 18), solid_symbol (group / 2 ^ 12), solid_symbol (group / 2 ^ 6))
+solid_base64 (a ∷ b ∷ c ∷ rest) =
+    let group = group_of [ a, b, c ] in
+    grind (solid_symbol (group / 2 ^ 18), solid_symbol (group / 2 ^ 12), solid_symbol (group / 2 ^ 6),
+      solid_symbol group, solid_base64 rest)
+
+pub key_kept : (nonce : List ℕ) → trimmed (key_of nonce) ≡ key_of nonce
+key_kept nonce = untrimmed (key_of nonce) (solid_base64 nonce)
+
+-- ---- A list of tokens is read as it is written.
+
+token_byte : (byte : ℕ) → is_token_byte byte ≡ true → (is_solid byte ≡ true) × (eqb byte 44 ≡ false)
+token_byte byte is =
+    let not_space = λ (it : byte ≡ 32). sym is ∙ ap is_token_byte it in
+    let not_tab = λ (it : byte ≡ 9). sym is ∙ ap is_token_byte it in
+    let not_comma = λ (it : byte ≡ 44). sym is ∙ ap is_token_byte it in
+    grind only (not_space, not_tab, not_comma)
+
+token_bytes : (text : List ℕ) → all is_token_byte text ≡ true
+    → (all is_solid text ≡ true) × (lacks 44 text ≡ true)
+token_bytes [] _ = (refl, refl)
+token_bytes (byte ∷ rest) are =
+    let first = token_byte byte (grind only are) in
+    let others = token_bytes rest (grind only are) in
+    (grind only (first, others), grind only (first, others))
+
+token_text : (text : List ℕ) → is_token text ≡ true → (trimmed text ≡ text) × (lacks 44 text ≡ true)
+token_text text is =
+    let (solid, free) = token_bytes text (grind only is) in
+    (untrimmed text solid, free)
+
+abbrev in_list : List (List ℕ) → List ℕ
+in_list = joined (λ it. it) (bytes ", ")
+
+end_kept : (front : List ℕ) (byte : ℕ) (back : List ℕ) → without_blank_end (byte ∷ back) ≡ byte ∷ back
+    → without_blank_end (front ++ byte ∷ back) ≡ front ++ byte ∷ back
+end_kept [] _ _ same = same
+end_kept (_ ∷ []) _ _ same = grind only same
+end_kept (_ ∷ second ∷ front) byte back same = grind only (end_kept (second ∷ front) byte back same)
+
+list_end : (first : List ℕ) (rest : List (List ℕ)) → all is_token (first ∷ rest) ≡ true
+    → without_blank_end (in_list (first ∷ rest)) ≡ in_list (first ∷ rest)
+list_end [] _ are = absurd (grind only are)
+list_end (byte ∷ text) [] are =
+    let (solid, _) = token_bytes (byte ∷ text) (grind only are) in
+    ap without_blank_end (append-nil (byte ∷ text)) ∙ solid_end (byte ∷ text) solid ∙ sym (append-nil (byte ∷ text))
+list_end (_ ∷ _) ([] ∷ _) are = absurd (grind only are)
+list_end (byte ∷ text) ((next ∷ other) ∷ rest) are =
+    let later = list_end (next ∷ other) rest (grind only are) in
+    end_kept (byte ∷ text) 44 _ (end_kept [ 44, 32 ] next _ later)
+
+list_untrimmed : (first : List ℕ) (rest : List (List ℕ)) → all is_token (first ∷ rest) ≡ true
+    → trimmed (in_list (first ∷ rest)) ≡ in_list (first ∷ rest)
+list_untrimmed [] _ are = absurd (grind only are)
+list_untrimmed (byte ∷ text) rest are =
+    let (solid, _) = token_bytes (byte ∷ text) (grind only are) in
+    grind only (solid, list_end (byte ∷ text) rest are)
+
+blank_onto : (byte : ℕ) (parts : List (List ℕ))
+    → map trimmed (onto_first 32 (onto_first byte parts)) ≡ map trimmed (onto_first byte parts)
+blank_onto _ [] = refl
+blank_onto _ (_ ∷ _) = refl
+
+blank_before : (text : List ℕ) → map trimmed (between_commas (32 ∷ text)) ≡ map trimmed (between_commas text)
+blank_before [] = refl
+blank_before (byte ∷ rest) = grind only (blank_onto byte (between_commas rest))
+
+list_read : (first : List ℕ) (rest : List (List ℕ)) → all is_token (first ∷ rest) ≡ true
+    → without_empty (map trimmed (between_commas (in_list (first ∷ rest)))) ≡ first ∷ rest
+list_read first [] are =
+    let (same, free) = token_text first (grind only are) in
+    ap (λ it. without_empty (map trimmed (between_commas it))) (append-nil first)
+    ∙ grind only (last_part first free, same, are)
+list_read first (second ∷ rest) are =
+    let (same, free) = token_text first (grind only are) in
+    let list = in_list (second ∷ rest) in
+    grind only (part_before first (32 ∷ list) free, blank_before list, list_read second rest (grind only are), same,
+      are)
+
+-- ---- The offer of a client.
+
+pub offer_kept : (before rest offer : List (List ℕ)) → offer_after before rest ≡ Ok offer
+    → (offer ≡ before ++ rest) × (all is_token rest ≡ true)
+offer_kept before [] offer is = (grind only (is, append-nil before), refl)
+offer_kept before (text ∷ rest) offer is = by_bool (is_token text)
+    (λ token. by_bool (holds before text) (λ held. absurd (grind only (is, token, held)))
+      (λ free.
+        let (same, are) = offer_kept (before ++ [ text ]) rest offer (grind only (is, token, free)) in
+        (same ∙ append_assoc before [ text ] rest, grind only (token, are))))
+    (λ is_not. absurd (grind only (is, is_not)))
+
+offer_read : (offer : List (List ℕ)) → all is_token offer ≡ true
+    → elements_in (values (offer_field offer) protocol_name) ≡ offer
+offer_read [] _ = refl
+offer_read (first ∷ rest) are =
+    append-nil _ ∙ ap (λ it. without_empty (map trimmed (between_commas it))) (list_untrimmed first rest are)
+    ∙ list_read first rest are
+
+first_offered : (offer supported : List (List ℕ)) (text : List ℕ) → first_in offer supported ≡ some text
+    → all is_token offer ≡ true → (is_token text ≡ true) × (holds offer text ≡ true)
+first_offered [] _ _ is _ = absurd (grind only is)
+first_offered (first ∷ rest) supported text is are = by_bool (holds supported first)
+    (λ held.
+      let same : text ≡ first = grind only (is, held) in
+      (grind only (same, are), grind only ((text_eq-eq text first).1 same)))
+    (λ is_not.
+      let (token, held) = first_offered rest supported text (grind only (is, is_not)) (grind only are) in
+      (token, grind only held))
+
+-- ---- What the server reads, and what the client takes.
+
+abbrev client : (key : List ℕ) (offer : List (List ℕ)) → client_handshake-ClientHandshake
+client key offer = record { key = record { text = key }; subprotocols = offer }
+
+pub request_read : (key : List ℕ) (offer : List (List ℕ)) → trimmed key ≡ key → all is_token offer ≡ true
+    → offer_of offer ≡ Ok offer
+    → (required (request_fields (client key offer)) key_name ≡ Ok key)
+      × (request_of (request_fields (client key offer)) true
+        ≡ Ok (record { key = record { text = key }; subprotocols = offer; origin = none }))
+request_read key offer same are is =
+    let there = by_offer offer in
+    (grind only (there, same), grind only (there, offer_read offer are, same, is))
+  where
+  by_offer : (offer : List (List ℕ)) →
+      let fields = request_fields (client key offer) in
+      (has_token fields upgrade websocket ≡ true)
+      × (has_token fields connection upgrade ≡ true)
+      × (required fields version_name ≡ Ok version)
+      × (required fields key_name ≡ Ok (trimmed key))
+      × (elements fields protocol_name ≡ elements_in (values (offer_field offer) protocol_name))
+      × (optional fields origin ≡ Ok none)
+  by_offer [] = (refl, refl, refl, refl, refl, refl)
+  by_offer (_ ∷ _) = (refl, refl, refl, refl, refl, refl)
+
+pub response_read : (key : List ℕ) (offer supported : List (List ℕ)) → all is_token offer ≡ true
+    → let chosen = first_in offer supported in
+      response_of (client key offer) 101 (acceptance_fields key chosen) ≡ Ok chosen
+response_read key offer supported are = by_chosen (first_in offer supported) λ text is.
+    let (token, held) = first_offered offer supported text is are in
+    ((token_text text token).0, held)
+  where
+  accept : List ℕ
+  accept = accept_value key
+
+  accepts : (trimmed accept ≡ accept) × (text_eq accept accept ≡ true)
+  accepts = (untrimmed accept (solid_base64 _), (text_eq-eq accept accept).1 refl)
+
+  by_field : (chosen : Option (List ℕ)) →
+      let fields = acceptance_fields key chosen in
+      (required fields upgrade ≡ Ok websocket)
+      × (same_but_case websocket websocket ≡ true)
+      × (has_token fields connection upgrade ≡ true)
+      × (required fields accept_name ≡ Ok (trimmed accept))
+      × (elements fields extensions_name ≡ [])
+      × (optional fields protocol_name ≡ optional (protocol_field chosen) protocol_name)
+  by_field none = (refl, refl, refl, refl, refl, refl)
+  by_field (some _) = (refl, refl, refl, refl, refl, refl)
+
+  by_chosen : (chosen : Option (List ℕ))
+      → ((text : List ℕ) → chosen ≡ some text → (trimmed text ≡ text) × (holds offer text ≡ true))
+      → response_of (client key offer) 101 (acceptance_fields key chosen) ≡ Ok chosen
+  by_chosen none _ = grind only (accepts, by_field none)
+  by_chosen (some text) offered =
+      let chosen : optional (protocol_field (some text)) protocol_name ≡ Ok (some (trimmed text)) = refl in
+      grind only (accepts, by_field (some text), chosen, offered text refl)
+
+-- The fields that one side answers are those that the other reads, where `as_ref` answers the text itself.
+pub written_are : (name_gives : RefValue (List ℕ) → List ℕ → Type 0) (value_gives : List ℕ → List ℕ → Type 0)
+    → ((it : RefValue (List ℕ)) (answer : List ℕ) → name_gives it answer → answer ≡ it.now)
+    → ((it answer : List ℕ) → value_gives it answer → answer ≡ it)
+    → (fields : Fields) → AreFields name_gives value_gives (written fields) fields
+written_are _ _ _ _ [] = tt
+written_are name_gives value_gives names contains (field ∷ rest) = (
+    λ answer. names (record { now = field.0 }) answer,
+    λ answer. contains field.1 answer,
+    written_are name_gives value_gives names contains rest)
