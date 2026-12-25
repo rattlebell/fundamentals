@@ -1,1 +1,377 @@
 -- Where a chain of redirects ends, and what it gives to another endpoint.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_at
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Text.Str.Pattern use EndIs, IsFirstMatch, NoneStarts
+from Rattle.core.specs.Text.Utf8 use IsFirst
+from Rattle.rattlebell__http_client.specs.Headers use kept_by, single
+from Rattle.rattlebell__http_client.specs.Lemmas.Fields use all_kept
+from Rattle.rattlebell__http_client.specs.Redirects use
+    describes_content, headers_for, is_redirect, next_request, redirected, same_endpoint, target_of, turns_into_get,
+    with_fragment
+from Rattle.rattlebell__http_client.specs.Requests use endpoint_of, request
+from Rattle.rattlebell__http_client.types use
+    Downgrade, Get, InvalidLocation, InvalidTarget, endpoint-Endpoint, error-RequestError, headers-Field,
+    headers-Headers, headers-RepeatedField, method-Method, redirect-RedirectError, redirect-RedirectPolicy,
+    request-Body, request-Request, response-Response
+from Rattle.rattlebell__url.specs.Parse use parsed
+from Rattle.rattlebell__url.specs.Resolve use joined
+from Rattle.rattlebell__url.specs.Url use fragment, user_info
+from Rattle.rattlebell__url.types use error-ParseError as url-ParseError, host-Host, url-Url
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use all, any
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- What decides once the location has led to a URL
+
+abbrev pub answer_at :
+    redirect-RedirectPolicy → request-Request → response-Response → (url : url-Url)
+    → Result endpoint-Endpoint error-RequestError → Result (Option request-Request) redirect-RedirectError
+answer_at policy it response url (Err error) = Err (InvalidTarget error)
+answer_at policy it response url (Ok endpoint) =
+    cond (it.endpoint.is_tls && not endpoint.is_tls && not policy.is_downgrade_allowed) (Err Downgrade)
+      (redirected it response.status url (headers_for it endpoint))
+
+pub led_to : (policy : redirect-RedirectPolicy) (it : request-Request) (response : response-Response) (followed : ℕ)
+    (location : List ℕ) (url : url-Url)
+    → is_redirect response.status ≡ true
+    → single response.headers (bytes "location") ≡ Ok (some location)
+    → leb policy.max_redirects followed ≡ false
+    → target_of it.url location ≡ Ok url
+    → next_request policy it response followed ≡ answer_at policy it response url (endpoint_of url)
+led_to policy it response followed location url one two three four = by_endpoint (endpoint_of url) refl
+  where
+  by_endpoint : (made : Result endpoint-Endpoint error-RequestError) → endpoint_of url ≡ made
+      → next_request policy it response followed ≡ answer_at policy it response url (endpoint_of url)
+  by_endpoint (Err _) is = grind only (one, two, three, four, is)
+  by_endpoint (Ok _) is = grind only (one, two, three, four, is)
+
+abbrev pub answered : Result request-Request error-RequestError → Result (Option request-Request) redirect-RedirectError
+answered (Err error) = Err (InvalidTarget error)
+answered (Ok next) = Ok (some next)
+
+mod _ (policy : redirect-RedirectPolicy) (it : request-Request) (response : response-Response) (url : url-Url)
+    (endpoint : endpoint-Endpoint)
+    (allowed : (it.endpoint.is_tls && not endpoint.is_tls && not policy.is_downgrade_allowed) ≡ false)
+    (headers : headers-Headers) (same : headers_for it endpoint ≡ headers) where
+  pub answers_get : turns_into_get response.status it.method ≡ true
+      → answer_at policy it response url (Ok endpoint)
+        ≡ answered (request Get url (kept_by (λ field. not (describes_content field.name)) headers) request-Body.Empty)
+  answers_get turns =
+      let next = λ (kept : headers-Headers).
+        request Get url (kept_by (λ field. not (describes_content field.name)) kept) request-Body.Empty in
+      by_made (next (headers_for it endpoint)) refl ∙ ap (λ kept. answered (next kept)) same
+    where
+    by_made : (made : Result request-Request error-RequestError)
+        → request Get url (kept_by (λ field. not (describes_content field.name)) (headers_for it endpoint))
+          request-Body.Empty ≡ made
+        → answer_at policy it response url (Ok endpoint) ≡ answered (request Get url
+          (kept_by (λ field. not (describes_content field.name)) (headers_for it endpoint)) request-Body.Empty)
+    by_made (Err _) is = grind only (allowed, turns, is)
+    by_made (Ok _) is = grind only (allowed, turns, is)
+
+  pub answers_same : turns_into_get response.status it.method ≡ false
+      → answer_at policy it response url (Ok endpoint) ≡ answered (request it.method url headers it.body)
+  answers_same turns =
+      by_made (request it.method url (headers_for it endpoint) it.body) refl
+        ∙ ap (λ kept. answered (request it.method url kept it.body)) same
+    where
+    by_made : (made : Result request-Request error-RequestError)
+        → request it.method url (headers_for it endpoint) it.body ≡ made
+        → answer_at policy it response url (Ok endpoint)
+          ≡ answered (request it.method url (headers_for it endpoint) it.body)
+    by_made (Err _) is = grind only (allowed, turns, is)
+    by_made (Ok _) is = grind only (allowed, turns, is)
+
+-- ---- The URL that a location names
+
+abbrev pub joined_to : (base : url-Url) → Result url-Url url-ParseError → Result url-Url redirect-RedirectError
+joined_to base (Err _) = Err InvalidLocation
+joined_to base (Ok reference) = Ok (joined base reference)
+
+pub target_is : (base : url-Url) (location text : List ℕ)
+    → is_utf8 location ≡ true
+    → with_fragment (fragment base) location ≡ text
+    → target_of base location ≡ joined_to base (parsed text)
+target_is base location text valid is =
+    by_parsed (parsed (with_fragment (fragment base) location)) refl ∙ ap (λ it. joined_to base (parsed it)) is
+  where
+  by_parsed : (found : Result url-Url url-ParseError) → parsed (with_fragment (fragment base) location) ≡ found
+      → target_of base location ≡ joined_to base (parsed (with_fragment (fragment base) location))
+  by_parsed (Err _) found = grind only (valid, found)
+  by_parsed (Ok _) found = grind only (valid, found)
+
+-- ---- Whether a text holds a byte
+
+none_any : (test : ℕ → Bool) (text : List ℕ)
+    → ((i byte : ℕ) → get_elem? text i ≡ some byte → test byte ≡ false)
+    → any test text ≡ false
+none_any test [] _ = refl
+none_any test (x ∷ rest) fails =
+    let here = fails 0 x refl in
+    grind only (here, none_any test rest λ i byte found. fails (suc i) byte found)
+
+any_behind : (test : ℕ → Bool) (front : List ℕ) (byte : ℕ) (back : List ℕ) → test byte ≡ true
+    → any test (front ++ byte ∷ back) ≡ true
+any_behind test [] byte back is = grind only is
+any_behind test (x ∷ front) byte back is = grind only (any_behind test front byte back is)
+
+-- What the library's search for `#` answers.
+pub mark_found : (text : List ℕ) (answer : Bool)
+    → elim answer [
+        | true ↦ (before match after : List ℕ) × IsFirstMatch (EndIs IsFirst λ c. c ≡ 0x23) text 0 before match after
+        | false ↦ NoneStarts (EndIs IsFirst λ c. c ≡ 0x23) text 0 (length text + 1)
+      ]
+    → answer ≡ any (eqb 0x23) text
+mark_found text true (before, match, after, (whole, (c, rest, starts, is, _), _)) =
+    let cut : text ≡ before ++ 0x23 ∷ rest = grind in
+    grind only (cut, any_behind (eqb 0x23) before 0x23 rest refl)
+mark_found text false none_starts = sym (none_any (eqb 0x23) text λ i byte found. by_bool (eqb 0x23 byte)
+    (λ mark.
+      let is : get_elem? text i ≡ some 0x23 = grind only (mark, found) in
+      let below = at_bound text i is in
+      absurd (none_starts i (grind) (omega only below)
+        (grind only below, λ it _ at same. grind only (at, is, same))
+        0x23 (drop (suc i) text) (inl (grind), drop_at text i is) refl))
+    (λ other. other))
+
+-- ---- One redirect that is followed
+
+-- What the parts of a request are that `request` makes.
+record IsMadeOf (method : method-Method) (url : url-Url) (headers : headers-Headers) (body : request-Body)
+    (next : request-Request) : Type 0 where
+  reaches : endpoint_of url ≡ Ok next.endpoint
+  same_method : next.method ≡ method
+  same_headers : next.headers ≡ headers
+  same_body : next.body ≡ body
+
+made_of : (method : method-Method) (url : url-Url) (headers : headers-Headers) (body : request-Body)
+    (next : request-Request)
+    → request method url headers body ≡ Ok next
+    → IsMadeOf method url headers body next
+made_of method url headers body next is = by_parts (endpoint_of url) refl (user_info url) refl
+  where
+  by_parts : (reached : Result endpoint-Endpoint error-RequestError) → endpoint_of url ≡ reached
+      → (user : Option (List ℕ)) → user_info url ≡ user
+      → IsMadeOf method url headers body next
+  by_parts (Err _) one _ _ = absurd (grind only (one, is))
+  by_parts (Ok endpoint) one (some _) two = absurd (grind only (one, two, is))
+  by_parts (Ok endpoint) one none two =
+      let same : next ≡ record { method = method; url = url; endpoint = endpoint; headers = headers; body = body } =
+        grind only (one, two, is) in
+      record {
+        reaches = one ∙ ap (λ (it : request-Request). Ok it.endpoint) (sym same);
+        same_method = ap (λ (it : request-Request). it.method) same;
+        same_headers = ap (λ (it : request-Request). it.headers) same;
+        same_body = ap (λ (it : request-Request). it.body) same;
+      }
+
+abbrev pub without_content : headers-Headers → headers-Headers
+without_content = kept_by λ field. not (describes_content field.name)
+
+-- What `next` is when it follows `it`.
+record IsFollowed (policy : redirect-RedirectPolicy) (it : request-Request) (followed : ℕ) (next : request-Request) :
+    Type 0 where
+  below : followed < policy.max_redirects
+  safe : (it.endpoint.is_tls && not next.endpoint.is_tls && not policy.is_downgrade_allowed) ≡ false
+  parts :
+      ((next.method ≡ Get) × (next.headers ≡ without_content (headers_for it next.endpoint))
+        × (next.body ≡ request-Body.Empty))
+      ⊎ ((next.method ≡ it.method) × (next.headers ≡ headers_for it next.endpoint))
+
+is_followed : (policy : redirect-RedirectPolicy) (it : request-Request) (response : response-Response) (followed : ℕ)
+    (next : request-Request)
+    → next_request policy it response followed ≡ Ok (some next)
+    → IsFollowed policy it followed next
+is_followed policy it response followed next is =
+    by_status (is_redirect response.status) refl (single response.headers (bytes "location")) refl
+      (leb policy.max_redirects followed) refl
+  where
+  of_answer : (answer : Result request-Request error-RequestError)
+      → answered answer ≡ Ok (some next) → answer ≡ Ok next
+  of_answer (Err _) same = absurd (grind only same)
+  of_answer (Ok _) same = grind only same
+
+  by_turn : (url : url-Url) (endpoint : endpoint-Endpoint)
+      → endpoint_of url ≡ Ok endpoint
+      → leb policy.max_redirects followed ≡ false
+      → (it.endpoint.is_tls && not endpoint.is_tls && not policy.is_downgrade_allowed) ≡ false
+      → answer_at policy it response url (Ok endpoint) ≡ Ok (some next)
+      → IsFollowed policy it followed next
+  by_turn url endpoint reached small allowed same = by_bool (turns_into_get response.status it.method)
+      (λ turns.
+        let kept = headers_for it endpoint in
+        let made = made_of Get url (without_content kept) request-Body.Empty next (of_answer _
+          (sym (answers_get policy it response url endpoint allowed kept refl turns) ∙ same)) in
+        let here : next.endpoint ≡ endpoint = grind only (sym made.reaches ∙ reached) in
+        record {
+          below = grind only small;
+          safe = ap (λ (to : endpoint-Endpoint).
+            it.endpoint.is_tls && not to.is_tls && not policy.is_downgrade_allowed) here ∙ allowed;
+          parts = inl (made.same_method,
+            made.same_headers ∙ ap (λ to. without_content (headers_for it to)) (sym here), made.same_body);
+        })
+      (λ stays.
+        let kept = headers_for it endpoint in
+        let made = made_of it.method url kept it.body next (of_answer _
+          (sym (answers_same policy it response url endpoint allowed kept refl stays) ∙ same)) in
+        let here : next.endpoint ≡ endpoint = grind only (sym made.reaches ∙ reached) in
+        record {
+          below = grind only small;
+          safe = ap (λ (to : endpoint-Endpoint).
+            it.endpoint.is_tls && not to.is_tls && not policy.is_downgrade_allowed) here ∙ allowed;
+          parts = inr (made.same_method, made.same_headers ∙ ap (headers_for it) (sym here));
+        })
+
+  by_endpoint : (url : url-Url) (reached : Result endpoint-Endpoint error-RequestError) → endpoint_of url ≡ reached
+      → leb policy.max_redirects followed ≡ false
+      → answer_at policy it response url reached ≡ Ok (some next)
+      → IsFollowed policy it followed next
+  by_endpoint url (Err _) _ _ same = absurd (grind only same)
+  by_endpoint url (Ok endpoint) reached small same =
+      by_bool (it.endpoint.is_tls && not endpoint.is_tls && not policy.is_downgrade_allowed)
+        (λ unsafe. absurd (grind only (unsafe, same)))
+        (λ allowed. by_turn url endpoint reached small allowed same)
+
+  by_url : (location : List ℕ) (led : Result url-Url redirect-RedirectError)
+      → target_of it.url location ≡ led
+      → is_redirect response.status ≡ true
+      → single response.headers (bytes "location") ≡ Ok (some location)
+      → leb policy.max_redirects followed ≡ false
+      → IsFollowed policy it followed next
+  by_url location (Err _) four one two three = absurd (grind only (one, two, three, four, is))
+  by_url location (Ok url) four one two three =
+      by_endpoint url (endpoint_of url) refl three
+        (sym (led_to policy it response followed location url one two three four) ∙ is)
+
+  by_status : (redirects : Bool) → is_redirect response.status ≡ redirects
+      → (named : Result (Option (List ℕ)) headers-RepeatedField)
+      → single response.headers (bytes "location") ≡ named
+      → (over : Bool) → leb policy.max_redirects followed ≡ over
+      → IsFollowed policy it followed next
+  by_status false one _ _ _ _ = absurd (grind only (one, is))
+  by_status true one (Err _) two _ _ = absurd (grind only (one, two, is))
+  by_status true one (Ok none) two _ _ = absurd (grind only (one, two, is))
+  by_status true one (Ok (some location)) two true three = absurd (grind only (one, two, three, is))
+  by_status true one (Ok (some location)) two false three =
+      by_url location (target_of it.url location) refl one two three
+
+kept_pass : (keep : headers-Field → Bool) (fields : List headers-Field)
+    → all keep (kept_by keep (record { fields = fields })).fields ≡ true
+kept_pass keep [] = refl
+kept_pass keep (field ∷ rest) = by_bool (keep field)
+    (λ stays. grind only (stays, kept_pass keep rest))
+    (λ goes. grind only (goes, kept_pass keep rest))
+
+same_endpoint_is : (one other : endpoint-Endpoint) → same_endpoint one other ≡ true → one ≡ other
+same_endpoint_is one other is = by_hosts one.host other.host refl refl
+  where
+  whole : one.host ≡ other.host → one ≡ other
+  whole hosts = grind only (hosts, is)
+
+  by_hosts : (host host' : host-Host) → one.host ≡ host → other.host ≡ host' → one ≡ other
+  by_hosts (host-Host.Ipv4 x) (host-Host.Ipv4 y) a b = whole (grind only (a, b, is))
+  by_hosts (host-Host.Ipv6 x) (host-Host.Ipv6 y) a b = whole (grind only (a, b, is))
+  by_hosts (host-Host.Future x) (host-Host.Future y) a b = whole (grind only (a, b, is, text_eq-eq x y))
+  by_hosts (host-Host.Name x) (host-Host.Name y) a b = whole (grind only (a, b, is, text_eq-eq x y))
+  by_hosts (host-Host.Ipv4 _) (host-Host.Ipv6 _) a b = absurd (grind only (a, b, is))
+  by_hosts (host-Host.Ipv4 _) (host-Host.Future _) a b = absurd (grind only (a, b, is))
+  by_hosts (host-Host.Ipv4 _) (host-Host.Name _) a b = absurd (grind only (a, b, is))
+  by_hosts (host-Host.Ipv6 _) (host-Host.Ipv4 _) a b = absurd (grind only (a, b, is))
+  by_hosts (host-Host.Ipv6 _) (host-Host.Future _) a b = absurd (grind only (a, b, is))
+  by_hosts (host-Host.Ipv6 _) (host-Host.Name _) a b = absurd (grind only (a, b, is))
+  by_hosts (host-Host.Future _) (host-Host.Ipv4 _) a b = absurd (grind only (a, b, is))
+  by_hosts (host-Host.Future _) (host-Host.Ipv6 _) a b = absurd (grind only (a, b, is))
+  by_hosts (host-Host.Future _) (host-Host.Name _) a b = absurd (grind only (a, b, is))
+  by_hosts (host-Host.Name _) (host-Host.Ipv4 _) a b = absurd (grind only (a, b, is))
+  by_hosts (host-Host.Name _) (host-Host.Ipv6 _) a b = absurd (grind only (a, b, is))
+  by_hosts (host-Host.Name _) (host-Host.Future _) a b = absurd (grind only (a, b, is))
+
+-- ---- Law 9
+
+abbrev pub has_no_credential : headers-Headers → Bool
+has_no_credential headers = all (λ field. not field.is_credential) headers.fields
+
+abbrev pub describes_no_content : headers-Headers → Bool
+describes_no_content headers = all (λ field. not (describes_content field.name)) headers.fields
+
+-- `last` follows `it` through these responses, each the answer to the request before it, and the count goes up by one.
+abbrev pub Follows :
+    redirect-RedirectPolicy → (followed : ℕ) (it : request-Request) (responses : List response-Response)
+    (last : request-Request) → Type 0
+Follows policy followed it [] last = last ≡ it
+Follows policy followed it (response ∷ rest) last =
+    (next : request-Request) × (next_request policy it response followed ≡ Ok (some next))
+      × Follows policy (followed + 1) next rest last
+
+limit_from : (policy : redirect-RedirectPolicy) (followed : ℕ) (it : request-Request) (response : response-Response)
+    (rest : List response-Response) (last : request-Request)
+    → Follows policy followed it (response ∷ rest) last
+    → followed + length (response ∷ rest) ≤ policy.max_redirects
+limit_from policy followed it response [] last (next, is, _) =
+    let below = (is_followed policy it response followed next is).below in omega only below
+limit_from policy followed it response (later ∷ rest) last (next, _, follows) =
+    let fits = limit_from policy (followed + 1) next later rest last follows in grind (fits)
+
+-- A chain that counts by one follows at most `max_redirects` redirects.
+pub ends_within_limit : (policy : redirect-RedirectPolicy) (it : request-Request) (responses : List response-Response)
+    (last : request-Request)
+    → Follows policy 0 it responses last
+    → length responses ≤ policy.max_redirects
+ends_within_limit policy it [] last _ = omega
+ends_within_limit policy it (response ∷ rest) last follows =
+    let fits = limit_from policy 0 it response rest last follows in grind (fits)
+
+-- A request to another endpoint holds no credential.
+pub no_credential_elsewhere : (policy : redirect-RedirectPolicy) (it : request-Request) (response : response-Response)
+    (followed : ℕ) (next : request-Request)
+    → next_request policy it response followed ≡ Ok (some next)
+    → next.endpoint ≢ it.endpoint
+    → has_no_credential next.headers ≡ true
+no_credential_elsewhere policy it response followed next is elsewhere =
+    let other : same_endpoint next.endpoint it.endpoint ≡ false = by_bool (same_endpoint next.endpoint it.endpoint)
+      (λ same. absurd (elsewhere (same_endpoint_is next.endpoint it.endpoint same))) (λ it_is. it_is) in
+    let test = λ (field : headers-Field). not field.is_credential in
+    let sent : headers_for it next.endpoint ≡ kept_by test it.headers = grind only other in
+    let bare = kept_pass test it.headers.fields in
+    elim (is_followed policy it response followed next is).parts [
+      | inl (_, headers, _) ↦
+          ap has_no_credential (headers ∙ ap without_content sent)
+            ∙ all_kept test (λ field. not (describes_content field.name)) (kept_by test it.headers).fields bare
+      | inr (_, headers) ↦ ap has_no_credential (headers ∙ sent) ∙ bare
+    ]
+
+-- A redirect from https leads to http only where the policy allows it.
+pub no_silent_downgrade : (policy : redirect-RedirectPolicy) (it : request-Request) (response : response-Response)
+    (followed : ℕ) (next : request-Request)
+    → next_request policy it response followed ≡ Ok (some next)
+    → it.endpoint.is_tls ≡ true
+    → next.endpoint.is_tls ≡ false
+    → policy.is_downgrade_allowed ≡ true
+no_silent_downgrade policy it response followed next is before after =
+    grind only ((is_followed policy it response followed next is).safe, before, after)
+
+-- A request that a redirect turned into a `GET` has no body and no field that describes one.
+pub no_content_after_turn : (policy : redirect-RedirectPolicy) (it : request-Request) (response : response-Response)
+    (followed : ℕ) (next : request-Request)
+    → next_request policy it response followed ≡ Ok (some next)
+    → it.method ≢ Get
+    → next.method ≡ Get
+    → (next.body ≡ request-Body.Empty) × (describes_no_content next.headers ≡ true)
+no_content_after_turn policy it response followed next is other turned =
+    elim (is_followed policy it response followed next is).parts [
+      | inl (_, headers, body) ↦
+          (body, ap describes_no_content headers
+            ∙ kept_pass (λ field. not (describes_content field.name)) (headers_for it next.endpoint).fields)
+      | inr (method, _) ↦ absurd (other (sym method ∙ turned))
+    ]
