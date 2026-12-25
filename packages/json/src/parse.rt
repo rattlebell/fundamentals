@@ -10,6 +10,9 @@ use crate::error::{ErrorKind, ParseError};
 use crate::object::Object;
 use crate::value::Value;
 
+ghost { use Rattle.rattlebell__json.specs.Parsing as parsing };
+ghost { use Rattle.rattlebell__json.specs.Reading as reading };
+
 /// The bounds a parse holds a text to. `Limits::default()` gives the defaults, and each `with_`
 /// method changes one bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -81,10 +84,15 @@ struct Parser<'a> {
     cursor: Cursor<'a>,
     limits: Limits,
     open: Vec<Open>,
+    ghost known: { parsing.KnowsKeys «open» },
 }
 
+// Each contract below states what a function does to `outcome`, which is what the parse gives from a state on. A step
+// that goes on keeps the outcome, and an error is the outcome.
 impl<'a> Parser<'a> {
-    fn run(&mut self) -> Result<Value, ParseError> {
+    fn run(&mut self) -> Result<Value, ParseError>
+        ensures { result ≡ parsing.outcome_of self.old reading.a_value }
+    {
         loop {
             if let Some(value) = self.start_value()? {
                 if let Some(whole) = self.complete(value)? {
@@ -96,7 +104,19 @@ impl<'a> Parser<'a> {
 
     /// Reads the start of the next value. A scalar or an empty array or object is answered whole;
     /// any other array or object is opened, and the answer is `None`.
-    fn start_value(&mut self) -> Result<Option<Value>, ParseError> {
+    fn start_value(&mut self) -> Result<Option<Value>, ParseError>
+        ensures {
+            elim result [
+                | Ok (Some value) ↦
+                    (parsing.outcome_of self.old reading.a_value ≡ parsing.outcome_of self.new (reading.after value))
+                    × parsing.bytes_left self.new.cursor < parsing.bytes_left self.old.cursor
+                | Ok None ↦
+                    (parsing.outcome_of self.old reading.a_value ≡ parsing.outcome_of self.new reading.a_value)
+                    × parsing.bytes_left self.new.cursor < parsing.bytes_left self.old.cursor
+                | Err error ↦ parsing.outcome_of self.old reading.a_value ≡ Err error
+            ]
+        }
+    {
         self.cursor.skip_whitespace();
         let offset = self.cursor.position();
         match self.cursor.peek() {
@@ -137,13 +157,28 @@ impl<'a> Parser<'a> {
     /// Enters the array or object whose opening bracket is at `offset`, if one more level of
     /// nesting is allowed, and answers whether it is empty: whether its `close` bracket follows at
     /// once, which it then steps over too.
-    fn opens_empty(&mut self, offset: usize, close: u8) -> Result<bool, ParseError> {
+    fn opens_empty(&mut self, offset: usize, close: u8) -> Result<bool, ParseError>
+        requires { (offset ≡ self.old.cursor.position) × offset < length self.old.cursor.text.now }
+        ensures {
+            let inside = drop 1 (specs.rest_of self.old.cursor) in
+            let skipped = specs.spaces inside in
+            elim result [
+                | Ok is_empty ↦
+                    (length self.old.open < specs.depth_limit self.old.limits)
+                    × (is_empty ≡ specs.begins close (drop skipped inside))
+                    × parsing.Moves (1 + skipped + cond is_empty 1 0) self.old self.new
+                | Err error ↦
+                    specs.depth_limit self.old.limits ≤ length self.old.open
+                    × (error ≡ specs.fault_in self.old.cursor.text.now (types.DepthLimit, offset))
+            ]
+        }
+    {
         if self.open.len() >= self.limits.max_depth {
             return Err(self.cursor.fault(ErrorKind::DepthLimit, offset));
         }
         self.cursor.advance();
         self.cursor.skip_whitespace();
-        if self.cursor.peek() == Some(close) {
+        if matches!(self.cursor.peek(), Some(byte) if byte == close) {
             self.cursor.advance();
             return Ok(true);
         }
@@ -152,7 +187,17 @@ impl<'a> Parser<'a> {
 
     /// Puts a whole `value` into the array or object that is open, and closes each that ends after
     /// it. Answers the whole text's value once nothing is open, or `None` when a next value is due.
-    fn complete(&mut self, mut value: Value) -> Result<Option<Value>, ParseError> {
+    fn complete(&mut self, mut value: Value) -> Result<Option<Value>, ParseError>
+        ensures {
+            elim result [
+                | Ok (Some whole) ↦ parsing.outcome_of self.old (reading.after value) ≡ Ok whole
+                | Ok None ↦
+                    (parsing.outcome_of self.old (reading.after value) ≡ parsing.outcome_of self.new reading.a_value)
+                    × parsing.bytes_left self.new.cursor ≤ parsing.bytes_left self.old.cursor
+                | Err error ↦ parsing.outcome_of self.old (reading.after value) ≡ Err error
+            ]
+        }
+    {
         loop {
             self.cursor.skip_whitespace();
             match self.open.pop() {
@@ -185,7 +230,20 @@ impl<'a> Parser<'a> {
 
     /// Steps over the comma or the `close` bracket after a member, and answers whether it was the
     /// comma, so another member is due.
-    fn next_member(&mut self, close: u8) -> Result<bool, ParseError> {
+    fn next_member(&mut self, close: u8) -> Result<bool, ParseError>
+        ensures {
+            let rest = specs.rest_of self.old.cursor in
+            elim result [
+                | Ok is_comma ↦
+                    (specs.begins (cond is_comma 44 close) rest ≡ true) × parsing.Moves 1 self.old self.new
+                | Err error ↦
+                    (specs.begins 44 rest ≡ false) × (specs.begins close rest ≡ false)
+                    × (error ≡ specs.fault_in self.old.cursor.text.now
+                        (specs.due_or_end (specs.next_byte self.old.cursor) types.ExpectedCommaOrClose,
+                            self.old.cursor.position))
+            ]
+        }
+    {
         match self.cursor.peek() {
             Some(b',') => {
                 self.cursor.advance();
@@ -200,10 +258,24 @@ impl<'a> Parser<'a> {
     }
 
     /// Reads the key of a member and the colon after it, and refuses a key that `keys` holds.
-    fn read_key(&mut self, keys: &mut BTreeSet<String>) -> Result<String, ParseError> {
+    fn read_key(&mut self, keys: &mut BTreeSet<String>) -> Result<String, ParseError>
+        ensures {
+            (so_far : List specs.Member) → parsing.HoldsKeysOf keys.old so_far → (around : List reading.Open)
+            → let outcome = parsing.outcome (specs.depth_limit self.old.limits) in
+              let before = outcome self.old.cursor (reading.a_key so_far) around in
+              elim result [
+                  | Ok key ↦
+                      (before ≡ outcome self.new.cursor reading.a_value (reading.in_object so_far key ∷ around))
+                      × parsing.HoldsKeysOf keys.new (so_far ++ [ (key, types.Null) ])
+                      × (self.new.open ≡ self.old.open) × (self.new.limits ≡ self.old.limits)
+                      × parsing.bytes_left self.new.cursor ≤ parsing.bytes_left self.old.cursor
+                  | Err error ↦ before ≡ Err error
+              ]
+        }
+    {
         self.cursor.skip_whitespace();
         let offset = self.cursor.position();
-        if self.cursor.peek() != Some(b'"') {
+        if !matches!(self.cursor.peek(), Some(b'"')) {
             return Err(self.cursor.expected(ErrorKind::ExpectedKey));
         }
         let key = self.cursor.read_string()?;
@@ -211,7 +283,7 @@ impl<'a> Parser<'a> {
             return Err(self.cursor.fault(ErrorKind::DuplicateKey, offset));
         }
         self.cursor.skip_whitespace();
-        if self.cursor.peek() != Some(b':') {
+        if !matches!(self.cursor.peek(), Some(b':')) {
             return Err(self.cursor.expected(ErrorKind::ExpectedColon));
         }
         self.cursor.advance();
