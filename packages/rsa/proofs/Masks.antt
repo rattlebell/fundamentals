@@ -1,0 +1,129 @@
+-- What EMSA-PSS is made of, for a hash function whose digests all have `digest_size` bytes.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.core.specs.Numbers.Unsigned use div_ceil
+from Rattle.core.specs.Sequences.Array use indices
+from Rattle.core.specs.Sequences.Slice.Nested use flattened
+from Rattle.rattlebell__rsa.specs.Rfc8017 use mgf1, pss, without_top_bits, xor
+from native.List use
+    get_elem?, length, length-append, length-replicate, length-take_of_le, length-zip_with, replicate, set
+from native.Nat use div-add-mod, div-le_self, mod-lt
+from std.List use List, [], append-nil, append_assoc, map, zip_with, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The digests at the counters from `start` on, one after another.
+abbrev pub digests : (at : ℕ → List ℕ) (start count : ℕ) → List ℕ
+digests at start count = flattened (map at (indices start count))
+
+pub digests-suc : (at : ℕ → List ℕ) (start count : ℕ)
+    → digests at start (suc count) ≡ digests at start count ++ at (start + count)
+digests-suc at start zero = append-nil (at start) ∙ ap at (omega only)
+digests-suc at start (suc count) =
+    ap (λ it. at start ++ it)
+      (digests-suc at (suc start) count ∙ ap (λ it. digests at (suc start) count ++ at it) (omega only))
+    ∙ sym (append_assoc (at start) (digests at (suc start) count) (at (start + suc count)))
+
+pub length-digests : (at : ℕ → List ℕ) (digest_size start count : ℕ)
+    → ((counter : ℕ) → length (at counter) ≡ digest_size)
+    → length (digests at start count) ≡ count * digest_size
+length-digests at digest_size start zero sized = omega only
+length-digests at digest_size start (suc count) sized =
+    omega only (length-append (at start) (digests at (suc start) count), sized start,
+      length-digests at digest_size (suc start) count sized)
+
+-- As many digests as MGF1 takes are enough.
+pub enough : (size digest_size : ℕ) → 0 < digest_size → size ≤ div_ceil size digest_size * digest_size
+enough size digest_size filled = grind only (div-add-mod size digest_size, mod-lt size filled)
+
+pub few : (size digest_size : ℕ) → div_ceil size digest_size ≤ size + 1
+few size digest_size = grind only (div-le_self size digest_size)
+
+pub length-xor :(left right : List ℕ) → length left ≡ length right → length (xor left right) ≡ length left
+length-xor left right same = omega only (length-zip_with, same)
+
+pub length-without_top_bits : (count : ℕ) (bytes : List ℕ) → length (without_top_bits count bytes) ≡ length bytes
+length-without_top_bits _ [] = refl
+length-without_top_bits _ (_ ∷ _) = refl
+
+-- `target` once a loop has XORed the first `count` bytes of `source` into it.
+abbrev pub xored_to : (count : ℕ) (target source : List ℕ) → List ℕ
+xored_to (suc count) (one ∷ target) (other ∷ source) = bit_xor one other ∷ xored_to count target source
+xored_to _ target _ = target
+
+pub xored-suc : (count : ℕ) (target source : List ℕ) {one other : ℕ}
+    → length target ≡ length source
+    → get_elem? (xored_to count target source) count ≡ some one
+    → get_elem? source count ≡ some other
+    → set (xored_to count target source) count (bit_xor one other) ≡ xored_to (suc count) target source
+xored-suc _ [] [] _ at _ = absurd (grind only at)
+xored-suc _ [] (_ ∷ _) same _ _ = absurd (omega only same)
+xored-suc _ (_ ∷ _) [] same _ _ = absurd (omega only same)
+xored-suc zero (_ ∷ _) (_ ∷ _) _ at at' = grind only (at, at')
+xored-suc (suc count) (one ∷ target) (other ∷ source) same at at' =
+    ap (λ it. bit_xor one other ∷ it) (xored-suc count target source (omega only same) at at')
+
+pub xored-all : (count : ℕ) (target source : List ℕ)
+    → length target ≡ length source
+    → length target ≤ count
+    → xored_to count target source ≡ xor target source
+unfolding zip_with
+xored-all zero [] _ _ _ = refl
+xored-all (suc _) [] _ _ _ = refl
+xored-all _ (_ ∷ _) [] same _ = absurd (omega only same)
+xored-all zero (_ ∷ _) (_ ∷ _) _ done = absurd (omega only done)
+xored-all (suc count) (one ∷ target) (other ∷ source) same done =
+    ap (λ it. bit_xor one other ∷ it) (xored-all count target source (omega only same) (omega only done))
+
+mod _ (hash : List ℕ → List ℕ) (digest_size : ℕ)
+    (sized : (message : List ℕ) → length (hash message) ≡ digest_size) where
+  pub length-mgf1 : (seed : List ℕ) (size : ℕ) → 0 < digest_size → length (mgf1 hash digest_size seed size) ≡ size
+  length-mgf1 seed size filled =
+      let at : ℕ → List ℕ = λ counter. hash (seed ++ big_endian 4 counter) in
+      length-take_of_le size (digests at 0 (div_ceil size digest_size))
+        (omega only (enough size digest_size filled,
+          length-digests at digest_size 0 (div_ceil size digest_size) (λ counter. sized _)))
+
+  -- The encoding that `pss` writes in `size` bytes where they are enough, `top` bits short of all of them.
+  mod _ (salt message : List ℕ) where
+    abbrev pub seed_of : List ℕ
+    seed_of = hash (replicate 8 0 ++ hash message ++ salt)
+
+    abbrev pub block_of : (size : ℕ) → List ℕ
+    block_of size = replicate (size - length salt - digest_size - 2) 0 ++ [ 0x01 ] ++ salt
+
+    abbrev pub encoding : (size top : ℕ) → List ℕ
+    encoding size top =
+        without_top_bits top (xor (block_of size) (mgf1 hash digest_size seed_of (size - digest_size - 1)))
+        ++ seed_of
+        ++ [ 0xbc ]
+
+    pub pss-is : (bits : ℕ)
+        → 0 < digest_size
+        → digest_size + length salt + 2 ≤ div_ceil bits 8
+        → pss hash digest_size salt message bits ≡ some (encoding (div_ceil bits 8) (8 * div_ceil bits 8 - bits))
+    pss-is bits filled fits = grind only (filled, fits)
+
+    pub pss-only : (bits : ℕ) (encoded : List ℕ)
+        → pss hash digest_size salt message bits ≡ some encoded
+        → (0 < digest_size)
+          × (digest_size + length salt + 2 ≤ div_ceil bits 8)
+          × (encoded ≡ encoding (div_ceil bits 8) (8 * div_ceil bits 8 - bits))
+    pss-only bits encoded is = grind only is
+
+    pub length-block : (size : ℕ)
+        → digest_size + length salt + 2 ≤ size
+        → length (block_of size) ≡ size - digest_size - 1
+    length-block size fits = omega only (length-append, length-replicate, fits)
+
+    pub length-encoding : (size top : ℕ)
+        → 0 < digest_size
+        → digest_size + length salt + 2 ≤ size
+        → length (encoding size top) ≡ size
+    length-encoding size top filled fits =
+        let mask = mgf1 hash digest_size seed_of (size - digest_size - 1) in
+        let same = length-block size fits ∙ sym (length-mgf1 seed_of (size - digest_size - 1) filled) in
+        omega only (length-append, length-without_top_bits top (xor (block_of size) mask),
+          length-xor (block_of size) mask same, length-block size fits, sized (replicate 8 0 ++ hash message ++ salt),
+          fits)

@@ -2,7 +2,13 @@
 
 //! The check of the encoding EMSA-PSS of RFC 8017, section 9.1.2, with MGF1 of appendix B.2.1.
 
+use std::lang::rust::native::PartialEq;
+
 use rattlebell__sha2::Digest;
+
+ghost { from Rattle.core.specs.Numbers.Int use TrueIf };
+ghost { from Rattle.core.specs.Numbers.Unsigned use div_ceil };
+ghost { from native.List use replicate };
 
 /// The last byte of every encoded message.
 const TRAILER: u8 = 0xbc;
@@ -17,7 +23,16 @@ pub(crate) fn is_encoding_of<D: Digest>(
     recovered: &[u8],
     encoded_bits: usize,
     salt_length: usize,
-) -> bool {
+) -> bool
+    requires { div_ceil encoded_bits 8 ≤ length recovered.now × length recovered.now ≤ 1024 }
+    ensures {
+        (hash : List ℕ → List ℕ)
+        → specs.Computes D-Digest hash
+        → ((message : List ℕ) → length (hash message) ≡ D-Digest.OUTPUT_LEN)
+        → TrueIf result
+            (specs.HoldsPss hash D-Digest.OUTPUT_LEN message.now recovered.now encoded_bits salt_length)
+    }
+{
     // MGF1 makes its mask from digests, so a hash function without output has no encoding.
     if D::OUTPUT_LEN == 0 {
         return false;
@@ -26,7 +41,7 @@ pub(crate) fn is_encoding_of<D: Digest>(
     // One bit less than the modulus: where that ends a byte, the encoding is a byte shorter than the
     // modulus, and the byte above it has to be zero (8.1.2, step 2c).
     let (above, encoded) = recovered.split_at(recovered.len() - encoded_bits.div_ceil(8));
-    if above.iter().any(|&byte| byte != 0) {
+    if !are_zeros(above) {
         return false;
     }
 
@@ -45,17 +60,15 @@ pub(crate) fn is_encoding_of<D: Digest>(
     let (masked_block, rest) = encoded.split_at(block_length);
     let seed = &rest[..D::OUTPUT_LEN];
 
-    // The bits of the first byte that the encoding does not have.
-    let unused_bits = !(0xffu8 >> (8 * encoded.len() - encoded_bits));
-    if masked_block[0] & unused_bits != 0 {
+    // The bits of the first byte that the encoding has.
+    let used_bits = 0xffu8 >> (8 * encoded.len() - encoded_bits);
+    if masked_block[0] > used_bits {
         return false;
     }
-    let mut block = masked_block.to_vec();
-    apply_mask::<D>(seed, &mut block);
-    block[0] &= !unused_bits;
+    let block = unmask::<D>(masked_block, seed, used_bits);
 
     let (zeros, rest) = block.split_at(zeros_length);
-    if zeros.iter().any(|&byte| byte != 0) || rest[0] != SEPARATOR {
+    if !are_zeros(zeros) || rest[0] != SEPARATOR {
         return false;
     }
     let salt = &rest[1..];
@@ -66,18 +79,72 @@ pub(crate) fn is_encoding_of<D: Digest>(
     state.update(salt);
     let expected = state.finalize();
     let expected: &[u8] = expected.as_ref();
-    expected == seed
+    // The library states what `PartialEq::eq` answers, but not what `==` of the dialect does.
+    PartialEq::eq(&expected, &seed)
 }
 
-/// XORs `block` with the mask MGF1 makes from `seed`: the digests of the seed and a counter of 32 bits.
-fn apply_mask<D: Digest>(seed: &[u8], block: &mut [u8]) {
-    for (counter, part) in block.chunks_mut(D::OUTPUT_LEN).enumerate() {
+fn are_zeros(bytes: &[u8]) -> bool
+    ensures { TrueIf result (bytes.now ≡ replicate (length bytes.now) 0) }
+{
+    bytes.iter().all(|&byte| byte == 0)
+}
+
+/// The data block under the mask MGF1 makes from `seed`. Its first byte keeps the bits of `used_bits`.
+fn unmask<D: Digest>(masked_block: &[u8], seed: &[u8], used_bits: u8) -> Vec<u8>
+    requires {
+        0 < D-Digest.OUTPUT_LEN
+        × 0 < length masked_block.now
+        × length masked_block.now + D-Digest.OUTPUT_LEN ≤ 1024
+    }
+    ensures sized { length result ≡ length masked_block.now }
+    ensures is_block {
+        (hash : List ℕ → List ℕ)
+        → specs.Computes D-Digest hash
+        → ((message : List ℕ) → length (hash message) ≡ D-Digest.OUTPUT_LEN)
+        → (count : ℕ)
+        → count < 8
+        → used_bits ≡ 255 / 2 ^ count
+        → let mask = specs.mgf1 hash D-Digest.OUTPUT_LEN seed.now (length masked_block.now) in
+          result ≡ specs.without_top_bits count (specs.xor mask masked_block.now)
+    }
+{
+    let mut block = mask::<D>(seed, masked_block.len());
+    xor_into(&mut block, masked_block);
+    block[0] &= used_bits;
+    block
+}
+
+/// The mask of `size` bytes MGF1 makes from `seed`: the digests of the seed and a counter of 32 bits, the last
+/// one cut.
+fn mask<D: Digest>(seed: &[u8], size: usize) -> Vec<u8>
+    requires { 0 < D-Digest.OUTPUT_LEN × size + D-Digest.OUTPUT_LEN ≤ 1024 }
+    ensures sized { length result ≡ size }
+    ensures is_mask {
+        (hash : List ℕ → List ℕ)
+        → specs.Computes D-Digest hash
+        → ((message : List ℕ) → length (hash message) ≡ D-Digest.OUTPUT_LEN)
+        → result ≡ specs.mgf1 hash D-Digest.OUTPUT_LEN seed.now size
+    }
+{
+    let mut mask = Vec::with_capacity(size + D::OUTPUT_LEN);
+    for counter in 0..size.div_ceil(D::OUTPUT_LEN) {
         let mut state = D::new();
         state.update(seed);
         state.update(&(counter as u32).to_be_bytes());
-        let mask = state.finalize();
-        for (byte, mask_byte) in part.iter_mut().zip(mask.as_ref()) {
-            *byte ^= mask_byte;
-        }
+        let digest = state.finalize();
+        mask.extend_from_slice(digest.as_ref());
+    }
+    // This cuts, and pads only where `D` breaks its rule and answers fewer than `OUTPUT_LEN` bytes.
+    mask.resize(size, 0);
+    mask
+}
+
+/// XORs each byte of `source` into `target`, which is as long.
+fn xor_into(target: &mut [u8], source: &[u8])
+    requires { length target.old ≡ length source.now }
+    ensures { target.new ≡ specs.xor target.old source.now }
+{
+    for index in 0..target.len() {
+        target[index] ^= source[index];
     }
 }

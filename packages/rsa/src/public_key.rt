@@ -7,9 +7,14 @@ use rattlebell__modular::Modulus;
 use rattlebell__sha2::Digest;
 
 use crate::invalid_signature::InvalidSignature;
-use crate::pkcs1_v15::{self, Pkcs1Digest};
+use crate::pkcs1_digest::Pkcs1Digest;
+use crate::pkcs1_v15;
 use crate::pss;
 use crate::size_limits::{SizeLimits, WIDEST_MAX_BITS};
+
+ghost { from Rattle.core.specs.Numbers.Unsigned use div_ceil };
+ghost { from Rattle.core.specs.Sequences.Slice use HasAt };
+ghost { from Rattle.std.specs.Fmt use exactly };
 
 /// An RSA public key whose modulus and exponent `new` checked.
 ///
@@ -21,6 +26,9 @@ pub struct PublicKey {
     /// The big-endian bytes of the modulus, without leading zeros.
     modulus: Vec<u8>,
     exponent: u64,
+    ghost is_count: { modulus_bits ≡ specs.bit_length (specs.of_big_endian modulus) },
+    ghost is_sized: { length modulus ≡ div_ceil modulus_bits 8 },
+    ghost is_key: { specs.key_refusal specs.widest_limits (specs.of_big_endian modulus) exponent ≡ None },
 }
 
 /// Why a modulus and an exponent are no `PublicKey`: the first rule they break.
@@ -47,7 +55,17 @@ impl PublicKey {
     /// The modulus is odd, with a count of bits within `limits`; the exponent is odd, at least 3, and
     /// has at most 64 bits. Whether the modulus is the product of two primes is not checked, since
     /// nobody can tell from the outside.
-    pub fn new(modulus: &[u8], exponent: &[u8], limits: SizeLimits) -> Result<PublicKey, KeyError> {
+    pub fn new(modulus: &[u8], exponent: &[u8], limits: SizeLimits) -> Result<PublicKey, KeyError>
+        ensures {
+            let n = specs.of_big_endian modulus.now in
+            let e = specs.of_big_endian exponent.now in
+            elim result [
+              | Ok key ↦
+                  (specs.key_refusal limits n e ≡ None) × (specs.modulus_of key ≡ n) × (specs.exponent_of key ≡ e)
+              | Err error ↦ specs.key_refusal limits n e ≡ Some error
+            ]
+        }
+    {
         let modulus = without_leading_zeros(modulus);
         let modulus_bits = match bit_length(modulus) {
             Some(bits) if limits.can_admit(bits) => bits,
@@ -73,7 +91,9 @@ impl PublicKey {
     }
 
     /// Whether the count of bits of the modulus is within `limits`.
-    pub fn is_within(&self, limits: SizeLimits) -> bool {
+    pub fn is_within(&self, limits: SizeLimits) -> bool
+        ensures { result ≡ specs.admits limits (specs.bit_length (specs.modulus_of self.now)) }
+    {
         limits.can_admit(self.modulus_bits)
     }
 
@@ -82,10 +102,19 @@ impl PublicKey {
     ///
     /// It builds the one encoded message the RFC allows and compares it whole with what the signature
     /// holds, so no other encoding passes, such as a DigestInfo without its NULL.
-    pub fn verify_pkcs1_v15<D: Pkcs1Digest>(&self, message: &[u8], signature: &[u8]) -> Result<(), InvalidSignature> {
+    pub fn verify_pkcs1_v15<D: Pkcs1Digest>(&self, message: &[u8], signature: &[u8]) -> Result<(), InvalidSignature>
+        ensures {
+            (hash : List ℕ → List ℕ)
+            → specs.Computes D-Digest hash
+            → let Signs =
+                  specs.SignsPkcs1V15 hash self.now message.now signature.now D-Pkcs1Digest.DIGEST_INFO_PREFIX in
+              elim result [ | Ok _ ↦ Signs | Err _ ↦ ¬ Signs ]
+        }
+    {
         let recovered = self.recover(signature)?;
         let encoded = pkcs1_v15::encode::<D>(message, recovered.len()).ok_or(InvalidSignature)?;
-        if recovered == encoded {
+        // The library states what `PartialEq::eq` answers, but not what `==` of the dialect does.
+        if PartialEq::eq(&recovered, &encoded) {
             Ok(())
         } else {
             Err(InvalidSignature)
@@ -99,7 +128,15 @@ impl PublicKey {
         message: &[u8],
         signature: &[u8],
         salt_length: usize,
-    ) -> Result<(), InvalidSignature> {
+    ) -> Result<(), InvalidSignature>
+        ensures {
+            (hash : List ℕ → List ℕ)
+            → specs.Computes D-Digest hash
+            → ((message : List ℕ) → length (hash message) ≡ D-Digest.OUTPUT_LEN)
+            → let Signs = specs.SignsPss hash self.now message.now signature.now D-Digest.OUTPUT_LEN salt_length in
+              elim result [ | Ok _ ↦ Signs | Err _ ↦ ¬ Signs ]
+        }
+    {
         let recovered = self.recover(signature)?;
         if pss::is_encoding_of::<D>(message, &recovered, self.modulus_bits - 1, salt_length) {
             Ok(())
@@ -111,7 +148,9 @@ impl PublicKey {
     /// The signature to the power of the exponent, as many bytes as the modulus has: the message
     /// representative of RFC 8017, 5.2.2. Both schemes start with it, and it alone picks the count of
     /// limbs by the size of the key.
-    fn recover(&self, signature: &[u8]) -> Result<Vec<u8>, InvalidSignature> {
+    fn recover(&self, signature: &[u8]) -> Result<Vec<u8>, InvalidSignature>
+        ensures { specs.Recovers self.now signature.now result }
+    {
         match self.modulus_bits {
             ..=2048 => self.recover_with_limbs::<32>(signature),
             ..=3072 => self.recover_with_limbs::<48>(signature),
@@ -121,7 +160,10 @@ impl PublicKey {
     }
 
     /// `recover` over residues of `N` limbs, which have to hold the modulus.
-    fn recover_with_limbs<const N: usize>(&self, signature: &[u8]) -> Result<Vec<u8>, InvalidSignature> {
+    fn recover_with_limbs<const N: usize>(&self, signature: &[u8]) -> Result<Vec<u8>, InvalidSignature>
+        requires { self.now.modulus_bits ≤ 64 * N }
+        ensures { specs.Recovers self.now signature.now result }
+    {
         if signature.len() != self.modulus.len() {
             return Err(InvalidSignature);
         }
@@ -132,14 +174,25 @@ impl PublicKey {
     }
 }
 
-fn without_leading_zeros(bytes: &[u8]) -> &[u8] {
+fn without_leading_zeros(bytes: &[u8]) -> &[u8]
+    ensures { (specs.of_big_endian result.now ≡ specs.of_big_endian bytes.now) × ¬ HasAt result.now 0 0 }
+{
     let start = bytes.iter().position(|&byte| byte != 0).unwrap_or(bytes.len());
     &bytes[start..]
 }
 
 /// How many bits the number of `bytes` has, which start with no zero byte. `None` when the bits of the bytes
 /// are more than a `usize` counts.
-fn bit_length(bytes: &[u8]) -> Option<usize> {
+fn bit_length(bytes: &[u8]) -> Option<usize>
+    requires { ¬ HasAt bytes.now 0 0 }
+    ensures {
+        let bits = specs.bit_length (specs.of_big_endian bytes.now) in
+        elim result [
+          | Some count ↦ (count ≡ bits) × (length bytes.now ≡ div_ceil count 8)
+          | None ↦ 8192 < bits
+        ]
+    }
+{
     match bytes.first() {
         Some(first) => Some(bytes.len().checked_mul(8)? - first.leading_zeros() as usize),
         None => Some(0),
@@ -147,6 +200,8 @@ fn bit_length(bytes: &[u8]) -> Option<usize> {
 }
 
 impl fmt::Display for KeyError {
+    ghost shows = { λ error. Some (exactly (specs.key_text error)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             KeyError::ModulusSize => write!(f, "the size of the modulus is outside the limits"),
