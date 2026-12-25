@@ -4,9 +4,39 @@ The SHA-2 hash functions of FIPS 180-4: SHA-224, SHA-256, SHA-384, and SHA-512. 
 trait `Digest`, which takes a message in parts of any length and answers its digest, or does both in one call. No
 input aborts, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
-
 The code is written for clarity first. It makes no claim about timing side channels.
+
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- Every function is total: none aborts and each ends, so a `#[total]` caller can call them.
+- `Sha224`, `Sha256`, `Sha384`, and `Sha512` answer exactly the digest of FIPS 180-4, which `specs/` writes from the
+  standard as `sha224`, `sha256`, `sha384`, and `sha512`. That holds for one call and for a message in parts, however it
+  is split, and a clone goes on from the same message as its original.
+- `Engine` hands any `Compress` the message with the padding of section 5.1, one block after another, and `finish`
+  returns the last hash value.
+
+Not proven: that an implementation of `Digest` keeps the two rules on `OUTPUT_LEN` that the trait names, and anything
+about time. Past the lengths under [Limits](#limits), the specs follow the code instead of the standard.
+
+An implementation of `Digest` or `Compress` says what its results are through the ghost members `starts`, `takes`, and
+`answers`, or `compresses`. Of the results of one that gives none, nothing is proven. So a function generic over
+`Digest` learns only as much as the hash function it is called with promises.
+
+### For the proofs of a caller
+
+- `Rattle.rattlebell__sha2.specs` holds the names of the contracts: the four digests, and `Sha224Took` to `Sha512Took`,
+  which say that a state is a hash in progress over a message. `Took`, `Chained`, and `padded` say the same of `Engine`.
+- A function generic over `H: Digest` promises
+  `Hashed H-Digest.starts H-Digest.takes H-Digest.answers message result`. Its proof puts the parts together with
+  `no_step` and `one_more` of `Rattle.std.specs.System.Io.Streams`, or `joined_steps` of
+  `Rattle.std.specs.Lemmas.Streams`. One that clones a state asks for `core::clone::ExactClone` beside `Digest`.
+- `hashed-is` of `Rattle.rattlebell__sha2.specs.Lemmas.Messages` reads such a promise at one of the four functions, as
+  `result ≡ sha256 message`. Beside it, `Lemmas.Digests` holds the length of each digest, and `Lemmas.Engines` that two
+  engines over one message are equal.
+- `Lemmas.HashFunctions` proves the code that `hash_functions!` writes. A package that calls the macro gives the ghost
+  members of its implementations in `specs/Impls.antt`, as this one does.
 
 ## Example
 

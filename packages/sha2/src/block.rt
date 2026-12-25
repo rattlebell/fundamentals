@@ -9,8 +9,13 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 /// The compression of a hash function of FIPS 180-4 over blocks of `N` bytes, implemented by its hash
 /// value.
 pub trait Compress<const N: usize> {
+    /// `compresses before block after`: `after` is what the compression makes of `before` and `block`. It holds of
+    /// everything until an implementation gives its own.
+    ghost compresses: { Self → List ℕ → Self → Type 0 } = { λ _ _ _. ⊤ };
+
     /// Advances the hash value by one block.
-    fn compress(&mut self, block: &[u8; N]);
+    fn compress(&mut self, block: &[u8; N])
+        ensures { compresses self.old block.now self.new };
 }
 
 /// A hash in progress, to build a hash function of FIPS 180-4 on: it cuts the message into blocks of
@@ -30,18 +35,24 @@ pub struct Engine<H, const N: usize> {
     filled: usize,
     /// The number of message bytes taken so far, modulo 2^128.
     length: u128,
+    ghost block_length: { specs.IsBlockLength N },
+    ghost has_room: { filled < N },
 }
 
 impl<H: Compress<64>> Engine<H, 64> {
     /// A hash of the empty message, started from the initial hash value of its function.
-    pub fn new(initial: H) -> Self {
+    pub fn new(initial: H) -> Self
+        ensures { specs.Took H-Compress.compresses 64 initial [] result }
+    {
         Engine::start(initial)
     }
 }
 
 impl<H: Compress<128>> Engine<H, 128> {
     /// A hash of the empty message, started from the initial hash value of its function.
-    pub fn new(initial: H) -> Self {
+    pub fn new(initial: H) -> Self
+        ensures { specs.Took H-Compress.compresses 128 initial [] result }
+    {
         Engine::start(initial)
     }
 }
@@ -50,12 +61,21 @@ impl<H: Compress<N>, const N: usize> Engine<H, N> {
     /// `new` for any block length. It is private, because `finish` and `absorb` hold for the two of
     /// the standard alone: a block of 0 bytes is always full, so `absorb` would not end, and one past
     /// 128 has no length for its field.
-    fn start(initial: H) -> Self {
+    fn start(initial: H) -> Self
+        requires { specs.IsBlockLength N }
+        ensures { specs.Took H-Compress.compresses N initial [] result }
+    {
         Engine { hash: initial, block: [0; N], filled: 0, length: 0 }
     }
 
     /// Takes `data` as the next part of the message. Any part may be empty.
-    pub fn update(&mut self, data: &[u8]) {
+    pub fn update(&mut self, data: &[u8])
+        ensures {
+            (initial : H) (message : List ℕ)
+            → specs.Took H-Compress.compresses N initial message self.old
+            → specs.Took H-Compress.compresses N initial (message ++ data.now) self.new
+        }
+    {
         self.length = self.length.wrapping_add(data.len() as u128);
         self.absorb(data);
     }
@@ -64,7 +84,13 @@ impl<H: Compress<N>, const N: usize> Engine<H, N> {
     /// zeros up to the length field at the end of a block, and the bit length of the message,
     /// whose last bytes in big-endian order fill that field. The field takes 8 bytes of a block of
     /// 64, and 16 of a block of 128.
-    pub fn finish(mut self) -> H {
+    pub fn finish(mut self) -> H
+        ensures {
+            (initial : H) (message : List ℕ)
+            → specs.Took H-Compress.compresses N initial message self
+            → specs.Chained H-Compress.compresses N initial (specs.padded N message) result
+        }
+    {
         let length_field_bytes = N / 8;
         let bit_length = self.length.wrapping_mul(8).to_be_bytes();
         self.absorb(&[0x80]);
@@ -77,7 +103,15 @@ impl<H: Compress<N>, const N: usize> Engine<H, N> {
 
     /// Adds `data` to the message without counting its length. Each block that fills is
     /// compressed, and the bytes that fill no block wait in `block`.
-    fn absorb(&mut self, data: &[u8]) {
+    fn absorb(&mut self, data: &[u8])
+        ensures uncounted { self.new.length ≡ self.old.length }
+        ensures filled { self.new.filled ≡ (self.old.filled + length data.now) % N }
+        ensures holds {
+            (initial : H) (message : List ℕ)
+            → specs.Holds H-Compress.compresses N initial message self.old
+            → specs.Holds H-Compress.compresses N initial (message ++ data.now) self.new
+        }
+    {
         let mut rest = data;
         while rest.len() >= N - self.filled {
             let (head, tail) = rest.split_at(N - self.filled);
