@@ -1,0 +1,390 @@
+-- One step of the handshake for each state of RFC 8446, appendix A.1: what the next message makes of the state and of
+-- both directions, or the error it ends with.
+
+from Prim.Native.Nat use min, ℕ
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.rattlebell__datetime.specs use DateTime, unix_seconds
+from Rattle.rattlebell__tls.specs.Codes use extension_code, of_code, signature_schemes
+from Rattle.rattlebell__tls.specs.ClientHello use client_hello
+from Rattle.rattlebell__tls.specs.Messages use
+    ReadsMessage, ReadsServerCertificate, empty_certificate, is_kind, is_retry_request, read_certificate_request,
+    read_certificate_verify, read_encrypted_extensions, read_finished, read_hello_retry_request, read_message,
+    read_server_hello
+from Rattle.rattlebell__tls.specs.Records use Inbound, replace_keys
+from Rattle.rattlebell__tls.specs.Sending use Outbound, send_finished, send_message, send_second_hello, under
+from Rattle.rattlebell__tls.specs.Wire use and_then, map_ok
+from Rattle.rattlebell__tls.types use
+    authentication-ServerProof, config-ClientConfig, config-ClientRandom, error-ExtensionFault, error-TlsError,
+    extension-ExtensionType, handshake-AwaitsCertificate, handshake-AwaitsCertificateVerify,
+    handshake-AwaitsEncryptedExtensions, handshake-AwaitsFinished, handshake-AwaitsServerHello, handshake-Handshake,
+    handshake-Negotiated, handshake-Phase, handshake-Sent, handshake-Session, hello-ClientHello, hello-Expectations,
+    message_kind-MessageKind, messages-CertificateVerify, messages-HandshakeMessage, messages-ServerCertificate,
+    record-Protection, scheme-SignatureScheme
+from Rattle.rattlebell__tls_keys.specs use
+    IsRecordLimit, Secret, Took, TrafficKeys, derived, finished, fresh, handshake_secret, master_secret, suite
+use Rattle.rattlebell__tls_keys.specs.Rfc8446 as rfc
+from Rattle.rattlebell__tls_keys.types use cipher_suite-CipherSuite, transcript-Transcript, transcript-TranscriptHash
+from Rattle.rattlebell__x25519.specs use all_zero, base_point, x25519
+from Rattle.rattlebell__x509.specs use IsSignature, Searches, host_text, kind_of, server_key
+from Rattle.rattlebell__x509.types use
+    algorithm-HashAlgorithm, algorithm-SignatureAlgorithm, chain-VerifiedServer, chain_error-ChainError,
+    public_key-KeyKind, server_name-ServerName
+from RattleGenerated.Prelude use Err, Ok, Result, ThisTarget
+from RattleLanguage.Options use any, is_some
+from native.Bool use eqb
+from native.List use replicate
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- The transcript, section 4.4.1. What it holds is what it took, whatever that was.
+
+abbrev pub Adds : (message : List ℕ) (before after : transcript-Transcript) → Type 0
+Adds message before after = (after.suite ≡ before.suite)
+    × ((messages : List ℕ) → Took messages before → Took (messages ++ message) after)
+
+abbrev pub Hashes : transcript-Transcript → transcript-TranscriptHash → Type 0
+Hashes transcript hash = (hash.suite ≡ transcript.suite)
+    × ((messages : List ℕ) → Took messages transcript → hash.bytes ≡ (suite transcript.suite).hash.digest messages)
+
+-- `transcript` took these messages and hashes them by the hash function of the suite.
+abbrev pub Holds : cipher_suite-CipherSuite → (messages : List ℕ) → transcript-Transcript → Type 0
+Holds it messages transcript = (transcript.suite ≡ it) × Took messages transcript
+
+-- ---- The ServerHello, sections 4.1.3 and 4.1.4.
+
+abbrev pub check_session_id : hello-ClientHello → (echo : List ℕ) → Result (Unit {0}) error-TlsError
+check_session_id hello echo = cond (list_eq eqb echo hello.session_id) (Ok tt) (Err error-TlsError.SessionIdMismatch)
+
+-- What a HelloRetryRequest fixes and the ClientHello that answers it. A second one is refused unread.
+abbrev pub retried : handshake-AwaitsServerHello → messages-HandshakeMessage
+    → Result (List ℕ × cipher_suite-CipherSuite × List ℕ) error-TlsError
+retried state message = elim state.sent [
+    | handshake-Sent.Second _ _ ↦ Err error-TlsError.SecondRetryRequest
+    | handshake-Sent.First first ↦
+      and_then (read_message message_kind-MessageKind.ServerHello read_hello_retry_request message) λ request.
+      and_then (check_session_id state.hello request.session_id) λ _.
+      elim (client_hello state.hello state.expectations (some request.cookie)) [
+        | none ↦ Err error-TlsError.CookieTooLong
+        | some second ↦ Ok (first, request.suite, second)
+        ]
+    ]
+
+abbrev pub RetriesHello : handshake-AwaitsServerHello → messages-HandshakeMessage → (before : Outbound)
+    → Result handshake-AwaitsServerHello error-TlsError → (after : Outbound) → Type 0
+RetriesHello state message before result after = elim (retried state message) [
+    | Err error ↦ (result ≡ Err error) × (after ≡ before)
+    | Ok (first, it, second) ↦
+      (transcript : transcript-Transcript)
+      × Holds it (rfc.message_hash (suite it).hash first ++ message.encoding ++ second) transcript
+      × (result ≡ Ok (record state { sent = handshake-Sent.Second it transcript }))
+      × (after ≡ send_second_hello second before)
+    ]
+
+-- The suite has to be that of the HelloRetryRequest.
+abbrev pub check_suite : handshake-Sent → cipher_suite-CipherSuite → Result (Unit {0}) error-TlsError
+check_suite (handshake-Sent.First _) _ = Ok tt
+check_suite (handshake-Sent.Second first _) it =
+    cond (eqb (suite first).code (suite it).code) (Ok tt) (Err error-TlsError.CipherSuiteChanged)
+
+-- A point of low order gives a secret that everyone knows, so it is refused.
+abbrev pub shared_secret : (private_key peer : List ℕ) → Result (List ℕ) error-TlsError
+shared_secret private_key peer = let secret = x25519 private_key peer in
+    cond (list_eq eqb secret all_zero) (Err error-TlsError.InvalidKeyShare) (Ok secret)
+
+-- The suite and the secret of the key exchange that a ServerHello settles.
+abbrev pub agreed : handshake-AwaitsServerHello → messages-HandshakeMessage
+    → Result (cipher_suite-CipherSuite × List ℕ) error-TlsError
+agreed state message =
+    and_then (read_message message_kind-MessageKind.ServerHello read_server_hello message) λ answer.
+    and_then (check_session_id state.hello answer.session_id) λ _.
+    and_then (check_suite state.sent answer.suite) λ _.
+    and_then (shared_secret state.private_key answer.key_share) λ secret. Ok (answer.suite, secret)
+
+-- The transcript up to the ServerHello `answer`.
+abbrev pub UpToAnswer : handshake-Sent → cipher_suite-CipherSuite → (answer : List ℕ) → transcript-Transcript → Type 0
+UpToAnswer (handshake-Sent.First first) it answer transcript = Holds it (first ++ answer) transcript
+UpToAnswer (handshake-Sent.Second _ before) _ answer transcript = Adds answer before transcript
+
+-- The keys of the handshake protect both directions from here on. The own ones come first, so that an alert about the
+-- other ones is protected.
+abbrev pub AgreesOnKeys : handshake-AwaitsServerHello → messages-HandshakeMessage → (before : Inbound × Outbound)
+    → Result handshake-AwaitsEncryptedExtensions error-TlsError → (after : Inbound × Outbound) → Type 0
+AgreesOnKeys state message (inbound, outbound) result after = elim (agreed state message) [
+    | Err error ↦ (result ≡ Err error) × (after ≡ (inbound, outbound))
+    | Ok (it, shared) ↦
+      (transcript : transcript-Transcript) × (hash : transcript-TranscriptHash) × (limit : ℕ)
+      × UpToAnswer state.sent it message.encoding transcript × Hashes transcript hash × IsRecordLimit it limit
+      × (let secret = handshake_secret hash.suite shared in
+         let client = fresh (derived secret (bytes "c hs traffic") hash.bytes) in
+         let server = fresh (derived secret (bytes "s hs traffic") hash.bytes) in
+         let (answer, left) = replace_keys server inbound in
+         let next : handshake-AwaitsEncryptedExtensions = record {
+             session = record { transcript = transcript; master = master_secret hash.suite shared };
+             expectations = state.expectations;
+           } in
+         (result ≡ map_ok (λ _. next) answer) × (after.0 ≡ left)
+         × (after.1 ≡ record (under client outbound) {
+              max_records = min limit state.expectations.config.limits.max_records_per_key }))
+    ]
+
+-- ---- EncryptedExtensions, section 4.3.1.
+
+-- The protocol the server selected, which has to be one of those that were offered.
+abbrev pub check_protocol : (offered : List (List ℕ)) → (selected : Option (List ℕ)) → Result (Unit {0}) error-TlsError
+check_protocol _ none = Ok tt
+check_protocol [] (some _) = Err (error-TlsError.InvalidExtension message_kind-MessageKind.EncryptedExtensions
+    (extension_code extension-ExtensionType.ApplicationLayerProtocolNegotiation) error-ExtensionFault.NotOffered)
+check_protocol (first ∷ later) (some name) =
+    cond (any (λ it. list_eq eqb it name) (first ∷ later)) (Ok tt) (Err error-TlsError.InvalidAlpnProtocol)
+
+abbrev pub check_server_name : (host : Option (List ℕ)) (has_server_name : Bool) → Result (Unit {0}) error-TlsError
+check_server_name host has_server_name = cond (has_server_name && not (is_some host))
+    (Err (error-TlsError.InvalidExtension message_kind-MessageKind.EncryptedExtensions
+      (extension_code extension-ExtensionType.ServerName) error-ExtensionFault.NotOffered))
+    (Ok tt)
+
+abbrev pub selected_protocol : hello-Expectations → messages-HandshakeMessage → Result (Option (List ℕ)) error-TlsError
+selected_protocol expectations message =
+    and_then (read_message message_kind-MessageKind.EncryptedExtensions read_encrypted_extensions message) λ answer.
+    and_then (check_server_name (host_text expectations.server_name) answer.has_server_name) λ _.
+    and_then (check_protocol expectations.config.alpn_protocols answer.alpn_protocol) λ _. Ok answer.alpn_protocol
+
+abbrev pub with_transcript : handshake-Session → transcript-Transcript → handshake-Session
+with_transcript session transcript = record session { transcript = transcript }
+
+abbrev pub TakesExtensions : handshake-AwaitsEncryptedExtensions → messages-HandshakeMessage
+    → Result handshake-AwaitsCertificate error-TlsError → Type 0
+TakesExtensions state message result = elim (selected_protocol state.expectations message) [
+    | Err error ↦ result ≡ Err error
+    | Ok protocol ↦
+      (transcript : transcript-Transcript) × Adds message.encoding state.session.transcript transcript
+      × (result ≡ Ok (record {
+          negotiated = record {
+            session = with_transcript state.session transcript; alpn_protocol = protocol; wants_certificate = false };
+          expectations = state.expectations;
+        }))
+    ]
+
+-- ---- The authentication of the server, sections 4.3.2 and 4.4.
+
+abbrev pub transcript_of : handshake-Negotiated → transcript-Transcript
+transcript_of negotiated = negotiated.session.transcript
+
+abbrev pub with_messages : handshake-Negotiated → transcript-Transcript → handshake-Negotiated
+with_messages negotiated transcript =
+    record negotiated { session = with_transcript negotiated.session transcript }
+
+-- What a server signs, section 4.4.3: 64 spaces, the context, a zero, and the hash of the messages up to its
+-- Certificate.
+abbrev pub signed_content : (transcript_hash : List ℕ) → List ℕ
+signed_content transcript_hash =
+    replicate 64 0x20 ++ bytes "TLS 1.3, server CertificateVerify" ++ [ 0 ] ++ transcript_hash
+
+-- The kind of key and the algorithm of a scheme that may sign a handshake. Those of PKCS#1 v1.5 sign certificates
+-- alone. A salt is as long as the digest.
+abbrev pub handshake_scheme : scheme-SignatureScheme → Option (public_key-KeyKind × algorithm-SignatureAlgorithm)
+handshake_scheme scheme-SignatureScheme.EcdsaSecp256r1Sha256 =
+    some (public_key-KeyKind.P256, algorithm-SignatureAlgorithm.Ecdsa algorithm-HashAlgorithm.Sha256)
+handshake_scheme scheme-SignatureScheme.EcdsaSecp384r1Sha384 =
+    some (public_key-KeyKind.P384, algorithm-SignatureAlgorithm.Ecdsa algorithm-HashAlgorithm.Sha384)
+handshake_scheme scheme-SignatureScheme.Ed25519 =
+    some (public_key-KeyKind.Ed25519, algorithm-SignatureAlgorithm.Ed25519)
+handshake_scheme scheme-SignatureScheme.RsaPssRsaeSha256 =
+    some (public_key-KeyKind.Rsa, algorithm-SignatureAlgorithm.RsaPss algorithm-HashAlgorithm.Sha256 32)
+handshake_scheme scheme-SignatureScheme.RsaPssRsaeSha384 =
+    some (public_key-KeyKind.Rsa, algorithm-SignatureAlgorithm.RsaPss algorithm-HashAlgorithm.Sha384 48)
+handshake_scheme scheme-SignatureScheme.RsaPssRsaeSha512 =
+    some (public_key-KeyKind.Rsa, algorithm-SignatureAlgorithm.RsaPss algorithm-HashAlgorithm.Sha512 64)
+handshake_scheme scheme-SignatureScheme.RsaPkcs1Sha256 = none
+handshake_scheme scheme-SignatureScheme.RsaPkcs1Sha384 = none
+handshake_scheme scheme-SignatureScheme.RsaPkcs1Sha512 = none
+
+abbrev pub scheme_of : (code : ℕ) → Option (public_key-KeyKind × algorithm-SignatureAlgorithm)
+scheme_of code = elim (of_code signature_schemes code) [ | none ↦ none | some it ↦ handshake_scheme it ]
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  abbrev pub SearchesChain : hello-Expectations → messages-ServerCertificate
+      → Result chain-VerifiedServer chain_error-ChainError → Type 0
+  SearchesChain expectations certificate = Searches certificate.chain expectations.config.anchors
+      expectations.server_name (unix_seconds expectations.time) expectations.config.limits.chain
+
+  -- The Certificate, whose chain has to hold.
+  abbrev pub TakesChain : handshake-AwaitsCertificate → messages-HandshakeMessage
+      → Result handshake-Handshake error-TlsError → Type 0
+  TakesChain state message result =
+      (read : Result messages-ServerCertificate error-TlsError)
+      × ReadsMessage message_kind-MessageKind.Certificate ReadsServerCertificate message read
+      × elim read [
+        | Err error ↦ result ≡ Err error
+        | Ok certificate ↦
+          (verified : Result chain-VerifiedServer chain_error-ChainError)
+          × SearchesChain state.expectations certificate verified
+          × elim verified [
+            | Err error ↦ result ≡ Err (error-TlsError.InvalidChain error)
+            | Ok server ↦
+              (transcript : transcript-Transcript) × Adds message.encoding (transcript_of state.negotiated) transcript
+              × (result ≡ Ok (handshake-Handshake.CertificateVerify (record {
+                  negotiated = with_messages state.negotiated transcript; server = server })))
+            ]
+        ]
+
+  -- One CertificateRequest at most, and then the Certificate.
+  abbrev pub TakesCertificate : handshake-AwaitsCertificate → messages-HandshakeMessage
+      → Result handshake-Handshake error-TlsError → Type 0
+  TakesCertificate state message result =
+      let negotiated = state.negotiated in
+      elim (is_kind message_kind-MessageKind.CertificateRequest message && not negotiated.wants_certificate) [
+        | true ↦
+          elim (read_message message_kind-MessageKind.CertificateRequest read_certificate_request message) [
+            | Err error ↦ result ≡ Err error
+            | Ok _ ↦
+              (transcript : transcript-Transcript) × Adds message.encoding (transcript_of negotiated) transcript
+              × (result ≡ Ok (handshake-Handshake.Certificate (record {
+                  negotiated = record (with_messages negotiated transcript) { wants_certificate = true };
+                  expectations = state.expectations;
+                })))
+            ]
+        | false ↦ TakesChain state message result
+        ]
+
+-- Whether the owner of the certificate signed this handshake, by a scheme that was offered for it.
+abbrev pub ProvesServer : chain-VerifiedServer → (transcript_hash : List ℕ) → messages-CertificateVerify
+    → Result (Unit {0}) error-TlsError → Type 0
+ProvesServer server transcript_hash verify result = elim (scheme_of verify.scheme) [
+    | none ↦ result ≡ Err (error-TlsError.SignatureSchemeNotOffered verify.scheme)
+    | some (kind, algorithm) ↦
+      let key = server_key server in
+      let IsSigned = IsSignature algorithm key (signed_content transcript_hash) verify.signature in
+      ((kind_of key ≢ kind) × (result ≡ Err error-TlsError.SignatureSchemeMismatch))
+      ⊎ ((kind_of key ≡ kind) × IsSigned × (result ≡ Ok tt))
+      ⊎ ((kind_of key ≡ kind) × (¬ IsSigned) × (result ≡ Err error-TlsError.InvalidSignature))
+    ]
+
+abbrev pub TakesCertificateVerify : handshake-AwaitsCertificateVerify → messages-HandshakeMessage
+    → Result handshake-AwaitsFinished error-TlsError → Type 0
+TakesCertificateVerify state message result =
+    elim (read_message message_kind-MessageKind.CertificateVerify read_certificate_verify message) [
+      | Err error ↦ result ≡ Err error
+      | Ok verify ↦
+        (hash : transcript-TranscriptHash) × (proven : Result (Unit {0}) error-TlsError)
+        × Hashes (transcript_of state.negotiated) hash × ProvesServer state.server hash.bytes verify proven
+        × elim proven [
+          | Err error ↦ result ≡ Err error
+          | Ok _ ↦
+            (transcript : transcript-Transcript) × (proof : authentication-ServerProof)
+            × Adds message.encoding (transcript_of state.negotiated) transcript
+            × (result ≡ Ok (record { negotiated = with_messages state.negotiated transcript; proof = proof }))
+          ]
+      ]
+
+-- ---- The Finished, section 4.4.4.
+
+-- The content of a Finished has to be that of the keys that opened it.
+abbrev pub check_finished : record-Protection → (transcript_hash received : List ℕ) → Result (Unit {0}) error-TlsError
+check_finished (record-Protection.Keyed keys) transcript_hash received =
+    cond (list_eq eqb received (finished keys.secret transcript_hash)) (Ok tt) (Err error-TlsError.InvalidFinished)
+check_finished _ _ _ = Err error-TlsError.InvalidFinished
+
+-- The answer of the client: its Certificate, if the server asked for one, and its Finished, under the keys of the
+-- handshake. The hash is that of the messages before the Finished.
+abbrev pub answered : (wants_certificate : Bool) (transcript_hash : List ℕ) → Outbound → Outbound
+answered wants_certificate transcript_hash outbound =
+    send_finished transcript_hash (cond wants_certificate (send_message empty_certificate outbound) outbound)
+
+-- The keys of the application data, of the client and of the server. They come from the hash of the messages up to the
+-- Finished of the server, and nothing gives them before it held.
+abbrev pub OpensData : (master : Secret) → messages-HandshakeMessage → record-Protection
+    → (before : transcript-Transcript) → Result (TrafficKeys × TrafficKeys) error-TlsError
+    → (after : transcript-Transcript) → Type 0
+OpensData master message protection before result after =
+    elim (read_message message_kind-MessageKind.Finished read_finished message) [
+      | Err error ↦ (result ≡ Err error) × (after ≡ before)
+      | Ok received ↦
+        (hash : transcript-TranscriptHash) × Hashes before hash
+        × elim (check_finished protection hash.bytes received.verify_data) [
+          | Err error ↦ (result ≡ Err error) × (after ≡ before)
+          | Ok _ ↦
+            (server_hash : transcript-TranscriptHash) × Adds message.encoding before after × Hashes after server_hash
+            × (result ≡ Ok (fresh (derived master (bytes "c ap traffic") server_hash.bytes),
+                fresh (derived master (bytes "s ap traffic") server_hash.bytes)))
+          ]
+      ]
+
+-- They protect both directions from here on, the own one behind the answer.
+abbrev pub Connects : handshake-Negotiated → transcript-Transcript → (keys : TrafficKeys × TrafficKeys)
+    → (before : Inbound × Outbound) → Result handshake-Phase error-TlsError → (after : Inbound × Outbound) → Type 0
+Connects negotiated transcript (client, server) (inbound, outbound) result after =
+    let (answer, left) = replace_keys server inbound in
+    (after.0 ≡ left) × elim answer [
+      | Err error ↦ (result ≡ Err error) × (after.1 ≡ outbound)
+      | Ok _ ↦
+        (whole : transcript-Transcript) × (hash : transcript-TranscriptHash)
+        × Adds (cond negotiated.wants_certificate empty_certificate []) transcript whole × Hashes whole hash
+        × (result ≡ Ok (handshake-Phase.Connected negotiated.alpn_protocol))
+        × (after.1 ≡ under client (answered negotiated.wants_certificate hash.bytes outbound))
+      ]
+
+abbrev pub Finishes : handshake-AwaitsFinished → messages-HandshakeMessage → (before : Inbound × Outbound)
+    → Result handshake-Phase error-TlsError → (after : Inbound × Outbound) → Type 0
+Finishes state message (inbound, outbound) result after =
+    let negotiated = state.negotiated in
+    (opened : Result (TrafficKeys × TrafficKeys) error-TlsError) × (transcript : transcript-Transcript)
+    × OpensData negotiated.session.master message inbound.protection (transcript_of negotiated) opened transcript
+    × elim opened [
+      | Err error ↦ (result ≡ Err error) × (after ≡ (inbound, outbound))
+      | Ok keys ↦ Connects negotiated transcript keys (inbound, outbound) result after
+      ]
+
+-- ---- Any state.
+
+abbrev pub TakesHello : handshake-AwaitsServerHello → messages-HandshakeMessage → (before : Inbound × Outbound)
+    → Result handshake-Handshake error-TlsError → (after : Inbound × Outbound) → Type 0
+TakesHello state message before result after = elim (is_retry_request message) [
+    | true ↦
+      (next : Result handshake-AwaitsServerHello error-TlsError) × RetriesHello state message before.1 next after.1
+      × (result ≡ map_ok handshake-Handshake.ServerHello next) × (after.0 ≡ before.0)
+    | false ↦
+      (next : Result handshake-AwaitsEncryptedExtensions error-TlsError) × AgreesOnKeys state message before next after
+      × (result ≡ map_ok handshake-Handshake.EncryptedExtensions next)
+    ]
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  abbrev pub TakesMessage : handshake-Handshake → messages-HandshakeMessage → (before : Inbound × Outbound)
+      → Result handshake-Phase error-TlsError → (after : Inbound × Outbound) → Type 0
+  TakesMessage (handshake-Handshake.ServerHello state) message before result after =
+      (next : Result handshake-Handshake error-TlsError) × TakesHello state message before next after
+      × (result ≡ map_ok handshake-Phase.Handshaking next)
+  TakesMessage (handshake-Handshake.EncryptedExtensions state) message before result after =
+      (next : Result handshake-AwaitsCertificate error-TlsError) × TakesExtensions state message next
+      × (result ≡ map_ok (λ it. handshake-Phase.Handshaking (handshake-Handshake.Certificate it)) next)
+      × (after ≡ before)
+  TakesMessage (handshake-Handshake.Certificate state) message before result after =
+      (next : Result handshake-Handshake error-TlsError) × TakesCertificate state message next
+      × (result ≡ map_ok handshake-Phase.Handshaking next) × (after ≡ before)
+  TakesMessage (handshake-Handshake.CertificateVerify state) message before result after =
+      (next : Result handshake-AwaitsFinished error-TlsError) × TakesCertificateVerify state message next
+      × (result ≡ map_ok (λ it. handshake-Phase.Handshaking (handshake-Handshake.Finished it)) next)
+      × (after ≡ before)
+  TakesMessage (handshake-Handshake.Finished state) message before result after =
+      Finishes state message before result after
+
+-- ---- The first message.
+
+-- The ClientHello and the state that awaits its answer, or `none` when the message is too long.
+abbrev pub started : config-ClientConfig → server_name-ServerName → DateTime → config-ClientRandom
+    → Option (handshake-Handshake × List ℕ)
+started config server_name time random =
+    let hello : hello-ClientHello = record {
+        random = random.hello; session_id = random.session_id; key_share = x25519 random.key_share base_point } in
+    let expectations : hello-Expectations = record { config = config; server_name = server_name; time = time } in
+    elim (client_hello hello expectations none) [
+      | none ↦ none
+      | some message ↦ some (handshake-Handshake.ServerHello (record {
+          private_key = random.key_share; hello = hello; expectations = expectations;
+          sent = handshake-Sent.First message
+        }), message)
+      ]

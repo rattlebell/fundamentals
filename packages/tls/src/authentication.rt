@@ -4,6 +4,8 @@
 //! the chain gives a `VerifiedServer`, that and the CertificateVerify give a `ServerProof`, and that and the Finished
 //! give the keys of the application data, which nothing else makes.
 
+use std::lang::rust::native::PartialEq;
+
 use rattlebell__tls_keys::{ApplicationKeys, MasterSecret, Transcript, TranscriptHash};
 use rattlebell__x509::{verify_server_chain, VerifiedServer};
 
@@ -13,8 +15,10 @@ use crate::inbound::Inbound;
 use crate::messages::{CertificateVerify, Finished, HandshakeMessage, ServerCertificate};
 use crate::scheme::SignatureScheme;
 
+ghost { from Rattle.rattlebell__tls.types use InvalidChain };
+
 /// The start of the content a server signs: 64 spaces, the context, and a zero (RFC 8446, 4.4.3).
-const SIGNED_PREFIX: &[u8] = b"\
+const SIGNED_PREFIX: [u8; 98] = *b"\
     \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\
     \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\
     \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\
@@ -25,10 +29,18 @@ const SIGNED_PREFIX: &[u8] = b"\
 pub(crate) fn check_chain(
     certificate: &ServerCertificate,
     expectations: &Expectations,
-) -> Result<VerifiedServer, TlsError> {
+) -> Result<VerifiedServer, TlsError>
+    ensures {
+        let Searches = specs.SearchesChain expectations.now certificate.now in
+        elim result [
+          | Ok server ↦ Searches (Ok server)
+          | Err error ↦ (fault : _) × (error ≡ InvalidChain fault) × Searches (Err fault)
+        ]
+    }
+{
     let Expectations { config, server_name, time } = expectations;
     verify_server_chain(&certificate.chain, config.anchors(), server_name, *time, config.limits().chain())
-        .map_err(TlsError::InvalidChain)
+        .map_err(|error| TlsError::InvalidChain(error))
 }
 
 /// The proof that the owner of a verified certificate signed this handshake. `check` alone makes one.
@@ -40,18 +52,22 @@ impl ServerProof {
         server: VerifiedServer,
         hash: &TranscriptHash,
         verify: &CertificateVerify,
-    ) -> Result<ServerProof, TlsError> {
+    ) -> Result<ServerProof, TlsError>
+        ensures { specs.ProvesServer server hash.now.bytes verify.now (specs.map_ok (λ _. tt) result) }
+    {
         let code = verify.scheme;
         let (kind, algorithm) = SignatureScheme::from_code(code)
-            .and_then(SignatureScheme::of_handshake)
+            .and_then(|scheme| scheme.of_handshake())
             .ok_or(TlsError::SignatureSchemeNotOffered { code })?;
         let key = server.public_key();
-        if key.kind() != kind {
+        if !PartialEq::eq(&key.kind(), &kind) {
             return Err(TlsError::SignatureSchemeMismatch);
         }
-        let content = [SIGNED_PREFIX, hash.as_bytes()].concat();
-        key.verify(algorithm, &content, &verify.signature).map_err(|_| TlsError::InvalidSignature)?;
-        Ok(ServerProof(()))
+        let mut content = SIGNED_PREFIX.to_vec();
+        content.extend_from_slice(hash.as_bytes());
+        key.verify(algorithm, &content, &verify.signature)
+            .map(|()| ServerProof(()))
+            .map_err(|_| TlsError::InvalidSignature)
     }
 
     /// Checks the Finished of the server, adds it to the transcript, and derives the keys of the application data.
@@ -61,7 +77,12 @@ impl ServerProof {
         transcript: &mut Transcript,
         message: &HandshakeMessage,
         inbound: &Inbound,
-    ) -> Result<ApplicationKeys, TlsError> {
+    ) -> Result<ApplicationKeys, TlsError>
+        ensures {
+            specs.OpensData master message.now inbound.now.protection transcript.old
+              (specs.map_ok (λ keys. (keys.client, keys.server)) result) transcript.new
+        }
+    {
         let finished = message.read::<Finished>()?;
         inbound
             .verify_finished(&transcript.hash(), &finished.verify_data)
