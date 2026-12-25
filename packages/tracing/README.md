@@ -21,7 +21,8 @@ no randomness, and opens no connection. There is no ambient current span; a prog
 - A `Sampler` takes a trace exactly when the last 7 bytes of its id reach the threshold, which leaves of the 2^56 values
   the share that the ratio names, rounded to the nearest whole number.
 - `Attributes`, `TraceState`, and `Span` hold after each change exactly what they held, what was given, and what their
-  limits leave of it, and count what was dropped. An `EndedSpan` ends no earlier than it starts.
+  limits leave of it. `Attributes` and `Span` count what was dropped, a `TraceState` does not. An `EndedSpan` ends no
+  earlier than it starts.
 - Every other function returns exactly the part, the number, or the value it names, and so does each `From`.
 - `Display` of each type writes exactly its text for a plain `{}`.
 - `==` of a `Value` or of `Attributes` holds exactly for the same value, equal values hash alike, and a clone is the same
@@ -34,8 +35,10 @@ no randomness, and opens no connection. There is no ambient current span; a prog
   same state. The text of an id has two digits for each byte.
 - A filter answers the same in whatever order its text names the directives, and where a level passes, a higher one does.
 - After an `insert`, attributes hold the new value under its key and what they held before under every other, and no key
-  twice. In a `TraceState` the new entry stands first, and only the last one of a full list goes, for a new key.
-- A value held to limits is no longer and no deeper than they allow, and holding it again changes nothing.
+  twice. An empty key changes no entry and counts one more as dropped. In a `TraceState` the new entry stands first, and
+  only the last one of a full list goes, for a new key.
+- A value held to limits nests no deeper than they allow, no text and no bytes in it are longer, the keys of a map
+  aside, and holding it again changes nothing.
 - A sampler takes each trace that one of a lower ratio takes.
 - No line holds a character that the escape rule names, whatever the texts in it hold.
 
