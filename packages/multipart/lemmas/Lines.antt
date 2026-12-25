@@ -1,0 +1,235 @@
+-- That a `Reader` makes of the header lines a `Writer` writes what the part said.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.core.specs.Lemmas.Text.Str use past_one, test_ascii, test_out
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Text.Utf8 use AreScalars, encode, encode_all
+from Rattle.rattlebell__multipart.specs.Headers use
+    content_type_fault, disposition, file_name_field, first_control, first_unprintable, no_headers, with_line
+from Rattle.rattlebell__multipart.specs.Lemmas.Quotes use escaped_append, escaped_character
+from Rattle.rattlebell__multipart.specs.Lemmas.Values use
+    Plain, ReadsAs, gather_ends, gather_goes, no_control, plain_append, quotes_plain, reads_quoted, turn_goes
+from Rattle.rattlebell__multipart.specs.Syntax use
+    end_of, escaped, first_parameter, first_value, goes, has_byte, in_quotes, is_backslash, is_blank, is_quote,
+    is_token, parameters, same_name, turn, without_blank_end
+from Rattle.rattlebell__multipart.types use part-Headers, part-Part
+from RattleGenerated.Prelude use Ok, ⊤
+from native.Bool use eqb, ltb
+from native.List use drop, length, lengths, take
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- That the lines are text
+
+abbrev is_ascii_text : List ℕ → Bool
+is_ascii_text [] = true
+is_ascii_text (x ∷ rest) = ltb x 0x80 && is_ascii_text rest
+
+past_ascii : (front rest : List ℕ) → is_ascii_text front ≡ true → is_utf8 (front ++ rest) ≡ is_utf8 rest
+past_ascii [] rest _ = refl
+past_ascii (x ∷ front) rest is =
+    grind only (is, test_ascii x (front ++ rest), past_ascii front rest)
+
+past_escaped_all : (characters rest : List ℕ) → AreScalars characters
+    → is_utf8 (escaped (encode_all characters) ++ rest) ≡ is_utf8 rest
+past_escaped_all [] rest _ = refl
+past_escaped_all (c ∷ characters) rest (is_scalar, others) =
+    let later = escaped (encode_all characters) in
+    let split : escaped (encode c ++ encode_all characters) ++ rest ≡ escaped (encode c) ++ (later ++ rest) =
+      grind only (escaped_append (encode c) (encode_all characters), append_assoc (escaped (encode c)) later rest) in
+    let one : is_utf8 (escaped (encode c) ++ (later ++ rest)) ≡ is_utf8 (later ++ rest) =
+      by_escape (is_quote c || is_backslash c) refl in
+    ap is_utf8 split ∙ one ∙ past_escaped_all characters rest others
+  where
+    by_escape : (it : Bool) → is_quote c || is_backslash c ≡ it
+        → is_utf8 (escaped (encode c) ++ (escaped (encode_all characters) ++ rest))
+          ≡ is_utf8 (escaped (encode_all characters) ++ rest)
+    by_escape true is =
+        let later = escaped (encode_all characters) ++ rest in
+        grind only (is, escaped_character c, test_ascii 0x5c (encode c ++ later) omega, past_one c later is_scalar)
+    by_escape false is =
+        let later = escaped (encode_all characters) ++ rest in
+        grind only (is, escaped_character c, past_one c later is_scalar)
+
+past_quoted : (text rest : List ℕ) → is_utf8 text ≡ true → is_utf8 (in_quotes text ++ rest) ≡ is_utf8 rest
+past_quoted text rest is_text =
+    let (characters, scalars, same) = test_out text is_text in
+    let split : in_quotes text ++ rest ≡ 0x22 ∷ (escaped text ++ 0x22 ∷ rest) =
+      ap (λ it. 0x22 ∷ it) (append_assoc (escaped text) [ 0x22 ] rest) in
+    let inner : is_utf8 (escaped text ++ 0x22 ∷ rest) ≡ is_utf8 (0x22 ∷ rest) =
+      ap (λ it. is_utf8 (escaped it ++ 0x22 ∷ rest)) same ∙ past_escaped_all characters (0x22 ∷ rest) scalars in
+    grind only (split, inner, test_ascii 0x22 (escaped text ++ 0x22 ∷ rest) omega, test_ascii 0x22 rest omega)
+
+-- ---- The line of a `Content-Disposition`
+
+abbrev wanted_names : List (List ℕ)
+wanted_names = [ bytes "name", bytes "filename" ]
+
+-- The line without its line end. `file` is the parameter for the file name, or empty.
+abbrev pub disposition_line : (name file : List ℕ) → List ℕ
+disposition_line name file = bytes "Content-Disposition: form-data; name=" ++ (in_quotes name ++ file)
+
+name_read : (name file : List ℕ) → Plain name
+    → turn wanted_names [ none, none ] (disposition_line name file) 30
+      ≡ goes [ some name, none ] (30 + (4 + 3 + length (in_quotes name)))
+name_read name file plain =
+    turn_goes wanted_names [ none, none ] (bytes "Content-Disposition: form-data") (bytes "name")
+      (in_quotes name ++ file) name
+      (length (in_quotes name)) 0 refl omega refl (reads_quoted name file plain) refl refl
+
+name_alone : (name : List ℕ) → Plain name
+    → parameters wanted_names (disposition_line name []) 30 ≡ Ok [ some name, none ]
+unfolding native.List.replicate
+name_alone name plain =
+    gather_ends (length (disposition_line name [])) wanted_names [ none, none ] [ some name, none ]
+      (disposition_line name []) 30
+      (30 + (4 + 3 + length (in_quotes name))) (grind (lengths)) (name_read name [] plain) (grind (lengths))
+
+name_and_file : (name file_name : List ℕ) → Plain name → Plain file_name
+    → parameters wanted_names (disposition_line name (bytes "; filename=" ++ in_quotes file_name)) 30
+      ≡ Ok [ some name, some file_name ]
+unfolding native.List.replicate
+name_and_file name file_name plain plain_file =
+    gather_goes (length line) wanted_names [ none, none ] [ some name, none ] line 30 place (grind (lengths))
+        (name_read name file plain)
+      ∙ gather_ends (length line - 1) wanted_names [ some name, none ] [ some name, some file_name ] line place
+        (place + (8 + 3 + length (in_quotes file_name))) (grind (lengths)) second (grind (lengths))
+  where
+    file : List ℕ
+    file = bytes "; filename=" ++ in_quotes file_name
+    line : List ℕ
+    line = disposition_line name file
+    place : ℕ
+    place = 30 + (4 + 3 + length (in_quotes name))
+    before : List ℕ
+    before = bytes "Content-Disposition: form-data; name=" ++ in_quotes name
+    before_size : length before ≡ place
+    before_size = grind (lengths)
+    same : before ++ file ≡ line
+    same = append_assoc (bytes "Content-Disposition: form-data; name=") (in_quotes name) file
+    reads : ReadsAs (in_quotes file_name) file_name (length (in_quotes file_name))
+    reads = subst (λ it. ReadsAs it file_name (length (in_quotes file_name))) (append-nil (in_quotes file_name))
+      (reads_quoted file_name [] plain_file)
+    second : turn wanted_names [ some name, none ] line place
+        ≡ goes [ some name, some file_name ] (place + (8 + 3 + length (in_quotes file_name)))
+    second =
+        subst (λ it. turn wanted_names [ some name, none ] line it
+            ≡ goes [ some name, some file_name ] (it + (8 + 3 + length (in_quotes file_name)))) before_size
+          (subst (λ it. turn wanted_names [ some name, none ] it (length before)
+              ≡ goes [ some name, some file_name ] (length before + (8 + 3 + length (in_quotes file_name)))) same
+            (turn_goes wanted_names [ some name, none ] before (bytes "filename") (in_quotes file_name) file_name
+              (length (in_quotes file_name)) 1 refl omega refl reads refl refl))
+
+-- The part that the disposition alone describes.
+abbrev pub as_read : (name : List ℕ) (file_name : Option (List ℕ)) → part-Part
+as_read name file_name = record { name = name; file_name = file_name; content_type = none }
+
+disposition_by : (line name : List ℕ) (file_name : Option (List ℕ)) (start place : ℕ)
+    → same_name (first_value line start) (bytes "form-data") ≡ true → first_parameter line start ≡ place
+    → parameters wanted_names line place ≡ Ok [ some name, file_name ]
+    → disposition line start ≡ Ok (as_read name file_name)
+disposition_by line name file_name start place is_form starts values = grind only (is_form, starts, values)
+
+line_by_disposition : (line : List ℕ) (colon start : ℕ) (part : part-Part) → is_utf8 line ≡ true
+    → end_of is_token line 0 ≡ colon → eqb colon 0 || not (has_byte line colon 0x3a) ≡ false
+    → end_of is_blank line (colon + 1) ≡ start → same_name (take colon line) (bytes "content-disposition") ≡ true
+    → disposition line start ≡ Ok part → with_line no_headers line ≡ Ok (record no_headers { part = some part })
+line_by_disposition line colon start part is_text colon_is has_colon start_is is_named reads =
+    grind only (is_text, colon_is, has_colon, start_is, is_named, reads)
+
+disposition_text : (name file : List ℕ) → is_utf8 name ≡ true
+    → is_utf8 (disposition_line name file) ≡ is_utf8 file
+disposition_text name file is_text =
+    past_ascii (bytes "Content-Disposition: form-data; name=") (in_quotes name ++ file) refl
+      ∙ past_quoted name file is_text
+
+pub disposition_again : (name file : List ℕ) (file_name : Option (List ℕ)) → is_utf8 name ≡ true
+    → first_control name ≡ none → elim file_name [ none ↦ ⊤ | some text ↦ is_utf8 text ≡ true ]
+    → file_name_field file_name ≡ Ok file
+    → with_line no_headers (disposition_line name file)
+      ≡ Ok (record no_headers { part = some (as_read name file_name) })
+disposition_again name file none is_text clean _ written =
+    let nothing : file ≡ [] = grind only written in
+    subst
+      (λ it. with_line no_headers (disposition_line name it)
+        ≡ Ok (record no_headers { part = some (as_read name none) }))
+      (sym nothing)
+      (line_by_disposition (disposition_line name []) 19 21 (as_read name none) (disposition_text name [] is_text)
+        refl refl refl refl
+        (disposition_by (disposition_line name []) name none 21 30 refl refl (name_alone name (no_control name clean))))
+disposition_again name file (some file_name) is_text clean is_file_text written =
+    by_control (first_control file_name) refl
+  where
+    text : List ℕ
+    text = bytes "; filename=" ++ in_quotes file_name
+    line : List ℕ
+    line = disposition_line name text
+    by_control : (it : Option ℕ) → first_control file_name ≡ it
+        → with_line no_headers (disposition_line name file)
+          ≡ Ok (record no_headers { part = some (as_read name (some file_name)) })
+    by_control (some index) is = absurd (grind only (written, is))
+    by_control none is =
+        let same : file ≡ text = grind only (written, is) in
+        let is_file : is_utf8 text ≡ true =
+          past_ascii (bytes "; filename=") (in_quotes file_name) refl
+            ∙ (ap is_utf8 (sym (append-nil (in_quotes file_name))) ∙ past_quoted file_name [] is_file_text) in
+        subst (λ it. with_line no_headers (disposition_line name it)
+            ≡ Ok (record no_headers { part = some (as_read name (some file_name)) })) (sym same)
+          (line_by_disposition line 19 21 (as_read name (some file_name)) (disposition_text name text is_text ∙ is_file)
+            refl refl refl refl
+            (disposition_by line name (some file_name) 21 30 refl refl
+              (name_and_file name file_name (no_control name clean) (no_control file_name is))))
+
+pub disposition_plain : (name file : List ℕ) → Plain name → Plain file → Plain (disposition_line name file)
+disposition_plain name file plain plain_file =
+    let start = bytes "Content-Disposition: form-data; name=" in
+    plain_append start (in_quotes name ++ file) (no_control start refl)
+      (plain_append (in_quotes name) file (quotes_plain name plain) plain_file)
+
+-- ---- The line of a `Content-Type`
+
+line_by_type : (headers : part-Headers) (line : List ℕ) (colon start : ℕ) (value : List ℕ) → is_utf8 line ≡ true
+    → end_of is_token line 0 ≡ colon → eqb colon 0 || not (has_byte line colon 0x3a) ≡ false
+    → end_of is_blank line (colon + 1) ≡ start → same_name (take colon line) (bytes "content-disposition") ≡ false
+    → same_name (take colon line) (bytes "content-type") ≡ true → headers.content_type ≡ none
+    → without_blank_end (drop start line) ≡ value
+    → with_line headers line ≡ Ok (record headers { content_type = some value })
+line_by_type headers line colon start value is_text colon_is has_colon start_is other is_named is_first value_is =
+    grind only (is_text, colon_is, has_colon, start_is, other, is_named, is_first, value_is)
+
+-- Visible ASCII with inner spaces: such a text ends in no blank, and it is ASCII.
+kept_whole : (index x : ℕ) (rest : List ℕ) → first_unprintable index (x ∷ rest) ≡ none
+    → without_blank_end (x ∷ rest) ≡ x ∷ rest
+kept_whole index x [] printable = grind (printable)
+kept_whole index x (y ∷ rest) printable = grind only (printable, kept_whole (index + 1) y rest)
+
+printable_ascii : (index : ℕ) (text : List ℕ) → first_unprintable index text ≡ none → is_ascii_text text ≡ true
+printable_ascii index [] _ = refl
+printable_ascii index (x ∷ rest) printable = grind (printable, printable_ascii (index + 1) rest)
+
+printable_plain : (index : ℕ) (text : List ℕ) → first_unprintable index text ≡ none → Plain text
+printable_plain index [] _ _ _ found = absurd (grind only found)
+printable_plain index (x ∷ rest) printable zero byte found = grind (printable, found)
+printable_plain index (x ∷ rest) printable (suc place) byte found =
+    printable_plain (index + 1) rest (grind only printable) place byte found
+
+abbrev pub type_line : (text : List ℕ) → List ℕ
+type_line text = bytes "Content-Type: " ++ text
+
+pub type_again : (headers : part-Headers) (text : List ℕ) → headers.content_type ≡ none → content_type_fault text ≡ none
+    → (with_line headers (type_line text) ≡ Ok (record headers { content_type = some text })) × Plain (type_line text)
+type_again headers [] _ printable = absurd (grind only printable)
+type_again headers (x ∷ rest) is_first printable =
+    let text = x ∷ rest in
+    let is_ascii : is_utf8 text ≡ true =
+      ap is_utf8 (sym (append-nil text)) ∙ past_ascii text [] (printable_ascii 0 text printable) in
+    let no_blank : is_blank x ≡ false = grind (printable) in
+    let starts : end_of is_blank (type_line text) 13 ≡ 14 = grind only no_blank in
+    (line_by_type headers (type_line text) 12 14 text (past_ascii (bytes "Content-Type: ") text refl ∙ is_ascii)
+      refl refl
+      starts refl refl is_first (kept_whole 0 x rest printable),
+      plain_append (bytes "Content-Type: ") text (no_control (bytes "Content-Type: ") refl)
+        (printable_plain 0 text printable))

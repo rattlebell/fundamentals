@@ -1,0 +1,135 @@
+-- The headers of a part: the lines a `Writer` writes for it, and what a `Reader` makes of a line.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.core.specs.Lemmas.Traits.Listing use place_from
+from Rattle.core.specs.Text.Char use is_ascii_control, is_ascii_graphic
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.rattlebell__multipart.specs.Syntax use
+    end_of, first_parameter, first_value, has_byte, in_quotes, is_blank, is_token, parameters, same_name,
+    without_blank_end
+from Rattle.rattlebell__multipart.types use
+    InvalidContentType, InvalidFileName, InvalidName, InvalidUtf8, MalformedDisposition, MalformedHeader, MissingName,
+    RepeatedHeader, UnsupportedTransferEncoding, error-ReadErrorKind, error-WriteError, part-Headers, part-LineFault,
+    part-Part
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+-- ---- What a `Writer` writes
+
+abbrev pub line_end : List ℕ
+line_end = [ 0x0d, 0x0a ]
+
+abbrev pub first_control : (text : List ℕ) → Option ℕ
+first_control text = place_from 0 text is_ascii_control
+
+-- The first byte that is neither visible ASCII nor an inner space, for a text whose first byte is at `index`.
+abbrev pub first_unprintable : (index : ℕ) (text : List ℕ) → Option ℕ
+first_unprintable index [] = none
+first_unprintable index (x ∷ rest) =
+    cond (is_ascii_graphic x || (eqb x 0x20 && ltb 0 index && ltb 0 (length rest)))
+      (first_unprintable (index + 1) rest) (some index)
+
+abbrev pub content_type_fault : (text : List ℕ) → Option ℕ
+content_type_fault [] = some 0
+content_type_fault (x ∷ rest) = first_unprintable 0 (x ∷ rest)
+
+abbrev pub file_name_field : Option (List ℕ) → Result (List ℕ) error-WriteError
+file_name_field none = Ok []
+file_name_field (some name) = elim (first_control name) [
+  | some index ↦ Err (InvalidFileName index)
+  | none ↦ Ok (bytes "; filename=" ++ in_quotes name)
+]
+
+abbrev pub content_type_line : Option (List ℕ) → Result (List ℕ) error-WriteError
+content_type_line none = Ok []
+content_type_line (some text) = elim (content_type_fault text) [
+  | some index ↦ Err (InvalidContentType index)
+  | none ↦ Ok (line_end ++ bytes "Content-Type: " ++ text)
+]
+
+-- The header lines of a part with the empty line that ends them, or the first field that would not read back.
+abbrev pub headers_of : part-Part → Result (List ℕ) error-WriteError
+headers_of part = elim (first_control part.name) [
+  | some index ↦ Err (InvalidName index)
+  | none ↦ elim (file_name_field part.file_name) [
+    | Err error ↦ Err error
+    | Ok file ↦ elim (content_type_line part.content_type) [
+      | Err error ↦ Err error
+      | Ok line ↦ Ok (bytes "Content-Disposition: form-data; name=" ++ in_quotes part.name ++ file ++ line
+          ++ line_end ++ line_end)
+    ]
+  ]
+]
+
+-- ---- What a `Reader` makes of a line
+
+-- The longest start of a text, of `most` bytes or fewer, that is UTF-8.
+abbrev pub valid_length : (most : ℕ) (text : List ℕ) → ℕ
+valid_length zero text = 0
+valid_length (suc most) text = cond (is_utf8 (take (suc most) text)) (suc most) (valid_length most text)
+
+abbrev pub fault : (kind : error-ReadErrorKind) (index : ℕ) → part-LineFault
+fault kind index = record { kind = kind; index = index }
+
+-- The part that a `Content-Disposition` describes, whose value starts at `start` of the line.
+abbrev pub disposition : (line : List ℕ) (start : ℕ) → Result part-Part part-LineFault
+disposition line start =
+    cond (same_name (first_value line start) (bytes "form-data"))
+      (elim (parameters [ bytes "name", bytes "filename" ] line (first_parameter line start)) [
+        | Err index ↦ Err (fault MalformedDisposition index)
+        | Ok (some name ∷ file_name ∷ _) ↦
+            Ok (record { name = name; file_name = file_name; content_type = none })
+        | Ok _ ↦ Err (fault MissingName 0)
+      ])
+      (Err (fault MalformedDisposition start))
+
+-- Whether data under this `Content-Transfer-Encoding` stands as it is.
+abbrev pub is_identity_encoding : (value : List ℕ) → Bool
+is_identity_encoding value =
+    same_name value (bytes "7bit") || same_name value (bytes "8bit") || same_name value (bytes "binary")
+
+abbrev pub is_given : {A : Type 0} → Option A → Bool
+is_given none = false
+is_given (some _) = true
+
+-- The headers after one with this name and value more. The value starts at `start` of the line.
+abbrev pub with_header : (headers : part-Headers) (line : List ℕ) (colon start : ℕ) → Result part-Headers part-LineFault
+with_header headers line colon start =
+    let name = take colon line in
+    let value = without_blank_end (drop start line) in
+    cond (same_name name (bytes "content-disposition"))
+      (cond (is_given headers.part) (Err (fault RepeatedHeader 0)) (elim (disposition line start) [
+        | Ok part ↦ Ok (record headers { part = some part })
+        | Err error ↦ Err error
+      ]))
+      (cond (same_name name (bytes "content-type"))
+        (cond (is_given headers.content_type) (Err (fault RepeatedHeader 0))
+          (Ok (record headers { content_type = some value })))
+        (cond (same_name name (bytes "content-transfer-encoding"))
+          (cond headers.has_encoding (Err (fault RepeatedHeader 0))
+            (cond (is_identity_encoding value) (Ok (record headers { has_encoding = true }))
+              (Err (fault UnsupportedTransferEncoding start))))
+          (Ok headers)))
+
+-- The headers after this line more, which stands here without its line end.
+abbrev pub with_line : (headers : part-Headers) (line : List ℕ) → Result part-Headers part-LineFault
+with_line headers line =
+    let colon = end_of is_token line 0 in
+    cond (not (is_utf8 line)) (Err (fault InvalidUtf8 (valid_length (length line) line)))
+      (cond (eqb colon 0 || not (has_byte line colon 0x3a)) (Err (fault MalformedHeader colon))
+        (with_header headers line colon (end_of is_blank line (colon + 1))))
+
+abbrev pub no_headers : part-Headers
+no_headers = record { part = none; content_type = none; has_encoding = false }
+
+-- The part that headers describe, or `none` without a `Content-Disposition`.
+abbrev pub described : part-Headers → Option part-Part
+described headers = elim headers.part [
+  | none ↦ none
+  | some part ↦ some (record part { content_type = headers.content_type })
+]

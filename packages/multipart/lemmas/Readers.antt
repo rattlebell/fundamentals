@@ -1,0 +1,503 @@
+-- What a `Reader` still answers, taken one byte or one run of bytes further.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
+from Rattle.core.specs.Text.Str use between
+from Rattle.rattlebell__multipart.specs.Delimiters use Search, delimiter, ends_at, matched, open_with, search, text_in
+from Rattle.rattlebell__multipart.specs.Readers use FitsIn, IsWaiting, Scans, from_phase, rest, rest_from
+from Rattle.rattlebell__multipart.specs.Reading use
+    Answer, Phase, Step, after, answer, complete, dashes_before, data_byte, delimiter_line, ending, error_at,
+    fails_with, goes, header_lines, most_body_bytes, part_data, part_ends, preamble, reads, step, stops
+from Rattle.rattlebell__multipart.specs.Lemmas.Runs use
+    Within, after_data, after_preamble, complete_stays, data_run, preamble_run, releases, search_within, take_over
+from Rattle.rattlebell__multipart.types use
+    BodyTooLarge, Boundary, Complete, Dash, Data, DataEnd, DelimiterLine, Failed, Headers, Padding, PartTooLarge,
+    Preamble, Return, UnexpectedEnd, delimiter-Match, error-ReadError, limits-Limits, reader-Reader, reader-State
+from RattleGenerated.Prelude use Err, ◌-◌
+from native.Bool use ltb
+from native.List use
+    drop, drop-append_of_le, drop-drop, drop-length, drop-take, get_elem?, length, lengths, take, take-add,
+    take-append_of_le, take-length, take-take
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- The reader once it has looked at one byte more.
+abbrev pub a_byte_on : (reader : reader-Reader) (parts : ℕ) → reader-Reader
+a_byte_on reader parts = record reader { part_count = parts; scanned = reader.scanned + 1 }
+
+abbrev pub after_step : (reader : reader-Reader) (more : List ℕ) → Step → Answer
+after_step reader more (goes signals parts next) = after signals (from_phase next (a_byte_on reader parts) more)
+after_step reader more (stops signals error) = answer signals (Err error)
+
+pub at_byte : (phase : Phase) (reader : reader-Reader) (more : List ℕ) {byte : ℕ}
+    → get_elem? reader.buffer reader.scanned ≡ some byte
+    → from_phase phase reader more
+      ≡ after_step reader more
+        (step reader.limits (text_in reader.delimiter) (reader.base + reader.scanned) reader.part_count phase byte)
+at_byte phase reader more {byte = byte} is =
+    ap (reads reader.limits (text_in reader.delimiter) is_over place reader.part_count phase) bytes
+      ∙ by_step (step reader.limits (text_in reader.delimiter) place reader.part_count phase byte)
+  where
+    place : ℕ
+    place = reader.base + reader.scanned
+    free : ℕ
+    free = most_body_bytes reader.limits - reader.received
+    is_over : Bool
+    is_over = reader.has_overflowed || ltb free (length more)
+    rest : List ℕ
+    rest = drop (suc reader.scanned) reader.buffer ++ take free more
+    bytes : drop reader.scanned reader.buffer ++ take free more ≡ byte ∷ rest
+    bytes = grind only (drop_at reader.buffer reader.scanned is)
+    by_step : (it : Step) → (elim it [
+        | goes signals parts next ↦
+            after signals (reads reader.limits (text_in reader.delimiter) is_over (suc place) parts next rest)
+        | stops signals error ↦ answer signals (Err error)
+      ]) ≡ after_step reader more it
+    by_step (goes signals parts next) = grind only []
+    by_step (stops signals error) = refl
+
+-- After the closing delimiter the answer is the same wherever the reader stands.
+pub at_end : (reader : reader-Reader) (more : List ℕ)
+    → from_phase complete reader more
+      ≡ answer []
+        (ending reader.limits
+          (reader.has_overflowed || ltb (most_body_bytes reader.limits - reader.received) (length more)) 0 complete)
+at_end reader more =
+    let free = most_body_bytes reader.limits - reader.received in
+    complete_stays reader.limits (text_in reader.delimiter) (reader.has_overflowed || ltb free (length more))
+      (reader.base + reader.scanned) reader.part_count (drop reader.scanned reader.buffer ++ take free more)
+
+-- ---- Runs of bytes
+
+between_grown : (text : List ℕ) (start end size : ℕ) → start ≤ end → end ≤ length text
+    → between text start end ++ take size (drop end text) ≡ between text start (end + size)
+between_grown text start end size ordered within =
+    grind only (take-add end size text,
+      drop-append_of_le start (take end text) (take size (drop end text)) (grind (lengths, ordered, within)))
+
+pub between_start : (text : List ℕ) (start end count : ℕ) → start + count ≤ end
+    → take count (between text start end) ≡ between text start (start + count)
+between_start text start end count within = grind (drop-take, take-take, within)
+
+between_rest : (text : List ℕ) (start end count : ℕ)
+    → drop count (between text start end) ≡ between text (start + count) end
+between_rest text start end count = drop-drop count start (take end text)
+
+-- The reader once it has looked at the bytes before `place` of the buffer.
+abbrev pub on_to : (reader : reader-Reader) (place : ℕ) → reader-Reader
+on_to reader place = record reader { scanned = place }
+
+-- What the reader still answers in the preamble, by how the search over the rest of the buffer ends.
+abbrev pub on_in_preamble : (reader : reader-Reader) (more : List ℕ) → Search → Answer
+on_in_preamble reader more (ends_at size) =
+    let at = reader.scanned + size in
+    from_phase (delimiter_line (dashes_before (text_in reader.delimiter) (reader.base + at)) Boundary)
+      (on_to reader at) more
+on_in_preamble reader more (open_with last) = from_phase (preamble last) (on_to reader (length reader.buffer)) more
+
+pub over_preamble : (reader : reader-Reader) (end more : List ℕ) → reader.scanned ≤ length reader.buffer
+    → from_phase (preamble end) reader more
+      ≡ on_in_preamble reader more
+        (search (delimiter (text_in reader.delimiter)) end (drop reader.scanned reader.buffer))
+over_preamble reader end more within =
+    let bytes = drop reader.scanned reader.buffer in
+    preamble_run reader.limits text is_over (reader.base + reader.scanned) reader.part_count end bytes (take free more)
+      ∙ by_end (search (delimiter text) end bytes)
+  where
+    text : List ℕ
+    text = text_in reader.delimiter
+    free : ℕ
+    free = most_body_bytes reader.limits - reader.received
+    is_over : Bool
+    is_over = reader.has_overflowed || ltb free (length more)
+    by_end : (it : Search)
+        → after_preamble reader.limits text is_over (reader.base + reader.scanned) reader.part_count
+            (drop reader.scanned reader.buffer) (take free more) it
+          ≡ on_in_preamble reader more it
+    by_end (ends_at size) = grind only (drop-drop size reader.scanned reader.buffer)
+    by_end (open_with last) =
+        let size : reader.base + reader.scanned + length (drop reader.scanned reader.buffer)
+            ≡ reader.base + length reader.buffer = grind (lengths, within) in
+        grind only (size, drop-length reader.buffer)
+
+-- What the reader still answers in the data of a part, by how the search over the rest of the buffer ends.
+abbrev pub on_in_data : (reader : reader-Reader) (left : ℕ) (more : List ℕ) → Search → Answer
+on_in_data reader left more (ends_at size) =
+    let at = reader.scanned + size in
+    let text = text_in reader.delimiter in
+    releases (reader.base + at) left (at - reader.start - length (delimiter text))
+      (between reader.buffer reader.start at)
+      (after [ part_ends ]
+        (from_phase (delimiter_line (dashes_before text (reader.base + at)) Boundary) (on_to reader at) more))
+on_in_data reader left more (open_with last) =
+    let at = length reader.buffer in
+    let ready = at - reader.start - length last in
+    releases (reader.base + at) left ready (between reader.buffer reader.start at)
+      (from_phase (part_data (left - ready) last (between reader.buffer (reader.start + ready) at)) (on_to reader at)
+        more)
+
+pub over_data : (reader : reader-Reader) (left : ℕ) (end more : List ℕ) → reader.start ≤ reader.scanned
+    → reader.scanned ≤ length reader.buffer → reader.scanned - reader.start ≤ length end
+    → length end < length (delimiter (text_in reader.delimiter))
+    → from_phase (part_data left end (between reader.buffer reader.start reader.scanned)) reader more
+      ≡ on_in_data reader left more
+        (search (delimiter (text_in reader.delimiter)) end (drop reader.scanned reader.buffer))
+over_data reader left end more ordered within shorter inside =
+    let bytes = drop reader.scanned reader.buffer in
+    data_run reader.limits text is_over (reader.base + reader.scanned) reader.part_count left end held bytes
+        (take free more) (grind (lengths, shorter, within)) inside
+      ∙ by_end (search (delimiter text) end bytes)
+  where
+    text : List ℕ
+    text = text_in reader.delimiter
+    free : ℕ
+    free = most_body_bytes reader.limits - reader.received
+    is_over : Bool
+    is_over = reader.has_overflowed || ltb free (length more)
+    held : List ℕ
+    held = between reader.buffer reader.start reader.scanned
+    held_size : length held ≡ reader.scanned - reader.start
+    held_size = grind (lengths, within)
+    by_end : (it : Search)
+        → after_data reader.limits text is_over (reader.base + reader.scanned) reader.part_count left held
+            (drop reader.scanned reader.buffer) (take free more) it
+          ≡ on_in_data reader left more it
+    by_end (ends_at size) =
+        let seen = between_grown reader.buffer reader.start reader.scanned size ordered within in
+        let ready : length held + size - length (delimiter text)
+            ≡ reader.scanned + size - reader.start - length (delimiter text) = grind only (held_size, ordered) in
+        grind only (seen, ready, drop-drop size reader.scanned reader.buffer)
+    by_end (open_with last) =
+        let bytes = drop reader.scanned reader.buffer in
+        let size : reader.scanned + length bytes ≡ length reader.buffer = grind (lengths, within) in
+        let seen : held ++ bytes ≡ between reader.buffer reader.start (length reader.buffer) =
+          grind only (between_grown reader.buffer reader.start reader.scanned (length bytes) ordered within,
+            take-length bytes, size) in
+        let ready = length reader.buffer - reader.start - length last in
+        let count : length (held ++ bytes) - length last ≡ ready = grind (lengths, held_size, size, ordered) in
+        grind only (seen, count, size, drop-length reader.buffer,
+          between_rest reader.buffer reader.start (length reader.buffer) ready)
+
+-- ---- What a scan for the delimiter leaves
+
+-- The search of a scan from `before` on.
+abbrev pub search_of : (reader : reader-Reader) (before : delimiter-Match) → Search
+search_of reader before =
+    let whole = delimiter (text_in reader.delimiter) in
+    search whole (take (matched before) whole) (drop reader.scanned reader.buffer)
+
+pub scan_finds : (old new : reader-Reader) (before after : delimiter-Match) (is_found : Bool)
+    → Scans old before is_found new after → is_found ≡ true → old.scanned ≤ length old.buffer
+    → matched before < length (delimiter (text_in old.delimiter))
+    → (size : ℕ) × (search_of old before ≡ ends_at size) × (new ≡ on_to old (old.scanned + size)) × (0 < size)
+      × (old.scanned + size ≤ length old.buffer)
+      × (length (delimiter (text_in old.delimiter)) ≤ matched before + size)
+scan_finds old new before after is_found scans is within inside =
+    let whole = delimiter (text_in old.delimiter) in
+    by_end (search_of old before) refl scans
+      (search_within whole (take (matched before) whole) (drop old.scanned old.buffer))
+  where
+    whole : List ℕ
+    whole = delimiter (text_in old.delimiter)
+    by_end : (it : Search) → search_of old before ≡ it
+        → (elim it [
+          | ends_at size ↦ (is_found ≡ true) × (new ≡ record old { scanned = old.scanned + size })
+          | open_with end ↦
+              (is_found ≡ false) × (new ≡ record old { scanned = length old.buffer })
+              × (end ≡ take (matched after) whole) × (matched after < length whole)
+        ])
+        → Within whole (take (matched before) whole) (drop old.scanned old.buffer) (search_of old before)
+        → (size : ℕ) × (search_of old before ≡ ends_at size) × (new ≡ on_to old (old.scanned + size)) × (0 < size)
+          × (old.scanned + size ≤ length old.buffer) × (length whole ≤ matched before + size)
+    by_end (ends_at size) ends (_, moved) bounds =
+        let (moves, fits, long) =
+          subst (Within whole (take (matched before) whole) (drop old.scanned old.buffer)) ends bounds in
+        (size, ends, moved, moves, grind (fits, lengths, within), grind (long, lengths))
+    by_end (open_with end) ends (fails, _, _, _) bounds = absurd (grind only (is, fails))
+
+pub scan_ends : (old new : reader-Reader) (before after : delimiter-Match) (is_found : Bool)
+    → Scans old before is_found new after → is_found ≡ false → old.scanned ≤ length old.buffer
+    → matched before < length (delimiter (text_in old.delimiter))
+    → (search_of old before ≡ open_with (take (matched after) (delimiter (text_in old.delimiter))))
+      × (new ≡ on_to old (length old.buffer)) × (matched after < length (delimiter (text_in old.delimiter)))
+      × (matched after ≤ matched before + (length old.buffer - old.scanned))
+scan_ends old new before after is_found scans is within inside =
+    by_end (search_of old before) refl scans
+      (search_within whole (take (matched before) whole) (drop old.scanned old.buffer))
+  where
+    whole : List ℕ
+    whole = delimiter (text_in old.delimiter)
+    by_end : (it : Search) → search_of old before ≡ it
+        → (elim it [
+          | ends_at size ↦ (is_found ≡ true) × (new ≡ record old { scanned = old.scanned + size })
+          | open_with end ↦
+              (is_found ≡ false) × (new ≡ record old { scanned = length old.buffer })
+              × (end ≡ take (matched after) whole) × (matched after < length whole)
+        ])
+        → Within whole (take (matched before) whole) (drop old.scanned old.buffer) (search_of old before)
+        → (search_of old before ≡ open_with (take (matched after) whole)) × (new ≡ on_to old (length old.buffer))
+          × (matched after < length whole) × (matched after ≤ matched before + (length old.buffer - old.scanned))
+    by_end (ends_at size) ends (finds, _) bounds = absurd (grind only (is, finds))
+    by_end (open_with end) ends (_, moved, same, short) bounds =
+        let (long, _) = subst (Within whole (take (matched before) whole) (drop old.scanned old.buffer)) ends bounds in
+        (ends ∙ ap (λ it. open_with it) same, moved, short, grind (long, same, short, inside, lengths))
+
+-- A scan over no bytes keeps its match.
+pub scan_of_nothing : (reader : reader-Reader) (before after : delimiter-Match) → reader.scanned ≡ length reader.buffer
+    → matched before < length (delimiter (text_in reader.delimiter))
+    → matched after < length (delimiter (text_in reader.delimiter))
+    → search_of reader before ≡ open_with (take (matched after) (delimiter (text_in reader.delimiter)))
+    → matched after ≡ matched before
+scan_of_nothing reader before after at_end one other is =
+    let whole = delimiter (text_in reader.delimiter) in
+    let none_left : drop reader.scanned reader.buffer ≡ [] = grind only (at_end, drop-length reader.buffer) in
+    let same : take (matched before) whole ≡ take (matched after) whole = grind only (is, none_left) in
+    let sizes = ap length same in
+    grind (sizes, lengths, one, other)
+
+-- More data than a part may give still, in a run that ends at `at` of the buffer.
+pub release_short : (base left ready : ℕ) (buffer : List ℕ) (start at : ℕ) (rest : Answer) → left < ready
+    → start + ready ≤ at → at ≤ length buffer
+    → releases (base + at) left ready (between buffer start at) rest
+      ≡ answer (map data_byte (between buffer start (start + left)))
+        (Err (error_at PartTooLarge (base + (start + left))))
+release_short base left ready buffer start at rest short fits within =
+    let cut = between_start buffer start at left (omega) in
+    let offset : base + at + left - length (between buffer start at) ≡ base + (start + left) =
+      grind (lengths, fits, within) in
+    grind only (short, cut, offset)
+
+pub release_all : (place left ready : ℕ) (buffer : List ℕ) (start at : ℕ) (rest : Answer) → ready ≤ left
+    → start + ready ≤ at
+    → releases place left ready (between buffer start at) rest
+      ≡ after (map data_byte (between buffer start (start + ready))) rest
+release_all place left ready buffer start at rest free fits =
+    grind only (free, between_start buffer start at ready fits)
+
+-- ---- What a reader answers that has read every byte it holds
+
+-- What a reader answers from a state on does not rest on the state it holds itself.
+pub of_state : (state other : reader-State) (reader : reader-Reader) (more : List ℕ)
+    → rest_from state (record reader { state = other }) more ≡ rest_from state reader more
+of_state (Preamble _) other reader more = refl
+of_state (DelimiterLine _ _) other reader more = refl
+of_state (Headers _ _) other reader more = refl
+of_state (Data _ _) other reader more = refl
+of_state (DataEnd _) other reader more = refl
+of_state Complete other reader more = refl
+of_state (Failed _) other reader more = refl
+
+-- Such a reader stands in one phase, before the bytes still to be pushed.
+pub read_out : (state : reader-State) (reader : reader-Reader) → IsWaiting state → reader.scanned ≡ length reader.buffer
+    → (phase : Phase) × (phase ≡ complete → state ≡ Complete)
+      × ((more : List ℕ)
+        → let free = most_body_bytes reader.limits - reader.received in
+          rest_from state reader more
+          ≡ reads reader.limits (text_in reader.delimiter) (reader.has_overflowed || ltb free (length more))
+            (reader.base + reader.scanned) reader.part_count phase (take free more))
+read_out state reader waits at_end = by_state state waits
+  where
+    no_bytes : drop reader.scanned reader.buffer ≡ []
+    no_bytes = grind only (at_end, drop-length reader.buffer)
+    by_state : (state : reader-State) → IsWaiting state
+        → (phase : Phase) × (phase ≡ complete → state ≡ Complete)
+          × ((more : List ℕ)
+            → let free = most_body_bytes reader.limits - reader.received in
+              rest_from state reader more
+              ≡ reads reader.limits (text_in reader.delimiter) (reader.has_overflowed || ltb free (length more))
+                (reader.base + reader.scanned) reader.part_count phase (take free more))
+    by_state (Preamble it) _ =
+        (preamble (take (matched it) (delimiter (text_in reader.delimiter))), λ is. absurd (grind only is),
+          λ more. grind only no_bytes)
+    by_state (DelimiterLine dashes place) _ =
+        (delimiter_line dashes place, λ is. absurd (grind only is), λ more. grind only no_bytes)
+    by_state (Headers headers left) _ =
+        (header_lines headers left (between reader.buffer reader.start reader.scanned), λ is. absurd (grind only is),
+          λ more. grind only no_bytes)
+    by_state (Data left it) _ =
+        (part_data left (take (matched it) (delimiter (text_in reader.delimiter)))
+          (between reader.buffer reader.start reader.scanned), λ is. absurd (grind only is),
+            λ more. grind only no_bytes)
+    by_state Complete _ = (complete, λ _. refl, λ more. grind only no_bytes)
+    by_state (DataEnd _) waits = elim waits [ ]
+    by_state (Failed _) waits = elim waits [ ]
+
+-- A body that is over the most a body may have ends in that error.
+pub over_end : (state : reader-State) (reader : reader-Reader) (more : List ℕ) → IsWaiting state
+    → reader.scanned ≡ length reader.buffer → reader.has_overflowed ≡ true
+    → reader.received ≡ most_body_bytes reader.limits
+    → rest_from state reader more ≡ fails_with (error_at BodyTooLarge (most_body_bytes reader.limits))
+over_end state reader more waits at_end is_over full =
+    let (phase, _, same) = read_out state reader waits at_end in
+    grind only (same more, is_over, full)
+
+ends_later : (limits : limits-Limits) (is_over : Bool) (place : ℕ) (phase : Phase)
+    → ¬ (ending limits is_over (suc place) phase ≡ Err (error_at UnexpectedEnd place))
+ends_later limits true place phase is = absurd (grind only is)
+ends_later limits false place (preamble _) is = absurd (grind only is)
+ends_later limits false place (delimiter_line _ _) is = absurd (grind only is)
+ends_later limits false place (header_lines _ _ _) is = absurd (grind only is)
+ends_later limits false place (part_data _ _ _) is = absurd (grind only is)
+ends_later limits false place complete is = absurd (grind only is)
+
+-- A body that ends too early does not end so at the same place with a byte more.
+another_byte : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts : ℕ) (phase : Phase)
+    → ¬ ((reads limits text is_over place parts phase [ 0x61 ]).ending ≡ Err (error_at UnexpectedEnd place))
+another_byte limits text is_over place parts (preamble end) is =
+    absurd (grind (is, ends_later limits is_over place))
+another_byte limits text is_over place parts (delimiter_line dashes Boundary) is = absurd (grind only is)
+another_byte limits text is_over place parts (delimiter_line dashes Dash) is = absurd (grind only is)
+another_byte limits text is_over place parts (delimiter_line dashes Padding) is = absurd (grind only is)
+another_byte limits text is_over place parts (delimiter_line dashes Return) is = absurd (grind only is)
+another_byte limits text is_over place parts (header_lines headers left line) is =
+    absurd (grind (is, ends_later limits is_over place))
+another_byte limits text is_over place parts (part_data left end held) is =
+    absurd (grind (is, ends_later limits is_over place))
+another_byte limits text is_over place parts complete is = ends_later limits is_over place complete is
+
+-- ---- What a reader answers that waits for more bytes
+
+ends_early : (limits : limits-Limits) (place : ℕ) (phase : Phase) (error : error-ReadError)
+    → ending limits false place phase ≡ Err error → error ≡ error_at UnexpectedEnd place
+ends_early limits place (preamble _) error is = grind only is
+ends_early limits place (delimiter_line _ _) error is = grind only is
+ends_early limits place (header_lines _ _ _) error is = grind only is
+ends_early limits place (part_data _ _ _) error is = grind only is
+ends_early limits place complete error is = absurd (grind only is)
+
+-- Its form has not failed: no error is the end of every body that starts as this one does.
+pub no_error_yet : (reader : reader-Reader) → IsWaiting reader.state → reader.scanned ≡ length reader.buffer
+    → reader.has_overflowed ≡ false → (error : error-ReadError)
+    → ¬ ((more : List ℕ) → (rest reader more).ending ≡ Err error)
+no_error_yet reader waits at_end within error fails =
+    let (phase, _, same) = read_out reader.state reader waits at_end in
+    let place = reader.base + reader.scanned in
+    let free = most_body_bytes reader.limits - reader.received in
+    let is : error ≡ error_at UnexpectedEnd place =
+      ends_early reader.limits place phase error (grind only (fails [], same [], within)) in
+    let which : (free ≡ 0) ⊎ (0 < free) = omega in
+    elim which [
+      | inl full ↦ absurd (grind only (fails [ 0x61 ], same [ 0x61 ], full, is))
+      | inr room ↦
+          let taken : (more : List ℕ) × (more ≡ [ 0x61 ]) × (take free more ≡ more) =
+            ([ 0x61 ], refl, grind only room) in
+          let fits : ltb free 1 ≡ false = grind only room in
+          another_byte reader.limits (text_in reader.delimiter) false place reader.part_count phase
+            (grind only (fails [ 0x61 ], same [ 0x61 ], within, taken, fits, is))
+    ]
+
+-- Before the closing delimiter it ends with the bytes it has received.
+pub too_early : (reader : reader-Reader) → IsWaiting reader.state → ¬ (reader.state ≡ Complete)
+    → reader.scanned ≡ length reader.buffer → reader.has_overflowed ≡ false → FitsIn reader.state reader
+    → rest reader [] ≡ fails_with (error_at UnexpectedEnd reader.received)
+too_early reader waits open_still at_end within fits =
+    let (phase, closes, same) = read_out reader.state reader waits at_end in
+    let place : reader.base + reader.scanned ≡ reader.received =
+      grind only (by_state reader.state waits open_still fits, at_end) in
+    let ends = open_end_of phase (λ is. open_still (closes is)) in
+    grind only (same [], within, ends, place)
+  where
+    open_end_of : (phase : Phase) → ¬ (phase ≡ complete)
+        → ending reader.limits false reader.received phase ≡ Err (error_at UnexpectedEnd reader.received)
+    open_end_of (preamble _) _ = refl
+    open_end_of (delimiter_line _ _) _ = refl
+    open_end_of (header_lines _ _ _) _ = refl
+    open_end_of (part_data _ _ _) _ = refl
+    open_end_of complete closed = absurd (closed refl)
+    by_state : (state : reader-State) → IsWaiting state → ¬ (state ≡ Complete) → FitsIn state reader
+        → reader.base + length reader.buffer ≡ reader.received
+    by_state (Preamble _) _ _ fits = fits.1
+    by_state (DelimiterLine _ _) _ _ fits = fits
+    by_state (Headers _ _) _ _ fits = fits
+    by_state (Data _ _) _ _ fits = fits.2
+    by_state (DataEnd _) waits _ _ = elim waits [ ]
+    by_state (Failed _) waits _ _ = elim waits [ ]
+    by_state Complete _ closed _ = absurd (closed refl)
+
+-- ---- What a push changes
+
+-- The reader without the bytes before `start` of its buffer.
+abbrev pub without_read : reader-Reader → reader-Reader
+without_read reader = record reader {
+  buffer = drop reader.start reader.buffer;
+  base = reader.base + reader.start;
+  scanned = reader.scanned - reader.start;
+  start = 0;
+}
+
+pub dropping : (state : reader-State) (reader : reader-Reader) (more : List ℕ) → reader.start ≤ reader.scanned
+    → rest_from state (without_read reader) more ≡ rest_from state reader more
+dropping state reader more ordered = by_state state
+  where
+    place : reader.base + reader.start + (reader.scanned - reader.start) ≡ reader.base + reader.scanned
+    place = omega
+    kept : drop (reader.scanned - reader.start) (drop reader.start reader.buffer) ≡ drop reader.scanned reader.buffer
+    kept = grind only (drop-drop (reader.scanned - reader.start) reader.start reader.buffer, ordered)
+    line : between (drop reader.start reader.buffer) 0 (reader.scanned - reader.start)
+        ≡ between reader.buffer reader.start reader.scanned
+    line = grind (drop-take, ordered)
+    by_state : (state : reader-State) → rest_from state (without_read reader) more ≡ rest_from state reader more
+    by_state (Preamble _) = grind only (place, kept)
+    by_state (DelimiterLine _ _) = grind only (place, kept)
+    by_state (Headers _ _) = grind only (place, kept, line)
+    by_state (Data _ _) = grind only (place, kept, line)
+    by_state (DataEnd _) = grind only (place, kept)
+    by_state Complete = grind only (place, kept)
+    by_state (Failed _) = refl
+
+-- The reader once it has taken `count` of the bytes `piece`, all that there is room for.
+abbrev pub with_piece : reader-Reader → (count : ℕ) (piece : List ℕ) → reader-Reader
+with_piece reader count piece = record reader {
+  received = reader.received + count;
+  has_overflowed = reader.has_overflowed || ltb count (length piece);
+  buffer = reader.buffer ++ take count piece;
+}
+
+abbrev pub IsRoomFor : reader-Reader → (count : ℕ) (piece : List ℕ) → Type 0
+IsRoomFor reader count piece =
+    let free = most_body_bytes reader.limits - reader.received in
+    ((free < length piece) × (count ≡ free)) ⊎ ((length piece ≤ free) × (count ≡ length piece))
+
+pub pushing : (state : reader-State) (reader : reader-Reader) (count : ℕ) (piece more : List ℕ)
+    → IsRoomFor reader count piece → reader.scanned ≤ length reader.buffer
+    → rest_from state (with_piece reader count piece) more ≡ rest_from state reader (piece ++ more)
+pushing state reader count piece more room within = by_state state
+  where
+    free : ℕ
+    free = most_body_bytes reader.limits - reader.received
+    left : most_body_bytes reader.limits - (reader.received + count) ≡ free - count
+    left = omega
+    is_over : ((reader.has_overflowed || ltb count (length piece)) || ltb (free - count) (length more))
+        ≡ (reader.has_overflowed || ltb free (length (piece ++ more)))
+    is_over = grind (room, lengths)
+    bytes : drop reader.scanned (reader.buffer ++ take count piece) ++ take (free - count) more
+        ≡ drop reader.scanned reader.buffer ++ take free (piece ++ more)
+    bytes =
+        let kept = drop-append_of_le reader.scanned reader.buffer (take count piece) within in
+        let taken : take count piece ++ take (free - count) more ≡ take free (piece ++ more) = elim room [
+          | inl (short, is) ↦
+              let gone : free - count ≡ 0 = omega only is in
+              let none_left : take (free - count) more ≡ [] = ap (λ size. take size more) gone in
+              grind only (is, none_left, append-nil (take count piece),
+                take-append_of_le free piece more (omega only short))
+          | inr (fits, is) ↦
+              let size : length piece + (free - length piece) ≡ free = omega in
+              grind only (size, is, take_over (length piece) (free - length piece) piece more, drop-length piece)
+        ] in
+        grind only (kept, taken,
+          append_assoc (drop reader.scanned reader.buffer) (take count piece) (take (free - count) more))
+    line : between (reader.buffer ++ take count piece) reader.start reader.scanned
+        ≡ between reader.buffer reader.start reader.scanned
+    line = grind only (take-append_of_le reader.scanned reader.buffer (take count piece) within)
+    by_state : (state : reader-State)
+        → rest_from state (with_piece reader count piece) more ≡ rest_from state reader (piece ++ more)
+    by_state (Preamble _) = grind only (left, is_over, bytes)
+    by_state (DelimiterLine _ _) = grind only (left, is_over, bytes)
+    by_state (Headers _ _) = grind only (left, is_over, bytes, line)
+    by_state (Data _ _) = grind only (left, is_over, bytes, line)
+    by_state (DataEnd _) = grind only (left, is_over, bytes)
+    by_state Complete = grind only (left, is_over, bytes)
+    by_state (Failed _) = refl

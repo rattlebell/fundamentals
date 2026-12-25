@@ -1,0 +1,188 @@
+-- What a body says under a boundary and some limits, read byte by byte.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌*◌
+from Rattle.core.specs.Text.Char use is_ascii_control
+from Rattle.rattlebell__multipart.specs.Delimiters use delimiter, matching_end
+from Rattle.rattlebell__multipart.specs.Headers use described, line_end, no_headers, with_line
+from Rattle.rattlebell__multipart.specs.Syntax use has_byte, is_blank
+from Rattle.rattlebell__multipart.types use
+    BodyTooLarge, Boundary, Dash, HeadersTooLarge, MalformedDelimiter, MalformedHeader, MissingDisposition, Padding,
+    PartTooLarge, Return, TooManyParts, UnexpectedEnd, error-ReadError, error-ReadErrorKind, limits-Limits,
+    part-Headers, part-Part, reader-LinePlace
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌-◌
+from native.Bool use eqb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- The bounds of a `Limits`
+
+abbrev pub most_parts : limits-Limits → ℕ
+most_parts limits = limits.max_parts
+
+abbrev pub most_header_bytes : limits-Limits → ℕ
+most_header_bytes limits = limits.max_header_bytes
+
+abbrev pub most_part_bytes : limits-Limits → ℕ
+most_part_bytes limits = limits.max_part_bytes
+
+abbrev pub most_body_bytes : limits-Limits → ℕ
+most_body_bytes limits = limits.max_body_bytes
+
+abbrev pub default_limits : limits-Limits
+default_limits = record {
+  max_parts = 1000;
+  max_header_bytes = 8 * 1024;
+  max_part_bytes = 8 * 1024 * 1024;
+  max_body_bytes = 32 * 1024 * 1024;
+}
+
+-- ---- What reading gives
+
+pub data Signal : Type 0 where
+  part_starts : (part : part-Part) → Signal
+  -- The next byte of the data of the part.
+  data_byte : (byte : ℕ) → Signal
+  part_ends : Signal
+
+-- All that a body gives, in order, and how it ends: `Ok` for a complete form, or its one error.
+pub record Answer : Type 0 where
+  pub signals : List Signal
+  pub ending : Result ⊤ error-ReadError
+
+abbrev pub answer : (signals : List Signal) (ending : Result ⊤ error-ReadError) → Answer
+answer signals ending = record { signals = signals; ending = ending }
+
+abbrev pub fails_with : (error : error-ReadError) → Answer
+fails_with error = answer [] (Err error)
+
+-- The answer that gives `signals` first.
+abbrev pub after : (signals : List Signal) → Answer → Answer
+after signals rest = answer (signals ++ rest.signals) rest.ending
+
+abbrev pub error_at : (kind : error-ReadErrorKind) (offset : ℕ) → error-ReadError
+error_at kind offset = record { kind = kind; offset = offset }
+
+-- ---- The phases of a body
+
+pub data Phase : Type 0 where
+  -- Before the first delimiter. `end` is the end of the bytes so far that may still become one.
+  preamble : (end : List ℕ) → Phase
+  -- In the line of a delimiter whose `--` stands at `dashes` of the body.
+  delimiter_line : (dashes : ℕ) (place : reader-LinePlace) → Phase
+  -- In the headers of a part, which may take `left` more bytes, after the bytes `line` of a line.
+  header_lines : (headers : part-Headers) (left : ℕ) (line : List ℕ) → Phase
+  -- In the data of a part, which may give `left` more bytes. `end` is the end of the bytes so far that may still become
+  -- a delimiter, and `held` what stands of it in the data: all of it but for a line end before the data.
+  part_data : (left : ℕ) (end held : List ℕ) → Phase
+  -- After the closing delimiter.
+  complete : Phase
+
+-- What one byte does: it gives signals and leads on, with the count of parts so far, or it is at fault.
+pub data Step : Type 0 where
+  goes : (signals : List Signal) (parts : ℕ) (phase : Phase) → Step
+  stops : (signals : List Signal) (error : error-ReadError) → Step
+
+-- Where the `--` of a delimiter stands that ends before `place` of the body.
+abbrev pub dashes_before : (text : List ℕ) (place : ℕ) → ℕ
+dashes_before text place = place - (2 + length text)
+
+-- What follows a boundary: `--` ends the form, and blanks and a line end start a part.
+abbrev pub line_step : (limits : limits-Limits) (place parts dashes : ℕ) → reader-LinePlace → (byte : ℕ) → Step
+line_step limits place parts dashes Boundary byte =
+    cond (eqb byte 0x2d) (goes [] parts (delimiter_line dashes Dash))
+      (cond (is_blank byte) (goes [] parts (delimiter_line dashes Padding))
+        (cond (eqb byte 0x0d) (goes [] parts (delimiter_line dashes Return))
+          (stops [] (error_at MalformedDelimiter place))))
+line_step limits place parts dashes Dash byte =
+    cond (eqb byte 0x2d) (goes [] parts complete) (stops [] (error_at MalformedDelimiter place))
+line_step limits place parts dashes Padding byte =
+    cond (is_blank byte) (goes [] parts (delimiter_line dashes Padding))
+      (cond (eqb byte 0x0d) (goes [] parts (delimiter_line dashes Return))
+        (stops [] (error_at MalformedDelimiter place)))
+line_step limits place parts dashes Return byte =
+    cond (eqb byte 0x0a)
+      (cond (ltb parts (most_parts limits))
+        (goes [] (suc parts) (header_lines no_headers (most_header_bytes limits) []))
+        (stops [] (error_at TooManyParts dashes)))
+      (stops [] (error_at MalformedDelimiter place))
+
+-- What a whole header line does, whose LF stands at `place`. `line` stands here without its line end.
+abbrev pub end_of_line :
+    (limits : limits-Limits) (place parts : ℕ) (headers : part-Headers) (left : ℕ) (line : List ℕ) → Step
+end_of_line limits place parts headers left [] = elim (described headers) [
+  | some part ↦ goes [ part_starts part ] parts (part_data (most_part_bytes limits) line_end [])
+  | none ↦ stops [] (error_at MissingDisposition (place - 1))
+]
+end_of_line limits place parts headers left (x ∷ line) = elim (with_line headers (x ∷ line)) [
+  | Ok more ↦ goes [] parts (header_lines more left [])
+  | Err fault ↦ stops [] (error_at fault.kind (place - length line - 2 + fault.index))
+]
+
+abbrev pub ends_in_return : (line : List ℕ) → Bool
+ends_in_return line = has_byte line (length line - 1) 0x0d
+
+-- What is wrong with `byte` at `place` after the bytes `line` of a header line. It holds no control character but the
+-- tab, and a CR stands in it right before the LF that ends it.
+abbrev pub header_fault : (place : ℕ) (line : List ℕ) (byte : ℕ) → Option error-ReadError
+header_fault place line byte =
+    cond (ends_in_return line) (cond (eqb byte 0x0a) none (some (error_at MalformedHeader (place - 1))))
+      (cond (is_ascii_control byte && not (eqb byte 0x0d) && not (eqb byte 0x09))
+        (some (error_at MalformedHeader place)) none)
+
+abbrev pub header_step :
+    (limits : limits-Limits) (place parts : ℕ) (headers : part-Headers) (left : ℕ) (line : List ℕ) (byte : ℕ) → Step
+header_step limits place parts headers left line byte =
+    cond (eqb left 0) (stops [] (error_at HeadersTooLarge place)) (elim (header_fault place line byte) [
+      | some error ↦ stops [] error
+      | none ↦ cond (eqb byte 0x0a) (end_of_line limits place parts headers (left - 1) (take (length line - 1) line))
+          (goes [] parts (header_lines headers (left - 1) (line ++ [ byte ])))
+    ])
+
+-- A byte of data is given once it can be no part of a delimiter.
+abbrev pub data_step : (text : List ℕ) (place parts left : ℕ) (end held : List ℕ) (byte : ℕ) → Step
+data_step text place parts left end held byte =
+    let next = matching_end (delimiter text) (end ++ [ byte ]) in
+    let seen = held ++ [ byte ] in
+    let ready = length seen - length next in
+    cond (eqb (length next) (length (delimiter text)))
+      (goes [ part_ends ] parts (delimiter_line (dashes_before text (place + 1)) Boundary))
+      (cond (ltb left ready)
+        (stops (map data_byte (take left seen)) (error_at PartTooLarge (place + 1 + left - length seen)))
+        (goes (map data_byte (take ready seen)) parts (part_data (left - ready) next (drop ready seen))))
+
+-- What the byte at `place` of the body does, after `parts` parts.
+abbrev pub step : (limits : limits-Limits) (text : List ℕ) (place parts : ℕ) → Phase → (byte : ℕ) → Step
+step limits text place parts (preamble end) byte =
+    let next = matching_end (delimiter text) (end ++ [ byte ]) in
+    cond (eqb (length next) (length (delimiter text)))
+      (goes [] parts (delimiter_line (dashes_before text (place + 1)) Boundary)) (goes [] parts (preamble next))
+step limits text place parts (delimiter_line dashes at) byte = line_step limits place parts dashes at byte
+step limits text place parts (header_lines headers left line) byte =
+    header_step limits place parts headers left line byte
+step limits text place parts (part_data left end held) byte = data_step text place parts left end held byte
+step limits text place parts complete byte = goes [] parts complete
+
+-- ---- A whole body
+
+-- How a body ends that has `size` bytes, or one that `is_over` the most a body may have.
+abbrev pub ending : (limits : limits-Limits) (is_over : Bool) (size : ℕ) → Phase → Result ⊤ error-ReadError
+ending limits true size _ = Err (error_at BodyTooLarge (most_body_bytes limits))
+ending limits false size complete = Ok tt
+ending limits false size _ = Err (error_at UnexpectedEnd size)
+
+-- What `bytes` say, the last of the body, which start at `place` of it.
+abbrev pub reads :
+    (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts : ℕ) → Phase → (bytes : List ℕ) → Answer
+reads limits text is_over place parts phase [] = answer [] (ending limits is_over place phase)
+reads limits text is_over place parts phase (x ∷ bytes) = elim (step limits text place parts phase x) [
+  | goes signals more next ↦ after signals (reads limits text is_over (suc place) more next bytes)
+  | stops signals error ↦ answer signals (Err error)
+]
+
+-- What `body` says under the boundary `text`. It starts as if a line end stood before it.
+abbrev pub read : (limits : limits-Limits) (text body : List ℕ) → Answer
+read limits text body =
+    let most = most_body_bytes limits in
+    reads limits text (ltb most (length body)) 0 0 (preamble line_end) (take most body)

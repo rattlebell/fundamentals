@@ -1,0 +1,341 @@
+-- What a caller may rely on when it reads a form.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.rattlebell__multipart.specs.Delimiters use delimiter, matching_end
+from Rattle.rattlebell__multipart.specs.Headers use described, line_end, with_line
+from Rattle.rattlebell__multipart.specs.Readers use rest, signals_of
+from Rattle.rattlebell__multipart.specs.Reading use
+    Answer, Phase, Signal, Step, after, answer, complete, dashes_before, data_byte, data_step, delimiter_line,
+    end_of_line, error_at, goes, header_fault, header_lines, line_step, most_body_bytes, most_part_bytes, most_parts,
+    part_data, part_ends, part_starts, preamble, read, reads, step, stops
+from Rattle.rattlebell__multipart.specs.Syntax use is_blank
+from Rattle.rattlebell__multipart.types use
+    Boundary, Dash, MissingDisposition, Padding, Return, error-ReadError, limits-Limits, part-Headers, part-LineFault,
+    part-Part, reader-Event, reader-LinePlace, reader-Reader
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌-◌
+from native.Bool use eqb, ltb
+from native.List use length, lengths, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- ---- However the bytes are cut
+
+-- Calls of `push` and `next_event` in any order, from the reader `old` to the reader `new`: they push `pushed` in all,
+-- and their events say `signals` in all. What each asks is what the contract of its function says.
+pub data Uses : (old new : reader-Reader) (pushed : List ℕ) (signals : List Signal) → Type 0 where
+  idle : {reader : reader-Reader} → Uses reader reader [] []
+  pushes : {old next new : reader-Reader} {pushed : List ℕ} {signals : List Signal} (bytes : List ℕ)
+      → ((more : List ℕ) → rest next more ≡ rest old (bytes ++ more))
+      → Uses next new pushed signals → Uses old new (bytes ++ pushed) signals
+  gives : {old next new : reader-Reader} {pushed : List ℕ} {signals : List Signal} (event : reader-Event)
+      → ((more : List ℕ) → rest old more ≡ after (signals_of event) (rest next more))
+      → Uses next new pushed signals → Uses old new pushed (signals_of event ++ signals)
+  waits : {old next new : reader-Reader} {pushed : List ℕ} {signals : List Signal}
+      → ((more : List ℕ) → rest old more ≡ rest next more)
+      → Uses next new pushed signals → Uses old new pushed signals
+
+-- Such calls give what the bytes pushed say, and leave the rest of it.
+pub any_cut : {old new : reader-Reader} {pushed : List ℕ} {signals : List Signal} → Uses old new pushed signals
+    → (more : List ℕ) → rest old (pushed ++ more) ≡ after signals (rest new more)
+any_cut idle more = refl
+any_cut (pushes {pushed = pushed} bytes is uses) more =
+    grind only (is (pushed ++ more), append_assoc bytes pushed more, any_cut uses more)
+any_cut (gives {new = new} {pushed = pushed} {signals = signals} event is uses) more =
+    let joined = append_assoc (signals_of event) signals (rest new more).signals in
+    grind only (is (pushed ++ more), any_cut uses more, joined)
+any_cut (waits {pushed = pushed} is uses) more = grind only (is (pushed ++ more), any_cut uses more)
+
+-- So a reader from `with_limits` that finds nothing more has given all that `finish` ends, whatever was pushed when.
+pub whole_form : (limits : limits-Limits) (text : List ℕ) {first last : reader-Reader} {pushed : List ℕ}
+    {signals : List Signal} → ((body : List ℕ) → rest first body ≡ read limits text body)
+    → Uses first last pushed signals → (rest last []).signals ≡ []
+    → read limits text pushed ≡ answer signals (rest last []).ending
+whole_form limits text {last = last} {pushed = pushed} {signals = signals} starts uses nothing_left =
+    grind only (starts pushed, any_cut uses [], nothing_left, append-nil pushed, append-nil signals)
+
+-- ---- What the limits hold
+
+-- What may still come: `parts` more parts, and `left` more bytes of the open part, or no open part. Each part starts,
+-- has its data, and ends, before the next one starts.
+abbrev pub Keeps : (limits : limits-Limits) (parts : ℕ) (left : Option ℕ) (signals : List Signal) → Type 0
+Keeps limits parts left [] = ⊤
+Keeps limits parts none (part_starts _ ∷ rest) =
+    (0 < parts) × Keeps limits (parts - 1) (some (most_part_bytes limits)) rest
+Keeps limits parts none (_ ∷ rest) = ⊥
+Keeps limits parts (some left) (data_byte _ ∷ rest) = (0 < left) × Keeps limits parts (some (left - 1)) rest
+Keeps limits parts (some left) (part_ends ∷ rest) = Keeps limits parts none rest
+Keeps limits parts (some left) (part_starts _ ∷ rest) = ⊥
+
+-- The bytes of data that a phase lets through still, and the parts that it lets start.
+abbrev left_in : Phase → Option ℕ
+left_in (part_data left _ _) = some left
+left_in _ = none
+
+abbrev begun_in : Phase → ℕ
+begun_in (header_lines _ _ _) = 1
+begun_in _ = 0
+
+keeps_data : (limits : limits-Limits) (parts left : ℕ) (bytes : List ℕ) (signals : List Signal) → length bytes ≤ left
+    → Keeps limits parts (some (left - length bytes)) signals
+    → Keeps limits parts (some left) (map data_byte bytes ++ signals)
+keeps_data limits parts left [] signals fits keeps =
+    subst (λ it. Keeps limits parts (some it) signals) (omega) keeps
+keeps_data limits parts left (x ∷ bytes) signals fits keeps =
+    (grind only fits, keeps_data limits parts (left - 1) bytes signals (grind only fits)
+      (subst (λ it. Keeps limits parts (some it) signals) (omega) keeps))
+
+-- That a step gives what is let through, and leaves the rest to what comes after it.
+abbrev Allows : (limits : limits-Limits) (parts : ℕ) (phase : Phase) → Step → Type 0
+Allows limits parts phase (goes signals more next) =
+    (more ≤ most_parts limits) × (begun_in next ≤ more)
+    × ((rest : List Signal) → Keeps limits (most_parts limits - more + begun_in next) (left_in next) rest
+      → Keeps limits (most_parts limits - parts + begun_in phase) (left_in phase) (signals ++ rest))
+Allows limits parts phase (stops signals error) =
+    Keeps limits (most_parts limits - parts + begun_in phase) (left_in phase) signals
+
+allows_cond : (limits : limits-Limits) (parts : ℕ) (phase : Phase) (test : Bool) {one other : Step}
+    → (test ≡ true → Allows limits parts phase one) → (test ≡ false → Allows limits parts phase other)
+    → Allows limits parts phase (cond test one other)
+allows_cond limits parts phase true one other = one refl
+allows_cond limits parts phase false one other = other refl
+
+goes_on : (limits : limits-Limits) (parts : ℕ) (phase next : Phase) → parts ≤ most_parts limits
+    → begun_in phase ≤ parts → begun_in next ≡ begun_in phase → left_in next ≡ left_in phase
+    → Allows limits parts phase (goes [] parts next)
+goes_on limits parts phase next within begun same_parts same_left =
+    (within, grind only (begun, same_parts), λ rest keeps.
+      subst (λ it. Keeps limits (most_parts limits - parts + it) (left_in phase) rest) same_parts
+        (subst (λ it. Keeps limits (most_parts limits - parts + begun_in next) it rest) same_left keeps))
+
+line_allows : (limits : limits-Limits) (place parts dashes : ℕ) (at : reader-LinePlace) (byte : ℕ)
+    → parts ≤ most_parts limits
+    → Allows limits parts (delimiter_line dashes at) (line_step limits place parts dashes at byte)
+line_allows limits place parts dashes Boundary byte within =
+    allows_cond limits parts (delimiter_line dashes Boundary) (eqb byte 0x2d)
+      (λ _. on (delimiter_line dashes Dash) refl refl) λ _.
+      allows_cond limits parts (delimiter_line dashes Boundary) (is_blank byte)
+        (λ _. on (delimiter_line dashes Padding) refl refl) λ _.
+        allows_cond limits parts (delimiter_line dashes Boundary) (eqb byte 0x0d)
+          (λ _. on (delimiter_line dashes Return) refl refl) λ _. tt
+  where
+    on : (next : Phase) → begun_in next ≡ 0 → left_in next ≡ none
+        → Allows limits parts (delimiter_line dashes Boundary) (goes [] parts next)
+    on next = goes_on limits parts (delimiter_line dashes Boundary) next within omega
+line_allows limits place parts dashes Dash byte within =
+    allows_cond limits parts (delimiter_line dashes Dash) (eqb byte 0x2d)
+      (λ _. goes_on limits parts (delimiter_line dashes Dash) complete within omega refl refl) λ _. tt
+line_allows limits place parts dashes Padding byte within =
+    allows_cond limits parts (delimiter_line dashes Padding) (is_blank byte)
+      (λ _. on (delimiter_line dashes Padding) refl refl) λ _.
+      allows_cond limits parts (delimiter_line dashes Padding) (eqb byte 0x0d)
+        (λ _. on (delimiter_line dashes Return) refl refl) λ _. tt
+  where
+    on : (next : Phase) → begun_in next ≡ 0 → left_in next ≡ none
+        → Allows limits parts (delimiter_line dashes Padding) (goes [] parts next)
+    on next = goes_on limits parts (delimiter_line dashes Padding) next within omega
+line_allows limits place parts dashes Return byte within =
+    allows_cond limits parts (delimiter_line dashes Return) (eqb byte 0x0a)
+      (λ _. allows_cond limits parts (delimiter_line dashes Return) (ltb parts (most_parts limits))
+        (λ free. (grind only free, omega, λ rest keeps.
+          subst (λ it. Keeps limits it none rest) (grind only free) keeps))
+        λ _. tt)
+      λ _. tt
+
+end_allows : (limits : limits-Limits) (place parts left : ℕ) (headers : part-Headers) (line begun : List ℕ)
+    (before : ℕ) → parts ≤ most_parts limits → 1 ≤ parts
+    → Allows limits parts (header_lines headers before begun) (end_of_line limits place parts headers left line)
+end_allows limits place parts left headers [] begun before within some_part = by_part (described headers)
+  where
+    by_part : (it : Option part-Part) → Allows limits parts (header_lines headers before begun) (elim it [
+        | some part ↦ goes [ part_starts part ] parts (part_data (most_part_bytes limits) line_end [])
+        | none ↦ stops [] (error_at MissingDisposition (place - 1))
+      ])
+    by_part (some part) = (within, omega, λ rest keeps. (omega,
+      subst (λ it. Keeps limits it (some (most_part_bytes limits)) rest) omega keeps))
+    by_part none = tt
+end_allows limits place parts left headers (x ∷ line) begun before within some_part =
+    by_line (with_line headers (x ∷ line))
+  where
+    by_line : (it : Result part-Headers part-LineFault)
+        → Allows limits parts (header_lines headers before begun) (elim it [
+          | Ok more ↦ goes [] parts (header_lines more left [])
+          | Err fault ↦ stops [] (error_at fault.kind (place - length line - 2 + fault.index))
+        ])
+    by_line (Ok more) =
+        goes_on limits parts (header_lines headers before begun) (header_lines more left []) within some_part refl refl
+    by_line (Err fault) = tt
+
+data_allows : (limits : limits-Limits) (text : List ℕ) (place parts left : ℕ) (end held : List ℕ) (byte : ℕ)
+    → parts ≤ most_parts limits
+    → Allows limits parts (part_data left end held) (data_step text place parts left end held byte)
+data_allows limits text place parts left end held byte within =
+    allows_cond limits parts (part_data left end held) (eqb (length next) (length (delimiter text)))
+      (λ _. (within, omega, λ rest keeps. keeps)) λ _.
+      allows_cond limits parts (part_data left end held) (ltb left ready)
+        (λ _. subst (Keeps limits room (some left)) (append-nil (map data_byte (take left seen)))
+          (keeps_data limits room left (take left seen) [] (grind (lengths)) tt))
+        λ free. (within, omega, λ rest keeps.
+          let size : length (take ready seen) ≡ ready = grind (lengths) in
+          keeps_data limits room left (take ready seen) rest (grind only (size, free))
+            (subst (λ it. Keeps limits room (some (left - it)) rest) (sym size) keeps))
+  where
+    next : List ℕ
+    next = matching_end (delimiter text) (end ++ [ byte ])
+    seen : List ℕ
+    seen = held ++ [ byte ]
+    ready : ℕ
+    ready = length seen - length next
+    room : ℕ
+    room = most_parts limits - parts + 0
+
+step_allows : (limits : limits-Limits) (text : List ℕ) (place parts : ℕ) (phase : Phase) (byte : ℕ)
+    → parts ≤ most_parts limits → begun_in phase ≤ parts
+    → Allows limits parts phase (step limits text place parts phase byte)
+step_allows limits text place parts (preamble end) byte within begun =
+    let next = matching_end (delimiter text) (end ++ [ byte ]) in
+    allows_cond limits parts (preamble end) (eqb (length next) (length (delimiter text)))
+      (λ _. goes_on limits parts (preamble end) (delimiter_line (dashes_before text (place + 1)) Boundary) within begun
+        refl refl)
+      λ _. goes_on limits parts (preamble end) (preamble next) within begun refl refl
+step_allows limits text place parts (delimiter_line dashes at) byte within begun =
+    line_allows limits place parts dashes at byte within
+step_allows limits text place parts (header_lines headers left line) byte within begun =
+    allows_cond limits parts (header_lines headers left line) (eqb left 0) (λ _. tt)
+      λ _. by_fault (header_fault place line byte)
+  where
+    by_fault : (it : Option error-ReadError) → Allows limits parts (header_lines headers left line) (elim it [
+        | some error ↦ stops [] error
+        | none ↦ cond (eqb byte 0x0a)
+            (end_of_line limits place parts headers (left - 1) (take (length line - 1) line))
+            (goes [] parts (header_lines headers (left - 1) (line ++ [ byte ])))
+      ])
+    by_fault (some error) = tt
+    by_fault none =
+        allows_cond limits parts (header_lines headers left line) (eqb byte 0x0a)
+          (λ _.
+            end_allows limits place parts (left - 1) headers (take (length line - 1) line) line left within begun)
+          λ _.
+            goes_on limits parts (header_lines headers left line) (header_lines headers (left - 1) (line ++ [ byte ]))
+              within begun refl refl
+step_allows limits text place parts (part_data left end held) byte within begun =
+    data_allows limits text place parts left end held byte within
+step_allows limits text place parts complete byte within begun =
+    goes_on limits parts complete complete within begun refl refl
+
+keeps_reads : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts : ℕ) (phase : Phase)
+    (bytes : List ℕ) → parts ≤ most_parts limits → begun_in phase ≤ parts
+    → Keeps limits (most_parts limits - parts + begun_in phase) (left_in phase)
+      (reads limits text is_over place parts phase bytes).signals
+keeps_reads limits text is_over place parts phase [] _ _ = tt
+keeps_reads limits text is_over place parts phase (x ∷ bytes) within begun =
+    by_step (step limits text place parts phase x) (step_allows limits text place parts phase x within begun)
+      (λ more next. keeps_reads limits text is_over (suc place) more next bytes)
+  where
+    then_on : Step → Answer
+    then_on (goes signals more next) = after signals (reads limits text is_over (suc place) more next bytes)
+    then_on (stops signals error) = answer signals (Err error)
+    by_step : (it : Step) → Allows limits parts phase it
+        → ((more : ℕ) (next : Phase) → more ≤ most_parts limits → begun_in next ≤ more
+          → Keeps limits (most_parts limits - more + begun_in next) (left_in next)
+            (reads limits text is_over (suc place) more next bytes).signals)
+        → Keeps limits (most_parts limits - parts + begun_in phase) (left_in phase) (then_on it).signals
+    by_step (goes signals more next) (fits, some_part, keeps) later =
+        keeps (reads limits text is_over (suc place) more next bytes).signals (later more next fits some_part)
+    by_step (stops signals error) keeps _ = keeps
+
+-- A form gives at most `max_parts` parts, each in the order of `Event` and with at most `max_part_bytes` of data.
+pub within_limits : (limits : limits-Limits) (text body : List ℕ)
+    → Keeps limits (most_parts limits) none (read limits text body).signals
+within_limits limits text body =
+    subst (λ it. Keeps limits it none (read limits text body).signals) (omega)
+      (keeps_reads limits text (ltb (most_body_bytes limits) (length body)) 0 0 (preamble line_end)
+        (take (most_body_bytes limits) body) omega omega)
+
+-- That `part` starts within the next `left` bytes of its headers.
+abbrev pub StartsWithin : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts : ℕ)
+    (headers : part-Headers) (left : ℕ) (line bytes : List ℕ) (part : part-Part) → Type 0
+StartsWithin limits text is_over place parts headers left line bytes part =
+    (size : ℕ) × (size ≤ left)
+    × ((reads limits text is_over place parts (header_lines headers left line) (take size bytes)).signals
+      ≡ [ part_starts part ])
+
+within_later : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts : ℕ) (headers : part-Headers)
+    (left : ℕ) (line : List ℕ) (x : ℕ) (bytes : List ℕ) (part : part-Part) (later : List Signal)
+    → (reads limits text is_over place parts (header_lines headers (suc left) line) (x ∷ bytes)).signals
+      ≡ part_starts part ∷ later
+    → ((next : part-Headers) (rest : List ℕ)
+      → (reads limits text is_over (suc place) parts (header_lines next left rest) bytes).signals
+        ≡ part_starts part ∷ later
+      → StartsWithin limits text is_over (suc place) parts next left rest bytes part)
+    → StartsWithin limits text is_over place parts headers (suc left) line (x ∷ bytes) part
+within_later limits text is_over place parts headers left line x bytes part later is known =
+    by_fault (header_fault place line x) refl
+  where
+    Goal : Type 0
+    Goal = StartsWithin limits text is_over place parts headers (suc left) line (x ∷ bytes) part
+    one_on : (next : part-Headers) (rest : List ℕ)
+        → step limits text place parts (header_lines headers (suc left) line) x
+          ≡ goes [] parts (header_lines next left rest)
+        → Goal
+    one_on next rest goes_there =
+        let (size, fits, same) = known next rest (grind only (is, goes_there)) in
+        (suc size, grind only fits, grind only (goes_there, same))
+    by_part : header_fault place line x ≡ none → eqb x 0x0a ≡ true → take (length line - 1) line ≡ []
+        → (it : Option part-Part) → described headers ≡ it → Goal
+    by_part right is_end line_is (some other) is_part =
+        (1, omega, grind only (is, right, is_end, line_is, is_part))
+    by_part right is_end line_is none is_part = absurd (grind only (is, right, is_end, line_is, is_part))
+    by_headers : (y : ℕ) (rest : List ℕ) → header_fault place line x ≡ none → eqb x 0x0a ≡ true
+        → take (length line - 1) line ≡ y ∷ rest
+        → (it : Result part-Headers part-LineFault) → with_line headers (y ∷ rest) ≡ it → Goal
+    by_headers y rest right is_end line_is (Ok next) headers_are =
+        one_on next [] (grind only (right, is_end, line_is, headers_are))
+    by_headers y rest right is_end line_is (Err fault) headers_are =
+        absurd (grind only (is, right, is_end, line_is, headers_are))
+    by_line : header_fault place line x ≡ none → eqb x 0x0a ≡ true
+        → (it : List ℕ) → take (length line - 1) line ≡ it → Goal
+    by_line right is_end [] line_is = by_part right is_end line_is (described headers) refl
+    by_line right is_end (y ∷ rest) line_is =
+        by_headers y rest right is_end line_is (with_line headers (y ∷ rest)) refl
+    by_end : header_fault place line x ≡ none → (it : Bool) → eqb x 0x0a ≡ it → Goal
+    by_end right true is_end = by_line right is_end (take (length line - 1) line) refl
+    by_end right false is_end = one_on headers (line ++ [ x ]) (grind only (right, is_end))
+    by_fault : (it : Option error-ReadError) → header_fault place line x ≡ it → Goal
+    by_fault (some error) fault = absurd (grind only (is, fault))
+    by_fault none right = by_end right (eqb x 0x0a) refl
+
+-- A part starts within `max_header_bytes` of its headers, line ends and the empty line with them: `left` is as many at
+-- the first of them.
+pub headers_fit : (limits : limits-Limits) (text : List ℕ) (is_over : Bool) (place parts : ℕ) (headers : part-Headers)
+    (left : ℕ) (line bytes : List ℕ) (part : part-Part) (later : List Signal)
+    → (reads limits text is_over place parts (header_lines headers left line) bytes).signals ≡ part_starts part ∷ later
+    → StartsWithin limits text is_over place parts headers left line bytes part
+headers_fit limits text is_over place parts headers left line [] part later is = absurd (grind only is)
+headers_fit limits text is_over place parts headers zero line (x ∷ bytes) part later is = absurd (grind only is)
+headers_fit limits text is_over place parts headers (suc left) line (x ∷ bytes) part later is =
+    within_later limits text is_over place parts headers left line x bytes part later is
+      λ next rest. headers_fit limits text is_over (suc place) parts next left rest bytes part later
+
+over_fails : (limits : limits-Limits) (text : List ℕ) (place parts : ℕ) (phase : Phase) (bytes : List ℕ)
+    → ¬ ((reads limits text true place parts phase bytes).ending ≡ Ok tt)
+over_fails limits text place parts phase [] is = absurd (grind only is)
+over_fails limits text place parts phase (x ∷ bytes) is =
+    by_step (step limits text place parts phase x) refl λ more next. over_fails limits text (suc place) more next bytes
+  where
+    by_step : (it : Step) → step limits text place parts phase x ≡ it
+        → ((more : ℕ) (next : Phase) → ¬ ((reads limits text true (suc place) more next bytes).ending ≡ Ok tt)) → ⊥
+    by_step (goes signals more next) goes_there fails = fails more next (grind only (is, goes_there))
+    by_step (stops signals error) stops_there _ = absurd (grind only (is, stops_there))
+
+-- A complete form has at most `max_body_bytes`.
+pub body_fits : (limits : limits-Limits) (text body : List ℕ) → (read limits text body).ending ≡ Ok tt
+    → length body ≤ most_body_bytes limits
+body_fits limits text body is = by_size (ltb (most_body_bytes limits) (length body)) refl
+  where
+    by_size : (it : Bool) → ltb (most_body_bytes limits) (length body) ≡ it → length body ≤ most_body_bytes limits
+    by_size true over =
+        absurd (over_fails limits text 0 0 (preamble line_end) (take (most_body_bytes limits) body)
+          (grind only (is, over)))
+    by_size false within = grind only within

@@ -5,7 +5,36 @@ takes a body in pieces and gives its parts and their data as a stream, under lim
 the body is cut. `Writer` writes one that `Reader` reads back. Bad input is an `Err`, never a panic, and no function
 does IO: the caller brings the received bytes, and the random bytes of a boundary.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- A `Reader` answers what `specs/Reading.antt` reads in the whole body, byte by byte: the same parts, the same data,
+  and the same error at the same offset. `next_event` answers `None` only when the bytes pushed give no more event, and
+  never when they hold a fault already. `finish` says how the whole body ends.
+- `start_part`, `write`, and `finish` of a `Writer` append exactly what `specs/Writing.antt` says, or name the fault and
+  change nothing. `write` refuses exactly the data that completes a delimiter, also across calls.
+- `Boundary::new` and `from_content_type` return the one boundary or the one error that `specs/Boundaries.antt` says,
+  and `from_random`, `as_str`, and `content_type` exactly their text.
+- Each method of `Limits` sets or returns its own bound, and `default` gives the four bounds below.
+- `Display` of each error writes exactly the text of the error for a plain `{}`, and fails only when its writer does.
+
+`lemmas/` holds what follows for the proofs of a caller. Import it from
+`Rattle.rattlebell__multipart.specs.Lemmas.Reading` and `Rattle.rattlebell__multipart.specs.Lemmas.RoundTrip`:
+
+- However the body is cut and whenever the events are taken, they say the same (`any_cut`, `whole_form`).
+- A reader gives no more parts than `max_parts` and no part with more data than `max_part_bytes`
+  (`within_limits`), a part starts within `max_header_bytes` of its headers (`headers_fit`), and a form that is `Ok`
+  has at most `max_body_bytes` (`body_fits`).
+- A form that a `Writer` takes, its data in any pieces, reads back to the same parts and the same data under limits it
+  fits (`read_again`), and `from_content_type` reads `content_type` back to the same boundary (`named_again`).
+- A `Writer` refuses the data of a part exactly when the delimiter stands in it, a line end before it assumed, however
+  the data is cut (`refused`, `taken`, `same_in_one`).
+
+Not proven: that the work is linear in the body, how many bytes a reader holds, that the memory suffices, the text
+`Display` writes for a hole with options such as `{:>60}`, and the text `Debug` writes. That `specs/` says what the RFCs
+ask is read and tested, not proven.
 
 ## Example
 

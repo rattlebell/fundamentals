@@ -2,6 +2,9 @@
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
+ghost { from Rattle.core.specs.Text.Str use IsBoundary };
+ghost { from Rattle.rattlebell__multipart.types use InvalidContentType, RepeatedHeader };
+
 use crate::error::{ReadErrorKind, WriteError};
 use crate::parameters::{end_of, is_blank, is_token_byte, push_quoted, split_value, trim_blank_end};
 
@@ -22,7 +25,9 @@ pub struct Part {
 impl Part {
     /// The header lines of the part with the empty line that ends them, or the first field that would
     /// not read back as it is.
-    pub(crate) fn to_headers(&self) -> Result<String, WriteError> {
+    pub(crate) fn to_headers(&self) -> Result<String, WriteError>
+        ensures { result ≡ specs.headers_of self.now }
+    {
         let mut headers = String::from("Content-Disposition: form-data; name=");
         if let Some(index) = first_control(&self.name) {
             return Err(WriteError::InvalidName { index });
@@ -45,12 +50,21 @@ impl Part {
     }
 }
 
-fn first_control(text: &str) -> Option<usize> {
+fn first_control(text: &str) -> Option<usize>
+    ensures { result ≡ specs.first_control text.now }
+{
     text.as_bytes().iter().position(|byte| byte.is_ascii_control())
 }
 
 /// Holds a content type to visible ASCII and inner spaces: a reader drops a space at either end.
-fn check_content_type(text: &str) -> Result<(), WriteError> {
+fn check_content_type(text: &str) -> Result<(), WriteError>
+    ensures {
+        result ≡ elim (specs.content_type_fault text.now) [
+            | None ↦ Ok tt
+            | Some index ↦ Err (InvalidContentType index)
+        ]
+    }
+{
     let bytes = text.as_bytes();
     if bytes.is_empty() {
         return Err(WriteError::InvalidContentType { index: 0 });
@@ -83,7 +97,11 @@ pub(crate) struct Headers {
 impl Headers {
     /// Takes one line without its line end. A header that says nothing of the part is skipped, as RFC
     /// 7578, section 4.8 asks, once its line is well formed.
-    pub(crate) fn take_line(&mut self, line: &[u8]) -> Result<(), LineFault> {
+    pub(crate) fn take_line(&mut self, line: &[u8]) -> Result<(), LineFault>
+        ensures {
+            specs.with_line self.old line.now ≡ elim result [ Ok _ ↦ Ok self.new | Err fault ↦ Err fault ]
+        }
+    {
         let text = match std::str::from_utf8(line) {
             Ok(text) => text,
             Err(error) => return Err(LineFault { kind: ReadErrorKind::InvalidUtf8, index: error.valid_up_to() }),
@@ -112,13 +130,17 @@ impl Headers {
     }
 
     /// The part these headers describe, or `None` without a `Content-Disposition`.
-    pub(crate) fn into_part(self) -> Option<Part> {
+    pub(crate) fn into_part(self) -> Option<Part>
+        ensures { result ≡ specs.described self }
+    {
         let content_type = self.content_type;
         self.part.map(|part| Part { content_type, ..part })
     }
 }
 
-fn refuse_repeated(is_repeated: bool) -> Result<(), LineFault> {
+fn refuse_repeated(is_repeated: bool) -> Result<(), LineFault>
+    ensures { result ≡ cond is_repeated (Err (specs.fault RepeatedHeader 0)) (Ok tt) }
+{
     if is_repeated {
         return Err(LineFault { kind: ReadErrorKind::RepeatedHeader, index: 0 });
     }
@@ -126,21 +148,24 @@ fn refuse_repeated(is_repeated: bool) -> Result<(), LineFault> {
 }
 
 /// Whether data under this `Content-Transfer-Encoding` stands as it is, RFC 2045, section 6.2.
-fn is_identity_encoding(value: &str) -> bool {
+fn is_identity_encoding(value: &str) -> bool
+    ensures { result ≡ specs.is_identity_encoding value.now }
+{
     value.eq_ignore_ascii_case("7bit") || value.eq_ignore_ascii_case("8bit") || value.eq_ignore_ascii_case("binary")
 }
 
 /// Reads the part that the `Content-Disposition` line `text` describes, without a content type. The value
 /// of the header starts at `start`.
-fn read_disposition(text: &str, start: usize) -> Result<Part, LineFault> {
+fn read_disposition(text: &str, start: usize) -> Result<Part, LineFault>
+    requires { IsBoundary text.now start }
+    ensures { result ≡ specs.disposition text.now start }
+{
     let malformed = |index: usize| LineFault { kind: ReadErrorKind::MalformedDisposition, index };
     let (kind, parameters) = split_value(text, start);
     if !kind.eq_ignore_ascii_case("form-data") {
         return Err(malformed(start));
     }
-    let mut name = None;
-    let mut file_name = None;
-    parameters.read_into(&mut [("name", &mut name), ("filename", &mut file_name)]).map_err(malformed)?;
+    let [name, file_name] = parameters.read(["name", "filename"]).map_err(malformed)?;
     match name {
         Some(name) => Ok(Part { name, file_name, content_type: None }),
         None => Err(LineFault { kind: ReadErrorKind::MissingName, index: 0 }),
