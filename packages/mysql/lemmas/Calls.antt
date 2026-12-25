@@ -1,12 +1,13 @@
 -- What holds of every connection a caller can come to, whatever it calls and whatever the server sends.
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
 from Rattle.core.specs.Numbers.Bits use little_endian
 from Rattle.core.specs.Numbers.FloatText use begins
 from Rattle.rattlebell__mysql.specs.Columns use parse_column
 from Rattle.rattlebell__mysql.specs.Connecting use
-    Connection, EventAnswer, Sent, check_idle, close_statement, connection_step, execute, execute_body, new_connection,
-    next_event, ping, prepare, query, quit, read_event, receive, send, start, take_payload, tls_established
+    Connection, EventAnswer, Sent, check_idle, close_statement, connection_step, execute, execute_body, if_event,
+    new_connection, next_event, ping, prepare, query, quit, read_event, receive, send, start, take_payload,
+    tls_established
 from Rattle.rattlebell__mysql.specs.Exchanging use ExchangeStep, ends_command, exchange_step, is_within
 from Rattle.rattlebell__mysql.specs.Lemmas.Connecting use by_open, by_step, payload_read
 from Rattle.rattlebell__mysql.specs.Lemmas.Packets use part_taken
@@ -270,7 +271,8 @@ reached options done =
     calls_keep options.limits done (new_connection options) (refl, refl, omega, tt)
 
 -- The limit bounds the parts already joined of a payload whose last part has not arrived, and the definitions of the
--- columns. It does not bound `packets.unread`, the bytes `receive` was given and `next_event` has not read.
+-- columns. It bounds the bytes `next_event` has not read only once that call waits for more, as `waits_within_limit`
+-- says.
 abbrev pub KeepsWithin : (limit : ℕ) → Connection → Type 0
 KeepsWithin limit it = (length it.packets.joined ≤ limit) × elim it.phase [
   | LoggingIn _ ↦ Unit {0}
@@ -291,6 +293,50 @@ within_limit options done = at (after_calls done (new_connection options)) (reac
         by_phase Idle is = grind only (is, fits)
         by_phase (Exchanging _) is = grind only (is, fits, kept)
         by_phase (connection-Phase.Failed _) is = grind only (is, fits)
+
+-- All that is kept of the bytes received: a payload within the limit and its header of four bytes, not yet whole.
+abbrev HoldsWithin : (limit : ℕ) → Stream → Type 0
+HoldsWithin limit it = length it.joined + length it.unread < limit + 4
+
+payload_waits : (limit : ℕ) (it : Stream) → it.limit ≡ limit → length it.joined ≤ limit
+    → (next_payload it).0 ≡ Ok none → HoldsWithin limit (next_payload it).1
+payload_waits limit = by_steps {otherwise = Ok none} part_taken
+    (λ it found. it.limit ≡ limit → length it.joined ≤ limit → found.0 ≡ Ok none → HoldsWithin limit found.1)
+    (λ it after found step later same fits. later (grind (step, same)) (grind (step, same, fits, lengths)))
+    (λ it after answer step same fits waits. grind (step, same, fits, waits, lengths))
+
+event_waits : (limits : limits-Limits) (it : Connection) → IsReached limits it → (next_event it).0 ≡ Ok none
+    → HoldsWithin limits.max_packet_bytes (next_event it).1.packets
+event_waits limits it reached waits = by_open it
+    (λ opened. grind only (opened, waits, at_read it reached))
+    (λ error is. absurd (grind only (is, waits)))
+  where
+    -- A payload that is no event does not wait: the next step follows it.
+    says_more : {P : Type 0} (read : EventAnswer) → if_event read ≡ some (Ok none) → P
+    says_more (Ok none) is = absurd (grind only is)
+    says_more (Ok (some _)) is = absurd (grind only is)
+    says_more (Err _) is = absurd (grind only is)
+
+    at_read : (it : Connection) → IsReached limits it → (read_event it).0 ≡ Ok none
+        → HoldsWithin limits.max_packet_bytes (read_event it).1.packets
+    at_read = by_steps {otherwise = Ok none} payload_read
+        (λ it found. IsReached limits it → found.0 ≡ Ok none → HoldsWithin limits.max_packet_bytes found.1.packets)
+        (λ it after found step later reached. later (grind only (step, step_keeps limits it reached)))
+        (λ it after answer step (same, limit, fits, kept) waits. by_step it
+          (λ waiting. grind (step, waits, waiting, limit, fits))
+          (λ error behind goes taken. absurd (grind only (step, waits, goes, taken)))
+          (λ behind goes taken.
+            grind only (step, goes, taken, payload_waits limits.max_packet_bytes it.packets limit fits))
+          (λ payload behind goes taken.
+            says_more (take_payload payload behind).0 (grind only (step, waits, goes, taken))))
+
+-- Once `next_event` waits for more, a connection holds fewer received bytes than the limit and the four of a header.
+pub waits_within_limit : (options : options-Options) (done : List Call)
+    → let (answer, after) = next_event (after_calls done (new_connection options)) in
+      answer ≡ Ok none
+        → length after.packets.joined + length after.packets.unread < options.limits.max_packet_bytes + 4
+waits_within_limit options done =
+    event_waits options.limits (after_calls done (new_connection options)) (reached options done)
 
 -- A command that is refused leaves the connection as it was, with nothing put into its output.
 pub refused_unsent : (command : Command) (it : Connection) (error : error-SendError)
