@@ -5,7 +5,8 @@ HTTP cookies on the side of a server: RFC 6265 and its successor, draft-ietf-htt
 changes of one response, and `Signer` makes values a client cannot change unseen. Bad input is an `Err`, never a panic.
 No function does IO: the caller brings the received header, the time, and the random bytes of a key.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+Every function is total, and every public one states what it returns; `bell check` proves both, as
+[What is proven](#what-is-proven) says.
 
 ## Example
 
@@ -81,6 +82,42 @@ HMAC-SHA-256 under the key of these bytes, one after the other:
 4. the value in base64url, as it stands before the dot.
 
 So a value signed for one cookie fails under the name of another.
+
+## What is proven
+
+`bell check` accepts the package, without an axiom and without an unproven part. What that shows:
+
+- **Every function is total** (`#![total]`): none panics and each ends, so a `#[total]` caller can call them all.
+- **Exact results.** The `ensures` of `Cookies`, `Pairs`, `SetCookie`, and `Jar` leave one right result for each input,
+  the first fault and its index or offset included. `Display` writes exactly its text for a plain `{}`, for a
+  `SetCookie` and for each error. The definitions the contracts name stand in `specs/`.
+- **What a `Signer` signs and takes.** For the keys it was made of, `sign` writes exactly the text of
+  [The signature](#the-signature). `verify` gives a value back only where one of these keys signed exactly these bytes
+  for this name, says whether it was the current one, and refuses only what none of them signed.
+- **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
+  `Rattle.rattlebell__cookie.specs.Lemmas.Laws`:
+  - `pairs_sound`: a pair read from any header has a name, and no control character but the tab.
+  - `cookies_come_back`, `sent_back`, and `first_found`: what a browser sends back, joined with `; `, reads as the names
+    and values that were set, in their order.
+  - `written_is_one_line`: a `Set-Cookie` header is visible ASCII and spaces, so it holds no line break.
+  - `written_holds` and `written_apart`: between its semicolons stand the pair and the attributes asked for, and nothing
+    else, and two cookies with one header have one name and one value.
+  - `placed_is_found`, `others_are_kept`, and `names_keep_places`: `Jar::set` puts a cookie under its name and leaves
+    every other change and the order as they were.
+  - `signed_verifies` and `retired_verifies`: a signed value verifies and gives its bytes back, also after a new key.
+  - `verified_once`: `verify` has one answer for each name and text.
+  - `message_injective`: no two pairs of name and value share the bytes under the tag.
+  - `signed_is_taken` and `length_signed`: `SetCookie::new` takes a signed text as a value, and how long that is.
+
+What it does not show:
+
+- That the definitions in `specs/` say what the RFC and the draft say. They follow its sections, and the tests hold
+  examples.
+- That nobody makes a tag without the key, or finds two messages with one tag. That is the security of HMAC-SHA-256.
+- What `Debug` writes for a `SetCookie`, a `Jar`, or `Attributes`, the `***` for the value included, since the `Debug` of
+  a `DateTime` states no text; a test holds the `***`.
+- What `Display` writes for a hole with options such as `{:>60}`.
+- How long a call takes, that of `verify` included.
 
 ## Limits
 
