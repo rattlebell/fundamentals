@@ -3,7 +3,7 @@
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use super::{add_pairs, read_parts, read_string_pairs, read_unsigned, Wait};
+use super::{add_pairs, read_each, read_parts, read_string_pairs, read_unsigned, Wait};
 use crate::command::Command;
 use crate::number::parse_unsigned;
 use crate::reply::{Reply, ReplyError};
@@ -30,6 +30,10 @@ impl StreamId {
         ensures { result ≡ specs.id_of text.now }
     {
         let dash = text.iter().position(|byte| *byte == b'-')?;
+        prove! {
+            (specs.before_first specs.is_dash text.now ≡ take dash text.now)
+              × (specs.after_first specs.is_dash text.now ≡ drop (dash + 1) text.now)
+        };
         Some(StreamId {
             milliseconds: parse_unsigned(&text[..dash])?,
             sequence: parse_unsigned(&text[dash + 1..])?,
@@ -188,11 +192,7 @@ pub fn xread(streams: &[(&[u8], StreamStart)], options: &ReadOptions) -> Command
           ++ specs.streams_from specs.stream_start streams.now
     }
 {
-    let mut command = add_stream_keys(options.add_to(Command::new("XREAD")), streams);
-    for (_, start) in streams {
-        command = start.add_to(command);
-    }
-    command
+    add_streams(options.add_to(Command::new("XREAD")), streams, StreamStart::add_to)
 }
 
 /// `XGROUP CREATE`: makes the group `group` of the stream `key`, which gets the entries from `start`
@@ -235,11 +235,7 @@ pub fn xreadgroup(group: &[u8], consumer: &[u8], streams: &[(&[u8], GroupStart)]
     }
 {
     let command = Command::new("XREADGROUP").arg(b"GROUP").arg(group).arg(consumer);
-    let mut command = add_stream_keys(options.add_to(command), streams);
-    for (_, start) in streams {
-        command = start.add_to(command);
-    }
-    command
+    add_streams(options.add_to(command), streams, GroupStart::add_to)
 }
 
 /// `XACK`: acknowledges the entries `ids`, which are then no longer pending in `group`, and answers how
@@ -286,13 +282,23 @@ pub fn xautoclaim(key: &[u8], group: &[u8], consumer: &[u8], min_idle_millisecon
     start.add_to(command.number(min_idle_milliseconds))
 }
 
-/// `command` with the last option of a read and every key of it. The start of each follows.
-fn add_stream_keys<S>(command: Command, streams: &[(&[u8], S)]) -> Command
-    ensures { result ≡ command ++ [ specs.bytes "STREAMS" ] ++ specs.stream_keys streams.now }
+/// `command` with the last option of a read: every key first, then the start of each by `add_start`.
+fn add_streams<S: Copy>(
+    command: Command,
+    streams: &[(&[u8], S)],
+    add_start: impl Fn(S, Command) -> Command,
+) -> Command
+    ensures {
+        (shown : _) → specs.IsAddedBy (impl-Fn-Fn.post add_start) shown
+          → result ≡ command ++ specs.streams_from shown streams.now
+    }
 {
     let mut command = command.arg(b"STREAMS");
     for (key, _) in streams {
         command = command.arg(key);
+    }
+    for (_, start) in streams {
+        command = add_start(*start, command);
     }
     command
 }
@@ -430,7 +436,7 @@ pub fn read_entries(reply: Reply) -> Result<Vec<StreamEntry>, ReplyError>
     if reply.is_null() {
         return Ok(Vec::new());
     }
-    read_each_entry(reply.into_items()?)
+    read_each(reply.into_items()?, read_entry)
 }
 
 /// Reads the answer of `xread` and `xreadgroup`, empty after a timeout and when there is no entry. A
@@ -441,11 +447,9 @@ pub fn read_streams(reply: Reply) -> Result<Vec<StreamBatch>, ReplyError>
     if reply.is_null() {
         return Ok(Vec::new());
     }
-    let mut batches = Vec::new();
-    for (stream, entries) in reply.into_pairs()? {
-        batches.push(StreamBatch { stream: stream.into_bytes()?, entries: read_each_entry(entries.into_items()?)? });
-    }
-    Ok(batches)
+    read_each(reply.into_pairs()?, |(stream, entries)| {
+        Ok(StreamBatch { stream: stream.into_bytes()?, entries: read_each(entries.into_items()?, read_entry)? })
+    })
 }
 
 /// Reads the answer of `xautoclaim`. Redis 6.2 answers null in place of an entry that was deleted from
@@ -458,24 +462,25 @@ pub fn read_claimed(reply: Reply) -> Result<Claimed, ReplyError>
         return Err(ReplyError::Unexpected { expected: "an id, entries, and deleted ids" });
     };
     let next = read_id(next)?;
-    let present = entries.into_items()?.into_iter().filter(|entry| !entry.is_null()).collect();
-    let entries = read_each_entry(present)?;
+    let entries = read_each(without_nulls(entries.into_items()?), read_entry)?;
     let deleted = match deleted {
-        Some(ids) => read_ids(ids)?,
+        Some(ids) => read_each(ids.into_items()?, read_id)?,
         None => Vec::new(),
     };
     Ok(Claimed { next, entries, deleted })
+}
+
+fn without_nulls(items: Vec<Reply>) -> Vec<Reply>
+    ensures { result ≡ specs.without_nulls items }
+{
+    items.into_iter().filter(|item| !item.is_null()).collect()
 }
 
 /// Reads the answer of `xpending_range`.
 pub fn read_pending_entries(reply: Reply) -> Result<Vec<PendingEntry>, ReplyError>
     ensures { result ≡ specs.and_then (specs.items_in reply) (specs.read_each specs.pending_in) }
 {
-    let mut entries = Vec::new();
-    for item in reply.into_items()? {
-        entries.push(read_pending_entry(item)?);
-    }
-    Ok(entries)
+    read_each(reply.into_items()?, read_pending_entry)
 }
 
 fn read_pending_entry(reply: Reply) -> Result<PendingEntry, ReplyError>
@@ -490,16 +495,6 @@ fn read_pending_entry(reply: Reply) -> Result<PendingEntry, ReplyError>
     })
 }
 
-fn read_each_entry(items: Vec<Reply>) -> Result<Vec<StreamEntry>, ReplyError>
-    ensures { result ≡ specs.read_each specs.entry_in items }
-{
-    let mut entries = Vec::with_capacity(items.len());
-    for item in items {
-        entries.push(read_entry(item)?);
-    }
-    Ok(entries)
-}
-
 fn read_entry(reply: Reply) -> Result<StreamEntry, ReplyError>
     ensures { result ≡ specs.entry_in reply }
 {
@@ -509,16 +504,6 @@ fn read_entry(reply: Reply) -> Result<StreamEntry, ReplyError>
         return Ok(StreamEntry { id, fields: None });
     }
     Ok(StreamEntry { id, fields: Some(read_string_pairs(fields)?) })
-}
-
-fn read_ids(reply: Reply) -> Result<Vec<StreamId>, ReplyError>
-    ensures { result ≡ specs.ids_in reply }
-{
-    let mut ids = Vec::new();
-    for item in reply.into_items()? {
-        ids.push(read_id(item)?);
-    }
-    Ok(ids)
 }
 
 fn read_id(reply: Reply) -> Result<StreamId, ReplyError>

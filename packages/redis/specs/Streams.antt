@@ -1,0 +1,144 @@
+-- The commands of streams, with the ids of their entries, and what the readers make of the replies.
+from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.core.specs.Traits.Iterator.Drained use kept
+from Rattle.rattlebell__redis.specs.Commands use
+    array_in, fields_in, if_set, if_some, numbered, unless_null, unsigned_in, wait_milliseconds
+from Rattle.rattlebell__redis.specs.Lists use after_first, before_first
+from Rattle.rattlebell__redis.specs.Numbers use natural_of
+from Rattle.rattlebell__redis.specs.Replies use
+    and_then, bytes_in, items_in, or_unexpected, pairs_in, read_each, text_of, wrong_shape
+from Rattle.rattlebell__redis.types use
+    AboutMaxLength, AboutMinId, MaxLength, MinId, New, Null, commands-streams-Claimed, commands-streams-GroupStart,
+    commands-streams-PendingEntry, commands-streams-ReadOptions, commands-streams-StreamBatch,
+    commands-streams-StreamEntry, commands-streams-StreamId, commands-streams-StreamStart, commands-streams-Trim,
+    commands-streams-XaddOptions, reply-Reply, reply-ReplyError
+from RattleGenerated.Prelude use Ok, Result
+from RattleLanguage.Options use bind
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+abbrev pub shown_id : commands-streams-StreamId → List ℕ
+shown_id it = of_natural it.milliseconds ++ bytes "-" ++ of_natural it.sequence
+
+abbrev pub shown_ids : List commands-streams-StreamId → List (List ℕ)
+shown_ids = map shown_id
+
+abbrev pub is_dash : (byte : ℕ) → Bool
+is_dash byte = eqb byte 45
+
+-- Two numbers in decimal digits with `-` between them.
+abbrev pub id_of : (text : List ℕ) → Option commands-streams-StreamId
+id_of text =
+    bind (natural_of (2 ^ 64 - 1) (before_first is_dash text)) λ first.
+      bind (natural_of (2 ^ 64 - 1) (after_first is_dash text))
+        λ second. some (record { milliseconds = first; sequence = second })
+
+abbrev pub stream_start : commands-streams-StreamStart → List ℕ
+stream_start commands-streams-StreamStart.End = bytes "$"
+stream_start (commands-streams-StreamStart.After id) = shown_id id
+
+abbrev pub group_start : commands-streams-GroupStart → List ℕ
+group_start New = bytes ">"
+group_start (commands-streams-GroupStart.After id) = shown_id id
+
+abbrev pub trim : commands-streams-Trim → List (List ℕ)
+trim (MaxLength n) = [ bytes "MAXLEN", of_natural n ]
+trim (AboutMaxLength n) = [ bytes "MAXLEN", bytes "~", of_natural n ]
+trim (MinId id) = [ bytes "MINID", shown_id id ]
+trim (AboutMinId id) = [ bytes "MINID", bytes "~", shown_id id ]
+
+-- The server gives the id for `*`.
+abbrev pub new_id : Option commands-streams-StreamId → List ℕ
+new_id (some id) = shown_id id
+new_id none = bytes "*"
+
+abbrev pub xadd_options : commands-streams-XaddOptions → List (List ℕ)
+xadd_options it = if_set (bytes "NOMKSTREAM") it.only_existing ++ if_some trim it.trim ++ [ new_id it.id ]
+
+abbrev pub read_options : commands-streams-ReadOptions → List (List ℕ)
+read_options it =
+    numbered (bytes "COUNT") it.count
+    ++ if_some (λ wait. [ bytes "BLOCK", of_natural (wait_milliseconds wait) ]) it.wait
+
+abbrev pub stream_keys : {Start : Type 0} → List (RefValue (List ℕ) × Start) → List (List ℕ)
+stream_keys = map λ it. it.0.now
+
+-- Every key, and then the start of each.
+abbrev pub streams_from : {Start : Type 0} (shown : Start → List ℕ) → List (RefValue (List ℕ) × Start)
+    → List (List ℕ)
+streams_from shown streams = [ bytes "STREAMS" ] ++ stream_keys streams ++ map (λ it. shown it.1) streams
+
+-- Each command that `post`, the contract of a closure, allows has one part more, the start as `shown` writes it.
+abbrev pub IsAddedBy {ℓ} : {Start : Type 0} (post : Start × List (List ℕ) → List (List ℕ) → Type ℓ)
+    (shown : Start → List ℕ) → Type ℓ
+IsAddedBy {Start} post shown =
+    (start : Start) (before after : List (List ℕ)) → post (start, before) after → after ≡ before ++ [ shown start ]
+
+abbrev pub id_in : reply-Reply → Result commands-streams-StreamId reply-ReplyError
+id_in reply = or_unexpected (bytes "the id of an entry") reply (bind (text_of reply) id_of)
+
+-- An entry that was deleted has null for its fields.
+abbrev pub entry_fields_in : reply-Reply → Result (Option (List (List ℕ × List ℕ))) reply-ReplyError
+entry_fields_in reply = unless_null none reply (and_then (fields_in reply) λ it. Ok (some it))
+
+abbrev pub entry_of : List reply-Reply → Result commands-streams-StreamEntry reply-ReplyError
+entry_of (id ∷ fields ∷ []) =
+    and_then (id_in id) λ it. and_then (entry_fields_in fields) λ held. Ok (record { id = it; fields = held })
+entry_of _ = wrong_shape (bytes "an entry of a stream")
+
+abbrev pub entry_in : reply-Reply → Result commands-streams-StreamEntry reply-ReplyError
+entry_in reply = and_then (array_in (bytes "an entry of a stream") reply) entry_of
+
+abbrev pub entries_in : reply-Reply → Result (List commands-streams-StreamEntry) reply-ReplyError
+entries_in reply = and_then (items_in reply) (read_each entry_in)
+
+abbrev pub batch_in : reply-Reply × reply-Reply → Result commands-streams-StreamBatch reply-ReplyError
+batch_in (stream, entries) =
+    and_then (bytes_in stream) λ key. and_then (entries_in entries)
+      λ held. Ok (record { stream = key; entries = held })
+
+abbrev pub batches_in : reply-Reply → Result (List commands-streams-StreamBatch) reply-ReplyError
+batches_in reply = and_then (pairs_in reply) (read_each batch_in)
+
+abbrev pub is_present : reply-Reply → Bool
+is_present Null = false
+is_present _ = true
+
+abbrev pub without_nulls : List reply-Reply → List reply-Reply
+without_nulls = kept is_present
+
+-- Redis 6.2 has null for an entry that was deleted.
+abbrev pub present_entries_in : reply-Reply → Result (List commands-streams-StreamEntry) reply-ReplyError
+present_entries_in reply = and_then (items_in reply) λ items. read_each entry_in (without_nulls items)
+
+abbrev pub ids_in : reply-Reply → Result (List commands-streams-StreamId) reply-ReplyError
+ids_in reply = and_then (items_in reply) (read_each id_in)
+
+-- Redis 6.2 leaves the deleted ids out.
+abbrev pub claimed_of : List reply-Reply → Result commands-streams-Claimed reply-ReplyError
+claimed_of (next ∷ entries ∷ []) =
+    and_then (id_in next) λ id. and_then (present_entries_in entries)
+      λ held. Ok (record { next = id; entries = held; deleted = [] })
+claimed_of (next ∷ entries ∷ deleted ∷ []) =
+    and_then (id_in next) λ id. and_then (present_entries_in entries) λ held. and_then (ids_in deleted)
+      λ gone. Ok (record { next = id; entries = held; deleted = gone })
+claimed_of _ = wrong_shape (bytes "an id, entries, and deleted ids")
+
+abbrev pub claimed_in : reply-Reply → Result commands-streams-Claimed reply-ReplyError
+claimed_in reply = and_then (items_in reply) claimed_of
+
+abbrev pub pending_of : List reply-Reply → Result commands-streams-PendingEntry reply-ReplyError
+pending_of (id ∷ consumer ∷ idle ∷ deliveries ∷ []) =
+    and_then (id_in id) λ it. and_then (bytes_in consumer) λ name. and_then (unsigned_in idle)
+      λ time. and_then (unsigned_in deliveries)
+        λ count. Ok (record { id = it; consumer = name; idle_milliseconds = time; deliveries = count })
+pending_of _ = wrong_shape (bytes "a pending entry")
+
+abbrev pub pending_in : reply-Reply → Result commands-streams-PendingEntry reply-ReplyError
+pending_in reply = and_then (array_in (bytes "a pending entry") reply) pending_of
