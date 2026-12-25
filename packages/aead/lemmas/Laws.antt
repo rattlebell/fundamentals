@@ -1,0 +1,162 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a caller relies on, for every algorithm: `seal` and `open` belong together, and the tag guards the message.
+mod Laws where
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.core.specs.Sequences.Array use indices
+from Rattle.rattlebell__aead.specs.Algorithms use Algorithm, Opens, key_stream, seal
+from Rattle.rattlebell__aead.specs.Bytes use xor
+from Rattle.rattlebell__aead.types use error-MessageTooLong, error-OpenError
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bits use bit_xor_cancel_right
+from native.Bool use leb
+from native.List use drop, drop_left, length, length-append, take, take_left
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, zip_with, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- XOR with one stream twice changes nothing.
+mod _ (stream : ℕ → ℕ) where
+  length-streamed : (text : List ℕ) (start : ℕ)
+      → length (xor text (map stream (indices start (length text)))) ≡ length text
+  unfolding zip_with
+  length-streamed [] _ = refl
+  length-streamed (_ ∷ text) start = ap suc (length-streamed text (suc start))
+
+  streamed-twice : (text : List ℕ) (start : ℕ)
+      → let bytes = map stream (indices start (length text)) in xor (xor text bytes) bytes ≡ text
+  unfolding zip_with
+  streamed-twice [] _ = refl
+  streamed-twice (byte ∷ text) start =
+      ap₂ ◌∷◌ (bit_xor_cancel_right byte (stream start)) (streamed-twice text (suc start))
+
+chosen : {A E : Type 0} (fits : Bool) {whole sealed : A} {error : E}
+    → cond fits (Ok whole) (Err error) ≡ Ok sealed
+    → (fits ≡ true) × (whole ≡ sealed)
+chosen true same = (refl, grind only same)
+chosen false never = absurd (grind only never)
+
+-- A tag is what follows the ciphertext.
+before_tag : (ciphertext tag : List ℕ)
+    → length tag ≡ 16
+    → take (length (ciphertext ++ tag) - 16) (ciphertext ++ tag) ≡ ciphertext
+before_tag ciphertext tag long =
+    ap (λ size. take size (ciphertext ++ tag)) (omega only (length-append ciphertext tag, long)) ∙ take_left ciphertext tag
+
+from_tag : (ciphertext tag : List ℕ)
+    → length tag ≡ 16
+    → drop (length (ciphertext ++ tag) - 16) (ciphertext ++ tag) ≡ tag
+from_tag ciphertext tag long =
+    ap (λ size. drop size (ciphertext ++ tag)) (omega only (length-append ciphertext tag, long)) ∙ drop_left ciphertext tag
+
+mod _ {Key : Type 0} (algorithm : Algorithm Key) (key : Key) (nonce : List ℕ) where
+  -- A text under the key stream: the ciphertext of a plaintext, and the plaintext of a ciphertext.
+  abbrev pub covered : List ℕ → List ℕ
+  covered text = xor text (key_stream algorithm key nonce 0 (length text))
+
+  pub length-covered : (text : List ℕ) → length (covered text) ≡ length text
+  length-covered text = length-streamed (algorithm.stream key nonce) text 0
+
+  pub covered-twice : (text : List ℕ) → covered (covered text) ≡ text
+  covered-twice text =
+      ap (λ size. xor (covered text) (key_stream algorithm key nonce 0 size)) (length-covered text)
+      ∙ streamed-twice (algorithm.stream key nonce) text 0
+
+  mod _ (associated_data : List ℕ) where
+    abbrev tag : List ℕ → List ℕ
+    tag = algorithm.tag key nonce associated_data
+
+    -- The two parts of a sealed message.
+    pub sealed-is : (plaintext sealed : List ℕ)
+        → seal algorithm key nonce associated_data plaintext ≡ Ok sealed
+        → length plaintext ≤ algorithm.limit × (sealed ≡ covered plaintext ++ tag (covered plaintext))
+    unfolding seal
+    sealed-is plaintext sealed is =
+        let (fits, whole) = chosen (leb (length plaintext) algorithm.limit) is in
+        (grind only fits, sym whole)
+
+    pub seals : (plaintext : List ℕ)
+        → length plaintext ≤ algorithm.limit
+        → seal algorithm key nonce associated_data plaintext ≡ Ok (covered plaintext ++ tag (covered plaintext))
+    unfolding seal
+    seals plaintext fits =
+        let short : leb (length plaintext) algorithm.limit ≡ true = grind only fits in
+        ap
+          (λ short.
+            cond short (Ok (covered plaintext ++ tag (covered plaintext)))
+              (Err (record { length = length plaintext; limit = algorithm.limit })))
+          short
+
+    -- Every ciphertext within the limit is that of a plaintext.
+    pub any_ciphertext : (ciphertext : List ℕ)
+        → length ciphertext ≤ algorithm.limit
+        → seal algorithm key nonce associated_data (covered ciphertext) ≡ Ok (ciphertext ++ tag ciphertext)
+    any_ciphertext ciphertext fits =
+        seals (covered ciphertext) (omega only (length-covered ciphertext, fits))
+        ∙ ap (λ it. Ok (it ++ tag it)) (covered-twice ciphertext)
+
+    -- The ciphertext and the tag, as `open` cuts them.
+    pub ciphertext-is : (plaintext sealed : List ℕ)
+        → seal algorithm key nonce associated_data plaintext ≡ Ok sealed
+        → take (length sealed - 16) sealed ≡ covered plaintext
+    ciphertext-is plaintext sealed is =
+        let whole = (sealed-is plaintext sealed is).1 in
+        ap (λ it. take (length it - 16) it) whole
+        ∙ before_tag (covered plaintext) (tag (covered plaintext)) (algorithm.length-tag key nonce associated_data _)
+
+    pub tag-is : (plaintext sealed : List ℕ)
+        → seal algorithm key nonce associated_data plaintext ≡ Ok sealed
+        → drop (length sealed - 16) sealed ≡ tag (take (length sealed - 16) sealed)
+    tag-is plaintext sealed is =
+        let whole = (sealed-is plaintext sealed is).1 in
+        ap (λ it. drop (length it - 16) it) whole
+        ∙ from_tag (covered plaintext) (tag (covered plaintext)) (algorithm.length-tag key nonce associated_data _)
+        ∙ ap tag (sym (ciphertext-is plaintext sealed is))
+
+    -- ---- The laws
+
+    -- Opening what sealing wrote gives the plaintext back.
+    pub round_trip : (plaintext sealed : List ℕ) (result : Result (List ℕ) error-OpenError)
+        → seal algorithm key nonce associated_data plaintext ≡ Ok sealed
+        → Opens algorithm key nonce associated_data sealed result
+        → result ≡ Ok plaintext
+    round_trip plaintext _ _ is opens = (opens plaintext).1 is
+
+    -- A sealed message is as long as its plaintext and a tag.
+    pub length-sealed : (plaintext sealed : List ℕ)
+        → seal algorithm key nonce associated_data plaintext ≡ Ok sealed
+        → length sealed ≡ length plaintext + 16
+    length-sealed plaintext sealed is =
+        ap length (sealed-is plaintext sealed is).1
+        ∙ length-append (covered plaintext) (tag (covered plaintext))
+        ∙ ap₂ ◌+◌ (length-covered plaintext) (algorithm.length-tag key nonce associated_data _)
+
+    -- Two plaintexts never seal to one message.
+    pub one_plaintext : (one other sealed : List ℕ)
+        → seal algorithm key nonce associated_data one ≡ Ok sealed
+        → seal algorithm key nonce associated_data other ≡ Ok sealed
+        → one ≡ other
+    one_plaintext one other sealed is is' =
+        sym (covered-twice one)
+        ∙ ap covered (sym (ciphertext-is one sealed is) ∙ ciphertext-is other sealed is')
+        ∙ covered-twice other
+
+    -- A ciphertext never opens under another tag than its own.
+    pub another_tag : (plaintext ciphertext own other : List ℕ) (result : Result (List ℕ) error-OpenError)
+        → length own ≡ 16
+        → length other ≡ 16
+        → seal algorithm key nonce associated_data plaintext ≡ Ok (ciphertext ++ own)
+        → (own ≡ other → ⊥)
+        → Opens algorithm key nonce associated_data (ciphertext ++ other) result
+        → (opened : List ℕ) → result ≡ Ok opened → ⊥
+    another_tag plaintext ciphertext own other _ long long' is differs opens opened answer =
+        let is' = (opens opened).0 answer in
+        let tag_of : (it whole : List ℕ) → length it ≡ 16
+                → seal algorithm key nonce associated_data whole ≡ Ok (ciphertext ++ it)
+                → it ≡ tag ciphertext =
+              λ it whole long is.
+                sym (from_tag ciphertext it long)
+                ∙ tag-is whole (ciphertext ++ it) is
+                ∙ ap tag (before_tag ciphertext it long) in
+        differs (tag_of own plaintext long is ∙ sym (tag_of other opened long' is'))
