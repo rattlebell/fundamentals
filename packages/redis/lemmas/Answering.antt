@@ -1,0 +1,100 @@
+-- A connection has one next event, and answers the error it ended with for good.
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Text.Char use is_whitespace
+from Rattle.rattlebell__redis.specs.Connecting use
+    AfterReading, Becomes, Coming, Connection, FrameStep, NextAfter, NextEvent, Outcome, Read, ReadsFrame,
+    change_subscriptions, ended, fails_with, goes_on_as, receive, refuses, send, send_script, send_transaction,
+    take_frame, tells, told
+from Rattle.rattlebell__redis.specs.Lemmas.Decoding use reads_once
+from Rattle.rattlebell__redis.specs.Lemmas.Running use IsOnce, runs_once
+from Rattle.rattlebell__redis.specs.Lemmas.Trimming use trimmed_once
+from Rattle.rattlebell__redis.specs.Running use Runs, answers, goes_on
+from Rattle.rattlebell__redis.types use
+    connection-ConnectionError, connection-SendError, event-Event, script-Script, subscription-SubscriptionKind
+from RattleGenerated.Prelude use Err, Ok, ThisTarget
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+becomes_once : (coming : Coming) (before : Connection) (one two : Outcome) (after other : Connection)
+    → Becomes coming before one after → Becomes coming before two other → (one ≡ two) × (after ≡ other)
+becomes_once (goes_on_as it) _ _ _ _ _ x y = grind
+becomes_once (tells _ _) _ _ _ _ _ x y = grind
+becomes_once (fails_with _) _ _ _ _ _ x y = grind
+becomes_once (refuses written) _ _ _ _ _ (error, (code, left), is, closed) (error', (code', left'), is', closed') =
+    let same : error ≡ error' = grind only (code, code', trimmed_once is_whitespace left left') in
+    grind only (same, is, is', closed, closed')
+
+after_reading_once : (read : Read) (before : Connection) (one two : Option Outcome) (after other : Connection)
+    → AfterReading read before one after → AfterReading read before two other → (one ≡ two) × (after ≡ other)
+after_reading_once (Err _) _ _ _ _ _ x y = grind
+after_reading_once (Ok none) _ _ _ _ _ x y = grind
+after_reading_once (Ok (some frame)) before _ _ after other (came, x, is) (came', y, is') =
+    grind only (becomes_once (take_frame frame before) before came came' after other x y, is, is')
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  frame_read_once : {before after other : Connection} {one two : Read}
+      → ReadsFrame before one after → ReadsFrame before two other → (one ≡ two) × (after ≡ other)
+  frame_read_once (_, reads, same, is) (_, reads', same', is') =
+      grind only (reads_once reads reads', same, same', is, is')
+
+  frame_step_once : IsOnce FrameStep
+  frame_step_once before after other one two (read, here, frame, x) (_, _, frame', y) =
+      let (same, same') = frame_read_once frame frame' in
+      after_reading_once read here one two after other x
+        (subst (λ (it : Read × Connection). AfterReading it.0 it.1 two other) (sym (λ i. (same i, same' i))) y)
+
+  -- A connection has one next event, and stands in one way after it.
+  pub event_once : (before after other : Connection) (one two : Outcome)
+      → NextEvent before one after → NextEvent before two other → (one ≡ two) × (after ≡ other)
+  event_once before after other one two = next (ended before.phase) before.ready
+    where
+      next : (failed : Option connection-ConnectionError) (ready : Option event-Event)
+          → NextAfter failed ready before one after → NextAfter failed ready before two other
+          → (one ≡ two) × (after ≡ other)
+      next (some _) _ x y = grind only (x, y)
+      next none (some _) x y = grind only (x, y)
+      next none none x y = runs_once frame_step_once x y
+
+  -- An error that is answered ends the connection.
+  pub error_ends : (before after : Connection) (error : connection-ConnectionError)
+      → NextEvent before (Err error) after → ended after.phase ≡ some error
+  error_ends before after error = next (ended before.phase) before.ready refl
+    where
+      fails : Outcome
+      fails = Err error
+
+      by_coming : (coming : Coming) (came : Outcome) {before after : Connection}
+          → Becomes coming before came after → some fails ≡ told came → ended after.phase ≡ some error
+      by_coming (goes_on_as _) _ comes is = absurd (grind only (comes, is))
+      by_coming (tells _ _) _ comes is = absurd (grind only (comes, is))
+      by_coming (fails_with _) _ comes is = grind only (comes, is)
+      by_coming (refuses _) _ (_, _, came_is, after_is) is = grind only (came_is, after_is, is)
+
+      ends_run : {it after : Connection} → Runs FrameStep it fails after → ended after.phase ≡ some error
+      ends_run (answers (Err _, _, _, step)) = grind
+      ends_run (answers (Ok none, _, _, step)) = absurd (grind only step)
+      ends_run (answers (Ok (some frame), here, _, (came, comes, is))) = by_coming (take_frame frame here) came comes is
+      ends_run (goes_on _ later) = ends_run later
+
+      next : (failed : Option connection-ConnectionError) (ready : Option event-Event)
+          → ended before.phase ≡ failed → NextAfter failed ready before fails after → ended after.phase ≡ some error
+      next (some _) _ is x = grind only (is, x)
+      next none (some _) _ x = absurd (grind only x)
+      next none none _ x = ends_run x
+
+  -- Then it answers its error to every later call, and stays as it is.
+  pub ended_for_good : (it : Connection) (error : connection-ConnectionError) → ended it.phase ≡ some error
+      → ((outcome : Outcome) (after : Connection)
+          → NextEvent it outcome after → (outcome ≡ Err error) × (after ≡ it))
+        × ((bytes : List ℕ) → receive bytes it ≡ (Err error, it))
+        × ((command : List (List ℕ)) → send command it ≡ (Err (connection-SendError.Failed error), it))
+        × ((commands : List (List (List ℕ)))
+            → send_transaction commands it ≡ (Err (connection-SendError.Failed error), it))
+        × ((script : script-Script) (keys arguments : List (List ℕ))
+            → send_script script keys arguments it ≡ (Err (connection-SendError.Failed error), it))
+        × ((kind : subscription-SubscriptionKind) (channels : List (List ℕ))
+            → change_subscriptions kind channels it ≡ (Err (connection-SendError.Failed error), it))
+  ended_for_good it error is =
+      (λ outcome after next. grind only (is, next), λ bytes. grind only is, λ command. grind only is,
+        λ commands. grind only is, λ script keys arguments. grind only is, λ kind channels. grind only is)

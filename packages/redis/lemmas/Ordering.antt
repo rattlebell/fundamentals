@@ -1,0 +1,285 @@
+-- Requests are answered in the order they were sent, and none is sent before the handshake ends.
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.rattlebell__redis.specs.Connecting use
+    Becomes, Coming, Connection, FrameStep, NextAfter, NextEvent, Outcome, Waiter, answer, answer_oldest, confirm,
+    ended, failed_connection, fails_with, goes_on_as, hello_is_due, is_no_script, is_script, refuses, request,
+    step_answered, take_array, take_frame, take_notice, take_reply, tells, told, unexpected_frame
+from Rattle.rattlebell__redis.specs.Lists use same_bytes
+from Rattle.rattlebell__redis.specs.Running use Runs, answers, goes_on
+from Rattle.rattlebell__redis.specs.Subscriptions use notice_of
+from Rattle.rattlebell__redis.specs.Transactions use progress
+from Rattle.rattlebell__redis.specs.Wire use sent
+from Rattle.rattlebell__redis.types use
+    Ended, Executed, Handshaking, LeftOpen, Script, Subscription, Transaction, TransactionOpen, Waiting,
+    connection-ConnectionError, connection-Pending, connection-Phase, connection-SendError, decode-Frame,
+    event-Event, event-RequestId, reply-Reply, reply-Reply-list-view, subscription-Notice,
+    subscription-SubscriptionKind, transaction-Progress
+from RattleGenerated.Prelude use Err, Ok, ThisTarget, ⊤
+from RattleLanguage.Options use any
+from std.Bool use false, not, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, map, map-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌≡◌
+from text.TextBytes use bytes
+
+abbrev pub id_of : Waiter → event-RequestId
+id_of (connection-Pending.Command id) = id
+id_of (Script id _) = id
+id_of (Transaction id _) = id
+id_of (Subscription id _ _) = id
+
+abbrev pub waiting : Connection → List event-RequestId
+waiting it = map id_of it.queue
+
+-- The request that an event answers.
+abbrev pub answered : event-Event → Option event-RequestId
+answered (event-Event.Reply id _) = some id
+answered (Executed id _) = some id
+answered (event-Event.Subscribed id _) = some id
+answered _ = none
+
+abbrev pub held_back : connection-Phase → List ℕ
+held_back (Handshaking _ held _) = held
+held_back _ = []
+
+-- The bytes that the caller has not taken yet, and behind them those that the handshake holds back.
+abbrev pub outgoing : Connection → List ℕ
+outgoing it = it.output ++ held_back it.phase
+
+-- An event that answers a request answers the oldest one, which then waits no more. Any other leaves them all.
+abbrev pub TakesAnswered : Option event-RequestId → (before after : List event-RequestId) → Type 0
+TakesAnswered (some id) before after = before ≡ id ∷ after
+TakesAnswered none before after = before ≡ after
+
+-- The server does not hold the script that is oldest, so its source goes out as the newest command.
+abbrev pub SendsSource : (before after : Connection) → Type 0
+SendsSource before after =
+    (id : event-RequestId) × (by_source : List (List ℕ)) × (others : List Waiter)
+    × (before.queue ≡ Script id by_source ∷ others)
+    × (after.queue ≡ others ++ [ connection-Pending.Command id ])
+    × (outgoing after ≡ outgoing before ++ sent by_source)
+
+abbrev pub HasNoScript : Connection → Type 0
+HasNoScript it = any is_script it.queue ≡ false
+
+-- What a frame does to the requests, by what comes of it. The reply that leaves a transaction open still answers the
+-- oldest one, and ends the connection.
+abbrev pub Follows : (before : Connection) → Coming → Type 0
+Follows before (goes_on_as after) =
+    (ended after.phase ≡ none)
+    × (((waiting after ≡ waiting before) × (outgoing after ≡ outgoing before)
+          × (HasNoScript before → HasNoScript after))
+        ⊎ SendsSource before after)
+Follows before (tells event after) =
+    ((ended after.phase ≡ none) × TakesAnswered (answered event) (waiting before) (waiting after)
+        × (outgoing after ≡ outgoing before) × (HasNoScript before → HasNoScript after))
+    ⊎ ((id : event-RequestId) × (others : List event-RequestId) × (answered event ≡ some id)
+        × (waiting before ≡ id ∷ others)
+        × ((error : connection-ConnectionError) × (ended after.phase ≡ some error))
+        × (waiting after ≡ []) × (outgoing after ≡ []))
+Follows _ _ = ⊤
+
+told_by_push : (kind : List ℕ) (items : List reply-Reply) (event : event-Event)
+    → notice_of kind items ≡ some (subscription-Notice.Event event) → answered event ≡ none
+told_by_push kind items event is = grind
+
+answer_follows : (oldest : Waiter) (others : List Waiter) (reply : reply-Reply) (it : Connection)
+    → it.phase ≡ connection-Phase.Ready → it.queue ≡ oldest ∷ others
+    → Follows it (answer oldest reply (record it { queue = others }))
+answer_follows (connection-Pending.Command id) others reply it ready is = inl (grind)
+answer_follows (Script id by_source) others reply it ready is = by_bool (is_no_script reply)
+    (λ no_script. rw no_script (grind, inr (id, by_source, others, is, grind, grind (append-nil))))
+    (λ held. rw held (inl (grind)))
+answer_follows (Transaction id gathering) others reply it ready is = given (progress gathering reply)
+  where
+    given : (next : Option transaction-Progress) → Follows it (elim next [
+        | some (Waiting next) ↦ goes_on_as (record it { queue = Transaction id next ∷ others })
+        | some (Ended execution) ↦ tells (Executed id execution) (record it { queue = others })
+        | some (LeftOpen execution error) ↦
+            tells (Executed id execution) (failed_connection (TransactionOpen error) (record it { queue = others }))
+        | none ↦ fails_with (unexpected_frame (record it { queue = others }))
+      ])
+    given (some (Waiting next)) = (grind, inl (grind))
+    given (some (Ended execution)) = inl (grind)
+    given (some (LeftOpen execution error)) =
+        inr (id, map id_of others, refl, grind, (TransactionOpen error, refl), refl, refl)
+    given none = tt
+answer_follows (Subscription id kind remaining) others (reply-Reply.Error error) it ready is = inl (grind)
+answer_follows (Subscription id kind remaining) others (reply-Reply.Simple _) it ready is = tt
+answer_follows (Subscription id kind remaining) others _ it ready is = grind
+
+step_follows : (steps : ℕ) (held : List ℕ) (hello hello' : Option reply-Reply) (it : Connection)
+    → it.phase ≡ Handshaking steps held hello → Follows it (step_answered steps held hello' it)
+step_follows zero held hello hello' it is = inl (grind (append-nil))
+step_follows (suc zero) held hello hello' it is = inl (grind (append-nil))
+step_follows (suc (suc left)) held hello hello' it is = (refl, inl (grind))
+
+reply_follows : (reply : reply-Reply) (it : Connection) → Follows it (take_reply reply it)
+reply_follows reply it = by_phase it.phase refl
+  where
+    in_handshake : (steps : ℕ) (held : List ℕ) (hello : Option reply-Reply)
+        → it.phase ≡ Handshaking steps held hello → (reply : reply-Reply) → Follows it (take_reply reply it)
+    in_handshake steps held hello is (reply-Reply.Error error) = rw is tt
+    in_handshake steps held hello is (reply-Reply.Map pairs) = by_bool (hello_is_due it.protocol hello)
+        (λ due.
+          let given = some (reply-Reply.Map pairs) in
+          let same : take_reply (reply-Reply.Map pairs) it ≡ step_answered steps held given it =
+            grind only (is, due) in
+          subst (Follows it) (sym same) (step_follows steps held hello given it is))
+        (λ not_due. rw (is, not_due) tt)
+    in_handshake steps held hello is (reply-Reply.Simple text) =
+        by_bool (not (hello_is_due it.protocol hello) && same_bytes text (bytes "OK"))
+          (λ ok.
+            let same : take_reply (reply-Reply.Simple text) it ≡ step_answered steps held hello it =
+              grind only (is, ok) in
+            subst (Follows it) (sym same) (step_follows steps held hello hello it is))
+          (λ not_ok. rw (is, not_ok) tt)
+    in_handshake steps held hello is _ = grind
+
+    by_queue : (queue : List Waiter) → it.queue ≡ queue → it.phase ≡ connection-Phase.Ready
+        → Follows it (answer_oldest reply it)
+    by_queue [] is ready = grind
+    by_queue (oldest ∷ others) is ready =
+        let same : answer_oldest reply it ≡ answer oldest reply (record it { queue = others }) = grind only is in
+        subst (Follows it) (sym same) (answer_follows oldest others reply it ready is)
+
+    by_phase : (phase : connection-Phase) → it.phase ≡ phase → Follows it (take_reply reply it)
+    by_phase (Handshaking steps held hello) is = in_handshake steps held hello is reply
+    by_phase connection-Phase.Ready is =
+        let same : take_reply reply it ≡ answer_oldest reply it = grind only is in
+        subst (Follows it) (sym same) (by_queue it.queue refl is)
+    by_phase (connection-Phase.Failed error) is = grind
+
+confirm_follows : (kind : subscription-SubscriptionKind) (count : ℕ) (it : Connection)
+    → it.phase ≡ connection-Phase.Ready → Follows it (confirm kind count it)
+confirm_follows kind count it ready = grind
+
+notice_follows : (notice : Option subscription-Notice) (it : Connection)
+    → ((event : event-Event) → notice ≡ some (subscription-Notice.Event event) → answered event ≡ none)
+    → Follows it (take_notice notice it)
+notice_follows notice it no_answer = grind (confirm_follows)
+
+array_follows : (items : List reply-Reply) (reply : reply-Reply) (it : Connection)
+    → Follows it (take_array items reply it)
+array_follows items reply it = grind (reply_follows reply it, notice_follows)
+
+pub frame_follows : (frame : decode-Frame) (it : Connection) → Follows it (take_frame frame it)
+frame_follows (decode-Frame.Push kind items) it =
+    notice_follows (notice_of kind items) it (told_by_push kind items)
+frame_follows (decode-Frame.Reply (reply-Reply.Array items)) it =
+    array_follows (reply-Reply-list-view items) (reply-Reply.Array items) it
+frame_follows (decode-Frame.Reply reply) it = grind (reply_follows reply it)
+
+-- A request that is taken waits behind all others, and its bytes go out behind theirs. Each way to send one is
+-- `request` with a refusal, bytes, and an entry of its own.
+pub request_follows : (bytes : List ℕ) (waits : event-RequestId → Waiter) (it : Connection)
+    → ended it.phase ≡ none → ((id : event-RequestId) → id_of (waits id) ≡ id)
+    → let (outcome, after) = request none bytes waits it in
+      (id : event-RequestId) × (outcome ≡ Ok id) × (waiting after ≡ waiting it ++ [ id ])
+      × (outgoing after ≡ outgoing it ++ bytes)
+request_follows bytes waits it open_still named = by_phase it.phase refl
+  where
+    by_phase : (phase : connection-Phase) → it.phase ≡ phase
+        → let (outcome, after) = request none bytes waits it in
+          (id : event-RequestId) × (outcome ≡ Ok id) × (waiting after ≡ waiting it ++ [ id ])
+          × (outgoing after ≡ outgoing it ++ bytes)
+    by_phase (Handshaking steps held hello) is =
+        (record { number = it.next_request }, grind only is, grind (named, map-append), grind (append_assoc))
+    by_phase connection-Phase.Ready is =
+        (record { number = it.next_request }, grind only is, grind (named, map-append), grind (append-nil))
+    by_phase (connection-Phase.Failed error) is = absurd (grind only (open_still, is))
+
+-- No byte of a request reaches the output while a step of the handshake is unanswered.
+pub request_held : (refusal : Option connection-SendError) (bytes : List ℕ) (waits : event-RequestId → Waiter)
+    (it : Connection) (steps : ℕ) (held : List ℕ) (hello : Option reply-Reply)
+    → it.phase ≡ Handshaking steps held hello
+    → ((request refusal bytes waits it).1).output ≡ it.output
+request_held (some _) _ _ _ _ _ _ _ = refl
+request_held none bytes waits it steps held hello is = grind
+
+pub frame_held : (frame : decode-Frame) (it after : Connection) (steps : ℕ) (held : List ℕ)
+    (hello : Option reply-Reply)
+    → take_frame frame it ≡ goes_on_as after → after.phase ≡ Handshaking steps held hello
+    → after.output ≡ it.output
+frame_held frame it after steps held hello is still = grind
+
+abbrev pub answered_by : Outcome → Option event-RequestId
+answered_by (Ok (some event)) = answered event
+answered_by _ = none
+
+abbrev pub InOrder : Outcome → (before after : Connection) → Type 0
+InOrder outcome before after =
+    TakesAnswered (answered_by outcome) (waiting before) (waiting after) × (outgoing after ≡ outgoing before)
+    × HasNoScript after
+
+becomes_in_order : (coming : Coming) (before : Connection) (outcome : Outcome) (after : Connection)
+    → Follows before coming → HasNoScript before → Becomes coming before outcome after
+    → ended after.phase ≡ none → InOrder outcome before after
+becomes_in_order (goes_on_as next) before outcome after (_, inl (same, sends, scripts)) no_script comes _ =
+    grind only (same, sends, comes, scripts no_script)
+becomes_in_order (goes_on_as next) before outcome after (_, inr (_, _, _, is, _, _)) no_script _ _ =
+    absurd (grind only (no_script, is))
+becomes_in_order (tells event next) before outcome after (inl (_, takes, sends, scripts)) no_script comes _ =
+    grind only (takes, sends, comes, scripts no_script)
+becomes_in_order (tells event next) before outcome after (inr (_, _, _, _, (_, is_ended), _, _)) _ comes sound =
+    absurd (grind only (is_ended, comes, sound))
+becomes_in_order (fails_with error) before outcome after _ _ comes sound = absurd (grind only (comes, sound))
+becomes_in_order (refuses _) before outcome after _ _ (_, _, _, comes) sound = absurd (grind only (comes, sound))
+
+goes_still : (coming : Coming) (before : Connection) (outcome : Outcome) (after : Connection)
+    → Follows before coming → Becomes coming before outcome after → none ≡ told outcome
+    → ended after.phase ≡ none
+goes_still (goes_on_as _) _ _ _ (still, _) comes _ = grind only (still, comes)
+goes_still (tells _ _) _ _ _ _ comes is = absurd (grind only (comes, is))
+goes_still (fails_with _) _ _ _ _ comes is = absurd (grind only (comes, is))
+goes_still (refuses _) _ _ _ _ (_, _, comes, _) is = absurd (grind only (comes, is))
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  step_goes_still : {before after : Connection} → FrameStep before none after → ended after.phase ≡ none
+  step_goes_still (Err _, _, _, step) = absurd (grind only step)
+  step_goes_still (Ok none, _, _, step) = absurd (grind only step)
+  step_goes_still {after = after} (Ok (some frame), here, _, (came, comes, is)) =
+      goes_still (take_frame frame here) here came after (frame_follows frame here) comes is
+
+  -- A step that answers nothing yet counts as one that tells no event.
+  abbrev so_far : Option Outcome → Outcome
+  so_far (some outcome) = outcome
+  so_far none = Ok none
+
+  so_far_told : (came : Outcome) → so_far (told came) ≡ came
+  so_far_told (Ok none) = refl
+  so_far_told (Ok (some _)) = refl
+  so_far_told (Err _) = refl
+
+  step_in_order : {before after : Connection} {outcome : Option Outcome} → HasNoScript before
+      → FrameStep before outcome after → ended after.phase ≡ none → InOrder (so_far outcome) before after
+  step_in_order _ (Err _, _, _, step) sound = absurd (grind only (step, sound))
+  step_in_order no_script (Ok none, _, (_, _, same, _), step) _ = grind only (step, same, no_script)
+  step_in_order {after = after} no_script (Ok (some frame), here, (_, _, same, _), (came, comes, is)) sound =
+      let follows = frame_follows frame here in
+      let still : HasNoScript here = grind only (same, no_script) in
+      grind only (becomes_in_order (take_frame frame here) here came after follows still comes sound, same, is,
+        so_far_told came)
+
+  run_in_order : {before after : Connection} {outcome : Outcome} → HasNoScript before
+      → Runs FrameStep before outcome after → ended after.phase ≡ none → InOrder outcome before after
+  run_in_order no_script (answers step) sound = step_in_order no_script step sound
+  run_in_order no_script (goes_on step later) sound =
+      let first = step_in_order no_script step (step_goes_still step) in
+      grind only (first, run_in_order first.2 later sound)
+
+  -- Where no script waits, an event answers the oldest request or none, and nothing else is sent. `ready` holds an
+  -- event only in a new connection whose handshake has no step, until that event is told.
+  pub answers_in_order : {before after : Connection} {outcome : Outcome} → HasNoScript before → before.ready ≡ none
+      → NextEvent before outcome after → ended after.phase ≡ none → InOrder outcome before after
+  answers_in_order {before = before} {after = after} {outcome = outcome} no_script none_ready next sound =
+      by_phase (ended before.phase) before.ready refl none_ready next
+    where
+      by_phase : (failed : Option connection-ConnectionError) (ready : Option event-Event)
+          → ended before.phase ≡ failed → ready ≡ none → NextAfter failed ready before outcome after
+          → InOrder outcome before after
+      by_phase (some _) _ is _ next = absurd (grind only (is, next, sound))
+      by_phase none (some _) _ is _ = absurd (grind only is)
+      by_phase none none _ _ run = run_in_order no_script run sound
