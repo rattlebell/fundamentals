@@ -5,8 +5,8 @@ keeps each part as written and refuses what the RFC does not take, `Url` shows i
 `Url::join` resolves a reference by section 5.2. Percent-encoding over named sets, and the pairs of a form-encoded
 query, come with it. Bad input is an `Err`, never a panic, and no function does IO.
 
-Every function is total, and every public one states what it returns; `bell check` proves both, as [Proofs](#proofs)
-says.
+Every function is total, and every public one states what it returns; `bell check` proves both, as
+[What is proven](#what-is-proven) says.
 
 ## Example
 
@@ -76,7 +76,7 @@ assert_eq!(parse("http://a b/"), Err(ParseError::InvalidByte { part: Part::Host,
   access rule.
 - `form_decode` refuses a bad escape and a name or value that is not UTF-8, where WHATWG keeps the bytes.
 
-## Proofs
+## What is proven
 
 `bell check` accepts the package, without an axiom and without an unproven part. What that shows:
 
@@ -87,20 +87,21 @@ assert_eq!(parse("http://a b/"), Err(ParseError::InvalidByte { part: Part::Host,
   for the one of its name under `src/`.
 - **A `Url` is what its text reads as.** The text of a `Url`, parsed or joined, parses back to that `Url`. The clause
   `reads_back` of `parse`, `join`, and each method hands this to the proofs of a caller.
-- **Laws a caller can cite**, in `lemmas/`. These names stay; any other lemma there is a step of a proof and may change:
-  - `Percent.decoded_encoded` and `form_decoded_encoded`: decoding gives back the bytes that were encoded, also where
-    `form_decode` reads what `QueryComponent` wrote.
-  - `Percent.segment_fits` and `component_fits`: a `PathSegment` text fits a path and has no `/`, `?`, or `#`; a
+- **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
+  `Rattle.rattlebell__url.specs.Lemmas.Laws`:
+  - `percent_decode_of_encode` and `form_decode_of_component`: decoding gives back the bytes that were encoded, also
+    where `form_decode` reads what `QueryComponent` wrote.
+  - `segment_fits` and `component_fits`: a `PathSegment` text fits a path and has no `/`, `?`, or `#`; a
     `QueryComponent` text fits a query and has no `&`, `=`, `+`, or `#`.
-  - `Percent.utf8_bytes`: the bytes of a UTF-8 text are bytes, which the laws of `Percent` ask of a `&str`.
-  - `Form.decoded_encoded` and `encoded_fits`: `form_decode` gives back the pairs that `form_encode` wrote, and their
-    text fits a query.
-  - `Url.shows_its_text` and `same_text`: a parsed `Url` shows the text it was read from, and two `Url` values with one
-    text are equal.
-  - `Valid.parts`: what each part of a `Url` holds.
-  - `Graphic.shown_graphic`: the text of a `Url` is graphic ASCII, with no space and no line break.
-  - `Resolve.joined_scheme`: `join` takes the scheme of the reference, else that of the base.
-  - `DotSegments.no_dots_left`: what section 5.2.4 leaves of a path has no `.` or `..` segment.
+  - `utf8_bytes`: the bytes of a UTF-8 text are bytes, which the four laws above ask of a `&str`.
+  - `form_decode_of_encode` and `form_fits`: `form_decode` gives back the pairs that `form_encode` wrote, and their text
+    fits a query.
+  - `shows_its_text` and `same_text`: a parsed `Url` shows the text it was read from, and two `Url` values with one text
+    are equal.
+  - `parts`: what each part of a `Url` holds.
+  - `shown_graphic`: the text of a `Url` is graphic ASCII, with no space and no line break.
+  - `joined_scheme`: `join` takes the scheme of the reference, else that of the base.
+  - `no_dots_left`: what section 5.2.4 leaves of a path has no `.` or `..` segment.
 
 What it does not show:
 
