@@ -2,6 +2,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌/◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Text.Str use past_one, test_append, test_out
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself
 from Rattle.core.specs.Lemmas.Traits.Listing use place_from
 from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
 from Rattle.core.specs.Numbers.Decimal use of_integer, of_natural
@@ -11,10 +12,9 @@ from Rattle.core.specs.Numbers.Int use signed, unsigned
 from Rattle.core.specs.Text.Char use is_ascii_digit
 from Rattle.core.specs.Text.Str use is_utf8
 from Rattle.core.specs.Text.Utf8 use AreScalars, encode, encode_all
-from Rattle.core.specs.Traits.Cmp use list_eq
 from Rattle.rattlebell__hex.specs use AllBytes, encoded
 from Rattle.rattlebell__postgres.specs.Bytes use
-    capped_length, nullable, read_behind_length, read_into, read_nullable, read_signed, read_then, written_signed
+    capped, nullable, read_behind_length, read_into, read_nullable, read_signed, read_then, written_signed
 from Rattle.rattlebell__postgres.specs.Calendar use Counted, IsDay, IsMoment, dates, instants, of_text, to_text
 from Rattle.rattlebell__postgres.specs.Decimals use digits_below, group_at, is_numeric, shown_numeric
 from Rattle.rattlebell__postgres.specs.Lemmas.Calendar use
@@ -24,13 +24,13 @@ from Rattle.rattlebell__postgres.specs.Lemmas.Decimals use
 from Rattle.rattlebell__postgres.specs.Lemmas.Scalars use
     HoldsUpTo, ascii_digits, ascii_grouped, ascii_utf8, big_length, big_read, bytea_text_read, encoded_ascii,
     fixed_read, float_text_read, integer_text_read, is_ascii_text, jsonb_binary_read, natural_digits, signed_read,
-    text_read, unsigned_read, uuid_text_read
+    size_read, text_read, unsigned_read, uuid_text_read
 from Rattle.rattlebell__postgres.specs.Lemmas.Texts use cut_first, next_piece
 from Rattle.rattlebell__postgres.specs.Lemmas.Types use element_of_array
 from Rattle.rattlebell__postgres.specs.Lemmas.Values use
     element_found, escaped_character, is_checked, is_end, items_behind, other_text, shape_of, some_piece
 from Rattle.rattlebell__postgres.specs.Scalars use
-    bytea_text, float_by, float_text, integer_of_text, is_infinite, uuid_groups, uuid_text
+    bytea_text, float_by, float_text, integer_of_text, is_infinite, utf8, uuid_groups, uuid_text
 from Rattle.rattlebell__postgres.specs.Texts use and_then, are_digits, cut_at, pieces, with_first
 from Rattle.rattlebell__postgres.specs.Types use array_of, read_as
 from Rattle.rattlebell__postgres.specs.Values use
@@ -155,17 +155,19 @@ numeric_utf8 (numeric-Kind.Finite decimal) =
 abbrev ReadsText : {A : Type 0} → (List ℕ → Result A decode_error-DecodeErrorKind) → Type 0
 ReadsText {A} read = (text : List ℕ) (value : A) → read text ≡ Ok value → is_utf8 text ≡ true
 
-integers_utf8 : (bits : ℕ) → ReadsText (integer_of_text bits)
-integers_utf8 bits text _ is =
+checks_first : {A : Type 0} (next : List ℕ → Result A decode_error-DecodeErrorKind)
+    → ReadsText λ text. and_then (utf8 text) next
+checks_first next text _ is =
     by_bool (is_utf8 text) (λ valid. valid) (λ broken. absurd (grind only (is, broken)))
+
+integers_utf8 : (bits : ℕ) → ReadsText (integer_of_text bits)
+integers_utf8 bits = checks_first _
 
 floats_utf8 : (format : Format) → ReadsText (float_by (float_of format) is_infinite)
-floats_utf8 format text _ is =
-    by_bool (is_utf8 text) (λ valid. valid) (λ broken. absurd (grind only (is, broken)))
+floats_utf8 format = checks_first _
 
 counts_utf8 : (counted : Counted) → ReadsText (of_text counted)
-counts_utf8 counted text _ is =
-    by_bool (is_utf8 text) (λ valid. valid) (λ broken. absurd (grind only (is, broken)))
+counts_utf8 counted = checks_first _
 
 -- A NULL has no form.
 abbrev IfWritten : (List ℕ → Type 0) → Option (List ℕ) → Type 0
@@ -319,11 +321,9 @@ nullable_back none rest _ =
     ap (λ it. read_then (read_into it (signed 32)) read_behind_length) (unsigned_read 4 (2 ^ 32 - 1) rest omega)
 nullable_back (some value) rest short =
     let long = length value in
-    let capped : capped_length long ≡ long = grind only short in
+    let whole : capped long ≡ long = grind only short in
     let read : read_signed 4 32 (nullable (some value) ++ rest) ≡ some (pos long, value ++ rest) =
-      ap (λ it. read_signed 4 32 (big_endian 4 it ++ value ++ rest)) capped
-      ∙ ap (λ it. read_into it (signed 32)) (unsigned_read 4 long (value ++ rest) (omega only short))
-      ∙ grind only short in
+      ap (λ it. read_signed 4 32 (big_endian 4 it ++ value ++ rest)) whole ∙ size_read long (value ++ rest) short in
     ap (λ it. read_then it read_behind_length) read
       ∙ grind only (take-append_of_le long value rest, take_of_length-le value, drop-append_of_le long value rest,
         drop-length value, length-append value rest)
@@ -346,8 +346,8 @@ four_bytes (first ∷ rest) =
   where
     at_least : (value : Option (List ℕ)) → 4 ≤ length (nullable value)
     at_least none = omega only (big_length 4 (2 ^ 32 - 1))
-    at_least (some value) = omega only (length-append (big_endian 4 (capped_length (length value))) value,
-      big_length 4 (capped_length (length value)))
+    at_least (some value) =
+        omega only (length-append (big_endian 4 (capped (length value))) value, big_length 4 (capped (length value)))
 
 int4_back : (it : ℤ) (rest : List ℕ) → IsWithin (2 ^ 31 - 1) it
     → read_signed 4 32 (written_signed 4 32 it ++ rest) ≡ some (it, rest)
@@ -395,8 +395,8 @@ array_binary_back it (whole, sizes, carried) =
     let null = cond (any is_null it.elements) 1 0 in
     let oid = big_endian 4 it.element_type.oid ++ dimensions in
     let flag = big_endian 4 null ++ oid in
-    let count_read = small_read (length it.dimensions) flag (omega only few) in
-    let null_read = small_read null oid (grind only) in
+    let count_read = size_read (length it.dimensions) flag (omega only few) in
+    let null_read = size_read null oid (grind only) in
     let oid_read = unsigned_read 4 it.element_type.oid dimensions (known_type it.element_type has_array) in
     let dimensions_read = dimensions_back it.dimensions elements sizes in
     let elements_read = elements_back it.element_type it.elements (owned it whole) carried in
@@ -404,10 +404,6 @@ array_binary_back it (whole, sizes, carried) =
       grind only (count_read, null_read, oid_read, dimensions_read, few, append_assoc) in
     let count : count_elements it.dimensions ≡ some (length it.elements) = counted ∙ ap some (length-map _ _) in
     grind only (header, count, four_bytes it.elements, elements_read, array_read_back it whole)
-  where
-    small_read : (n : ℕ) (rest : List ℕ) → n < 2 ^ 31 → read_signed 4 32 (big_endian 4 n ++ rest) ≡ some (pos n, rest)
-    small_read n rest small =
-        ap (λ it. read_into it (signed 32)) (unsigned_read 4 n rest (omega only small)) ∙ grind only small
 
 -- ---- The text form of an array, read back
 
@@ -861,10 +857,6 @@ all_from_one : (dimensions : List array-Dimension)
 all_from_one [] _ = refl
 all_from_one (first ∷ rest) ones = grind only (all_from_one rest, ones)
 
-equal_lists : (list : List ℤ) → list_eq eqb_ℤ list list ≡ true
-equal_lists [] = refl
-equal_lists (_ ∷ rest) = grind only (equal_lists rest)
-
 -- What stands before the elements is cut off, and says the dimensions together with the lengths of the braces.
 bounds_split : (dimensions : List array-Dimension) (elements : List Scalar) → 1 ≤ length dimensions
     → all (λ it. leb_ℤ (pos 1) it.length) dimensions ≡ true → all is_dimension dimensions ≡ true
@@ -885,7 +877,7 @@ bounds_split (first ∷ others) elements _ some_item fits sizes =
         let cut : cut_at 61 ((bounds ++ [ 61 ]) ++ items) ≡ some (bounds, items) =
           ap (cut_at 61) (append_assoc bounds [ 61 ] items) ∙ cut_first 61 bounds items free in
         (some dimensions, grind only (shown, cut, read),
-          grind only (equal_lists (map (λ it. it.length) dimensions)),
+          grind only (list_eq_itself eqb_ℤ (map (λ it. it.length) dimensions) λ _. grind),
           ap (λ it. is_utf8 (cond it (bounds ++ [ 61 ]) [])) shown ∙ test_append bounds [ 61 ] valid refl))
       (λ hidden.
         (none, grind only hidden, ap some (all_from_one dimensions hidden),
