@@ -1,0 +1,203 @@
+-- Where the bytes of a stream are cut does not matter to a connection.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.rattlebell__tls.specs.Codes use content_types, message_kinds, of_code
+from Rattle.rattlebell__tls.specs.Lemmas.Cases use by_list, by_option, by_result
+from Rattle.rattlebell__tls.specs.Lemmas.Shrinking use by_front, message_took
+from Rattle.rattlebell__tls.specs.Records use
+    Answer, Content, Front, Inbound, Next, NextRecord, Turn, between_messages, fragment_of, front, keys_for, longest,
+    next_message, opened, plain, read_alert, received_from, record_of, sealed, waits
+from Rattle.rattlebell__tls.specs.Running use answers, goes_on
+from Rattle.rattlebell__tls.specs.Wire use message_header
+from Rattle.rattlebell__tls.types use
+    error-TlsError, inbound-Received, messages-HandshakeMessage, record-ContentType, record-Protection
+from Rattle.rattlebell__tls_keys.specs use TrafficKeys
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb, leb, ltb
+from native.List use drop, drop-append_of_le, length, length-append, take, take-append_of_le
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (more : List ℕ) where
+  -- A direction with `more` behind the bytes that are not read yet.
+  abbrev pub extended : Inbound → Inbound
+  extended inbound = record inbound { unread = inbound.unread ++ more }
+
+  -- ---- One record
+
+  abbrev more_front : Front → Front
+  more_front (plain kind content rest) = plain kind content (rest ++ more)
+  more_front (sealed keys header fragment rest) = sealed keys header fragment (rest ++ more)
+  more_front it = it
+
+  fragment_more : (kind : record-ContentType) (keys : Option TrafficKeys) (header fragment rest : List ℕ)
+      → fragment_of kind keys header fragment (rest ++ more) ≡ more_front (fragment_of kind keys header fragment rest)
+  fragment_more _ none _ _ _ = refl
+  fragment_more _ (some _) _ _ _ = refl
+
+  -- A record that is whole stays the same.
+  record_more : (protection : record-Protection) (code size : ℕ) (header rest : List ℕ)
+      → (record_of protection code size header rest ≡ waits → ⊥)
+      → record_of protection code size header (rest ++ more) ≡ more_front (record_of protection code size header rest)
+  record_more protection code size header rest no_wait =
+      by_option (of_code content_types code) (λ is. rw is refl) λ kind is_kind.
+      by_option (keys_for protection kind) (λ is. rw (is_kind, is) refl) λ keys is_keys.
+      by_bool (ltb (longest keys) size) (λ is. rw (is_kind, is_keys, is) refl) λ fits.
+      by_bool (leb size (length rest))
+        (λ is.
+          let whole : leb size (length (rest ++ more)) ≡ true = grind (length-append rest more, is) in
+          let inside : size ≤ length rest = grind only is in
+          let front_same = take-append_of_le size rest more inside in
+          let rest_same = drop-append_of_le size rest more inside in
+          rw (is_kind, is_keys, fits, is, whole, front_same, rest_same)
+            (fragment_more kind keys header (take size rest) (drop size rest)))
+        (λ is. absurd (no_wait (rw (is_kind, is_keys, fits, is) refl)))
+
+  front_more : (protection : record-Protection) (unread : List ℕ) → (front protection unread ≡ waits → ⊥)
+      → front protection (unread ++ more) ≡ more_front (front protection unread)
+  front_more _ [] no_wait = absurd (no_wait refl)
+  front_more _ (_ ∷ []) no_wait = absurd (no_wait refl)
+  front_more _ (_ ∷ _ ∷ []) no_wait = absurd (no_wait refl)
+  front_more _ (_ ∷ _ ∷ _ ∷ []) no_wait = absurd (no_wait refl)
+  front_more _ (_ ∷ _ ∷ _ ∷ _ ∷ []) no_wait = absurd (no_wait refl)
+  front_more protection (code ∷ major ∷ minor ∷ high ∷ low ∷ rest) no_wait =
+      record_more protection code _ [ code, major, minor, high, low ] rest no_wait
+
+  reads_more : (before after : Inbound) (content : Result (Option Content) error-TlsError)
+      → NextRecord before content after → (content ≡ Ok none → ⊥)
+      → NextRecord (extended before) content (extended after)
+  reads_more before after content reads no_wait =
+      let stays = front_more before.protection before.unread in
+      by_front (front before.protection before.unread)
+        (λ is. absurd (no_wait ((rw is at reads).0)))
+        (λ _ is.
+          let (says, leaves) = rw is at reads in
+          rw (stays (λ other. grind only (is, other)), is) (says, ap extended leaves))
+        (λ _ _ _ is.
+          let (says, leaves) = rw is at reads in
+          rw (stays (λ other. grind only (is, other)), is) (says, ap extended leaves))
+        (λ _ _ _ _ is.
+          let (used, answer, opens, says, leaves) = rw is at reads in
+          rw (stays (λ other. grind only (is, other)), is) (used, answer, opens, says, ap extended leaves))
+
+  -- ---- One turn, and all of them
+
+  message_more : (before : Inbound) → ((next_message (extended before)).0 ≡ (next_message before).0)
+      × ((next_message (extended before)).1 ≡ extended (next_message before).1)
+  message_more before =
+      by_option (message_header before.messages) (λ is. rw is (refl, refl)) λ (code, size) is_header.
+      by_option (of_code message_kinds code) (λ is. rw (is_header, is) (refl, refl)) λ kind is_kind.
+      by_bool (ltb before.max_message_len size) (λ is. rw (is_header, is_kind, is) (refl, refl))
+        (λ fits. rw (is_header, is_kind, fits) (refl, refl))
+
+  abbrev extended_too : Option Answer × Inbound → Option Answer × Inbound
+  extended_too it = (it.0, extended it.1)
+
+  says_more : (content : Result (Option Content) error-TlsError) (behind : Inbound)
+      → received_from content (extended behind) ≡ extended_too (received_from content behind)
+  says_more (Err _) _ = refl
+  says_more (Ok none) _ = refl
+  says_more (Ok (some (record-ContentType.Handshake, []))) _ = refl
+  says_more (Ok (some (record-ContentType.Handshake, _ ∷ _))) _ = refl
+  says_more (Ok (some (record-ContentType.ChangeCipherSpec, _))) _ = refl
+  says_more (Ok (some (record-ContentType.Alert, _))) _ = refl
+  says_more (Ok (some (record-ContentType.ApplicationData, _))) _ = refl
+
+  turn_more_by : (message : Result (Option messages-HandshakeMessage) error-TlsError) (before after : Inbound)
+      (answer : Option Answer) → (next_message before).0 ≡ message → Turn before answer after
+      → (answer ≡ some (Ok none) → ⊥) → Turn (extended before) answer (extended after)
+  turn_more_by (Err _) before after _ is turn _ =
+      let (says, leaves) = rw is at turn in
+      let (same, left_same) = message_more before in
+      rw (same ∙ is) (says, ap extended leaves ∙ sym left_same)
+  turn_more_by (Ok (some _)) before after _ is turn _ =
+      let (says, leaves) = rw is at turn in
+      let (same, left_same) = message_more before in
+      rw (same ∙ is) (says, ap extended leaves ∙ sym left_same)
+  turn_more_by (Ok none) before after answer is turn no_wait =
+      let (content, behind, reads, says) = rw is at turn in
+      let (same, left_same) = message_more before in
+      let waits_not : content ≡ Ok none → ⊥ = λ none. no_wait
+            (ap (λ it. it.0) says ∙ ap (λ it. (received_from it behind).0) none) in
+      rw (same ∙ is) (content, extended behind,
+        subst (λ left. NextRecord left content (extended behind)) (sym left_same)
+          (reads_more (next_message before).1 behind content reads waits_not),
+        ap extended_too says ∙ sym (says_more content behind))
+
+  turn_more : (before after : Inbound) (answer : Option Answer) → Turn before answer after
+      → (answer ≡ some (Ok none) → ⊥) → Turn (extended before) answer (extended after)
+  turn_more before after answer = turn_more_by (next_message before).0 before after answer refl
+
+  -- What arrived whole is the same, whatever follows it.
+  pub next_more : {before after : Inbound} {answer : Answer} → Next before answer after → (answer ≡ Ok none → ⊥)
+      → Next (extended before) answer (extended after)
+  next_more {before = before} {after = after} {answer = answer} (answers turn) no_wait =
+      answers (turn_more before after (some answer) turn (λ is. no_wait (grind only is)))
+  next_more {before = before} (goes_on {between = between} turn later) no_wait =
+      goes_on (turn_more before between none turn (λ is. grind only is)) (next_more later no_wait)
+
+-- Nothing more arrives where the bytes end within a record and those of the messages within a message.
+abbrev pub Waits : Inbound → Type 0
+Waits inbound = ((next_message inbound).0 ≡ Ok none) × (front inbound.protection inbound.unread ≡ waits)
+
+is_something : (behind : Inbound) (received : inbound-Received) → Ok none ≡ between_messages behind received → ⊥
+is_something behind received is = by_list behind.messages
+    (λ none. grind only (rw none at is)) (λ _ _ some. grind only (rw some at is))
+
+no_content : (content : Result (Option Content) error-TlsError) (behind after : Inbound)
+    → (some (Ok none), after) ≡ received_from content behind → content ≡ Ok none
+no_content (Err _) _ _ says = absurd (grind only (ap (λ it. it.0) says))
+no_content (Ok none) _ _ _ = refl
+no_content (Ok (some (record-ContentType.Handshake, []))) _ _ says = absurd (grind only (ap (λ it. it.0) says))
+no_content (Ok (some (record-ContentType.Handshake, _ ∷ _))) _ _ says = absurd (grind only (ap (λ it. it.0) says))
+no_content (Ok (some (record-ContentType.ChangeCipherSpec, text))) _ _ says =
+    by_bool (list_eq eqb text [ 1 ])
+      (λ is. absurd (grind only (rw is at (ap (λ it. it.0) says))))
+      (λ is. absurd (grind only (rw is at (ap (λ it. it.0) says))))
+no_content (Ok (some (record-ContentType.Alert, text))) behind _ says = by_result (read_alert text)
+    (λ received is. absurd (is_something behind received (grind only (rw is at (ap (λ it. it.0) says)))))
+    (λ _ is. absurd (grind only (rw is at (ap (λ it. it.0) says))))
+no_content (Ok (some (record-ContentType.ApplicationData, text))) behind _ says =
+    absurd (is_something behind (inbound-Received.Data text) (grind only (ap (λ it. it.0) says)))
+
+waits_by : (message : Result (Option messages-HandshakeMessage) error-TlsError) (before after : Inbound)
+    → (next_message before).0 ≡ message → Turn before (some (Ok none)) after → (after ≡ before) × Waits before
+waits_by (Err _) _ _ is turn = absurd (grind only ((rw is at turn).0))
+waits_by (Ok (some _)) _ _ is turn = absurd (grind only ((rw is at turn).0))
+waits_by (Ok none) before after is turn =
+    let (content, behind, reads, says) = rw is at turn in
+    let left_same : (next_message before).1 ≡ before = rw is at (message_took before) in
+    let nothing = subst (λ it. NextRecord before it behind)
+          (no_content content behind after says)
+          (subst (λ left. NextRecord left content behind) left_same reads) in
+    let is_after : after ≡ behind =
+          ap (λ it. it.1) (says ∙ ap (λ it. received_from it behind) (no_content content behind after says)) in
+    by_front (front before.protection before.unread)
+      (λ none. (is_after ∙ (rw none at nothing).1, (is, none)))
+      (λ _ other. absurd (grind only ((rw other at nothing).0)))
+      (λ _ _ _ other. absurd (grind only ((rw other at nothing).0)))
+      (λ _ _ _ _ other.
+        let (_, answer, _, says, _) = rw other at nothing in
+        absurd (by_result (opened answer) (λ _ is. grind only (rw is at says)) (λ _ is. grind only (rw is at says))))
+
+-- A direction that gives nothing more is left as it is.
+pub next_waits : {before after : Inbound} {answer : Answer} → Next before answer after → answer ≡ Ok none → Waits after
+next_waits {after = after} (answers {before = before} turn) is =
+    let (same, idle) = waits_by (next_message before).0 before after refl
+          (subst (λ it. Turn before (some it) after) is turn) in
+    subst Waits (sym same) idle
+next_waits (goes_on _ later) is = next_waits later is
+
+-- A direction that waits goes on, once more bytes come, as if they had been there from the start.
+pub next_then : (more : List ℕ) {before between after : Inbound} {given answer : Answer} → Next before given between
+    → given ≡ Ok none → Next (extended more between) answer after → Next (extended more before) answer after
+next_then more {before = before} {between = between} {after = after} {answer = answer} (answers turn) is later =
+    let same = (waits_by (next_message before).0 before between refl
+          (subst (λ it. Turn before (some it) between) is turn)).0 in
+    subst (λ it. Next (extended more it) answer after) same later
+next_then more {before = before} (goes_on {between = between} turn first) is later =
+    goes_on (turn_more more before between none turn (λ is. grind only is)) (next_then more first is later)

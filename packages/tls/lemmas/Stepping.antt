@@ -1,0 +1,98 @@
+-- The cases of a step of a connection: what holds of each connection that the step can leave holds of the one that it
+-- leaves.
+
+from Prim.Native.Nat use suc, ℕ, ◌-◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.rattlebell__tls.specs.Connections use
+    Client, Takes, TakesAnyMessage, TakesAt, TakesStep, count_empty_record, count_message, follow_message,
+    is_handshaking, take_later_message, updated_client, without_empty_records
+from Rattle.rattlebell__tls.specs.Lemmas.Cases use by_result
+from Rattle.rattlebell__tls.specs.Messages use is_kind, read_key_update, read_message
+from Rattle.rattlebell__tls.specs.Records use ended_inbound, update_inbound
+from Rattle.rattlebell__tls.types use
+    error-TlsError, handshake-Handshake, handshake-Phase, inbound-Received, message_kind-MessageKind,
+    messages-HandshakeMessage, messages-KeyUpdate
+from RattleGenerated.Prelude use Result, ThisTarget
+from native.Bool use leb, ltb
+from std.Bool use false, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+
+mod _ {ℓ} (Holds : Client → Type ℓ) where
+  pub counting_by : (client : Client) → Holds client
+      → (leb client.limits.max_empty_records client.empty_records ≡ false
+        → Holds (record client { empty_records = suc client.empty_records }))
+      → Holds (count_empty_record client).1
+  counting_by client stays counts = by_bool (leb client.limits.max_empty_records client.empty_records)
+      (λ is. rw is stays) (λ is. rw is (counts is))
+
+  pub counted_by : (message : messages-HandshakeMessage) (client : Client) → Holds client
+      → Holds (record client { owed_key_updates = client.owed_key_updates - 1 })
+      → (leb client.limits.max_messages_between_data client.messages_since_data ≡ false
+        → Holds (record client { messages_since_data = suc client.messages_since_data }))
+      → Holds (count_message message client).1
+  counted_by message client stays owed counts =
+      by_bool (is_kind message_kind-MessageKind.KeyUpdate message && ltb 0 client.owed_key_updates) (λ is. rw is owed)
+        λ no. by_bool (leb client.limits.max_messages_between_data client.messages_since_data)
+          (λ is. rw (no, is) stays) (λ is. rw (no, is) (counts is))
+
+  following_by : (message : messages-HandshakeMessage) (client : Client) → Holds client
+      → ((update : messages-KeyUpdate) → Holds (updated_client update client)) → Holds (follow_message message client).1
+  following_by message client stays updates =
+      by_bool (is_kind message_kind-MessageKind.NewSessionTicket message) (λ is. rw is stays) λ no.
+      by_result (read_message message_kind-MessageKind.KeyUpdate read_key_update message)
+        (λ update is. rw (no, is) (by_result (update_inbound client.inbound).0
+          (λ _ ends. rw ends (updates update)) (λ _ ends. rw ends stays)))
+        (λ _ is. rw (no, is) stays)
+
+  -- A message after the handshake is counted, and then a KeyUpdate changes the keys.
+  pub later_by : (message : messages-HandshakeMessage) (client : Client) → Holds (count_message message client).1
+      → ((update : messages-KeyUpdate) → Holds (updated_client update (count_message message client).1))
+      → Holds (take_later_message message client).1
+  later_by message client stays updates = by_result (count_message message client).0
+      (λ _ is. rw is (following_by message (count_message message client).1 stays updates)) (λ _ is. rw is stays)
+
+  mod _ ⦃this_target : ThisTarget⦄ where
+    pub phase_by : (phase : handshake-Phase) (message : messages-HandshakeMessage) (before after : Client)
+        (result : Result (Unit {0}) error-TlsError) → TakesAt phase message before result after
+        → ((state : handshake-Handshake) → TakesStep state message before result after → Holds after)
+        → Holds (take_later_message message before).1 → Holds after
+    phase_by (handshake-Phase.Handshaking state) _ _ _ _ takes steps _ = steps state takes
+    phase_by (handshake-Phase.Connected _) _ _ _ _ takes _ later = rw (ap (λ it. it.1) takes) later
+    phase_by (handshake-Phase.Aborted _) _ _ _ _ takes _ later = rw (ap (λ it. it.1) takes) later
+
+    pub takes_by : (received : inbound-Received) (before after : Client) (result : Result (Unit {0}) error-TlsError)
+        → Takes received before result after
+        → ((message : messages-HandshakeMessage) → received ≡ inbound-Received.Message message
+          → TakesAnyMessage message (without_empty_records before) result after → Holds after)
+        → Holds before → Holds (count_empty_record before).1
+        → ((content : List ℕ) → is_handshaking before ≡ false → Holds (record before {
+            empty_records = 0; messages_since_data = 0; plaintext = before.plaintext ++ content }))
+        → (is_handshaking before ≡ false → Holds (record before { inbound = ended_inbound before.inbound }))
+        → Holds after
+    takes_by (inbound-Received.Message message) _ _ _ takes messages _ _ _ _ = messages message refl takes
+    takes_by (inbound-Received.Data []) before _ _ takes _ stays counts _ _ = by_bool (is_handshaking before)
+        (λ is. rw (ap (λ it. it.1) (rw is at takes)) stays) (λ is. rw (ap (λ it. it.1) (rw is at takes)) counts)
+    takes_by (inbound-Received.Data (first ∷ later)) before _ _ takes _ stays _ grows _ =
+        by_bool (is_handshaking before) (λ is. rw (ap (λ it. it.1) (rw is at takes)) stays)
+          (λ is. rw (ap (λ it. it.1) (rw is at takes)) (grows (first ∷ later) is))
+    takes_by inbound-Received.ChangeCipherSpec before _ _ takes _ stays counts _ _ = by_bool (is_handshaking before)
+        (λ is. rw (ap (λ it. it.1) (rw is at takes)) counts) (λ is. rw (ap (λ it. it.1) (rw is at takes)) stays)
+    takes_by inbound-Received.UserCanceled _ _ _ takes _ _ counts _ _ = rw (ap (λ it. it.1) takes) counts
+    takes_by inbound-Received.CloseNotify before _ _ takes _ stays _ _ ends = by_bool (is_handshaking before)
+        (λ is. rw (ap (λ it. it.1) (rw is at takes)) stays) (λ is. rw (ap (λ it. it.1) (rw is at takes)) (ends is))
+
+-- Neither direction takes part in the counting.
+pub counted_inbound : (message : messages-HandshakeMessage) (client : Client)
+    → (count_message message client).1.inbound ≡ client.inbound
+counted_inbound message client = counted_by (λ it. it.inbound ≡ client.inbound) message client refl refl (λ _. refl)
+
+pub counted_outbound : (message : messages-HandshakeMessage) (client : Client)
+    → (count_message message client).1.outbound ≡ client.outbound
+counted_outbound message client = counted_by (λ it. it.outbound ≡ client.outbound) message client refl refl (λ _. refl)
+
+pub later_phase : (message : messages-HandshakeMessage) (client : Client)
+    → (take_later_message message client).1.phase ≡ client.phase
+later_phase message client =
+    let same = counted_by (λ it. it.phase ≡ client.phase) message client refl refl (λ _. refl) in
+    later_by (λ it. it.phase ≡ client.phase) message client same (λ _. same)

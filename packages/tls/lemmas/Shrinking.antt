@@ -1,0 +1,325 @@
+-- Each thing that arrives takes bytes off those that are held, so the bytes of one call come to an end.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.rattlebell__tls.specs.Codes use content_types, message_kinds, of_code
+from Rattle.rattlebell__tls.specs.Connections use
+    Client, Takes, count_message, take_later_message, updated_client, without_empty_records
+from Rattle.rattlebell__tls.specs.Handshakes use AgreesOnKeys, Connects, TakesHello, TakesMessage, agreed
+from Rattle.rattlebell__tls.specs.Lemmas.Cases use by_list, by_option, by_result
+from Rattle.rattlebell__tls.specs.Lemmas.Stepping use counted_inbound, counting_by, later_by, phase_by, takes_by
+from Rattle.rattlebell__tls.specs.Messages use is_retry_request
+from Rattle.rattlebell__tls.specs.Records use
+    Answer, Content, Front, Inbound, Next, NextRecord, Turn, between_messages, ended_inbound, fragment_of, front,
+    if_at_boundary, inner, keys_for, longest, next_message, opened, plain, read_alert, received_as, received_from,
+    record_of, refused, sealed, waits, without_padding
+from Rattle.rattlebell__tls.specs.Running use answers, goes_on
+from Rattle.rattlebell__tls.specs.Sending use Outbound
+from Rattle.rattlebell__tls.specs.Wire use and_then, message_header
+from Rattle.rattlebell__tls.types use
+    UnexpectedRecord, error-TlsError, handshake-AwaitsEncryptedExtensions, handshake-AwaitsFinished,
+    handshake-AwaitsServerHello, handshake-Handshake, handshake-Negotiated, handshake-Phase, inbound-Received,
+    messages-HandshakeMessage, record-ContentType, record-Protection
+from Rattle.rattlebell__tls_keys.specs use Opens, TrafficKeys
+from Rattle.rattlebell__tls_keys.specs.Lemmas.Laws use length-sealed
+from Rattle.rattlebell__tls_keys.types use error-OpenRecordError, transcript-Transcript
+from RattleGenerated.Prelude use Err, Ok, Result, ThisTarget
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, length-append, length-drop, length-take, take
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌≡◌
+
+-- The bytes that are held: those that are not read yet and the message that is not whole yet.
+abbrev pub held : Inbound → ℕ
+held inbound = length inbound.unread + length inbound.messages
+
+pub by_front {ℓ} : {P : Type ℓ} (it : Front) → (it ≡ waits → P) → ((error : error-TlsError) → it ≡ refused error → P)
+    → ((kind : record-ContentType) (content rest : List ℕ) → it ≡ plain kind content rest → P)
+    → ((keys : TrafficKeys) (header fragment rest : List ℕ) → it ≡ sealed keys header fragment rest → P) → P
+by_front waits is _ _ _ = is refl
+by_front (refused error) _ is _ _ = is error refl
+by_front (plain kind content rest) _ _ is _ = is kind content rest refl
+by_front (sealed keys header fragment rest) _ _ _ is = is keys header fragment rest refl
+
+-- ---- One record
+
+-- What a record has of `size` bytes, what is left of them, and its header of 5 bytes are all of them.
+abbrev Sized : (size : ℕ) → Front → Type 0
+Sized size it = elim it [
+    | waits ↦ Unit {0}
+    | refused _ ↦ Unit {0}
+    | plain _ content rest ↦ length content + length rest + 5 ≡ size
+    | sealed _ _ fragment rest ↦ length fragment + length rest + 5 ≡ size
+    ]
+
+cut_size : (size : ℕ) (rest : List ℕ) → leb size (length rest) ≡ true
+    → length (take size rest) + length (drop size rest) + 5 ≡ length rest + 5
+cut_size size rest whole = grind (length-take, length-drop size rest, whole)
+
+cut_sized : (kind : record-ContentType) (keys : Option TrafficKeys) (size : ℕ) (header rest : List ℕ)
+    → leb size (length rest) ≡ true
+    → Sized (length rest + 5) (fragment_of kind keys header (take size rest) (drop size rest))
+cut_sized _ none size _ rest whole = cut_size size rest whole
+cut_sized _ (some _) size _ rest whole = cut_size size rest whole
+
+record_sized : (protection : record-Protection) (code size : ℕ) (header rest : List ℕ)
+    → Sized (length rest + 5) (record_of protection code size header rest)
+record_sized protection code size header rest =
+    by_option (of_code content_types code) (λ is. rw is tt) λ kind is_kind.
+    by_option (keys_for protection kind) (λ is. rw (is_kind, is) tt) λ keys is_keys.
+    by_bool (ltb (longest keys) size) (λ is. rw (is_kind, is_keys, is) tt) λ fits.
+    by_bool (leb size (length rest)) (λ is. rw (is_kind, is_keys, fits, is) (cut_sized kind keys size header rest is))
+      (λ is. rw (is_kind, is_keys, fits, is) tt)
+
+front_sized : (protection : record-Protection) (unread : List ℕ) → Sized (length unread) (front protection unread)
+front_sized protection [] = tt
+front_sized protection (_ ∷ []) = tt
+front_sized protection (_ ∷ _ ∷ []) = tt
+front_sized protection (_ ∷ _ ∷ _ ∷ []) = tt
+front_sized protection (_ ∷ _ ∷ _ ∷ _ ∷ []) = tt
+front_sized protection (code ∷ major ∷ minor ∷ high ∷ low ∷ rest) =
+    let size : length (code ∷ major ∷ minor ∷ high ∷ low ∷ rest) ≡ length rest + 5 = omega in
+    rw size (record_sized protection code _ [ code, major, minor, high, low ] rest)
+
+-- What a protected record says is shorter than what its keys open, since the content type stands behind it.
+unpadded_shorter : (plaintext content : List ℕ) (code : ℕ) → without_padding plaintext ≡ some (content, code)
+    → length content < length plaintext
+unpadded_shorter [] _ _ is = absurd (grind only is)
+unpadded_shorter (byte ∷ later) content code is =
+    by_option (without_padding later) (λ nothing. grind (rw nothing at is))
+      λ found is_found. grind (rw is_found at is, unpadded_shorter later found.0 found.1 is_found)
+
+inner_as : (found : record-ContentType) (content text : List ℕ) (code : ℕ) (kind : record-ContentType)
+    → elim found as (λ _. Result Content error-TlsError) [
+        | record-ContentType.ChangeCipherSpec ↦ Err (UnexpectedRecord code)
+        | kind ↦ Ok (kind, content)
+        ] ≡ Ok (kind, text)
+    → text ≡ content
+inner_as record-ContentType.ChangeCipherSpec _ _ _ _ is = absurd (grind only is)
+inner_as record-ContentType.Alert _ _ _ _ is = grind only is
+inner_as record-ContentType.Handshake _ _ _ _ is = grind only is
+inner_as record-ContentType.ApplicationData _ _ _ _ is = grind only is
+
+inner_same : (content text : List ℕ) (code : ℕ) (kind : record-ContentType) → inner content code ≡ Ok (kind, text)
+    → text ≡ content
+inner_same content text code kind is =
+    by_option (of_code content_types code) (λ unknown. absurd (grind only (rw unknown at is)))
+      λ found is_found. inner_as found content text code kind (rw is_found at is)
+
+opened_shorter : (plaintext text : List ℕ) (kind : record-ContentType) → opened (Ok plaintext) ≡ Ok (kind, text)
+    → length text < length plaintext
+opened_shorter plaintext text kind is =
+    by_bool (ltb (2 ^ 14 + 1) (length plaintext)) (λ long. absurd (grind only (rw long at is))) λ fits.
+    by_option (without_padding plaintext) (λ nothing. absurd (grind only (rw (fits, nothing) at is))) λ found is_found.
+    let same = inner_same found.0 text found.1 kind (rw (fits, is_found) at is) in
+    rw same (unpadded_shorter plaintext found.0 found.1 is_found)
+
+opened_as : (it : Result Content error-TlsError) (kind : record-ContentType) (text : List ℕ)
+    → Ok (some (kind, text)) ≡ and_then it (λ content. Ok (some content)) → it ≡ Ok (kind, text)
+opened_as (Ok _) _ _ is = grind only is
+opened_as (Err _) _ _ is = absurd (grind only is)
+
+-- A record leaves the message that is not whole yet, and takes more off the unread bytes than it says.
+abbrev Took : (text : List ℕ) (before after : Inbound) → Type 0
+Took text before after = (length text + length after.unread < length before.unread) × (after.messages ≡ before.messages)
+
+sealed_shorter : (keys used : TrafficKeys) (header fragment text : List ℕ) (kind : record-ContentType)
+    (answer : Result (List ℕ) error-OpenRecordError) → Opens keys header fragment used answer
+    → Ok (some (kind, text)) ≡ and_then (opened answer) (λ content. Ok (some content)) → length text < length fragment
+sealed_shorter keys used header fragment text kind (Ok plaintext) opens is =
+    let is_opened : opened (Ok plaintext) ≡ Ok (kind, text) = opened_as (opened (Ok plaintext)) kind text is in
+    omega only (opened_shorter plaintext text kind is_opened, length-sealed keys used header plaintext fragment opens)
+sealed_shorter _ _ _ _ _ _ (Err _) _ is = absurd (grind only is)
+
+record_took : (before after : Inbound) (kind : record-ContentType) (text : List ℕ)
+    → NextRecord before (Ok (some (kind, text))) after → Took text before after
+record_took before after kind text reads =
+    let sized = front_sized before.protection before.unread in
+    by_front (front before.protection before.unread)
+      (λ is. absurd (grind only ((rw is at reads).0)))
+      (λ _ is. absurd (grind only ((rw is at reads).0)))
+      (λ _ content rest is.
+        let (same, leaves) = rw is at reads in
+        let all : length content + length rest + 5 ≡ length before.unread = rw is at sized in
+        (grind (same, leaves, all), grind only leaves))
+      (λ keys header fragment rest is.
+        let (used, answer, opens, same, leaves) = rw is at reads in
+        let all : length fragment + length rest + 5 ≡ length before.unread = rw is at sized in
+        (grind (sealed_shorter keys used header fragment text kind answer opens same, leaves, all), grind only leaves))
+
+-- ---- One message
+
+-- The next message is taken off, and where none is whole all of it stays.
+abbrev pub Took_message : (before left : Inbound) → Result (Option messages-HandshakeMessage) error-TlsError → Type 0
+Took_message before left result = elim result [
+    | Err _ ↦ Unit {0}
+    | Ok none ↦ left ≡ before
+    | Ok (some _) ↦ held left < held before
+    ]
+
+pub message_took : (before : Inbound) → Took_message before (next_message before).1 (next_message before).0
+message_took before =
+    by_option (message_header before.messages) (λ is. rw is refl) λ (code, size) is_header.
+    by_option (of_code message_kinds code) (λ is. rw (is_header, is) tt) λ kind is_kind.
+    by_bool (ltb before.max_message_len size) (λ is. rw (is_header, is_kind, is) tt) λ fits.
+    by_bool (leb (4 + size) (length before.messages))
+      (λ is. rw (is_header, is_kind, fits, is) (grind (length-drop (4 + size) before.messages, is)))
+      (λ is. rw (is_header, is_kind, fits, is) refl)
+
+-- ---- One turn, and all of them
+
+-- Another turn follows, or something arrived, only after bytes were taken off.
+abbrev ShrinksFrom : (size : ℕ) (after : Inbound) → Option Answer → Type 0
+ShrinksFrom size after answer = elim answer [
+    | none ↦ held after < size
+    | some (Err _) ↦ Unit {0}
+    | some (Ok none) ↦ Unit {0}
+    | some (Ok (some _)) ↦ held after < size
+    ]
+
+-- What a record says and leaves, where the message before it is not whole.
+between_shrinks : (behind : Inbound) (size : ℕ) (received : inbound-Received) → held behind < size
+    → (answer : Option Answer) → answer ≡ some (between_messages behind received) → ShrinksFrom size behind answer
+between_shrinks behind _ received less _ is = by_list behind.messages
+    (λ nothing. rw (is, nothing) (rw nothing at less)) (λ first later some. rw (is, some) tt)
+
+content_shrinks : (kind : record-ContentType) (text : List ℕ) (behind : Inbound) (size : ℕ)
+    → length text + held behind < size
+    → ShrinksFrom size (received_as (kind, text) behind).1 (received_as (kind, text) behind).0
+content_shrinks record-ContentType.Handshake [] _ _ _ = tt
+content_shrinks record-ContentType.Handshake (first ∷ later) behind _ less =
+    grind (length-append behind.messages (first ∷ later), less)
+content_shrinks record-ContentType.ChangeCipherSpec text behind size less =
+    by_bool (list_eq eqb text [ 1 ]) (λ is. rw is (omega only (less))) (λ is. rw is tt)
+content_shrinks record-ContentType.ApplicationData text behind size less =
+    between_shrinks behind size (inbound-Received.Data text) (omega only (less)) _ refl
+content_shrinks record-ContentType.Alert text behind size less =
+    by_result (read_alert text)
+      (λ received is. rw is (between_shrinks behind size received (omega only (less)) _ refl)) (λ _ is. rw is tt)
+
+record_shrinks : (before behind after : Inbound) (content : Result (Option Content) error-TlsError)
+    (answer : Option Answer) → NextRecord before content behind → (answer, after) ≡ received_from content behind
+    → ShrinksFrom (held before) after answer
+record_shrinks _ _ _ (Err _) _ _ says = rw (ap (λ it. it.0) says) tt
+record_shrinks _ _ _ (Ok none) _ _ says = rw (ap (λ it. it.0) says) tt
+record_shrinks before behind _ (Ok (some (kind, text))) _ reads says =
+    let (less, same) = record_took before behind kind text reads in
+    let same_size : length behind.messages ≡ length before.messages = ap length same in
+    rw (ap (λ it. it.0) says, ap (λ it. it.1) says)
+      (content_shrinks kind text behind (held before) (omega only (less, same_size)))
+
+turn_by : (message : Result (Option messages-HandshakeMessage) error-TlsError) (before after : Inbound)
+    (answer : Option Answer) → (next_message before).0 ≡ message → Turn before answer after
+    → ShrinksFrom (held before) after answer
+turn_by (Err _) _ _ _ is turn = rw ((rw is at turn).0) tt
+turn_by (Ok (some _)) before _ _ is turn =
+    let (says, leaves) = rw is at turn in rw (says, leaves) (rw is at (message_took before))
+turn_by (Ok none) before after answer is turn =
+    let (content, behind, reads, says) = rw is at turn in
+    let same : (next_message before).1 ≡ before = rw is at (message_took before) in
+    record_shrinks before behind after content answer (rw same at reads) says
+
+turn_shrinks : (before after : Inbound) (answer : Option Answer) → Turn before answer after
+    → ShrinksFrom (held before) after answer
+turn_shrinks before after answer turn = turn_by (next_message before).0 before after answer refl turn
+
+-- Whatever arrived took bytes off.
+pub next_shrinks : {before after : Inbound} {answer : Answer} → Next before answer after → (it : inbound-Received)
+    → answer ≡ Ok (some it) → held after < held before
+next_shrinks {before = before} {after = after} {answer = answer} (answers turn) it is =
+    rw is at (turn_shrinks before after (some answer) turn)
+next_shrinks {before = before} (goes_on {between = between} turn later) it is =
+    omega only (turn_shrinks before between none turn, next_shrinks later it is)
+
+-- ---- What the connection makes of it
+
+-- The connection changes the keys of the direction or ends it, and leaves the bytes that are held otherwise.
+abbrev pub Keeps : (before after : Inbound) → Type 0
+Keeps before after = (after ≡ record before { protection = after.protection }) ⊎ (after ≡ ended_inbound before)
+
+-- So nothing that it does with a thing that arrived gives bytes back.
+pub keeps_held : (before after : Inbound) → Keeps before after → held after ≤ held before
+keeps_held _ _ (inl same) = rw same (omega)
+keeps_held _ _ (inr ends) = rw ends (omega)
+
+keeps_same : (before after : Inbound) → after ≡ before → Keeps before after
+keeps_same before after same = rw same (inl refl)
+
+boundary_keeps : (inbound : Inbound) (protection : record-Protection)
+    → Keeps inbound (if_at_boundary inbound protection).1
+boundary_keeps inbound protection = by_list inbound.messages
+    (λ nothing. rw nothing (inl refl)) (λ first later some. rw some (inl refl))
+
+agreeing_keeps : (state : handshake-AwaitsServerHello) (message : messages-HandshakeMessage)
+    (before after : Inbound × Outbound) (next : Result handshake-AwaitsEncryptedExtensions error-TlsError)
+    → AgreesOnKeys state message before next after → Keeps before.0 after.0
+agreeing_keeps state message before after next agrees = by_result (agreed state message)
+    (λ found is.
+      let (_, _, _, _, _, _, (_, leaves, _)) = rw is at agrees in rw leaves (boundary_keeps before.0 _))
+    (λ _ is. keeps_same before.0 after.0 (ap (λ it. it.0) (rw is at agrees).1))
+
+hello_keeps : (state : handshake-AwaitsServerHello) (message : messages-HandshakeMessage)
+    (before after : Inbound × Outbound) (next : Result handshake-Handshake error-TlsError)
+    → TakesHello state message before next after → Keeps before.0 after.0
+hello_keeps state message before after next takes = by_bool (is_retry_request message)
+    (λ is. let (_, _, _, leaves) = rw is at takes in keeps_same before.0 after.0 leaves)
+    (λ is. let (next', agrees, _) = rw is at takes in agreeing_keeps state message before after next' agrees)
+
+connecting_keeps : (negotiated : handshake-Negotiated) (transcript : transcript-Transcript)
+    (keys : TrafficKeys × TrafficKeys) (before after : Inbound × Outbound)
+    (result : Result handshake-Phase error-TlsError)
+    → Connects negotiated transcript keys before result after → Keeps before.0 after.0
+connecting_keeps _ _ keys before after _ connects =
+    rw connects.0 (boundary_keeps before.0 (record-Protection.Keyed keys.1))
+
+finishing_keeps : (state : handshake-AwaitsFinished) (message : messages-HandshakeMessage)
+    (before after : Inbound × Outbound) (result : Result handshake-Phase error-TlsError)
+    (opened : Result (TrafficKeys × TrafficKeys) error-TlsError) (transcript : transcript-Transcript)
+    → elim opened [
+        | Err error ↦ (result ≡ Err error) × (after ≡ before)
+        | Ok keys ↦ Connects state.negotiated transcript keys before result after
+        ]
+    → Keeps before.0 after.0
+finishing_keeps _ _ before after _ (Err _) _ ends = keeps_same before.0 after.0 (ap (λ it. it.0) ends.1)
+finishing_keeps state _ before after result (Ok keys) transcript connects =
+    connecting_keeps state.negotiated transcript keys before after result connects
+
+abbrev KeepsIt : (before after : Client) → Type 0
+KeepsIt before after = Keeps before.inbound after.inbound
+
+later_keeps : (message : messages-HandshakeMessage) (client : Client)
+    → KeepsIt client (take_later_message message client).1
+later_keeps message client =
+    let counted = (count_message message client).1 in
+    let same = counted_inbound message client in
+    later_by (KeepsIt client) message client (keeps_same client.inbound counted.inbound same)
+      (λ update. subst (λ it. Keeps it (updated_client update counted).inbound) same (boundary_keeps counted.inbound _))
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  handshake_keeps : (state : handshake-Handshake) (message : messages-HandshakeMessage)
+      (before after : Inbound × Outbound) (result : Result handshake-Phase error-TlsError)
+      → TakesMessage state message before result after → Keeps before.0 after.0
+  handshake_keeps (handshake-Handshake.ServerHello state) message before after _ (next, takes, _) =
+      hello_keeps state message before after next takes
+  handshake_keeps (handshake-Handshake.EncryptedExtensions _) _ before after _ (_, _, _, leaves) =
+      keeps_same before.0 after.0 (ap (λ it. it.0) leaves)
+  handshake_keeps (handshake-Handshake.Certificate _) _ before after _ (_, _, _, leaves) =
+      keeps_same before.0 after.0 (ap (λ it. it.0) leaves)
+  handshake_keeps (handshake-Handshake.CertificateVerify _) _ before after _ (_, _, _, leaves) =
+      keeps_same before.0 after.0 (ap (λ it. it.0) leaves)
+  handshake_keeps (handshake-Handshake.Finished state) message before after result (opened, transcript, _, ends) =
+      finishing_keeps state message before after result opened transcript ends
+
+  pub takes_keep : (received : inbound-Received) (before after : Client) (result : Result (Unit {0}) error-TlsError)
+      → Takes received before result after → Keeps before.inbound after.inbound
+  takes_keep received before after result takes = takes_by (KeepsIt before) received before after result takes
+      (λ message _ taken.
+        phase_by (KeepsIt before) before.phase message (without_empty_records before) after result taken
+          (λ state (next, directions, step, _, leaves). rw leaves
+            (handshake_keeps state message (before.inbound, before.outbound) directions next step))
+          (later_keeps message (without_empty_records before)))
+      (inl refl) (counting_by (KeepsIt before) before (inl refl) (λ _. inl refl)) (λ _ _. inl refl) (λ _. inr refl)

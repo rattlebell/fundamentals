@@ -1,0 +1,344 @@
+-- The states of a connection follow each other as RFC 8446, appendix A.1, orders them, and in no other way.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.rattlebell__tls.specs.Codes use message_code, message_kinds, of_code
+from Rattle.rattlebell__tls.specs.Connections use
+    Client, Receives, Takes, TakesAll, TakesAt, TakesNext, without_empty_records
+from Rattle.rattlebell__tls.specs.Handshakes use
+    AgreesOnKeys, Connects, Finishes, RetriesHello, TakesCertificate, TakesCertificateVerify, TakesChain,
+    TakesExtensions, TakesHello, TakesMessage, agreed, retried, selected_protocol, with_messages
+from Rattle.rattlebell__tls.specs.Lemmas.Calling use
+    Calls, IsAlive, Messages, Rests, by_call, by_life, gives_up, keeps_on, received_so, record_keeps
+from Rattle.rattlebell__tls.specs.Lemmas.Cases use by_result
+from Rattle.rattlebell__tls.specs.Lemmas.Stepping use later_phase
+from Rattle.rattlebell__tls.specs.Lemmas.Turning use turn_ends, turn_goes_on, with_inbound
+from Rattle.rattlebell__tls.specs.Messages use
+    ReadsMessage, ReadsServerCertificate, is_kind, is_retry_request, read_certificate_request, read_certificate_verify,
+    read_encrypted_extensions, read_finished, read_message, read_server_hello
+from Rattle.rattlebell__tls.specs.Records use Inbound, replace_keys
+from Rattle.rattlebell__tls.specs.Running use answers, goes_on
+from Rattle.rattlebell__tls.specs.Sending use Outbound
+from Rattle.rattlebell__tls.specs.Wire use Read, Reader, Reading, and_then, map_ok
+from Rattle.rattlebell__tls.types use
+    error-TlsError, handshake-AwaitsCertificate, handshake-AwaitsCertificateVerify, handshake-AwaitsEncryptedExtensions,
+    handshake-AwaitsFinished, handshake-AwaitsServerHello, handshake-Handshake, handshake-Phase, handshake-Sent,
+    inbound-Received, message_kind-MessageKind, messages-HandshakeMessage
+from Rattle.rattlebell__tls_keys.specs use TrafficKeys
+from Rattle.rattlebell__tls_keys.types use cipher_suite-CipherSuite, transcript-Transcript
+from RattleGenerated.Prelude use Err, Ok, Result, ThisTarget
+from std.Bool use false, not, true, ◌&&◌
+from std.List use List
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- One arrow of appendix A.1: the state before, the kind of the message that came, and where the connection stands after
+-- it. A second ClientHello goes out at most once, and one CertificateRequest at most is taken.
+pub data Follows : (before : handshake-Handshake) → message_kind-MessageKind → (after : handshake-Phase) → Type 0 where
+  is_asked_again : {before after : handshake-AwaitsServerHello} (first : List ℕ) (it : cipher_suite-CipherSuite)
+      (transcript : transcript-Transcript)
+      → before.sent ≡ handshake-Sent.First first → after.sent ≡ handshake-Sent.Second it transcript
+      → Follows (handshake-Handshake.ServerHello before) message_kind-MessageKind.ServerHello
+          (handshake-Phase.Handshaking (handshake-Handshake.ServerHello after))
+  has_keys : {before : handshake-AwaitsServerHello} {after : handshake-AwaitsEncryptedExtensions}
+      → Follows (handshake-Handshake.ServerHello before) message_kind-MessageKind.ServerHello
+          (handshake-Phase.Handshaking (handshake-Handshake.EncryptedExtensions after))
+  has_extensions : {before : handshake-AwaitsEncryptedExtensions} {after : handshake-AwaitsCertificate}
+      → Follows (handshake-Handshake.EncryptedExtensions before) message_kind-MessageKind.EncryptedExtensions
+          (handshake-Phase.Handshaking (handshake-Handshake.Certificate after))
+  is_asked_for_certificate : {before after : handshake-AwaitsCertificate}
+      → before.negotiated.wants_certificate ≡ false → after.negotiated.wants_certificate ≡ true
+      → Follows (handshake-Handshake.Certificate before) message_kind-MessageKind.CertificateRequest
+          (handshake-Phase.Handshaking (handshake-Handshake.Certificate after))
+  has_certificate : {before : handshake-AwaitsCertificate} {after : handshake-AwaitsCertificateVerify}
+      → Follows (handshake-Handshake.Certificate before) message_kind-MessageKind.Certificate
+          (handshake-Phase.Handshaking (handshake-Handshake.CertificateVerify after))
+  has_signature : {before : handshake-AwaitsCertificateVerify} {after : handshake-AwaitsFinished}
+      → Follows (handshake-Handshake.CertificateVerify before) message_kind-MessageKind.CertificateVerify
+          (handshake-Phase.Handshaking (handshake-Handshake.Finished after))
+  has_finished : {before : handshake-AwaitsFinished} (protocol : Option (List ℕ))
+      → Follows (handshake-Handshake.Finished before) message_kind-MessageKind.Finished
+          (handshake-Phase.Connected protocol)
+
+-- ---- The kind of a message that was read
+
+known_kind : (kind : message_kind-MessageKind) → of_code message_kinds (message_code kind) ≡ some kind
+known_kind message_kind-MessageKind.ClientHello = refl
+known_kind message_kind-MessageKind.ServerHello = refl
+known_kind message_kind-MessageKind.NewSessionTicket = refl
+known_kind message_kind-MessageKind.EndOfEarlyData = refl
+known_kind message_kind-MessageKind.EncryptedExtensions = refl
+known_kind message_kind-MessageKind.Certificate = refl
+known_kind message_kind-MessageKind.CertificateRequest = refl
+known_kind message_kind-MessageKind.CertificateVerify = refl
+known_kind message_kind-MessageKind.Finished = refl
+known_kind message_kind-MessageKind.KeyUpdate = refl
+
+pub same_kind : (kind : message_kind-MessageKind) (message : messages-HandshakeMessage) → is_kind kind message ≡ true
+    → message.kind ≡ kind
+same_kind kind message is =
+    let same : message_code message.kind ≡ message_code kind = grind_qf is in
+    let found = sym (known_kind message.kind) ∙ ap (of_code message_kinds) same ∙ known_kind kind in
+    grind only found
+
+read_kind : {A : Type 0} (kind : message_kind-MessageKind) (reading : Reading A) (message : messages-HandshakeMessage)
+    (value : A) → read_message kind reading message ≡ Ok value → message.kind ≡ kind
+read_kind kind _ message _ is =
+    by_bool (is_kind kind message) (same_kind kind message) (λ no. absurd (grind only (rw no at is)))
+
+reads_kind : {A : Type 0} (kind : message_kind-MessageKind) (Reads : Reader → Read A → Type 0)
+    (message : messages-HandshakeMessage) (value : A) → ReadsMessage kind Reads message (Ok value) → message.kind ≡ kind
+reads_kind kind _ message _ reads =
+    by_bool (is_kind kind message) (same_kind kind message) (λ no. absurd (grind only (rw no at reads)))
+
+-- The value of a change, and what it was made of.
+pub changed : {A B E : Type 0} (change : A → B) (it : Result A E) (value : B) → Ok value ≡ map_ok change it
+    → (found : A) × (it ≡ Ok found) × (value ≡ change found)
+changed _ (Ok found) _ is = (found, refl, grind only is)
+changed _ (Err _) _ is = absurd (grind only is)
+
+-- What came of two parts that both went well.
+pub both : {A B E : Type 0} (first : Result A E) (next : A → Result B E) (value : B) → and_then first next ≡ Ok value
+    → (found : A) × (first ≡ Ok found) × (next found ≡ Ok value)
+both (Ok found) _ _ is = (found, refl, is)
+both (Err _) _ _ is = absurd (grind only is)
+
+-- ---- One step
+
+-- An arrow under the kind that the message has, to the state that a step gave.
+leads : {state : handshake-Handshake} {kind : message_kind-MessageKind} {after next : handshake-Phase}
+    (message : messages-HandshakeMessage) → message.kind ≡ kind → next ≡ after → Follows state kind after
+    → Follows state message.kind next
+leads {state = state} message is_kind is_next follows =
+    subst (λ kind. Follows state kind _) (sym is_kind) (subst (λ next. Follows state _ next) (sym is_next) follows)
+
+pub by_sent {ℓ} : {P : Type ℓ} (it : handshake-Sent) → ((first : List ℕ) → it ≡ handshake-Sent.First first → P)
+    → ((suite : cipher_suite-CipherSuite) (transcript : transcript-Transcript)
+      → it ≡ handshake-Sent.Second suite transcript → P) → P
+by_sent (handshake-Sent.First first) is _ = is first refl
+by_sent (handshake-Sent.Second suite transcript) _ is = is suite transcript refl
+
+retry_leads : (state next : handshake-AwaitsServerHello) (message : messages-HandshakeMessage) (before after : Outbound)
+    → is_kind message_kind-MessageKind.ServerHello message ≡ true → RetriesHello state message before (Ok next) after
+    → Follows (handshake-Handshake.ServerHello state) message.kind
+        (handshake-Phase.Handshaking (handshake-Handshake.ServerHello next))
+retry_leads state next message _ _ is_hello retries = by_sent state.sent
+    (λ first is_first. by_result (retried state message)
+      (λ found is.
+        let (transcript, _, says, _) = rw is at retries in
+        let sent : next.sent ≡ handshake-Sent.Second found.1 transcript = grind only says in
+        leads message (same_kind message_kind-MessageKind.ServerHello message is_hello) refl
+          (is_asked_again first found.1 transcript is_first sent))
+      (λ _ is. absurd (grind only ((rw is at retries).0))))
+    (λ _ _ is. absurd (grind only ((rw is at retries).0)))
+
+agree_leads : (state : handshake-AwaitsServerHello) (next : handshake-AwaitsEncryptedExtensions)
+    (message : messages-HandshakeMessage) (before after : Inbound × Outbound)
+    → AgreesOnKeys state message before (Ok next) after
+    → Follows (handshake-Handshake.ServerHello state) message.kind
+        (handshake-Phase.Handshaking (handshake-Handshake.EncryptedExtensions next))
+agree_leads state _ message _ _ agrees =
+    let kind = message_kind-MessageKind.ServerHello in
+    by_result (agreed state message)
+      (λ found is.
+        let (answer, reads, _) = both (read_message kind read_server_hello message) _ found is in
+        leads message (read_kind kind read_server_hello message answer reads) refl has_keys)
+      (λ _ is. absurd (grind only ((rw is at agrees).0)))
+
+extensions_lead : (state : handshake-AwaitsEncryptedExtensions) (next : handshake-AwaitsCertificate)
+    (message : messages-HandshakeMessage) → TakesExtensions state message (Ok next)
+    → Follows (handshake-Handshake.EncryptedExtensions state) message.kind
+        (handshake-Phase.Handshaking (handshake-Handshake.Certificate next))
+extensions_lead state _ message takes =
+    let kind = message_kind-MessageKind.EncryptedExtensions in
+    by_result (selected_protocol state.expectations message)
+      (λ found is.
+        let (answer, reads, _) = both (read_message kind read_encrypted_extensions message) _ found is in
+        leads message (read_kind kind read_encrypted_extensions message answer reads) refl has_extensions)
+      (λ _ is. absurd (grind only (rw is at takes)))
+
+signature_leads : (state : handshake-AwaitsCertificateVerify) (next : handshake-AwaitsFinished)
+    (message : messages-HandshakeMessage) → TakesCertificateVerify state message (Ok next)
+    → Follows (handshake-Handshake.CertificateVerify state) message.kind
+        (handshake-Phase.Handshaking (handshake-Handshake.Finished next))
+signature_leads _ _ message takes =
+    let kind = message_kind-MessageKind.CertificateVerify in
+    by_result (read_message kind read_certificate_verify message)
+      (λ verify is. leads message (read_kind kind read_certificate_verify message verify is) refl has_signature)
+      (λ _ is. absurd (grind only (rw is at takes)))
+
+pub connecting_leads : (state : handshake-AwaitsFinished) (transcript : transcript-Transcript)
+    (keys : TrafficKeys × TrafficKeys) (before after : Inbound × Outbound) (next : handshake-Phase)
+    → Connects state.negotiated transcript keys before (Ok next) after
+    → next ≡ handshake-Phase.Connected state.negotiated.alpn_protocol
+connecting_leads _ _ (_, server) (inbound, _) _ _ connects = by_result (replace_keys server inbound).0
+    (λ _ is. let (_, (_, _, _, _, says, _)) = rw is at connects in grind only says)
+    (λ _ is. let (_, (says, _)) = rw is at connects in absurd (grind only says))
+
+finish_leads : (state : handshake-AwaitsFinished) (next : handshake-Phase) (message : messages-HandshakeMessage)
+    (before after : Inbound × Outbound) → Finishes state message before (Ok next) after
+    → Follows (handshake-Handshake.Finished state) message.kind next
+finish_leads _ _ _ _ _ (Err _, _, _, (says, _)) = absurd (grind only says)
+finish_leads state next message before after (Ok keys, transcript, opens, connects) =
+    let kind = message_kind-MessageKind.Finished in
+    by_result (read_message kind read_finished message)
+      (λ received is. leads message (read_kind kind read_finished message received is)
+        (connecting_leads state transcript keys before after next connects)
+          (has_finished state.negotiated.alpn_protocol))
+      (λ _ is. absurd (grind only ((rw is at opens).0)))
+
+hello_leads : (state : handshake-AwaitsServerHello) (next : handshake-Handshake) (message : messages-HandshakeMessage)
+    (before after : Inbound × Outbound) → TakesHello state message before (Ok next) after
+    → Follows (handshake-Handshake.ServerHello state) message.kind (handshake-Phase.Handshaking next)
+hello_leads state _ message before after takes = by_bool (is_retry_request message)
+    (λ is.
+      let (result, retries, says, _) = rw is at takes in
+      let (next, is_next, same) = changed handshake-Handshake.ServerHello result _ says in
+      let is_hello : is_kind message_kind-MessageKind.ServerHello message ≡ true = grind only is in
+      rw same (retry_leads state next message before.1 after.1 is_hello
+        (subst (λ it. RetriesHello state message before.1 it after.1) is_next retries)))
+    (λ is.
+      let (result, agrees, says) = rw is at takes in
+      let (next, is_next, same) = changed handshake-Handshake.EncryptedExtensions result _ says in
+      rw same (agree_leads state next message before after
+        (subst (λ it. AgreesOnKeys state message before it after) is_next agrees)))
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  chain_leads : (state : handshake-AwaitsCertificate) (next : handshake-Handshake) (message : messages-HandshakeMessage)
+      → TakesChain state message (Ok next)
+      → Follows (handshake-Handshake.Certificate state) message.kind (handshake-Phase.Handshaking next)
+  chain_leads _ _ _ (Err _, _, says) = absurd (grind only says)
+  chain_leads _ _ _ (Ok _, _, (Err _, _, says)) = absurd (grind only says)
+  chain_leads state _ message (Ok certificate, reads, (Ok server, _, (transcript, _, says))) =
+      leads message (reads_kind message_kind-MessageKind.Certificate ReadsServerCertificate message certificate reads)
+        (grind only says)
+        (has_certificate {after = record { negotiated = with_messages state.negotiated transcript; server = server }})
+
+  certificate_leads : (state : handshake-AwaitsCertificate) (next : handshake-Handshake)
+      (message : messages-HandshakeMessage) → TakesCertificate state message (Ok next)
+      → Follows (handshake-Handshake.Certificate state) message.kind (handshake-Phase.Handshaking next)
+  certificate_leads state next message takes =
+      let kind = message_kind-MessageKind.CertificateRequest in
+      by_bool (is_kind kind message && not state.negotiated.wants_certificate)
+        (λ is.
+          let asks : state.negotiated.wants_certificate ≡ false = grind only is in
+          let is_request : is_kind kind message ≡ true = grind only is in
+          by_result (read_message kind read_certificate_request message)
+            (λ _ reads.
+              let (transcript, _, says) = rw (is, reads) at takes in
+              leads message (same_kind kind message is_request) (grind only says)
+                (is_asked_for_certificate {after = record {
+                    negotiated = record (with_messages state.negotiated transcript) { wants_certificate = true };
+                    expectations = state.expectations;
+                  }} asks refl))
+            (λ _ fails. absurd (grind only (rw (is, fails) at takes))))
+        (λ is. chain_leads state next message (rw is at takes))
+
+  -- A step that went well led along an arrow, under the kind of its message.
+  pub step_follows : (state : handshake-Handshake) (message : messages-HandshakeMessage)
+      (before after : Inbound × Outbound) (next : handshake-Phase) → TakesMessage state message before (Ok next) after
+      → Follows state message.kind next
+  step_follows (handshake-Handshake.ServerHello state) message before after _ (result, takes, says) =
+      let (next, is_next, same) = changed handshake-Phase.Handshaking result _ says in
+      rw same (hello_leads state next message before after
+        (subst (λ it. TakesHello state message before it after) is_next takes))
+  step_follows (handshake-Handshake.EncryptedExtensions state) message _ _ _ (result, takes, says, _) =
+      let (next, is_next, same) = changed _ result _ says in
+      rw same (extensions_lead state next message (subst (TakesExtensions state message) is_next takes))
+  step_follows (handshake-Handshake.Certificate state) message _ _ _ (result, takes, says, _) =
+      let (next, is_next, same) = changed handshake-Phase.Handshaking result _ says in
+      rw same (certificate_leads state next message (subst (TakesCertificate state message) is_next takes))
+  step_follows (handshake-Handshake.CertificateVerify state) message _ _ _ (result, takes, says, _) =
+      let (next, is_next, same) = changed _ result _ says in
+      rw same (signature_leads state next message (subst (TakesCertificateVerify state message) is_next takes))
+  step_follows (handshake-Handshake.Finished state) message before after next finishes =
+      finish_leads state next message before after finishes
+
+-- ---- Every call
+
+-- Some arrows, one after another.
+pub data Along : (before after : handshake-Phase) → Type 0 where
+  stays : {phase : handshake-Phase} → Along phase phase
+  goes_along : {before : handshake-Handshake} {between after : handshake-Phase} (kind : message_kind-MessageKind)
+      → Follows before kind between → Along between after → Along (handshake-Phase.Handshaking before) after
+
+-- Where a connection can stand after a call: some arrows further, or aborted.
+-- An aborted one stays aborted by its error.
+pub data Passes : (before after : handshake-Phase) → Type 0 where
+  passes : {before after : handshake-Phase} → Along before after → Passes before after
+  aborts : {before : handshake-Phase} (error : error-TlsError) → IsAlive before
+      → Passes before (handshake-Phase.Aborted error)
+
+along_then : {before between after : handshake-Phase} → Along before between → Along between after → Along before after
+along_then stays later = later
+along_then (goes_along kind follows first) later = goes_along kind follows (along_then first later)
+
+follows_alive : {before : handshake-Handshake} {kind : message_kind-MessageKind} {after : handshake-Phase}
+    → Follows before kind after → IsAlive after
+follows_alive (is_asked_again _ _ _ _ _) _ is = grind only is
+follows_alive has_keys _ is = grind only is
+follows_alive has_extensions _ is = grind only is
+follows_alive (is_asked_for_certificate _ _) _ is = grind only is
+follows_alive has_certificate _ is = grind only is
+follows_alive has_signature _ is = grind only is
+follows_alive (has_finished _) _ is = grind only is
+
+-- No arrow leads to the end.
+pub along_alive : {before after : handshake-Phase} → Along before after → IsAlive before → IsAlive after
+along_alive stays alive = alive
+along_alive (goes_along _ follows later) _ = along_alive later (follows_alive follows)
+
+same_along : (before after : Client) → after.phase ≡ before.phase → Along before.phase after.phase
+same_along before _ same = rw same stays
+
+same_phase : (before after : Client) → after.phase ≡ before.phase → Passes before.phase after.phase
+same_phase before after same = passes (same_along before after same)
+
+mod _ ⦃this_target : ThisTarget⦄ where
+  message_passes : (phase : handshake-Phase) (message : messages-HandshakeMessage) (before after : Client)
+      → before.phase ≡ phase → TakesAt phase message before (Ok tt) after → Along before.phase after.phase
+  message_passes (handshake-Phase.Handshaking state) message before after is (next, directions, step, says, leaves) =
+      let (phase, is_next, _) = changed _ next _ says in
+      let follows = step_follows state message (before.inbound, before.outbound) directions phase
+            (subst (λ it. TakesMessage state message _ it directions) is_next step) in
+      let is_after : after.phase ≡ phase = grind only (leaves, is_next) in
+      rw (is, is_after) (goes_along message.kind follows stays)
+  message_passes (handshake-Phase.Connected _) message before after _ takes =
+      same_along before after (ap (λ it. it.1.phase) takes ∙ later_phase message before)
+  message_passes (handshake-Phase.Aborted _) message before after _ takes =
+      same_along before after (ap (λ it. it.1.phase) takes ∙ later_phase message before)
+
+  pub takes_passes : (received : inbound-Received) (before after : Client) → Takes received before (Ok tt) after
+      → Along before.phase after.phase
+  takes_passes (inbound-Received.Message message) before after takes =
+      message_passes before.phase message (without_empty_records before) after refl takes
+  takes_passes received before after takes = same_along before after (record_keeps received before after _ tt takes).0
+
+  pub all_pass : {before after : Client} {answer : Result (Unit {0}) error-TlsError} → TakesAll before answer after
+      → answer ≡ Ok tt → Along before.phase after.phase
+  all_pass {before = before} {after = after} (answers step) is =
+      let (_, _, leaves) = turn_ends before after (subst (λ it. TakesNext before (some it) after) is step) in
+      same_along before after (ap (λ it. it.phase) leaves)
+  all_pass {before = before} (goes_on {between = between} step later) is =
+      let (it, inbound, _, takes) = turn_goes_on before between step in
+      along_then (takes_passes it (with_inbound before inbound) between takes) (all_pass later is)
+
+  receive_passes : (bytes : List ℕ) (before after : Client) (result : Result (Unit {0}) error-TlsError)
+      → Receives bytes before result after → Passes before.phase after.phase
+  receive_passes bytes before after result received = by_life before
+      (λ _ is. same_phase before after (ap (λ it. it.phase) ((rw is at received).1) ∙ sym is))
+      (λ alive is_alive. by_result result
+        (λ _ is. let (last, all, leaves) = rw (alive, is) at received in rw leaves (passes (all_pass all refl)))
+        (λ error is. let (_, _, leaves) = rw (alive, is) at received in rw leaves (aborts error is_alive)))
+
+  -- The states come in the order of appendix A.1, whatever the caller does and whatever arrives.
+  pub in_order : {messages : Messages} {before after : Client} → Calls messages before after
+      → Passes before.phase after.phase
+  in_order {messages = messages} {before = before} {after = after} call = by_call call
+      (λ bytes result received.
+        receive_passes bytes before after result (received_so messages bytes before after result received))
+      (λ _ rests. resting_passes rests)
+    where
+      resting_passes : {before after : Client} → Rests before after → Passes before.phase after.phase
+      resting_passes (gives_up error alive is) = rw is (aborts error alive)
+      resting_passes {before = before} {after = after} (keeps_on kept) = same_phase before after kept.phase

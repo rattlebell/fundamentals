@@ -1,0 +1,232 @@
+-- How many records one key to the server protects, RFC 8446, section 5.5.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Sequences.Slice.Nested use rows
+from Rattle.rattlebell__tls.specs.Codes use alert_content
+from Rattle.rattlebell__tls.specs.Handshakes use answered
+from Rattle.rattlebell__tls.specs.Lemmas.Cases use by_option
+from Rattle.rattlebell__tls.specs.Messages use empty_certificate, finished_message, key_update_message
+from Rattle.rattlebell__tls.specs.Sending use
+    Outbound, alerts_for, is_used_up, part_count, parts, sealed_record, sealed_records, send_alert, send_alerts,
+    send_data, send_finished, send_key_update, send_message, send_part, send_parts, sent
+from Rattle.rattlebell__tls.types use
+    alert-AlertDescription, messages-KeyUpdate, record-ContentType, record-Protection
+from Rattle.rattlebell__tls_keys.specs use IsRecordLimit, TrafficKeys, after_record, finished
+from Rattle.rattlebell__tls_keys.types use cipher_suite-CipherSuite
+from native.List use drop, length, length-drop, length-take, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, ◌∙◌, ◌≡◌
+
+-- A key may protect as many records as section 5.5 allows its suite, and no more than the caller says.
+abbrev pub IsLimitOf : (per_key : ℕ) → cipher_suite-CipherSuite → (max_records : ℕ) → Type 0
+IsLimitOf per_key it max_records = (limit : ℕ) × IsRecordLimit it limit × (max_records ≡ min limit per_key)
+
+-- The key of the direction may protect `count` records more and the one of its KeyUpdate.
+abbrev Reaches : (per_key count : ℕ) → Outbound → Type 0
+Reaches per_key count outbound = elim outbound.protection [
+    | record-Protection.Keyed keys ↦
+      IsLimitOf per_key keys.secret.suite outbound.max_records × (keys.number + count < outbound.max_records)
+    | record-Protection.Ended ↦ Unit {0}
+    | record-Protection.Plain ↦ ⊥
+    ]
+
+-- Everything the direction sends is protected, and its key has a record left for its KeyUpdate. One that ended sends
+-- nothing.
+abbrev pub IsWithin : (per_key : ℕ) → Outbound → Type 0
+IsWithin per_key outbound = elim outbound.protection [
+    | record-Protection.Keyed keys ↦
+      IsLimitOf per_key keys.secret.suite outbound.max_records × (keys.number < outbound.max_records)
+    | record-Protection.Ended ↦ Unit {0}
+    | record-Protection.Plain ↦ ⊥
+    ]
+
+by_protection {ℓ} : {P : Type ℓ} (it : record-Protection) → (it ≡ record-Protection.Plain → P)
+    → ((keys : TrafficKeys) → it ≡ record-Protection.Keyed keys → P) → (it ≡ record-Protection.Ended → P) → P
+by_protection record-Protection.Plain is _ _ = is refl
+by_protection (record-Protection.Keyed keys) _ is _ = is keys refl
+by_protection record-Protection.Ended _ _ is = is refl
+
+two_allowed : (it : cipher_suite-CipherSuite) (limit : ℕ) → IsRecordLimit it limit → 2 ≤ limit
+two_allowed cipher_suite-CipherSuite.ChaCha20Poly1305Sha256 _ is = omega only (is)
+two_allowed _ zero (_, more) = absurd (omega only (more))
+two_allowed _ (suc zero) (_, more) = absurd (omega only (more))
+two_allowed _ (suc (suc _)) _ = omega
+
+pub two_left : (per_key : ℕ) (it : cipher_suite-CipherSuite) (max_records : ℕ) → 2 ≤ per_key
+    → IsLimitOf per_key it max_records → 2 ≤ max_records
+two_left _ it _ two (limit, is_limit, is) = omega only (two_allowed it limit is_limit, two, is)
+
+-- ---- What is sent
+
+sent_max_of : (kind : record-ContentType) (content : List ℕ) (protection : record-Protection) (output : List ℕ)
+    (max_records : ℕ) (has_changed : Bool)
+    → (sent kind content (record {
+        protection = protection; output = output; max_records = max_records; has_changed_cipher_spec = has_changed;
+      })).max_records ≡ max_records
+sent_max_of _ _ record-Protection.Plain _ _ _ = refl
+sent_max_of _ _ record-Protection.Ended _ _ _ = refl
+sent_max_of _ _ (record-Protection.Keyed _) _ _ true = refl
+sent_max_of _ _ (record-Protection.Keyed _) _ _ false = refl
+
+-- What is sent leaves the limit of the keys.
+pub sent_max : (kind : record-ContentType) (content : List ℕ) (outbound : Outbound)
+    → (sent kind content outbound).max_records ≡ outbound.max_records
+sent_max kind content outbound = sent_max_of kind content outbound.protection outbound.output outbound.max_records
+    outbound.has_changed_cipher_spec
+
+finished_max : (transcript_hash : List ℕ) (protection : record-Protection) (output : List ℕ) (max_records : ℕ)
+    (has_changed : Bool)
+    → (send_finished transcript_hash (record {
+        protection = protection; output = output; max_records = max_records; has_changed_cipher_spec = has_changed;
+      })).max_records ≡ max_records
+finished_max _ record-Protection.Plain _ _ _ = refl
+finished_max _ record-Protection.Ended _ _ _ = refl
+finished_max transcript_hash (record-Protection.Keyed keys) output max_records has_changed =
+    sent_max_of record-ContentType.Handshake (finished_message (finished keys.secret transcript_hash))
+      (record-Protection.Keyed keys) output max_records has_changed
+
+pub part_max : (part : List ℕ) (outbound : Outbound) → (send_part part outbound).max_records ≡ outbound.max_records
+part_max part outbound =
+    let update = send_key_update messages-KeyUpdate.NotRequested outbound in
+    by_bool (is_used_up outbound)
+      (λ is. rw is (sent_max record-ContentType.ApplicationData part update
+        ∙ sent_max record-ContentType.Handshake (key_update_message messages-KeyUpdate.NotRequested) outbound))
+      (λ is. rw is (sent_max record-ContentType.ApplicationData part outbound))
+
+parts_max : (parts : List (List ℕ)) (outbound : Outbound)
+    → (send_parts parts outbound).max_records ≡ outbound.max_records
+parts_max [] _ = refl
+parts_max (part ∷ later) outbound = parts_max later (send_part part outbound) ∙ part_max part outbound
+
+-- The answer of the client at the end of the handshake.
+pub answered_max : (wants_certificate : Bool) (transcript_hash : List ℕ) (outbound : Outbound)
+    → (answered wants_certificate transcript_hash outbound).max_records ≡ outbound.max_records
+answered_max true transcript_hash outbound =
+    let certified = send_message empty_certificate outbound in
+    finished_max transcript_hash certified.protection certified.output certified.max_records
+      certified.has_changed_cipher_spec ∙ sent_max record-ContentType.Handshake empty_certificate outbound
+answered_max false transcript_hash outbound = finished_max transcript_hash outbound.protection outbound.output
+    outbound.max_records outbound.has_changed_cipher_spec
+
+alerts_max : (alerts : List alert-AlertDescription) (outbound : Outbound)
+    → (send_alerts alerts outbound).max_records ≡ outbound.max_records
+alerts_max [] _ = refl
+alerts_max (alert ∷ later) outbound =
+    alerts_max later (sent record-ContentType.Alert (alert_content alert) outbound)
+    ∙ sent_max record-ContentType.Alert (alert_content alert) outbound
+
+-- The records under `keys` are counted one by one, and one that is refused ends the direction.
+abbrev Counts : (keys : TrafficKeys) (count : ℕ) → record-Protection → Type 0
+Counts keys count protection = (protection ≡ record-Protection.Ended)
+    ⊎ ((used : TrafficKeys) × (protection ≡ record-Protection.Keyed used) × (used.secret ≡ keys.secret)
+      × (used.number ≡ keys.number + count))
+
+sealed_counts : (kind : record-ContentType) (keys : TrafficKeys) (parts : List (List ℕ))
+    → Counts keys (length parts) (sealed_records kind keys parts).1
+sealed_counts _ keys [] = inr (keys, refl, refl, omega)
+sealed_counts kind keys (part ∷ later) = by_option (sealed_record keys kind part)
+    (λ refused. rw refused (inl refl))
+    (λ _ is. rw is (elim (sealed_counts kind (after_record keys) later) [
+      | inl ended ↦ inl ended
+      | inr (used, is_used, same, counts) ↦ inr (used, is_used, same, omega only (counts))
+      ]))
+
+length-rows : (size count : ℕ) (content : List ℕ) → length (rows size count content) ≡ count
+length-rows _ zero _ = refl
+length-rows size (suc count) content = grind (length-rows size count (drop size content))
+
+sent_counts : (kind : record-ContentType) (content : List ℕ) (outbound : Outbound) (keys : TrafficKeys)
+    → outbound.protection ≡ record-Protection.Keyed keys
+    → Counts keys (part_count (length content)) (sent kind content outbound).protection
+sent_counts kind content outbound keys is =
+    rw is (subst (λ count. Counts keys count (sealed_records kind keys (parts content)).1)
+      (length-rows (2 ^ 14) (part_count (length content)) content) (sealed_counts kind keys (parts content)))
+
+-- ---- What stays within the limit
+
+mod _ (per_key : ℕ) where
+  sent_within : (kind : record-ContentType) (content : List ℕ) (outbound : Outbound)
+      → Reaches per_key (part_count (length content)) outbound → IsWithin per_key (sent kind content outbound)
+  sent_within kind content outbound reaches = by_protection outbound.protection
+      (λ is. absurd (rw is at reaches))
+      (λ keys is.
+        let (allowed, fits) = rw is at reaches in
+        let same = sent_max kind content outbound in
+        elim (sent_counts kind content outbound keys is) [
+          | inl ended ↦ rw ended tt
+          | inr (used, is_used, same_secret, counts) ↦
+            rw (is_used, same, same_secret) (allowed, omega only (fits, counts))
+          ])
+      (λ is. rw is tt)
+
+  -- The KeyUpdate is the last record of its key, and the next key is unused.
+  update_reaches : (update : messages-KeyUpdate) (outbound : Outbound) → 2 ≤ per_key → IsWithin per_key outbound
+      → Reaches per_key 1 (send_key_update update outbound)
+  update_reaches update outbound two within = by_protection outbound.protection
+      (λ is. absurd (rw is at within))
+      (λ keys is.
+        let (allowed, _) = rw is at within in
+        let message = key_update_message update in
+        let same = sent_max record-ContentType.Handshake message outbound in
+        elim (sent_counts record-ContentType.Handshake message outbound keys is) [
+          | inl ended ↦ rw ended tt
+          | inr (used, is_used, same_secret, _) ↦
+            rw (is_used, same, same_secret)
+              (allowed, omega only (two_left per_key keys.secret.suite outbound.max_records two allowed))
+          ])
+      (λ is. rw is tt)
+
+  reaches_within : (outbound : Outbound) → Reaches per_key 1 outbound → IsWithin per_key outbound
+  reaches_within outbound reaches = by_protection outbound.protection
+      (λ is. absurd (rw is at reaches))
+      (λ _ is. let (allowed, fits) = rw is at reaches in rw is (allowed, omega only (fits)))
+      (λ is. rw is tt)
+
+  unused_reaches : (outbound : Outbound) → is_used_up outbound ≡ false → IsWithin per_key outbound
+      → Reaches per_key 1 outbound
+  unused_reaches outbound unused within = by_protection outbound.protection
+      (λ is. absurd (rw is at within))
+      (λ _ is. let (allowed, fits) = rw is at within in rw is (allowed, grind (rw is at unused, fits)))
+      (λ is. rw is tt)
+
+  -- A part goes out under a key that has two records left, so its limit holds after each of them.
+  part_within : (part : List ℕ) (outbound : Outbound) → part_count (length part) ≡ 1 → 2 ≤ per_key
+      → IsWithin per_key outbound → IsWithin per_key (send_part part outbound)
+  part_within part outbound is_one two within = by_bool (is_used_up outbound)
+      (λ is. rw is (sent_within record-ContentType.ApplicationData part _ (rw is_one
+        (update_reaches messages-KeyUpdate.NotRequested outbound two within))))
+      (λ is. rw is (sent_within record-ContentType.ApplicationData part outbound (rw is_one
+        (unused_reaches outbound is within))))
+
+  rows_within : (count : ℕ) (content : List ℕ) (outbound : Outbound) → part_count (length content) ≡ count → 2 ≤ per_key
+      → IsWithin per_key outbound → IsWithin per_key (send_parts (rows (2 ^ 14) count content) outbound)
+  rows_within zero _ _ _ _ within = within
+  rows_within (suc count) content outbound counts two within =
+      let part = take (2 ^ 14) content in
+      let is_one : part_count (length part) ≡ 1 = rw (length-take (2 ^ 14) content) (omega only (counts)) in
+      let others : part_count (length (drop (2 ^ 14) content)) ≡ count =
+            rw (length-drop (2 ^ 14) content) (omega only (counts)) in
+      rows_within count (drop (2 ^ 14) content) (send_part part outbound) others two
+        (part_within part outbound is_one two within)
+
+-- What a call sends leaves the limit as it is, and holds it.
+abbrev pub StaysWithin : (before after : Outbound) → Type 0
+StaysWithin before after = (after.max_records ≡ before.max_records)
+    × ((per_key : ℕ) → 2 ≤ per_key → IsWithin per_key before → IsWithin per_key after)
+
+pub data_within : (content : List ℕ) (outbound : Outbound) → StaysWithin outbound (send_data content outbound)
+data_within content outbound = (parts_max (parts content) outbound,
+    λ per_key two. rows_within per_key (part_count (length content)) content outbound refl two)
+
+pub update_within : (update : messages-KeyUpdate) (outbound : Outbound)
+    → StaysWithin outbound (send_key_update update outbound)
+update_within update outbound = (sent_max record-ContentType.Handshake (key_update_message update) outbound,
+    λ per_key two within. reaches_within per_key (send_key_update update outbound)
+      (update_reaches per_key update outbound two within))
+
+pub alert_within : (alert : alert-AlertDescription) (outbound : Outbound)
+    → StaysWithin outbound (send_alert alert outbound)
+alert_within alert outbound = (alerts_max (alerts_for alert) outbound, λ _ _ _. tt)
