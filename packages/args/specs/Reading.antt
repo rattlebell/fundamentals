@@ -25,7 +25,11 @@ pub data Mode : Type 0 where
   -- After `--`.
   only_positionals : Mode
   -- As the value of the declaration at this place, which the argument before it names.
-  value_of : (at index : ℕ) (argument option : List ℕ) → Mode
+  waits_for_value : (at index : ℕ) (argument option : List ℕ) → Mode
+
+-- The mode that the variable `only_positionals` of the parser stands for.
+abbrev pub mode_after : (only : Bool) → Mode
+mode_after only = cond only only_positionals any
 
 pub record State : Type 0 where
   pub parts : List Part
@@ -37,6 +41,9 @@ Step = Result State error-ParseError
 abbrev pub dash : ℕ
 dash = 0x2d
 
+abbrev pub equals_sign : ℕ
+equals_sign = 0x3d
+
 abbrev pub takes_value : List spec-Declaration → (at : ℕ) → Bool
 takes_value declarations at = elim (get_elem? declarations at) [
     | some it ↦ elim it.kind [ Flag ↦ false | _ ↦ true ]
@@ -47,7 +54,7 @@ takes_value declarations at = elim (get_elem? declarations at) [
 abbrev pub split_value : List ℕ → List ℕ × Option (List ℕ)
 split_value [] = ([], none)
 split_value (first ∷ rest) =
-    cond (eqb first 0x3d) ([], some rest)
+    cond (eqb first equals_sign) ([], some rest)
       (let (name, attached) = split_value rest in (first ∷ name, attached))
 
 mod _ (spec : spec-Spec) (index : ℕ) (argument : List ℕ) where
@@ -73,8 +80,24 @@ mod _ (spec : spec-Spec) (index : ℕ) (argument : List ℕ) where
                 | some _ ↦ Err (UnexpectedValue index argument option)
               ]
             | true ↦ elim attached [
-                | none ↦ Ok (record { parts = parts; mode = value_of at index argument option })
+                | none ↦ Ok (record { parts = parts; mode = waits_for_value at index argument option })
                 | some text ↦ Ok (record { parts = parts ++ [ value at text ]; mode = any })
+              ]
+          ]
+      ]
+
+  -- What a letter of a cluster gives, from the text that is left after it.
+  abbrev pub read_letter : List Part → (letter : ℕ) (left : List ℕ) (onward : List Part → Step) → Step
+  read_letter parts letter left onward =
+      let option = dash ∷ encode letter in
+      elim (place_of_letter spec.declarations letter) [
+        | none ↦ Err (UnknownOption index argument option)
+        | some at ↦ elim (takes_value spec.declarations at) [
+            | false ↦ onward (parts ++ [ flag at ])
+            | true ↦ elim left [
+                | [] ↦ Ok (record { parts = parts; mode = waits_for_value at index argument option })
+                | first ∷ rest ↦
+                    Ok (record { parts = parts ++ [ value at (first ∷ rest) ]; mode = any })
               ]
           ]
       ]
@@ -83,18 +106,7 @@ mod _ (spec : spec-Spec) (index : ℕ) (argument : List ℕ) where
   abbrev pub read_letters : List Part → (letters : List ℕ) → Step
   read_letters parts [] = Ok (record { parts = parts; mode = any })
   read_letters parts (letter ∷ later) =
-      let option = dash ∷ encode letter in
-      elim (place_of_letter spec.declarations letter) [
-        | none ↦ Err (UnknownOption index argument option)
-        | some at ↦ elim (takes_value spec.declarations at) [
-            | false ↦ read_letters (parts ++ [ flag at ]) later
-            | true ↦ elim later [
-                | [] ↦ Ok (record { parts = parts; mode = value_of at index argument option })
-                | next ∷ last ↦
-                    Ok (record { parts = parts ++ [ value at (encode_all (next ∷ last)) ]; mode = any })
-              ]
-          ]
-      ]
+      read_letter parts letter (encode_all later) λ more. read_letters more later
 
   abbrev pub read_any : List Part → List ℕ → Step
   read_any parts [] = read_positional parts any
@@ -114,18 +126,19 @@ mod _ (spec : spec-Spec) (index : ℕ) (argument : List ℕ) where
   read_as state = elim state.mode [
       | any ↦ read_any state.parts argument
       | only_positionals ↦ read_positional state.parts only_positionals
-      | value_of at _ _ _ ↦ Ok (record { parts = state.parts ++ [ value at argument ]; mode = any })
+      | waits_for_value at _ _ _ ↦
+          Ok (record { parts = state.parts ++ [ value at argument ]; mode = any })
     ]
 
   -- For the private `read_short`: `matches` holds what it read, and the letters that are left say
-  -- what all of them say.
+  -- what the whole argument says.
   abbrev pub LettersLeft : ⦃this_target : ThisTarget⦄
-      → (parts : List Part) (letters : List ℕ) → matches-Matches → (left : List ℕ) → Type 0
-  LettersLeft parts letters matches left =
+      → (parts : List Part) → matches-Matches → (left : List ℕ) → Type 0
+  LettersLeft parts matches left =
       (now : List Part) × (later : List ℕ)
       × (matches ≡ matches_of spec now)
       × Encodes later left
-      × (read_letters parts (characters_of letters) ≡ read_letters now later)
+      × (read_as (record { parts = parts; mode = any }) ≡ read_letters now later)
 
 abbrev pub Numbered : Type 0
 Numbered = List (ℕ × List ℕ)
@@ -144,7 +157,7 @@ mod _ ⦃this_target : ThisTarget⦄ where
       elim state.mode [
         | any ↦ enough
         | only_positionals ↦ enough
-        | value_of _ index argument option ↦ Err (MissingValue index argument option)
+        | waits_for_value _ index argument option ↦ Err (MissingValue index argument option)
       ]
 
   -- What the arguments that are left say in this state. The first error ends the reading.
@@ -155,6 +168,10 @@ mod _ ⦃this_target : ThisTarget⦄ where
         | Err error ↦ Err error
         | Ok next ↦ read_from spec next rest
       ]
+
+  -- What this argument and those after it say in a state.
+  abbrev pub answer_after : spec-Spec → State → ℕ × List ℕ → Numbered → Answer
+  answer_after spec state it rest = read_from spec state (it ∷ rest)
 
   abbrev pub parsed : spec-Spec → Numbered → Answer
   parsed spec = read_from spec (record { parts = []; mode = any })
@@ -182,3 +199,35 @@ mod _ ⦃this_target : ThisTarget⦄ where
         spec-Spec → Result (Unit {0}) error-ParseError → matches-Matches → (after : S) → Type ℓ
     GoesOn spec (Ok _) matches after = Reaches spec any matches after
     GoesOn spec (Err error) _ _ = Reads (Err error)
+
+  -- For the private functions: the matches are the tally of some parts.
+  abbrev pub IsTally : spec-Spec → matches-Matches → Type 0
+  IsTally spec matches = (parts : List Part) × (matches ≡ matches_of spec parts)
+
+  -- What `read_long` and `read_short` do: whatever parts came before, they read this argument, and
+  -- the next one from the source where an option waits for it.
+  abbrev pub ReadsOne {ℓ} : {S : Type 0} → Steps {ℓ} S (ℕ × List ℕ) → spec-Spec → ℕ × List ℕ
+      → (matches : matches-Matches) (source : S) → Result (Unit {0}) error-ParseError
+      → (matches' : matches-Matches) (after : S) → Type ℓ
+  ReadsOne steps spec it matches source result matches' after =
+      (parts : List Part)
+      → matches ≡ matches_of spec parts
+      → GoesOn steps (answer_after spec (record { parts = parts; mode = any }) it) source spec result
+          matches' after
+
+  -- What `push_positional` does with one more argument after these parts.
+  abbrev pub Pushes : spec-Spec → ℕ × List ℕ → List Part → Mode
+      → Result (Unit {0}) error-ParseError → (matches : matches-Matches) → Type 0
+  Pushes spec it parts mode result matches =
+      elim (read_positional spec it.0 it.1 parts mode) [
+        | Ok next ↦ (result ≡ Ok tt) × (matches ≡ matches_of spec next.parts)
+        | Err error ↦ result ≡ Err error
+      ]
+
+-- What `next_value` gives for the option that waits: the next argument, whatever it holds.
+abbrev pub Asks {ℓ} : {S : Type 0} → Steps {ℓ} S (ℕ × List ℕ) → (source : S)
+    → (index : ℕ) (argument option : List ℕ)
+    → Result (List ℕ) error-ParseError → (after : S) → Type ℓ
+Asks steps source _ _ _ (Ok text) after = (number : ℕ) × steps source (some (number, text)) after
+Asks steps source index argument option (Err error) after =
+    steps source none after × (error ≡ MissingValue index argument option)
