@@ -1,0 +1,83 @@
+-- The forms of the protocol that its messages and the binary values share: big-endian numbers, texts that a zero byte
+-- ends, and values behind their length. Each comes twice, as it is written and as it is read off the front of some
+-- bytes.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.core.specs.Numbers.Int use signed, unsigned
+from Rattle.rattlebell__postgres.specs.Texts use cut_at
+from RattleOwnership.References use RefValue
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, leb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What a read gives: the value and the bytes behind it, or nothing where the bytes end too early or say nothing.
+abbrev pub Read : Type 0 → Type 0
+Read A = Option ((value : A) × List ℕ)
+
+abbrev pub read_then : {A B : Type 0} → Read A → (A → List ℕ → Read B) → Read B
+read_then none _ = none
+read_then (some (value, rest)) next = next value rest
+
+abbrev pub read_into : {A B : Type 0} → Read A → (A → B) → Read B
+read_into read function = read_then read λ value rest. some (function value, rest)
+
+-- A reader that gives `answer` and has `left` before it does what `read` says. Where that is nothing, no one reads on.
+abbrev pub Reads : {A : Type 0} → (read : Read A) → (answer : Option A) → (left : List ℕ) → Type 0
+Reads none answer _ = answer ≡ none
+Reads (some (value, rest)) answer left = (answer ≡ some value) × (left ≡ rest)
+
+-- What a read answers where it lends the bytes.
+abbrev pub lent : {A : Type 0} → Option (RefValue A) → Option A
+lent none = none
+lent (some it) = some it.now
+
+abbrev pub lent_nullable : {A : Type 0} → Option (Option (RefValue A)) → Option (Option A)
+lent_nullable none = none
+lent_nullable (some it) = some (lent it)
+
+abbrev pub read_bytes : (count : ℕ) → List ℕ → Read (List ℕ)
+read_bytes count text = cond (leb count (length text)) (some (take count text, drop count text)) none
+
+abbrev pub read_unsigned : (count : ℕ) → List ℕ → Read ℕ
+read_unsigned count text = read_into (read_bytes count text) of_big_endian
+
+abbrev pub read_signed : (count bits : ℕ) → List ℕ → Read ℤ
+read_signed count bits text = read_into (read_unsigned count text) (signed bits)
+
+abbrev pub written_signed : (count bits : ℕ) → ℤ → List ℕ
+written_signed count bits number = big_endian count (unsigned bits number)
+
+-- The bytes before the first zero byte, which is read too.
+abbrev pub read_text : List ℕ → Read (List ℕ)
+read_text = cut_at 0
+
+abbrev pub read_behind_length : ℤ → List ℕ → Read (Option (List ℕ))
+read_behind_length (pos size) text = read_into (read_bytes size text) some
+read_behind_length (negsuc zero) text = some (none, text)
+read_behind_length (negsuc (suc _)) _ = none
+
+-- A value behind its length in four bytes, where the length -1 stands for NULL.
+abbrev pub read_nullable : List ℕ → Read (Option (List ℕ))
+read_nullable text = read_then (read_signed 4 32 text) read_behind_length
+
+-- A length beyond 32 bits is written as the greatest one, and makes its message too long.
+abbrev pub capped_length : (size : ℕ) → ℕ
+capped_length size = cond (leb size (2 ^ 31 - 1)) size (2 ^ 31 - 1)
+
+abbrev pub nullable : Option (List ℕ) → List ℕ
+nullable none = big_endian 4 (2 ^ 32 - 1)
+nullable (some value) = big_endian 4 (capped_length (length value)) ++ value
+
+-- A message, whose `start` is its tag or nothing: the length counts itself and the body.
+abbrev pub framed : (start body : List ℕ) → List ℕ
+framed start body = start ++ big_endian 4 (length body + 4) ++ body
+
+-- What a read of a whole text gives.
+abbrev pub fully_read : {A : Type 0} → Read A → Option A
+fully_read none = none
+fully_read (some (value, [])) = some value
+fully_read (some (_, _ ∷ _)) = none
