@@ -1,0 +1,261 @@
+-- The key schedule: the words of the code, written as bytes, are the words of the standard.
+mod Schedule where
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian, rotate_right
+from Rattle.core.specs.Sequences.Array use Steps
+from Rattle.core.specs.Sequences.Slice.Nested use flattened, rows
+from Rattle.rattlebell__aead.crate.proofs.Bytes use
+    EachLong, bytes-long, bytes_of-below, flattened-append, length-bytes_of, little-xor, rows-flattened, written-read
+from Rattle.rattlebell__aead.specs.Aes use expanded, next_word, power, round_constant, round_keys, sub_byte, xtime
+from Rattle.rattlebell__aead.specs.Bytes use at, bytes_of, xor
+from Rattle.rattlebell__aead.specs.Polynomials use product
+from native.Bits use test_bit
+from native.Bool use all_below, eqb, leb, ltb, of_all_below
+from native.List use
+    drop, drop_left, get_elem?, get_or, get_or-map_of_lt, get_or-take, length, length-drop, length-map,
+    length-take_of_le, map-drop, map-take, set, take, take-add, take_left
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, map, map-append, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lists
+
+mod _ {A : Type 0} where
+  -- A loop that sets the next element has one more of them.
+  pub taken-set : (count : ℕ) (list : List A) (it : A)
+      → count < length list
+      → take (suc count) (set list count it) ≡ take count list ++ [ it ]
+  taken-set _ [] _ inside = absurd (omega only inside)
+  taken-set zero (_ ∷ _) _ _ = refl
+  taken-set (suc count) (x ∷ list) it inside =
+      ap (λ rest. x ∷ rest) (taken-set count list it (omega only inside))
+
+  pub each_long : (size : ℕ) (rows : List (List A))
+      → ((index : ℕ) (row : List A) → get_elem? rows index ≡ some row → length row ≡ size)
+      → EachLong size rows
+  each_long _ [] _ = tt
+  each_long size (row ∷ rest) each =
+      (each 0 row refl, each_long size rest λ index row found. each (suc index) row found)
+
+  pub taken-flattened : (size count : ℕ) (rows : List (List A))
+      → EachLong size rows
+      → count ≤ length rows
+      → take (count * size) (flattened rows) ≡ flattened (take count rows)
+  taken-flattened size zero rows _ _ = ap (λ count. take count (flattened rows)) {x = 0 * size} {y = 0} omega
+  taken-flattened _ (suc _) [] _ inside = absurd (omega only inside)
+  taken-flattened size (suc count) (row ∷ rest) (long, longs) inside =
+      ap (λ all. take all (row ++ flattened rest)) {y = length row + count * size} (grind only long)
+      ∙ take-add (length row) (count * size) (row ++ flattened rest)
+      ∙ ap₂ (λ front back. front ++ take (count * size) back) (take_left row (flattened rest))
+          (drop_left row (flattened rest))
+      ∙ ap (λ back. row ++ back) (taken-flattened size count rest longs (omega only inside))
+
+-- What a closure makes of each element, seen through `seen`: the closure itself may give more than one result.
+pub images {ℓ} : {State Item Result Image : Type 0} {gives : State → Item → Result → State → Type ℓ}
+    (seen : Result → Image) (made : Item → Image) (closure : State)
+    → ((item : Item) (result : Result) (next : State)
+      → gives closure item result next
+      → (seen result ≡ made item) × (next ≡ closure))
+    → (items : List Item) (results : List Result)
+    → Steps gives closure items results
+    → map seen results ≡ map made items
+images _ _ _ _ [] [] _ = refl
+images _ _ _ _ [] (_ ∷ _) never = absurd never.lower
+images _ _ _ _ (_ ∷ _) [] never = absurd never.lower
+images {gives} seen made closure gave (item ∷ items) (result ∷ results) (next, given, later) =
+    let (is_made, is_kept) = gave item result next given in
+    ap₂ ◌∷◌ is_made
+      (images seen made closure gave items results (subst (λ it. Steps gives it items results) is_kept later))
+
+-- ---- The words of the standard
+
+-- The first `count` words, each as its bytes.
+abbrev pub written : (count : ℕ) (words : List ℕ) → List (List ℕ)
+written count words = map (little_endian 4) (take count words)
+
+expanded-more : (Nk count : ℕ) (words : List (List ℕ))
+    → expanded Nk (suc count) words ≡ expanded Nk count words ++ [ next_word Nk (expanded Nk count words) ]
+expanded-more _ zero _ = refl
+expanded-more Nk (suc count) words = expanded-more Nk count (words ++ [ next_word Nk words ])
+
+pub one_word : (Nk index : ℕ) (key : List (List ℕ)) (words : List ℕ) (new : ℕ)
+    → Nk ≤ index
+    → index < length words
+    → written index words ≡ expanded Nk (index - Nk) key
+    → little_endian 4 new ≡ next_word Nk (written index words)
+    → written (suc index) (set words index new) ≡ expanded Nk (suc index - Nk) key
+one_word Nk index key words new past inside so_far is_next =
+    ap (map (little_endian 4)) (taken-set index words new inside)
+    ∙ map-append (little_endian 4) (take index words) [ new ]
+    ∙ ap₂ (λ front last. front ++ [ last ]) so_far (is_next ∙ ap (next_word Nk) so_far)
+    ∙ sym (expanded-more Nk (index - Nk) key)
+    ∙ ap (λ count. expanded Nk count key) {x = suc (index - Nk)} {y = suc index - Nk} (omega only past)
+
+-- What the last word becomes before the sum of two words.
+abbrev pub changed : (Nk index : ℕ) (last : List ℕ) → List ℕ
+changed Nk index last =
+    cond (eqb (index % Nk) 0) (xor (map sub_byte (drop 1 last ++ take 1 last)) (round_constant (index / Nk)))
+      (cond (leb 8 Nk && eqb (index % Nk) 4) (map sub_byte last) last)
+
+pub next_is : (Nk index : ℕ) (words : List ℕ)
+    → 0 < Nk
+    → Nk ≤ index
+    → index ≤ length words
+    → xor (little_endian 4 (at words (index - Nk))) (changed Nk index (little_endian 4 (at words (index - 1))))
+      ≡ next_word Nk (written index words)
+unfolding next_word
+next_is Nk index words positive past inside =
+    let long : length (written index words) ≡ index =
+          length-map (take index words) (little_endian 4) ∙ length-take_of_le index words inside in
+    let word : (place : ℕ) → place < index → get_or (written index words) place [] ≡ little_endian 4 (at words place) =
+          λ place before.
+            get_or-map_of_lt (take index words) 0 [] place (little_endian 4)
+              (omega only (before, length-take_of_le index words inside))
+            ∙ ap (little_endian 4) (get_or-take index words place 0 before) in
+    sym (
+      ap₂ (λ old last. xor old (changed Nk index last)) (word (index - Nk) (omega only (positive, past)))
+          (word (index - 1) (omega only (positive, past))))
+    ∙ sym (ap (λ count. xor (get_or (written index words) (count - Nk) [])
+          (changed Nk count (get_or (written index words) (count - 1) []))) long)
+
+pub rotated : (word : ℕ)
+    → word < 2 ^ 32
+    → little_endian 4 (rotate_right 32 word 8)
+      ≡ drop 1 (little_endian 4 word) ++ take 1 (little_endian 4 word)
+rotated word below =
+    let turned = rotate_right 32 word 8 in
+    let is_turned : turned ≡ word % 256 * 2 ^ 24 + word / 256 = omega only below in
+    let first : turned % 256 ≡ word / 256 % 256 = omega only is_turned in
+    let second : turned / 256 % 256 ≡ word / 256 / 256 % 256 = omega only is_turned in
+    let third : turned / 256 / 256 % 256 ≡ word / 256 / 256 / 256 % 256 = omega only is_turned in
+    let fourth : turned / 256 / 256 / 256 % 256 ≡ word % 256 = omega only (is_turned, below) in
+    λ i. [ first i, second i, third i, fourth i ]
+
+pub changed_first : (Nk index last substituted constant : ℕ)
+    → index % Nk ≡ 0
+    → last < 2 ^ 32
+    → little_endian 4 substituted ≡ map sub_byte (little_endian 4 (rotate_right 32 last 8))
+    → constant ≡ power 2 (index / Nk - 1)
+    → constant < 256
+    → little_endian 4 (bit_xor substituted constant) ≡ changed Nk index (little_endian 4 last)
+changed_first Nk index last substituted constant first below is_substituted is_constant small =
+    let low : constant % 256 ≡ power 2 (index / Nk - 1) = mod-eq_of_lt small ∙ is_constant in
+    let second : constant / 256 % 256 ≡ 0 = omega only small in
+    let third : constant / 256 / 256 % 256 ≡ 0 = omega only small in
+    let fourth : constant / 256 / 256 / 256 % 256 ≡ 0 = omega only small in
+    let bytes = little_endian 4 last in
+    little-xor 4 substituted constant
+    ∙ ap₂ xor (is_substituted ∙ ap (map sub_byte) (rotated last below)) (λ i. [ low i, second i, third i, fourth i ])
+    ∙ sym (ap (λ left. cond (eqb left 0)
+          (xor (map sub_byte (drop 1 bytes ++ take 1 bytes)) (round_constant (index / Nk)))
+          (cond (leb 8 Nk && eqb (index % Nk) 4) (map sub_byte bytes) bytes)) first)
+
+pub changed_later : (Nk index : ℕ) (last : List ℕ)
+    → index % Nk ≢ 0
+    → cond (leb 8 Nk && eqb (index % Nk) 4) (map sub_byte last) last ≡ changed Nk index last
+changed_later Nk index last later =
+    let not_first : eqb (index % Nk) 0 ≡ false = grind_qf only later in
+    sym (ap (λ it. cond it (xor (map sub_byte (drop 1 last ++ take 1 last)) (round_constant (index / Nk)))
+        (cond (leb 8 Nk && eqb (index % Nk) 4) (map sub_byte last) last)) not_first)
+
+-- ---- The round constants
+
+constant_is_right : ℕ → Bool
+constant_is_right n =
+    ltb (power 2 n) 256
+    && eqb (bit_xor (power 2 n * 2 ^ 1 % 2 ^ 32) (power 2 n / 2 ^ 7 * 283)) (power 2 (suc n))
+
+constants_right : all_below 11 constant_is_right ≡ true
+unfolding constant_is_right power product xtime test_bit
+constants_right = refl
+
+pub constant : (n : ℕ)
+    → n < 11
+    → (power 2 n < 256) × (bit_xor (power 2 n * 2 ^ 1 % 2 ^ 32) (power 2 n / 2 ^ 7 * 283) ≡ power 2 (suc n))
+unfolding constant_is_right
+constant n inside =
+    let right = of_all_below 11 constant_is_right constants_right n inside in (grind_qf only right, grind_qf only right)
+
+-- ---- The round keys
+
+-- What the code makes of a round key: the bytes of the number that its four words are.
+abbrev pub key_bytes : List ℕ → List ℕ
+key_bytes row = little_endian 16 (of_little_endian (bytes_of 4 row))
+
+round_rows : (count : ℕ) (words : List ℕ)
+    → count * 4 ≤ length words
+    → map key_bytes (rows 4 count words) ≡ map flattened (rows 4 count (map (little_endian 4) words))
+round_rows zero _ _ = refl
+round_rows (suc count) words inside =
+    let row = take 4 words in
+    let long : length (bytes_of 4 row) ≡ 16 =
+          length-bytes_of 4 row ∙ ap (λ it. it * 4) (length-take_of_le 4 words (omega only inside)) in
+    ap₂ ◌∷◌
+      (ap (λ size. little_endian size (of_little_endian (bytes_of 4 row))) (sym long)
+        ∙ written-read (bytes_of 4 row) (bytes_of-below 4 row)
+        ∙ ap flattened (map-take (little_endian 4) 4 words))
+      (round_rows count (drop 4 words) (let left = length-drop 4 words in omega only (left, inside))
+        ∙ ap (λ rest. map flattened (rows 4 count rest)) (map-drop (little_endian 4) 4 words))
+
+pub keys_made : (Nk : ℕ) (key words : List ℕ)
+    → length key ≡ Nk * 4
+    → (Nk + 7) * 4 ≤ length words
+    → map (little_endian 4) words ≡ expanded Nk (4 * (Nk + 7) - Nk) (rows 4 Nk key)
+    → map key_bytes (rows 4 (Nk + 7) words) ≡ round_keys key
+unfolding round_keys
+keys_made Nk key words long inside made =
+    round_rows (Nk + 7) words inside
+    ∙ ap (λ words. map flattened (rows 4 (Nk + 7) words)) made
+    ∙ ap (λ Nk. map flattened (rows 4 (Nk + 7) (expanded Nk (4 * (Nk + 7) - Nk) (rows 4 Nk key)))) (omega only long)
+
+-- ---- The words of the key
+
+bytes_of-append : (front back : List ℕ) → bytes_of 4 (front ++ back) ≡ bytes_of 4 front ++ bytes_of 4 back
+bytes_of-append front back =
+    ap flattened (map-append (little_endian 4) front back)
+    ∙ flattened-append (map (little_endian 4) front) (map (little_endian 4) back)
+
+pub block_read : (count : ℕ) (round_words : List (List ℕ)) (row block left key : List ℕ)
+    → count < length round_words
+    → bytes_of 4 row ≡ block
+    → bytes_of 4 (flattened (take count round_words)) ++ (block ++ left) ≡ key
+    → bytes_of 4 (flattened (take (suc count) (set round_words count row))) ++ left ≡ key
+block_read count round_words row block left key inside is_block so_far =
+    let read = flattened (take count round_words) in
+    ap (λ rows. bytes_of 4 (flattened rows) ++ left) (taken-set count round_words row inside)
+    ∙ ap (λ words. bytes_of 4 words ++ left)
+        (flattened-append (take count round_words) [ row ] ∙ ap (λ row. read ++ row) (append-nil row))
+    ∙ ap (λ bytes. bytes ++ left) (bytes_of-append read row ∙ ap (λ block. bytes_of 4 read ++ block) is_block)
+    ∙ append_assoc (bytes_of 4 read) block left
+    ∙ so_far
+
+key_written : (words key : List ℕ) (Nk : ℕ)
+    → length words ≡ Nk
+    → bytes_of 4 words ≡ key
+    → map (little_endian 4) words ≡ rows 4 Nk key
+key_written words key Nk long same =
+    let bytes = map (little_endian 4) words in
+    sym (
+      ap (rows 4 Nk) (sym same ∙ sym (append-nil (flattened bytes)))
+      ∙ ap (λ count. rows 4 count (flattened bytes ++ [])) (sym long ∙ sym (length-map words (little_endian 4)) ∙ omega)
+      ∙ rows-flattened 4 0 bytes [] (bytes-long 4 words)
+      ∙ append-nil bytes)
+
+-- Once no block is left, the first `Nk` words are the key.
+pub key_read : (count Nk : ℕ) (round_words : List (List ℕ)) (key : List ℕ)
+    → EachLong 4 round_words
+    → count * 4 ≡ Nk
+    → count ≤ length round_words
+    → Nk ≤ length (flattened round_words)
+    → bytes_of 4 (flattened (take count round_words)) ++ [] ≡ key
+    → written Nk (flattened round_words) ≡ rows 4 Nk key
+key_read count Nk round_words key long is_count within inside so_far =
+    let words = take Nk (flattened round_words) in
+    let same : words ≡ flattened (take count round_words) =
+          ap (λ count. take count (flattened round_words)) (sym is_count)
+          ∙ taken-flattened 4 count round_words long within in
+    key_written words key Nk (length-take_of_le Nk (flattened round_words) inside)
+      (ap (bytes_of 4) same ∙ sym (append-nil _) ∙ so_far)

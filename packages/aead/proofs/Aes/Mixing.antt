@@ -1,0 +1,206 @@
+-- MixColumns on the planes: a rotation steps down the rows, and doubling moves each plane up by one.
+mod Mixing where
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌,◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use rotate_right
+from Rattle.rattlebell__aead.crate.proofs.Aes.Planes use
+    bit, byte_at-bit, byte_at-is, byte_at-lt, for_each_plane
+from Rattle.rattlebell__aead.crate.proofs.Aes.Wires use down, either, input, low, moves, up
+from Rattle.rattlebell__aead.specs.Aes use times, xtime
+from Rattle.rattlebell__aead.specs.Internal.Planes use byte_at
+from Rattle.rattlebell__aead.specs.Polynomials use product
+from RattleLanguage.Bits use bit_at
+from native.Bits use
+    bit_xor-lt-two-pow, bit_xor-zero, mul-two-pow-bit_or, test_bit, test_bit-bit_xor, test_bit-cond,
+    test_bit-mul-two, test_bit_def, zero-bit_xor
+from native.Bool use leb, ltb, ltb-eq-true_iff, of_all_below
+from native.Nat use mul_comm
+from std.Bool use Bool, beq, cond, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev plus : Bool → Bool → Bool
+plus a b = not (beq a b)
+
+-- The places of the bytes one, two and three rows down, around the end of the column.
+abbrev pub down-1 : ℕ → ℕ
+down-1 place = (place + 16) % 64
+
+abbrev pub down-2 : ℕ → ℕ
+down-2 place = (place + 32) % 64
+
+abbrev pub down-3 : ℕ → ℕ
+down-3 place = (place + 48) % 64
+
+-- ---- The bits of one plane
+
+rotated-16 : (x place : ℕ) → x < 2 ^ 64 → place < 64 → bit_at (rotate_right 64 x 16) place ≡ bit_at x (down-1 place)
+rotated-16 x place below inside =
+    ap (λ sum. bit_at (sum % 2 ^ 64) place) (sym (mul-two-pow-bit_or 48 x (x / 2 ^ 16) (omega only below)))
+    ∙ moves 64 64 (low (either (up input 48) (down input 16)) 64) down-1 refl x below place inside
+
+rotated-32 : (x place : ℕ) → x < 2 ^ 64 → place < 64 → bit_at (rotate_right 64 x 32) place ≡ bit_at x (down-2 place)
+rotated-32 x place below inside =
+    ap (λ sum. bit_at (sum % 2 ^ 64) place) (sym (mul-two-pow-bit_or 32 x (x / 2 ^ 32) (omega only below)))
+    ∙ moves 64 64 (low (either (up input 32) (down input 32)) 64) down-2 refl x below place inside
+
+xor-bit : (a b place : ℕ) → bit_at (bit_xor a b) place ≡ plus (bit_at a place) (bit_at b place)
+xor-bit a b place = grind_qf only (test_bit-bit_xor a b place, test_bit_def a place, test_bit_def b place,
+    test_bit_def (bit_xor a b) place)
+
+-- What `mix_plane` answers.
+abbrev pub Mixes : (plane doubled sum mixed : ℕ) → Type 0
+Mixes plane doubled sum mixed =
+    (sum ≡ bit_xor plane (rotate_right 64 plane 16))
+    × (mixed ≡ bit_xor (bit_xor doubled (rotate_right 64 plane 16)) (rotate_right 64 sum 32))
+
+sum-bit : (plane place : ℕ) {sum : ℕ} → plane < 2 ^ 64 → place < 64
+    → sum ≡ bit_xor plane (rotate_right 64 plane 16)
+    → bit_at sum place ≡ plus (bit_at plane place) (bit_at plane (down-1 place))
+sum-bit plane place below inside is =
+    ap (λ it. bit_at it place) is
+    ∙ xor-bit plane (rotate_right 64 plane 16) place
+    ∙ ap (plus (bit_at plane place)) (rotated-16 plane place below inside)
+
+mixed-bit : (plane doubled place : ℕ) {sum mixed : ℕ} → plane < 2 ^ 64 → sum < 2 ^ 64 → place < 64
+    → Mixes plane doubled sum mixed
+    → bit_at mixed place
+      ≡ plus (plus (bit_at doubled place) (bit_at plane (down-1 place)))
+          (plus (bit_at plane (down-2 place)) (bit_at plane (down-3 place)))
+mixed-bit plane doubled place {sum} below sum_below inside (is_sum, is_mixed) =
+    let around : down-1 (down-2 place) ≡ down-3 place = omega only in
+    ap (λ it. bit_at it place) is_mixed
+    ∙ xor-bit (bit_xor doubled (rotate_right 64 plane 16)) (rotate_right 64 sum 32) place
+    ∙ ap₂ plus
+        (xor-bit doubled (rotate_right 64 plane 16) place
+          ∙ ap (plus (bit_at doubled place)) (rotated-16 plane place below inside))
+        (rotated-32 sum place sum_below inside
+          ∙ sum-bit plane (down-2 place) below omega is_sum
+          ∙ ap (λ it. plus (bit_at plane (down-2 place)) (bit_at plane it)) around)
+
+-- ---- The bits of one byte
+
+-- Doubling moves each bit up by one and folds the highest one into those of 0x1b.
+xtime-bit : (a : ℕ) → a < 256 → (i : ℕ) → i < 8
+    → test_bit (xtime a) i ≡ plus (leb 1 i && test_bit a (i - 1)) (test_bit a 7 && bit_at 0x1b i)
+unfolding xtime
+xtime-bit a below i inside =
+    let small : ltb a 128 ≡ not (test_bit a 7) = grind_qf only (below, test_bit_def a 7) in
+    let moved : test_bit (2 * a) i ≡ (leb 1 i && test_bit a (i - 1)) =
+          ap (λ it. test_bit it i) (mul_comm 2 a) ∙ test_bit-mul-two a i in
+    let folded : test_bit 0x11b i ≡ bit_at 0x1b i =
+          test_bit_def 0x11b i
+          ∙ for_each_plane {P = λ i. bit_at 0x11b i ≡ bit_at 0x1b i} refl refl refl refl refl refl refl refl i inside in
+    ap (λ it. test_bit (cond it (2 * a) (bit_xor (2 * a) 0x11b)) i) small
+    ∙ test_bit-cond (not (test_bit a 7)) (2 * a) (bit_xor (2 * a) 0x11b) i
+    ∙ grind_qf only (test_bit-bit_xor (2 * a) 0x11b i, moved, folded)
+
+xtime-lt : (a : ℕ) → a < 256 → xtime a < 256
+unfolding xtime
+xtime-lt a below = (ltb-eq-true_iff _ 256).0 (of_all_below 256 (λ a. ltb (xtime a) 256) refl a below)
+
+twice : (a : ℕ) → times 2 a ≡ xtime a
+unfolding product test_bit
+twice a = zero-bit_xor _ ∙ bit_xor-zero (xtime a)
+
+thrice : (a : ℕ) → times 3 a ≡ bit_xor a (xtime a)
+unfolding product test_bit
+thrice a = ap (bit_xor a) (bit_xor-zero (xtime a))
+
+-- What `mix_column` makes of a byte and of those below it.
+abbrev pub mix : (a b c d : ℕ) → ℕ
+mix a b c d = bit_xor (bit_xor (times 2 a) (times 3 b)) (bit_xor c d)
+
+mix-lt : (a b c d : ℕ) → a < 256 → b < 256 → c < 256 → d < 256 → mix a b c d < 256
+mix-lt a b c d first second third fourth =
+    bit_xor-lt-two-pow 8 _ _
+      (bit_xor-lt-two-pow 8 _ _ (subst (λ it. it < 256) (sym (twice a)) (xtime-lt a first))
+        (subst (λ it. it < 256) (sym (thrice b)) (bit_xor-lt-two-pow 8 _ _ second (xtime-lt b second))))
+      (bit_xor-lt-two-pow 8 _ _ third fourth)
+
+-- The bit `i` of a mixed byte, from the bits of its column at the four places.
+abbrev mixed-from : (i : ℕ) (a b c d : ℕ → Bool) → Bool
+mixed-from i a b c d =
+    plus (plus (plus (leb 1 i && plus (a (i - 1)) (b (i - 1))) (plus (a 7) (b 7) && bit_at 0x1b i)) (b i))
+      (plus (c i) (d i))
+
+mix-bit : (a b c d i : ℕ) → a < 256 → b < 256 → i < 8
+    → test_bit (mix a b c d) i ≡ mixed-from i (test_bit a) (test_bit b) (test_bit c) (test_bit d)
+mix-bit a b c d i first second inside =
+    ap₂ (λ two three. test_bit (bit_xor (bit_xor two three) (bit_xor c d)) i) (twice a) (thrice b)
+    ∙ test_bit-bit_xor (bit_xor (xtime a) (bit_xor b (xtime b))) (bit_xor c d) i
+    ∙ ap₂ plus
+        (test_bit-bit_xor (xtime a) (bit_xor b (xtime b)) i
+          ∙ ap₂ plus (xtime-bit a first i inside)
+              (test_bit-bit_xor b (xtime b) i ∙ ap (plus (test_bit b i)) (xtime-bit b second i inside))
+          ∙ gathered (leb 1 i) (bit_at 0x1b i) _ _ _ _ _)
+        (test_bit-bit_xor c d i)
+  where
+    gathered : (above fold a b a7 b7 it : Bool)
+        → plus (plus (above && a) (a7 && fold)) (plus it (plus (above && b) (b7 && fold)))
+          ≡ plus (plus (above && plus a b) (plus a7 b7 && fold)) it
+    gathered above fold a b a7 b7 it = grind_qf
+
+mixed-byte : (planes after : List ℕ) (place : ℕ)
+    → ((i : ℕ) → i < 8
+        → bit after i place
+          ≡ mixed-from i (λ i. bit planes i place) (λ i. bit planes i (down-1 place))
+              (λ i. bit planes i (down-2 place)) (λ i. bit planes i (down-3 place)))
+    → byte_at after place
+      ≡ mix (byte_at planes place) (byte_at planes (down-1 place)) (byte_at planes (down-2 place))
+          (byte_at planes (down-3 place))
+mixed-byte planes after place each =
+    let small = byte_at-lt planes in
+    byte_at-is after place _ (mix-lt _ _ _ _ (small _) (small _) (small _) (small _)) λ i inside.
+      let read : (place i : ℕ) → i < 8 → bit planes i place ≡ test_bit (byte_at planes place) i =
+            λ place i inside. sym (byte_at-bit planes place i inside) in
+      each i inside
+      ∙ (λ t.
+          plus
+            (plus
+              (plus (leb 1 i && plus (read place (i - 1) omega t) (read (down-1 place) (i - 1) omega t))
+                (plus (read place 7 omega t) (read (down-1 place) 7 omega t) && bit_at 0x1b i))
+              (read (down-1 place) i inside t))
+            (plus (read (down-2 place) i inside t) (read (down-3 place) i inside t)))
+      ∙ sym (mix-bit _ _ _ _ i (small place) (small (down-1 place)) inside)
+
+-- ---- The planes together
+
+abbrev pub Fit : (a b c d e f g h : ℕ) → Type 0
+Fit a b c d e f g h =
+    a < 2 ^ 64 × b < 2 ^ 64 × c < 2 ^ 64 × d < 2 ^ 64 × e < 2 ^ 64 × f < 2 ^ 64 × g < 2 ^ 64 × h < 2 ^ 64
+
+abbrev pub mixed_down : (bytes : ℕ → ℕ) (place : ℕ) → ℕ
+mixed_down bytes place = mix (bytes place) (bytes (down-1 place)) (bytes (down-2 place)) (bytes (down-3 place))
+
+pub mixed-planes : (a b c d e f g h top : ℕ) {a' b' c' d' e' f' g' h' sa sb sc sd se sf sg sh : ℕ}
+    → Fit a b c d e f g h
+    → Fit sa sb sc sd se sf sg sh
+    → top ≡ bit_xor h (rotate_right 64 h 16)
+    → Mixes a top sa a'
+    → Mixes b (bit_xor sa top) sb b'
+    → Mixes c sb sc c'
+    → Mixes d (bit_xor sc top) sd d'
+    → Mixes e (bit_xor sd top) se e'
+    → Mixes f se sf f'
+    → Mixes g sf sg g'
+    → Mixes h sg sh h'
+    → (place : ℕ)
+    → place < 64
+    → byte_at [ a', b', c', d', e', f', g', h' ] place ≡ mixed_down (byte_at [ a, b, c, d, e, f, g, h ]) place
+mixed-planes a b c d e f g h top {sa} {sb} {sc} {sd} {se} {sf} {sg} fits sums is_top ma mb mc md me mf mg mh place
+    inside =
+    let (fits-a, fits-b, fits-c, fits-d, fits-e, fits-f, fits-g, fits-h) = fits in
+    let (sum-a, sum-b, sum-c, sum-d, sum-e, sum-f, sum-g, sum-h) = sums in
+    let high = sum-bit h place fits-h inside is_top in
+    mixed-byte [ a, b, c, d, e, f, g, h ] _ place (for_each_plane
+      (grind_qf only (mixed-bit a top place fits-a sum-a inside ma, high))
+      (grind_qf only (mixed-bit b (bit_xor sa top) place fits-b sum-b inside mb, high, xor-bit sa top place,
+        sum-bit a place fits-a inside ma.0))
+      (grind_qf only (mixed-bit c sb place fits-c sum-c inside mc, sum-bit b place fits-b inside mb.0))
+      (grind_qf only (mixed-bit d (bit_xor sc top) place fits-d sum-d inside md, high, xor-bit sc top place,
+        sum-bit c place fits-c inside mc.0))
+      (grind_qf only (mixed-bit e (bit_xor sd top) place fits-e sum-e inside me, high, xor-bit sd top place,
+        sum-bit d place fits-d inside md.0))
+      (grind_qf only (mixed-bit f se place fits-f sum-f inside mf, sum-bit e place fits-e inside me.0))
+      (grind_qf only (mixed-bit g sf place fits-g sum-g inside mg, sum-bit f place fits-f inside mf.0))
+      (grind_qf only (mixed-bit h sg place fits-h sum-h inside mh, sum-bit g place fits-g inside mg.0)))

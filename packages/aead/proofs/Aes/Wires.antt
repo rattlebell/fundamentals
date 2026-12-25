@@ -1,0 +1,141 @@
+-- Masks and shifts that only move bits. Written as a `Wire`, such an expression says by computation which bits of its
+-- input a bit of its value comes from, so one comparison of closed tables proves where all of them go.
+mod Wires where
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleLanguage.Bits use bit_at
+from native.Bits use
+    test_bit, test_bit-bit_and, test_bit-bit_or, test_bit-div-two-pow, test_bit-mod-two-pow, test_bit-mul-two-pow,
+    test_bit_def, test_bit_of_lt-two-pow
+from native.Bool use leb, ltb
+from native.List use drop, get_or
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub data Wire : Type 0 where
+  input : Wire
+  masked : Wire → (mask : ℕ) → Wire
+  low : Wire → (count : ℕ) → Wire
+  up down : Wire → (by : ℕ) → Wire
+  either : Wire → Wire → Wire
+
+abbrev pub value : Wire → ℕ → ℕ
+value input x = x
+value (masked w mask) x = bit_and (value w x) mask
+value (low w count) x = value w x % 2 ^ count
+value (up w by) x = value w x * 2 ^ by
+value (down w by) x = value w x / 2 ^ by
+value (either w other) x = bit_or (value w x) (value other x)
+
+-- The places of an input of `width` bits that a place of the value is set by.
+abbrev pub sources : (width : ℕ) → Wire → ℕ → List ℕ
+sources width input place = cond (ltb place width) [ place ] []
+sources width (masked w mask) place = cond (bit_at mask place) (sources width w place) []
+sources width (low w count) place = cond (ltb place count) (sources width w place) []
+sources width (up w by) place = cond (leb by place) (sources width w (place - by)) []
+sources width (down w by) place = sources width w (by + place)
+sources width (either w other) place = sources width w place ++ sources width other place
+
+abbrev any_set : (x : ℕ) → List ℕ → Bool
+any_set _ [] = false
+any_set x (place ∷ rest) = test_bit x place || any_set x rest
+
+any_set-append : (x : ℕ) (front back : List ℕ) → any_set x (front ++ back) ≡ (any_set x front || any_set x back)
+any_set-append _ [] _ = refl
+any_set-append x (place ∷ front) back = grind_qf (any_set-append x front back)
+
+any_set-cond : (x : ℕ) (it : Bool) (list : List ℕ) → any_set x (cond it list []) ≡ (it && any_set x list)
+any_set-cond _ true _ = refl
+any_set-cond _ false _ = refl
+
+own : (width x place : ℕ) → x < 2 ^ width → (it : Bool) → ltb place width ≡ it
+    → test_bit x place ≡ any_set x (cond it [ place ] [])
+own _ x place _ true _ = grind_qf
+own width x place below false above = test_bit_of_lt-two-pow width x place below (grind_qf only above)
+
+traced : (width x : ℕ) → x < 2 ^ width → (w : Wire) (place : ℕ)
+    → test_bit (value w x) place ≡ any_set x (sources width w place)
+traced width x below input place = own width x place below _ refl
+traced width x below (masked w mask) place =
+    test_bit-bit_and (value w x) mask place
+    ∙ ap₂ (λ one two. one && two) (traced width x below w place) (test_bit_def mask place)
+    ∙ swapped (any_set x (sources width w place)) (bit_at mask place)
+    ∙ sym (any_set-cond x (bit_at mask place) (sources width w place))
+  where
+    swapped : (a b : Bool) → (a && b) ≡ (b && a)
+    swapped a b = grind_qf
+traced width x below (low w count) place =
+    test_bit-mod-two-pow count (value w x) place
+    ∙ ap (λ it. ltb place count && it) (traced width x below w place)
+    ∙ sym (any_set-cond x (ltb place count) (sources width w place))
+traced width x below (up w by) place =
+    test_bit-mul-two-pow by (value w x) place
+    ∙ ap (λ it. leb by place && it) (traced width x below w (place - by))
+    ∙ sym (any_set-cond x (leb by place) (sources width w (place - by)))
+traced width x below (down w by) place =
+    test_bit-div-two-pow by (value w x) place ∙ traced width x below w (by + place)
+traced width x below (either w other) place =
+    test_bit-bit_or (value w x) (value other x) place
+    ∙ ap₂ (λ one two. one || two) (traced width x below w place) (traced width x below other place)
+    ∙ sym (any_set-append x (sources width w place) (sources width other place))
+
+-- The first `count` answers of a function, the last one first.
+abbrev pub table : {A : Type 0} (f : ℕ → A) (count : ℕ) → List A
+table _ zero = []
+table f (suc count) = f count ∷ table f count
+
+pub agreed : {A : Type 0} (f g : ℕ → A) (count : ℕ)
+    → table f count ≡ table g count
+    → (place : ℕ)
+    → place < count
+    → f place ≡ g place
+agreed _ _ zero _ _ never = absurd (omega only never)
+agreed f g (suc count) same place inside =
+    at_or_below place inside (agreed f g count (ap (drop 1) same)) (ap (λ list. get_or list 0 (f count)) same)
+  where
+    at_or_below : (place : ℕ) → place < suc count
+        → ((place : ℕ) → place < count → f place ≡ g place)
+        → f count ≡ g count
+        → f place ≡ g place
+    at_or_below place inside earlier last = grind only (inside, last, earlier place)
+
+-- Every place below `count` is a copy of the input's place that `from` names.
+pub moves : (width count : ℕ) (w : Wire) (from : ℕ → ℕ)
+    → table (sources width w) count ≡ table (λ place. [ from place ]) count
+    → (x : ℕ)
+    → x < 2 ^ width
+    → (place : ℕ)
+    → place < count
+    → bit_at (value w x) place ≡ bit_at x (from place)
+moves width count w from same x below place inside =
+    sym (test_bit_def (value w x) place)
+    ∙ traced width x below w place
+    ∙ ap (any_set x) (agreed (sources width w) (λ place. [ from place ]) count same place inside)
+    ∙ only_one (test_bit x (from place))
+    ∙ test_bit_def x (from place)
+  where
+    only_one : (it : Bool) → (it || false) ≡ it
+    only_one true = refl
+    only_one false = refl
+
+-- The same, where a place may also be a zero.
+pub moves_or_clears : (width count : ℕ) (w : Wire) (has : ℕ → Bool) (from : ℕ → ℕ)
+    → table (sources width w) count ≡ table (λ place. cond (has place) [ from place ] []) count
+    → (x : ℕ)
+    → x < 2 ^ width
+    → (place : ℕ)
+    → place < count
+    → bit_at (value w x) place ≡ (has place && bit_at x (from place))
+moves_or_clears width count w has from same x below place inside =
+    sym (test_bit_def (value w x) place)
+    ∙ traced width x below w place
+    ∙ ap (any_set x) (agreed (sources width w) (λ place. cond (has place) [ from place ] []) count same place inside)
+    ∙ one_or_none (has place)
+  where
+    one_or_none : (it : Bool) → any_set x (cond it [ from place ] []) ≡ (it && bit_at x (from place))
+    one_or_none true = only_one (test_bit x (from place)) ∙ test_bit_def x (from place)
+      where
+        only_one : (it : Bool) → (it || false) ≡ it
+        only_one true = refl
+        only_one false = refl
+    one_or_none false = refl
