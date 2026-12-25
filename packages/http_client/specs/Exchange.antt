@@ -13,10 +13,10 @@ from Rattle.rattlebell__http_client.specs.Syntax use chunk_text, line_end
 from Rattle.rattlebell__http_client.types use
     BodyTooLarge, BodyTooLong, BodyTooShort, ChunkEnd, ChunkLine, ChunkLineTooLong, ClosedBeforeResponse,
     ClosedInsideResponse, Closes, Data, Ended, Failed, HandsOver, Interim, MustClose, Persists, Reusable,
-    TooManyInterimResponses, Trailers, UntilClose, error-ResponseError, error-SendError, exchange-Connection,
-    exchange-Event, exchange-Exchange, exchange-Reading, exchange-Sending, framing-Asked, framing-AskedKind,
-    framing-Framing, head-DeclaredBody, headers-Headers, limits-Limits, method-Method, request-Body, request-Request,
-    response-FieldReader, response-HeadReader, response-Response, response-ResponseHead, tunnel-Tunnel
+    TooManyInterimResponses, Trailers, UntilClose, error-ResponseError, error-SendError, exchange-AfterEnd,
+    exchange-Connection, exchange-Event, exchange-Exchange, exchange-Reading, exchange-Sending, framing-Asked,
+    framing-AskedKind, framing-Framing, head-DeclaredBody, headers-Headers, limits-Limits, method-Method, request-Body,
+    request-Request, response-FieldReader, response-HeadReader, response-Response, response-ResponseHead, tunnel-Tunnel
 from Rattle.std.specs.Fmt use Text, exactly
 from RattleGenerated.Prelude use Err, Ok, Result, ⊤
 from native.Bool use eqb, ltb
@@ -46,11 +46,11 @@ shown_event (exchange-Event.Body content) =
     some (exactly (bytes "Body(" ++ of_natural (length content) ++ bytes " bytes)"))
 shown_event _ = none
 
-abbrev pub shown_connection : exchange-Connection → List ℕ
-shown_connection Reusable = bytes "Reusable"
-shown_connection MustClose = bytes "MustClose"
+abbrev pub shown_connection : exchange-Connection → Option Text
+shown_connection Reusable = some (exactly (bytes "Reusable"))
+shown_connection MustClose = some (exactly (bytes "MustClose"))
 shown_connection (exchange-Connection.HandedOver received) =
-    bytes "HandedOver { received: " ++ of_natural (length received) ++ bytes " bytes }"
+    some (exactly (bytes "HandedOver { received: " ++ of_natural (length received) ++ bytes " bytes }"))
 
 -- ---- The start
 
@@ -107,12 +107,15 @@ sent_end (exchange-Sending.Sized zero) = Ok ([], sent_whole)
 sent_end (exchange-Sending.Sized (suc left)) = Err (BodyTooShort (suc left))
 sent_end exchange-Sending.Chunked = Ok (bytes "0" ++ line_end ++ line_end, sent_whole)
 
+abbrev pub with_sending : Exchange → exchange-Sending → Exchange
+with_sending it sending = record it { sending = sending }
+
 -- After an error nothing has changed.
 abbrev pub Sends : (outcome : Result (List ℕ × exchange-Sending) error-SendError) (old : Exchange)
     → Result (List ℕ) error-SendError → (new : Exchange) → Type 0
 Sends outcome old result new = elim outcome [
   | Err error ↦ (result ≡ Err error) × (new ≡ old)
-  | Ok (written, sending) ↦ (result ≡ Ok written) × (new ≡ record old { sending = sending })
+  | Ok (written, sending) ↦ (result ≡ Ok written) × (new ≡ with_sending old sending)
 ]
 
 -- ---- What the caller reads
@@ -142,9 +145,12 @@ settles (Ok (event, next)) = answers event next
 settles (Err error) = fails error
 
 -- The received bytes end inside a response: more are due, unless the server closed its side.
+abbrev pub starved_by : Exchange → (is_closed : Bool) → Outcome
+starved_by it is_closed =
+    cond is_closed (Err (cond it.inbox.has_received ClosedInsideResponse ClosedBeforeResponse)) (Ok (none, it))
+
 abbrev pub starved_outcome : Exchange → Outcome
-starved_outcome it =
-    cond it.is_closed (Err (cond it.inbox.has_received ClosedInsideResponse ClosedBeforeResponse)) (Ok (none, it))
+starved_outcome it = starved_by it it.is_closed
 
 abbrev pub starved : Exchange → Turn
 starved it = settles (starved_outcome it)
@@ -154,13 +160,17 @@ body_reading head-DeclaredBody.Undeclared = UntilClose
 body_reading (head-DeclaredBody.Length size) = Data size false
 body_reading head-DeclaredBody.Chunked = ChunkLine
 
-abbrev pub framed : Exchange → response-Response → Result framing-Framing error-ResponseError → Outcome
-framed it response (Err error) = Err error
-framed it response (Ok framing-Framing.Interim) =
-    cond (eqb it.interim_responses_left 0) (Err TooManyInterimResponses) (Ok (some (Interim response), record it {
+-- An interim response is given, and the next head is due, unless the limit leaves no more of them.
+abbrev pub interim_by : Exchange → response-Response → (is_none_left : Bool) → Outcome
+interim_by it response is_none_left =
+    cond is_none_left (Err TooManyInterimResponses) (Ok (some (Interim response), record it {
       reading = exchange-Reading.Head (new_head_reader it.limits);
       interim_responses_left = it.interim_responses_left - 1
     }))
+
+abbrev pub framed : Exchange → response-Response → Result framing-Framing error-ResponseError → Outcome
+framed it response (Err error) = Err error
+framed it response (Ok framing-Framing.Interim) = interim_by it response (eqb it.interim_responses_left 0)
 framed it response (Ok framing-Framing.HandOver) =
     Ok (some (exchange-Event.Response response), record it { reading = Data 0 false; after_end = HandsOver })
 framed it response (Ok (framing-Framing.Final body persists)) =
@@ -189,17 +199,23 @@ gives_part it left is_chunk (x ∷ content) =
     gives it (Data (left - length (x ∷ content)) is_chunk) (x ∷ content)
 
 -- A body or a chunk beyond the limit fails before its first byte.
+abbrev pub within_limit : Exchange → (left : ℕ) (is_chunk is_over : Bool) → Turn
+within_limit it left is_chunk is_over =
+    cond is_over (fails BodyTooLarge) (gives_part it left is_chunk (take left it.inbox.text))
+
 abbrev pub data_turn : Exchange → (left : ℕ) (is_chunk : Bool) → Turn
-data_turn it left is_chunk =
-    cond (eqb left 0) (goes (record it { reading = cond is_chunk ChunkEnd (Ended no_headers) })) (
-      cond (ltb it.body_bytes_left left) (fails BodyTooLarge)
-        (gives_part it left is_chunk (take left it.inbox.text)))
+data_turn it zero is_chunk = goes (record it { reading = cond is_chunk ChunkEnd (Ended no_headers) })
+data_turn it (suc left) is_chunk = within_limit it (suc left) is_chunk (ltb it.body_bytes_left (suc left))
+
+-- With no byte left, a body until close ends where the server closed its side.
+abbrev pub closes_by : Exchange → (is_closed : Bool) → Turn
+closes_by it is_closed = cond is_closed (goes (record it { reading = Ended no_headers })) (answers none it)
 
 -- `content` is what the limit lets through of the text.
 abbrev pub gives_until_close : Exchange → (content text : List ℕ) → Turn
 gives_until_close it (x ∷ content) text = gives it UntilClose (x ∷ content)
 gives_until_close it [] (_ ∷ _) = fails BodyTooLarge
-gives_until_close it [] [] = cond it.is_closed (goes (record it { reading = Ended no_headers })) (answers none it)
+gives_until_close it [] [] = closes_by it it.is_closed
 
 -- A body until close gives what the limit lets through, and fails at the byte after that.
 abbrev pub until_close_turn : Exchange → Turn
@@ -282,13 +298,15 @@ abbrev pub is_ended : exchange-Reading → Bool
 is_ended (Ended _) = true
 is_ended _ = false
 
--- A byte after the response answers no request, so whatever follows it is not to be trusted.
+-- What a whole exchange leaves of the connection. A byte after the response answers no request, so whatever follows it
+-- is not to be trusted.
+abbrev pub left_by : exchange-AfterEnd → (is_closed : Bool) (behind : List ℕ) → exchange-Connection
+left_by HandsOver _ behind = exchange-Connection.HandedOver behind
+left_by Persists false [] = Reusable
+left_by Persists false (_ ∷ _) = MustClose
+left_by Persists true _ = MustClose
+left_by Closes _ _ = MustClose
+
 abbrev pub finished : Exchange → exchange-Connection
-finished it = cond (is_sent it.sending) (cond (is_ended it.reading) after MustClose) MustClose
-  where
-  after : exchange-Connection
-  after = elim it.after_end [
-    | HandsOver ↦ exchange-Connection.HandedOver it.inbox.text
-    | Persists ↦ cond it.is_closed MustClose (elim it.inbox.text [ [] ↦ Reusable | _ ∷ _ ↦ MustClose ])
-    | Closes ↦ MustClose
-  ]
+finished it = cond (is_sent it.sending)
+    (cond (is_ended it.reading) (left_by it.after_end it.is_closed it.inbox.text) MustClose) MustClose

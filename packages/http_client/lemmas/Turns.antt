@@ -1,25 +1,26 @@
--- What one turn of an exchange does, and how few turns come to an answer.
+-- What one turn of an exchange does, how few turns come to an answer, and that what is still to be sent changes none.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
 from Rattle.rattlebell__http_client.specs.Exchange use
-    Exchange, Outcome, Turn, after_chunk_line, answers, body_reading, chunk_end_turn, chunk_line_turn, data_turn, fails,
-    framed, gives, gives_part, gives_until_close, goes, head_outcome, head_turn, left_with, next_event, run, settles,
-    size_turn, starved_outcome, trailers_turn, turn, turn_at, turned, until_close_turn
+    Exchange, Outcome, Turn, after_chunk_line, answers, body_reading, chunk_end_turn, chunk_line_turn, closes_by,
+    data_turn, fails, framed, gives, gives_part, gives_until_close, goes, head_outcome, head_turn, interim_by,
+    left_with, next_event, run, settles, size_turn, starved_by, starved_outcome, trailers_turn, turn, turn_at, turned,
+    until_close_turn, with_sending, within_limit
 from Rattle.rattlebell__http_client.specs.Framing use chunk_end_of, chunk_size, frame
 from Rattle.rattlebell__http_client.specs.Headers use no_headers
 from Rattle.rattlebell__http_client.specs.Lemmas.Reading use
     EndsIn, LeavesEnd, LeavesFields, LeavesHead, chunk_end_leaves, fields_leave, head_leaves, line_leaves, most_fields
 from Rattle.rattlebell__http_client.specs.Responses use
-    FieldsRead, HeadRead, Read, line_of, new_head_reader, read_fields, read_head, reads, refuses, waits
+    FieldsRead, HeadRead, Read, line_of, read_fields, read_head, reads, refuses, waits
+from Rattle.rattlebell__http_client.specs.Syntax use in_ok
 from Rattle.rattlebell__http_client.types use
-    BodyTooLarge, ChunkEnd, ChunkLine, ChunkLineTooLong, ClosedBeforeResponse, ClosedInsideResponse, Data, Ended,
-    Failed, Interim, TooManyInterimResponses, Trailers, UntilClose, error-ResponseError, exchange-Event,
-    exchange-Reading, framing-Framing, head-DeclaredBody, limits-Limits
+    ChunkEnd, ChunkLine, ChunkLineTooLong, Data, Ended, Failed, Interim, Trailers, UntilClose, error-ResponseError,
+    exchange-Event, exchange-Reading, exchange-Sending, framing-Framing, head-DeclaredBody, limits-Limits
 from RattleGenerated.Prelude use Err, Ok, Result, ⊤
 from native.Bool use eqb, ltb
 from native.List use drop, length, lengths, take
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, false, true
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌
 from std.Option use Option, none, some
@@ -162,26 +163,14 @@ mod _ (P : Exchange → Outcome → Type 0)
       by_turn (answers event next) is _ = subst (P it) (sym (after_turn it is)) (answer it next event is)
       by_turn (fails error) is _ = subst (P it) (sym (after_turn it is)) (fault it error is)
 
--- The turn of a body or a chunk that has bytes left.
-pub data_is : (it : Exchange) (left : ℕ) (is_chunk : Bool)
-    → data_turn it (suc left) is_chunk ≡ cond (ltb it.body_bytes_left (suc left)) (fails BodyTooLarge)
-      (gives_part it (suc left) is_chunk (take (suc left) it.inbox.text))
-data_is it left is_chunk =
-    let some_left : eqb (suc left) 0 ≡ false = grind in
-    ap (λ is_empty. cond is_empty (goes (record it { reading = cond is_chunk ChunkEnd (Ended no_headers) }))
-      (cond (ltb it.body_bytes_left (suc left)) (fails BodyTooLarge)
-        (gives_part it (suc left) is_chunk (take (suc left) it.inbox.text)))) some_left
-
+-- The turn of a body or a chunk of which bytes are there.
 pub data_gives : (it : Exchange) (left : ℕ) (is_chunk : Bool) (y : ℕ) (rest : List ℕ)
     → 0 < left → left ≤ it.body_bytes_left → take left it.inbox.text ≡ y ∷ rest
     → data_turn it left is_chunk ≡ gives it (Data (left - length (y ∷ rest)) is_chunk) (y ∷ rest)
 data_gives it zero is_chunk y rest some_left _ _ = absurd (omega only some_left)
 data_gives it (suc left) is_chunk y rest _ fits is =
     let room : ltb it.body_bytes_left (suc left) ≡ false = grind only fits in
-    data_is it left is_chunk
-      ∙ ap (λ is_over. cond is_over (fails BodyTooLarge)
-        (gives_part it (suc left) is_chunk (take (suc left) it.inbox.text))) room
-      ∙ ap (gives_part it (suc left) is_chunk) is
+    ap (within_limit it (suc left) is_chunk) room ∙ ap (gives_part it (suc left) is_chunk) is
 
 pub until_gives : (it : Exchange) (y : ℕ) (rest : List ℕ) → take it.body_bytes_left it.inbox.text ≡ y ∷ rest
     → until_close_turn it ≡ gives it UntilClose (y ∷ rest)
@@ -254,9 +243,7 @@ moved it reading rest (front, is) fits = record {
 starves : (it next : Exchange) → Keeps it next none → TurnKeeps it (settles (starved_outcome next))
 starves it next keeps = by_end next.is_closed refl
   where
-  by_end : (closed : Bool) → next.is_closed ≡ closed
-      → TurnKeeps it (settles (cond closed
-        (Err (cond next.inbox.has_received ClosedInsideResponse ClosedBeforeResponse)) (Ok (none, next))))
+  by_end : (is_closed : Bool) → next.is_closed ≡ is_closed → TurnKeeps it (settles (starved_by next is_closed))
   by_end true _ = tt
   by_end false is = (keeps, sym keeps.same_end ∙ is)
 
@@ -335,12 +322,8 @@ turn_keeps it = by_reading it.reading
       by_frame (Err error) = tt
       by_frame (Ok framing-Framing.Interim) = by_left (eqb it.interim_responses_left 0) refl
         where
-        by_left : (full : Bool) → eqb it.interim_responses_left 0 ≡ full
-            → TurnKeeps now (settles (cond full (Err TooManyInterimResponses) (Ok (some (Interim head.response),
-              record (left_with now now.reading rest) {
-                reading = exchange-Reading.Head (new_head_reader it.limits);
-                interim_responses_left = it.interim_responses_left - 1
-              }))))
+        by_left : (is_none_left : Bool) → eqb it.interim_responses_left 0 ≡ is_none_left
+            → TurnKeeps now (settles (interim_by (left_with now now.reading rest) head.response is_none_left))
         by_left true _ = tt
         by_left false left =
             (after_head (Interim head.response) _ refl refl refl refl refl (grind only left) (omega) (λ few. few), tt)
@@ -351,8 +334,7 @@ turn_keeps it = by_reading it.reading
             (λ few. few), tt)
   by_reading (Data zero true) = moved _ ChunkEnd it.inbox.text whole_text (λ _. tt)
   by_reading (Data zero false) = moved _ (Ended no_headers) it.inbox.text whole_text (λ _. omega)
-  by_reading (Data (suc left) is_chunk) =
-      subst (TurnKeeps now) (sym (data_is now left is_chunk)) (by_limit (ltb it.body_bytes_left (suc left)) refl)
+  by_reading (Data (suc left) is_chunk) = by_limit (ltb it.body_bytes_left (suc left)) refl
     where
     now : Exchange
     now = with_reading it (Data (suc left) is_chunk)
@@ -362,9 +344,8 @@ turn_keeps it = by_reading it.reading
     by_part [] _ _ = starves now now (moved now now.reading it.inbox.text whole_text (λ _. tt))
     by_part (x ∷ content) parts short = gives_some now _ x content parts short (λ _. tt)
 
-    by_limit : (over : Bool) → ltb it.body_bytes_left (suc left) ≡ over
-        → TurnKeeps now (cond over (fails BodyTooLarge)
-          (gives_part now (suc left) is_chunk (take (suc left) it.inbox.text)))
+    by_limit : (is_over : Bool) → ltb it.body_bytes_left (suc left) ≡ is_over
+        → TurnKeeps now (within_limit now (suc left) is_chunk is_over)
     by_limit true _ = tt
     by_limit false fits =
         let (parts, short) = taken (suc left) it.inbox.text in
@@ -377,8 +358,7 @@ turn_keeps it = by_reading it.reading
     now : Exchange
     now = with_reading it UntilClose
 
-    by_end : (closed : Bool) → it.is_closed ≡ closed
-        → TurnKeeps now (cond closed (goes (record now { reading = Ended no_headers })) (answers none now))
+    by_end : (is_closed : Bool) → it.is_closed ≡ is_closed → TurnKeeps now (closes_by now is_closed)
     by_end true _ = moved now (Ended no_headers) it.inbox.text whole_text (λ _. omega)
     by_end false is = (moved now UntilClose it.inbox.text whole_text (λ _. tt), is)
 
@@ -489,3 +469,33 @@ next_keeps = by_turns OutcomeKeeps on
   on it next (Ok (event, last)) is (keeps, settled) =
       let first : Keeps it next none = subst (TurnKeeps it) is (turn_keeps it) in
       (keeps_on it next last event first keeps, settled_on it next last event first.same_end settled)
+
+-- ---- What is still to be sent
+
+-- The same outcome, of an exchange that has something else to send.
+abbrev pub outcome_with : exchange-Sending → Outcome → Outcome
+outcome_with sending = in_ok (λ it. (it.0, with_sending it.1 sending))
+
+abbrev turn_with : exchange-Sending → Turn → Turn
+turn_with sending (goes next) = goes (with_sending next sending)
+turn_with sending (answers event next) = answers event (with_sending next sending)
+turn_with sending (fails error) = fails error
+
+mod _ (sending : exchange-Sending) where
+  abbrev other : Exchange → Exchange
+  other it = with_sending it sending
+
+  turn_alike : (it : Exchange) → turn (other it) ≡ turn_with sending (turn it)
+  turn_alike it = grind
+
+  -- What is still to be sent changes no event and no error, and the exchange after it differs in that alone.
+  pub sending_changes_no_event : (it : Exchange)
+      → next_event (with_sending it sending) ≡ outcome_with sending (next_event it)
+  sending_changes_no_event = by_turns (λ it outcome. next_event (other it) ≡ outcome_with sending outcome)
+      (λ it next outcome is later. after it is ∙ later)
+      (λ it next event is. after it is)
+      (λ it error is. after it is)
+    where
+    after : (it : Exchange) {made : Turn} → turn it ≡ made
+        → next_event (other it) ≡ turned next_event (turn_with sending made)
+    after it is = after_turn (other it) (turn_alike it ∙ ap (turn_with sending) is)
