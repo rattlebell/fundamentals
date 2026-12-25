@@ -1,0 +1,154 @@
+-- A final response as a server writes it, RFC 9112, sections 4 to 7. Nothing here speaks of how a client reads one, so
+-- the laws about reading say something.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.core.specs.Numbers.Radix use value_after
+from Rattle.core.specs.Sequences.Slice.Nested use flattened
+from Rattle.core.specs.Text.Char use is_ascii_hexdigit
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.rattlebell__http_client.specs.Headers use new_field
+from Rattle.rattlebell__http_client.specs.Syntax use
+    chunk_text, is_blank, is_field_text, is_field_value, is_token, line_end, padded_line
+from Rattle.rattlebell__http_client.types use head-DeclaredBody, headers-Headers, limits-Limits, response-ResponseHead
+from RattleLanguage.Options use all
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- The fields, section 5
+
+-- One field, with the blanks around its value. A sender folds no line, section 5.2.
+pub record WrittenField : Type 0 where
+  pub name : List ℕ
+  pub before : List ℕ
+  pub value : List ℕ
+  pub after : List ℕ
+
+abbrev pub is_written_field : WrittenField → Bool
+is_written_field it =
+    is_token it.name && all is_blank it.before && is_field_value it.value && all is_blank it.after
+
+-- Each field on a line of its own, and the empty line after them.
+abbrev pub fields_text : List WrittenField → List ℕ
+fields_text fields = flattened (map (λ it. padded_line it.name it.before it.value it.after) fields) ++ line_end
+
+-- What they say to a reader.
+abbrev pub said : List WrittenField → headers-Headers
+said fields = record { fields = map (λ it. new_field (in_lowercase it.name) it.value false) fields }
+
+-- ---- The head, sections 2.3 and 4
+
+pub record WrittenHead : Type 0 where
+  -- The second number of the version, 0 or 1 for any server today.
+  pub minor : ℕ
+  pub status : ℕ
+  -- A server may leave out the reason and the space before it.
+  pub reason : Option (List ℕ)
+  pub fields : List WrittenField
+
+abbrev pub reason_text : Option (List ℕ) → List ℕ
+reason_text none = []
+reason_text (some reason) = bytes " " ++ reason
+
+abbrev pub is_written_head : WrittenHead → Bool
+is_written_head it =
+    leb it.minor 9 && leb 100 it.status && leb it.status 999 && is_field_text (reason_text it.reason)
+      && all is_written_field it.fields
+
+abbrev pub written_head : WrittenHead → List ℕ
+written_head it =
+    bytes "HTTP/1." ++ of_natural it.minor ++ bytes " " ++ of_natural it.status ++ reason_text it.reason ++ line_end
+      ++ fields_text it.fields
+
+abbrev pub said_by : WrittenHead → response-ResponseHead
+said_by it = record {
+  response = record { status = it.status; headers = said it.fields };
+  is_http_1_0 = eqb it.minor 0
+}
+
+-- ---- The body, sections 6 and 7
+
+-- One chunk: its size in hexadecimal digits of either case, leading zeros among them, and what the line says after it.
+pub record WrittenChunk : Type 0 where
+  pub digits : List ℕ
+  pub extension : List ℕ
+  pub content : List ℕ
+
+abbrev pub is_size : (digits : List ℕ) (size : ℕ) → Bool
+is_size [] size = false
+is_size (x ∷ digits) size = all is_ascii_hexdigit (x ∷ digits) && eqb (value_after 16 0 (x ∷ digits)) size
+
+-- Nothing, or a `;` with blanks before it and any field text after it.
+abbrev pub is_written_extension : List ℕ → Bool
+is_written_extension [] = true
+is_written_extension (x ∷ text) = begins (x ∷ text)
+  where
+  begins : List ℕ → Bool
+  begins [] = false
+  begins (x ∷ text) = (eqb x 0x3b && is_field_text text) || (is_blank x && begins text)
+
+abbrev pub is_written_chunk : WrittenChunk → Bool
+is_written_chunk it = is_size it.digits (length it.content) && is_written_extension it.extension
+
+abbrev pub has_content : WrittenChunk → Bool
+has_content it = elim it.content [ [] ↦ false | _ ∷ _ ↦ true ]
+
+abbrev pub size_line : WrittenChunk → List ℕ
+size_line it = it.digits ++ it.extension
+
+pub data WrittenBody : Type 0 where
+  of_length : (content : List ℕ) → WrittenBody
+  -- The chunks with content, the line of the last one, which has none, and the trailers.
+  in_chunks : (chunks : List WrittenChunk) (last : WrittenChunk) (trailers : List WrittenField) → WrittenBody
+  until_close : (content : List ℕ) → WrittenBody
+
+abbrev pub written_body : WrittenBody → List ℕ
+written_body (of_length content) = content
+written_body (in_chunks chunks last trailers) =
+    flattened (map (λ it. chunk_text (size_line it) it.content) chunks) ++ size_line last ++ line_end
+      ++ fields_text trailers
+written_body (until_close content) = content
+
+-- What it holds, apart from how it is framed.
+abbrev pub content_of : WrittenBody → List ℕ
+content_of (of_length content) = content
+content_of (in_chunks chunks _ _) = flattened (map (λ it. it.content) chunks)
+content_of (until_close content) = content
+
+abbrev pub trailers_of : WrittenBody → headers-Headers
+trailers_of (in_chunks _ _ trailers) = said trailers
+trailers_of _ = record { fields = [] }
+
+-- The body is framed as its head declares.
+abbrev pub IsWrittenAs : WrittenBody → head-DeclaredBody → Type 0
+IsWrittenAs (of_length content) declared = declared ≡ head-DeclaredBody.Length (length content)
+IsWrittenAs (in_chunks chunks last trailers) declared =
+    (declared ≡ head-DeclaredBody.Chunked)
+      × (all (λ it. is_written_chunk it && has_content it) chunks ≡ true)
+      × (last.content ≡ []) × (is_written_chunk last ≡ true) × (all is_written_field trailers ≡ true)
+IsWrittenAs (until_close content) declared = declared ≡ head-DeclaredBody.Undeclared
+
+-- ---- The limits of a reader
+
+abbrev pub fits_head : limits-Limits → (text : List ℕ) (fields : List WrittenField) → Bool
+fits_head limits text fields = leb (length text) limits.max_head_bytes && leb (length fields) limits.max_fields
+
+abbrev pub fits_line : limits-Limits → WrittenChunk → Bool
+fits_line limits it = leb (length (size_line it) + 2) limits.max_chunk_line_bytes
+
+abbrev pub fits_body : limits-Limits → WrittenBody → Bool
+fits_body limits body = leb (length (content_of body)) limits.max_body_bytes && fits_framing body
+  where
+  fits_framing : WrittenBody → Bool
+  fits_framing (in_chunks chunks last trailers) =
+      all (fits_line limits) chunks && fits_line limits last && fits_head limits (fields_text trailers) trailers
+  fits_framing _ = true
+
+abbrev pub FitsIn : limits-Limits → WrittenHead → WrittenBody → Type 0
+FitsIn limits head body =
+    (fits_head limits (written_head head) head.fields ≡ true) × (fits_body limits body ≡ true)

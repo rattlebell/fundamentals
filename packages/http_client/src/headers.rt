@@ -6,21 +6,15 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use crate::error::RequestError;
 use crate::syntax::{is_field_text, is_token, trimmed};
 
-/// The fields that carry a credential by their name alone, whoever set them.
-const CREDENTIAL_NAMES: [&str; 4] = ["authorization", "cookie", "proxy-authorization", "set-cookie"];
-
-/// The fields that decide where a message ends and whom it is for. The package writes them from the
-/// request itself, because a second one could split the request.
-const RESERVED_NAMES: [&str; 3] = ["content-length", "host", "transfer-encoding"];
-
 /// The fields of a request or a response in their order: names in lower case, values as bytes.
 ///
 /// `Debug` shows the value of a credential as `***`: of `authorization`, `proxy-authorization`,
 /// `cookie`, and `set-cookie`, and of each header set by `Request::with_credential`. The mark counts
 /// for equality and order.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Headers {
     fields: Vec<Field>,
+    ghost are_fields: { specs.AreFields fields },
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -31,7 +25,26 @@ struct Field {
     is_credential: bool,
 }
 
+/// More than one field of a name that may stand once.
+pub(crate) struct RepeatedField;
+
+/// No field.
+impl Default for Headers {
+    ghost is_default = { λ headers. headers ≡ specs.no_headers };
+
+    fn default() -> Headers {
+        Headers { fields: Vec::new() }
+    }
+}
+
 impl fmt::Debug for Field {
+    ghost fmt_gives = {
+        specs.debug.Gives λ field. cond field.is_credential (Some (specs.exactly (specs.masked field))) None
+    };
+    ghost shows = {
+        specs.debug.stated λ field. cond field.is_credential (Some (specs.exactly (specs.masked field))) None
+    };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.is_credential {
             return write!(f, "{}: ***", self.name);
@@ -42,43 +55,88 @@ impl fmt::Debug for Field {
 
 impl Headers {
     /// The value of the first field `name`, in any case; `None` when there is none.
-    pub fn get(&self, name: &str) -> Option<&[u8]> {
-        self.iter().find(|(field, _)| field.eq_ignore_ascii_case(name)).map(|(_, value)| value)
+    pub fn get(&self, name: &str) -> Option<&[u8]>
+        ensures { specs.referent result ≡ specs.first (specs.values_of self.now name.now) }
+    {
+        for field in &self.fields {
+            if field.name.eq_ignore_ascii_case(name) {
+                return Some(field.value.as_slice());
+            }
+        }
+        None
     }
 
     /// The value of the first field `name` as text; `None` also when it is not UTF-8.
-    pub fn get_str(&self, name: &str) -> Option<&str> {
-        self.get(name).and_then(|value| std::str::from_utf8(value).ok())
+    pub fn get_str(&self, name: &str) -> Option<&str>
+        ensures { specs.referent result ≡ specs.as_text (specs.first (specs.values_of self.now name.now)) }
+    {
+        std::str::from_utf8(self.get(name)?).ok()
     }
 
     /// The value of each field `name`, in any case, in their order.
-    pub fn get_all(&self, name: &str) -> Vec<&[u8]> {
-        self.iter().filter(|(field, _)| field.eq_ignore_ascii_case(name)).map(|(_, value)| value).collect()
+    pub fn get_all(&self, name: &str) -> Vec<&[u8]>
+        ensures { specs.map_list (λ value. value.now) result ≡ specs.values_of self.now name.now }
+    {
+        let mut values = Vec::new();
+        for field in &self.fields {
+            if field.name.eq_ignore_ascii_case(name) {
+                values.push(field.value.as_slice());
+            }
+        }
+        values
     }
 
     /// Each field in order, its name in lower case and its value.
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> + '_
+        ensures gives {
+            (items : List _) → specs.iter.Drains result-Iterator.next_gives result items
+            → specs.map_list (λ item. (item.0.now, item.1.now)) items ≡ specs.pairs_of self.now
+        }
+        ensures ends { specs.ending.RunsOut result-Iterator.remaining (result-Iterator.next-total_if this-call) result }
+    {
         self.fields.iter().map(|field| (field.name.as_str(), field.value.as_slice()))
     }
 
     /// The number of fields.
-    pub fn len(&self) -> usize {
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.fields }
+    {
         self.fields.len()
     }
 
     /// Whether there is no field.
-    pub fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ specs.is_empty (specs.pairs_of self.now) }
+    {
         self.fields.is_empty()
+    }
+
+    /// The value of the field `name`, which may stand once; `None` when there is none.
+    pub(crate) fn single(&self, name: &str) -> Result<Option<&[u8]>, RepeatedField>
+        ensures {
+            elim result [ Ok value ↦ Ok (specs.referent value) | Err fault ↦ Err fault ]
+            ≡ specs.single self.now name.now
+        }
+    {
+        match self.get_all(name).as_slice() {
+            [] => Ok(None),
+            [value] => Ok(Some(*value)),
+            _ => Err(RepeatedField),
+        }
     }
 
     /// Sets the field `name` the caller gives, in place of each of that name. This is where a text of
     /// the caller becomes a field, so it refuses what could split the request.
-    pub(crate) fn set_checked(&mut self, name: &str, value: &str, is_credential: bool) -> Result<(), RequestError> {
+    pub(crate) fn set_checked(&mut self, name: &str, value: &str, is_credential: bool) -> Result<(), RequestError>
+        ensures {
+            specs.Changes (specs.checked self.old name.now value.now is_credential) self.old result self.new
+        }
+    {
         if !is_token(name.as_bytes()) {
             return Err(RequestError::InvalidHeaderName);
         }
         let name = name.to_ascii_lowercase();
-        if RESERVED_NAMES.contains(&name.as_str()) {
+        if is_reserved_name(&name) {
             return Err(RequestError::ReservedHeader { name });
         }
         if !is_field_text(value.as_bytes()) || trimmed(value.as_bytes()).len() != value.len() {
@@ -90,18 +148,27 @@ impl Headers {
 
     /// Sets the field `name`, a token in lower case, to `value`, a field value the package made. Its
     /// name alone says whether it is a credential.
-    pub(crate) fn set(&mut self, name: &str, value: &str) {
+    pub(crate) fn set(&mut self, name: &str, value: &str)
+        requires { specs.is_name name.now ≡ true × specs.is_field_value value.now ≡ true }
+        ensures { self.new ≡ specs.placed self.old (specs.new_field name.now value.now false) }
+    {
         self.replace(name, value, false);
     }
 
     /// Adds a received field, whose `name` is a token in any case, after the others.
-    pub(crate) fn append(&mut self, name: &str, value: &[u8]) {
+    pub(crate) fn append(&mut self, name: &str, value: &[u8])
+        requires { specs.is_token name.now ≡ true × specs.is_field_value value.now ≡ true }
+        ensures { self.new ≡ specs.added self.old (specs.new_field (specs.in_lowercase name.now) value.now false) }
+    {
         self.push(&name.to_ascii_lowercase(), value, false);
     }
 
     /// Adds `text`, the trimmed content of a folded line, to the value of the last field, with one space
     /// between them. Answers false, and adds nothing, when there is no field yet.
-    pub(crate) fn continue_last(&mut self, text: &[u8]) -> bool {
+    pub(crate) fn continue_last(&mut self, text: &[u8]) -> bool
+        requires { specs.is_field_value text.now ≡ true }
+        ensures { specs.Continues (specs.continued self.old text.now) self.old result self.new }
+    {
         let Some(field) = self.fields.last_mut() else {
             return false;
         };
@@ -114,17 +181,45 @@ impl Headers {
     }
 
     /// Keeps the fields for which `keep` answers true, given the name and whether it is a credential.
-    pub(crate) fn retain(&mut self, keep: impl Fn(&str, bool) -> bool) {
+    pub(crate) fn retain<F: Fn(&str, bool) -> bool>(&mut self, keep: F)
+        ensures {
+            (test : List ℕ → Bool → Bool)
+            → ((name : _) (is_credential answer : Bool) → F-Fn.post keep (name, is_credential) answer
+                → answer ≡ test name.now is_credential)
+            → self.new ≡ specs.kept_by (λ field. test field.name field.is_credential) self.old
+        }
+    {
         self.fields.retain(|field| keep(field.name.as_str(), field.is_credential));
     }
 
-    fn replace(&mut self, name: &str, value: &str, is_marked: bool) {
+    fn replace(&mut self, name: &str, value: &str, is_marked: bool)
+        requires { specs.is_name name.now ≡ true × specs.is_field_value value.now ≡ true }
+        ensures { self.new ≡ specs.placed self.old (specs.new_field name.now value.now is_marked) }
+    {
         self.retain(|field, _| field != name);
         self.push(name, value.as_bytes(), is_marked);
     }
 
-    fn push(&mut self, name: &str, value: &[u8], is_marked: bool) {
-        let is_credential = is_marked || CREDENTIAL_NAMES.contains(&name);
+    fn push(&mut self, name: &str, value: &[u8], is_marked: bool)
+        requires { specs.is_name name.now ≡ true × specs.is_field_value value.now ≡ true }
+        ensures { self.new ≡ specs.added self.old (specs.new_field name.now value.now is_marked) }
+    {
+        let is_credential = is_marked || is_credential_name(name);
         self.fields.push(Field { name: String::from(name), value: value.to_vec(), is_credential });
     }
+}
+
+/// Whether a field carries a credential by its name alone, whoever set it.
+fn is_credential_name(name: &str) -> bool
+    ensures { result ≡ specs.is_credential_name name.now }
+{
+    matches!(name, "authorization" | "cookie" | "proxy-authorization" | "set-cookie")
+}
+
+/// Whether a field decides where a message ends or whom it is for. The package writes these from the
+/// request itself, because a second one could split the request.
+fn is_reserved_name(name: &str) -> bool
+    ensures { result ≡ specs.is_reserved_name name.now }
+{
+    matches!(name, "content-length" | "host" | "transfer-encoding")
 }

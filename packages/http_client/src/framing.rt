@@ -8,7 +8,7 @@ use crate::error::ResponseError;
 use crate::head::DeclaredBody;
 use crate::headers::Headers;
 use crate::response::ResponseHead;
-use crate::syntax::{is_field_text, list_elements, parse_number, trimmed};
+use crate::syntax::{is_field_text, parse_number, push_elements, trimmed};
 
 /// What the framing of a response depends on beside its own head.
 pub(crate) struct Asked {
@@ -32,7 +32,9 @@ pub(crate) enum AskedKind {
 
 impl Asked {
     /// What a request, or a tunnel, of this kind with these `headers` asked.
-    pub(crate) fn new(kind: AskedKind, headers: &Headers) -> Asked {
+    pub(crate) fn new(kind: AskedKind, headers: &Headers) -> Asked
+        ensures { result ≡ specs.asked_of kind headers.now }
+    {
         Asked { kind, offered_protocols: elements_of(headers, "upgrade"), is_last: connection_says(headers, b"close") }
     }
 }
@@ -56,7 +58,9 @@ pub(crate) enum Framing {
 }
 
 /// What follows `head`, the head of a response to what was `asked`, or the fault in what it declares.
-pub(crate) fn frame(asked: &Asked, head: &ResponseHead) -> Result<Framing, ResponseError> {
+pub(crate) fn frame(asked: &Asked, head: &ResponseHead) -> Result<Framing, ResponseError>
+    ensures { result ≡ specs.frame asked.now head.now }
+{
     let status = head.response.status();
     let headers = head.response.headers();
     // The one response whose framing fields a client must ignore (RFC 9110, section 9.3.6).
@@ -87,7 +91,9 @@ pub(crate) fn frame(asked: &Asked, head: &ResponseHead) -> Result<Framing, Respo
 
 /// Whether both sides keep the connection open after the response, by what each says in `connection`
 /// and by the version of the response.
-fn is_kept_open(asked: &Asked, head: &ResponseHead) -> bool {
+fn is_kept_open(asked: &Asked, head: &ResponseHead) -> bool
+    ensures { result ≡ specs.is_kept_open asked.now head.now }
+{
     let headers = head.response.headers();
     if asked.is_last || connection_says(headers, b"close") {
         return false;
@@ -96,11 +102,16 @@ fn is_kept_open(asked: &Asked, head: &ResponseHead) -> bool {
 }
 
 /// The size in the line of a chunk (RFC 9112, section 7.1), whose extensions are checked and skipped.
-pub(crate) fn parse_chunk_size(line: &[u8]) -> Result<u64, ResponseError> {
-    let digits = line.iter().take_while(|byte| byte.is_ascii_hexdigit()).count();
+pub(crate) fn parse_chunk_size(line: &[u8]) -> Result<u64, ResponseError>
+    ensures { result ≡ specs.chunk_size line.now }
+{
+    let mut digits = 0;
+    while digits < line.len() && line[digits].is_ascii_hexdigit() {
+        digits += 1;
+    }
     let (size, rest) = line.split_at(digits);
     // Whitespace alone after the size is no extension.
-    let is_extension = trimmed(rest).starts_with(b";") && is_field_text(rest);
+    let is_extension = matches!(trimmed(rest), [b';', ..]) && is_field_text(rest);
     if !rest.is_empty() && !is_extension {
         return Err(ResponseError::InvalidChunk);
     }
@@ -109,51 +120,90 @@ pub(crate) fn parse_chunk_size(line: &[u8]) -> Result<u64, ResponseError> {
 
 /// Reads the two framing fields, and refuses each form two readers could take for different lengths. A
 /// response that has no body may declare one all the same.
-fn declared_body(headers: &Headers, is_http_1_0: bool) -> Result<DeclaredBody, ResponseError> {
+fn declared_body(headers: &Headers, is_http_1_0: bool) -> Result<DeclaredBody, ResponseError>
+    ensures { result ≡ specs.declared_body headers.now is_http_1_0 }
+{
     if headers.get("transfer-encoding").is_some() {
         if headers.get("content-length").is_some() {
             return Err(ResponseError::ContentLengthWithTransferEncoding);
         }
         let codings = elements_of(headers, "transfer-encoding");
-        let is_chunked = codings.len() == 1 && codings[0].eq_ignore_ascii_case(b"chunked");
+        let is_chunked = codings.len() == 1 && names(&codings, b"chunked");
         if is_http_1_0 || !is_chunked {
             return Err(ResponseError::UnsupportedTransferEncoding);
         }
         return Ok(DeclaredBody::Chunked);
     }
-    let mut lengths = Vec::new();
-    for element in elements_of(headers, "content-length") {
-        lengths.push(parse_number(&element, 10).ok_or(ResponseError::InvalidContentLength)?);
+    Ok(match common_length(&elements_of(headers, "content-length"))? {
+        Some(length) => DeclaredBody::Length(length),
+        None => DeclaredBody::Undeclared,
+    })
+}
+
+/// The one length that each of `elements` writes; `None` when there is no element.
+fn common_length(elements: &[Vec<u8>]) -> Result<Option<u64>, ResponseError>
+    ensures { result ≡ specs.length_of elements.now }
+{
+    let mut common = None;
+    let mut is_conflicting = false;
+    for element in elements {
+        let length = parse_number(element, 10).ok_or(ResponseError::InvalidContentLength)?;
+        match common {
+            Some(first) => is_conflicting |= length != first,
+            None => common = Some(length),
+        }
     }
-    match lengths.first() {
-        None => Ok(DeclaredBody::Undeclared),
-        Some(first) if lengths.iter().all(|length| length == first) => Ok(DeclaredBody::Length(*first)),
-        Some(_) => Err(ResponseError::ConflictingContentLengths),
+    if is_conflicting {
+        return Err(ResponseError::ConflictingContentLengths);
     }
+    Ok(common)
 }
 
 /// Holds a 101 to the protocols the request offered (RFC 9110, section 7.8).
-fn check_upgrade(asked: &Asked, headers: &Headers) -> Result<(), ResponseError> {
-    let mut protocols = elements_of(headers, "upgrade");
-    protocols.retain(|protocol| !protocol.is_empty());
-    let is_offered =
-        |protocol: &Vec<u8>| asked.offered_protocols.iter().any(|offered| offered.eq_ignore_ascii_case(protocol));
-    if protocols.is_empty() || !protocols.iter().all(is_offered) {
-        return Err(ResponseError::InvalidUpgrade);
+fn check_upgrade(asked: &Asked, headers: &Headers) -> Result<(), ResponseError>
+    ensures {
+        result ≡ cond (specs.is_offered_upgrade asked.now headers.now) (Ok tt) (Err types.InvalidUpgrade)
     }
-    Ok(())
+{
+    let mut is_upgrade = false;
+    for protocol in &elements_of(headers, "upgrade") {
+        if protocol.is_empty() {
+            continue;
+        }
+        if !names(&asked.offered_protocols, protocol) {
+            return Err(ResponseError::InvalidUpgrade);
+        }
+        is_upgrade = true;
+    }
+    if is_upgrade { Ok(()) } else { Err(ResponseError::InvalidUpgrade) }
 }
 
 /// Whether the `connection` of a request or a response holds `option`.
-fn connection_says(headers: &Headers, option: &[u8]) -> bool {
-    elements_of(headers, "connection").iter().any(|element| element.eq_ignore_ascii_case(option))
+fn connection_says(headers: &Headers, option: &[u8]) -> bool
+    ensures { result ≡ specs.connection_says headers.now option.now }
+{
+    names(&elements_of(headers, "connection"), option)
+}
+
+/// Whether one of `elements` is `name`, in any case.
+fn names(elements: &[Vec<u8>], name: &[u8]) -> bool
+    ensures { result ≡ specs.names elements.now name.now }
+{
+    for element in elements {
+        if element.eq_ignore_ascii_case(name) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Each element of every field `name`, read as one comma list (RFC 9110, section 5.3).
-fn elements_of(headers: &Headers, name: &str) -> Vec<Vec<u8>> {
+fn elements_of(headers: &Headers, name: &str) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.elements_of headers.now name.now }
+{
     let mut elements = Vec::new();
     for value in headers.get_all(name) {
-        elements.extend(list_elements(value).map(|element| element.to_vec()));
+        push_elements(&mut elements, value);
     }
     elements
 }

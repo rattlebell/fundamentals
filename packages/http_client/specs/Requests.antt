@@ -1,0 +1,295 @@
+-- What a caller builds: the method, the endpoint, the fields, and the body of a request, and a tunnel.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.core.specs.Sequences.Slice.Nested use flattened
+from Rattle.core.specs.Text.Char use is_ascii_alphanumeric, is_ascii_control
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__base64.specs use encoded
+from Rattle.rattlebell__base64.types use Standard
+from Rattle.rattlebell__http_client.specs.Headers use
+    checked, has_no_reserved, is_lowercase, new_field, no_headers, placed
+from Rattle.rattlebell__http_client.specs.Syntax use is_token, line_end, padded_line, same_name
+from Rattle.rattlebell__http_client.types use
+    BodyNotAllowed, ColonInUser, ControlByte, Delete, Extension, Get, InvalidHost, InvalidMethod, InvalidToken, Options,
+    Patch, Post, Put, ReservedHeader, Trace, UnsupportedScheme, UserInfoInUrl, authorization-Authorization,
+    authorization-AuthorizationError, endpoint-Endpoint, error-RequestError, head-DeclaredBody, headers-Headers,
+    method-Method, request-Body, request-Request, tunnel-Tunnel
+from Rattle.rattlebell__json.specs use compact
+from Rattle.rattlebell__json.types use value-Value as json-Value
+from Rattle.rattlebell__url.specs.Form use encoded as form_encoded
+from Rattle.rattlebell__url.specs.Url use host, path, port, query, scheme, user_info
+from Rattle.rattlebell__url.types use host-Host, url-Url
+from Rattle.std.specs.System.Net use ipv4_text, ipv6_text
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use all, any
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- ---- The method, RFC 9110, section 9
+
+abbrev pub method_text : method-Method → List ℕ
+method_text Get = bytes "GET"
+method_text method-Method.Head = bytes "HEAD"
+method_text Post = bytes "POST"
+method_text Put = bytes "PUT"
+method_text Delete = bytes "DELETE"
+method_text Options = bytes "OPTIONS"
+method_text Trace = bytes "TRACE"
+method_text Patch = bytes "PATCH"
+method_text (Extension name) = name.name
+
+abbrev pub known_methods : List method-Method
+known_methods = [ Get, method-Method.Head, Post, Put, Delete, Options, Trace, Patch ]
+
+abbrev pub find_method : (text : List ℕ) → List method-Method → Option method-Method
+find_method text [] = none
+find_method text (method ∷ rest) = cond (text_eq (method_text method) text) (some method) (find_method text rest)
+
+-- `CONNECT` asks for a tunnel.
+abbrev pub is_extension_name : (text : List ℕ) → Bool
+is_extension_name text = is_token text && not (same_name text (bytes "CONNECT"))
+
+abbrev pub IsExtension : (name : List ℕ) → Type 0
+IsExtension name = (is_extension_name name ≡ true) × (find_method name known_methods ≡ none)
+
+abbrev pub method_of : (text : List ℕ) → Result method-Method error-RequestError
+method_of text = elim (find_method text known_methods) [
+  | some method ↦ Ok method
+  | none ↦ cond (is_extension_name text) (Ok (Extension (record { name = text }))) (Err InvalidMethod)
+]
+
+-- A second request has the effect of one, section 9.2.2.
+abbrev pub is_idempotent : method-Method → Bool
+is_idempotent Post = false
+is_idempotent Patch = false
+is_idempotent (Extension _) = false
+is_idempotent _ = true
+
+-- ---- The endpoint
+
+abbrev pub is_plain_byte : ℕ → Bool
+is_plain_byte byte = is_ascii_alphanumeric byte || any (eqb byte) (bytes "-._")
+
+abbrev pub is_plain_name : List ℕ → Bool
+is_plain_name [] = false
+is_plain_name (x ∷ rest) = all is_plain_byte (x ∷ rest)
+
+abbrev pub is_endpoint_host : host-Host → Bool
+is_endpoint_host (host-Host.Name name) = is_plain_name name && is_lowercase name
+is_endpoint_host (host-Host.Future _) = false
+is_endpoint_host _ = true
+
+abbrev pub endpoint_host : Option host-Host → Option host-Host
+endpoint_host (some (host-Host.Ipv4 address)) = some (host-Host.Ipv4 address)
+endpoint_host (some (host-Host.Ipv6 address)) = some (host-Host.Ipv6 address)
+endpoint_host (some (host-Host.Name name)) =
+    cond (is_plain_name name) (some (host-Host.Name (in_lowercase name))) none
+endpoint_host _ = none
+
+abbrev pub default_port : (is_tls : Bool) → ℕ
+default_port is_tls = cond is_tls 443 80
+
+abbrev pub or_else : {A : Type 0} → Option A → A → A
+or_else none other = other
+or_else (some it) _ = it
+
+abbrev pub endpoint_of : url-Url → Result endpoint-Endpoint error-RequestError
+endpoint_of url =
+    let name = or_else (scheme url) [] in
+    let is_tls = same_name name (bytes "https") in
+    cond (is_tls || same_name name (bytes "http"))
+      (elim (endpoint_host (host url)) [
+        | none ↦ Err InvalidHost
+        | some host ↦ Ok (record { host = host; port = or_else (port url) (default_port is_tls); is_tls = is_tls })
+      ])
+      (Err UnsupportedScheme)
+
+abbrev pub host_text : host-Host → List ℕ
+host_text (host-Host.Ipv4 address) = ipv4_text address
+host_text (host-Host.Ipv6 address) = bytes "[" ++ ipv6_text address ++ bytes "]"
+host_text (host-Host.Future text) = bytes "[" ++ text ++ bytes "]"
+host_text (host-Host.Name name) = name
+
+abbrev pub endpoint_text : endpoint-Endpoint → List ℕ
+endpoint_text endpoint = host_text endpoint.host ++ bytes ":" ++ of_natural endpoint.port
+
+-- The `host` of a request leaves out the port that its scheme implies, section 7.2.
+abbrev pub host_field : endpoint-Endpoint → List ℕ
+host_field endpoint =
+    cond (eqb endpoint.port (default_port endpoint.is_tls)) (host_text endpoint.host) (endpoint_text endpoint)
+
+-- ---- The request
+
+abbrev pub request :
+    method-Method → url-Url → headers-Headers → request-Body → Result request-Request error-RequestError
+request method url headers body = elim (endpoint_of url) [
+  | Err error ↦ Err error
+  | Ok endpoint ↦ elim (user_info url) [
+    | some _ ↦ Err UserInfoInUrl
+    | none ↦ Ok (record { method = method; url = url; endpoint = endpoint; headers = headers; body = body })
+  ]
+]
+
+abbrev pub new_request : method-Method → url-Url → Result request-Request error-RequestError
+new_request method url = request method url no_headers request-Body.Empty
+
+abbrev pub with_headers :
+    request-Request → Result headers-Headers error-RequestError → Result request-Request error-RequestError
+with_headers it (Err error) = Err error
+with_headers it (Ok headers) = Ok (record it { headers = headers })
+
+-- A `proxy-authorization` goes to the proxy of a tunnel alone.
+abbrev pub is_for_proxy : (name : List ℕ) → Bool
+is_for_proxy name = text_eq name (bytes "proxy-authorization")
+
+abbrev pub may_send : headers-Headers → Bool
+may_send headers = has_no_reserved headers && all (λ field. not (is_for_proxy field.name)) headers.fields
+
+abbrev pub with_field :
+    request-Request → (name value : List ℕ) (is_marked : Bool) → Result request-Request error-RequestError
+with_field it name value is_marked =
+    cond (is_for_proxy (in_lowercase name)) (Err (ReservedHeader (in_lowercase name)))
+      (with_headers it (checked it.headers name value is_marked))
+
+abbrev pub with_authorization : request-Request → authorization-Authorization → request-Request
+with_authorization it value =
+    record it { headers = placed it.headers (new_field (bytes "authorization") value.field_value false) }
+
+abbrev pub takes_body : method-Method → request-Body → Bool
+takes_body Trace request-Body.Empty = true
+takes_body Trace _ = false
+takes_body _ _ = true
+
+abbrev pub shown_body : request-Body → List ℕ
+shown_body request-Body.Empty = bytes "Empty"
+shown_body (request-Body.Whole content) = bytes "Whole(" ++ of_natural (length content) ++ bytes " bytes)"
+shown_body (request-Body.Sized size) = bytes "Sized(" ++ of_natural size ++ bytes ")"
+shown_body request-Body.Chunked = bytes "Chunked"
+
+abbrev pub with_body : request-Request → request-Body → Result request-Request error-RequestError
+with_body it body = cond (takes_body it.method body) (Ok (record it { body = body })) (Err BodyNotAllowed)
+
+-- The whole body `content` and its `content-type`.
+abbrev pub with_content : request-Request → (type content : List ℕ) → Result request-Request error-RequestError
+with_content it type content = elim (with_body it (request-Body.Whole content)) [
+  | Err error ↦ Err error
+  | Ok made ↦ Ok (record made { headers = placed made.headers (new_field (bytes "content-type") type false) })
+]
+
+-- What holds of the parts of every request.
+abbrev pub IsRequest : method-Method → url-Url → endpoint-Endpoint → headers-Headers → request-Body → Type 0
+IsRequest method url endpoint headers body =
+    (endpoint_of url ≡ Ok endpoint) × (user_info url ≡ none) × (may_send headers ≡ true)
+      × (takes_body method body ≡ true)
+
+abbrev pub with_json : request-Request → json-Value → Result request-Request error-RequestError
+with_json it value = with_content it (bytes "application/json") (compact value)
+
+abbrev pub with_form : request-Request → (pairs : List (List ℕ × List ℕ)) → Result request-Request error-RequestError
+with_form it pairs = with_content it (bytes "application/x-www-form-urlencoded") (form_encoded pairs)
+
+-- The origin-form of the target, or the asterisk-form, RFC 9112, section 3.2.
+abbrev pub target : request-Request → List ℕ
+target it = elim (query it.url) [
+  | some query ↦ shown_path (path it.url) (bytes "/") ++ bytes "?" ++ query
+  | none ↦ shown_path (path it.url) (root it.method)
+]
+  where
+  shown_path : (path empty : List ℕ) → List ℕ
+  shown_path [] empty = empty
+  shown_path (x ∷ rest) empty = x ∷ rest
+
+  root : method-Method → List ℕ
+  root Options = bytes "*"
+  root _ = bytes "/"
+
+abbrev pub declared_of : request-Request → head-DeclaredBody
+declared_of it = elim it.body [
+  | request-Body.Empty ↦ of_method it.method
+  | request-Body.Whole content ↦ head-DeclaredBody.Length (length content)
+  | request-Body.Sized size ↦ head-DeclaredBody.Length size
+  | request-Body.Chunked ↦ head-DeclaredBody.Chunked
+]
+  where
+  -- A method that gives a body a meaning says so when there is none, RFC 9110, section 8.6.
+  of_method : method-Method → head-DeclaredBody
+  of_method Post = head-DeclaredBody.Length 0
+  of_method Put = head-DeclaredBody.Length 0
+  of_method Patch = head-DeclaredBody.Length 0
+  of_method _ = head-DeclaredBody.Undeclared
+
+-- ---- The bytes of a head, RFC 9112, sections 3 and 5
+
+abbrev pub field_line : (name value : List ℕ) → List ℕ
+field_line name value = padded_line name (bytes " ") value []
+
+abbrev pub declared_line : head-DeclaredBody → List ℕ
+declared_line head-DeclaredBody.Undeclared = []
+declared_line (head-DeclaredBody.Length size) = field_line (bytes "content-length") (of_natural size)
+declared_line head-DeclaredBody.Chunked = field_line (bytes "transfer-encoding") (bytes "chunked")
+
+abbrev pub head_text : (method target host : List ℕ) → headers-Headers → head-DeclaredBody → List ℕ
+head_text method target host headers declared =
+    method ++ bytes " " ++ target ++ bytes " HTTP/1.1" ++ line_end
+      ++ field_line (bytes "host") host
+      ++ flattened (map (λ field. field_line field.name field.value) headers.fields)
+      ++ declared_line declared
+      ++ line_end
+
+abbrev pub request_head : request-Request → List ℕ
+request_head it =
+    head_text (method_text it.method) (target it) (host_field it.endpoint) it.headers (declared_of it)
+
+-- ---- The tunnel, RFC 9110, section 9.3.6
+
+abbrev pub new_tunnel : endpoint-Endpoint → tunnel-Tunnel
+new_tunnel endpoint = record { endpoint = endpoint; headers = no_headers }
+
+abbrev pub with_tunnel_field : tunnel-Tunnel → (name value : List ℕ) → Result tunnel-Tunnel error-RequestError
+with_tunnel_field it name value = elim (checked it.headers name value false) [
+  | Err error ↦ Err error
+  | Ok headers ↦ Ok (record it { headers = headers })
+]
+
+abbrev pub with_proxy_authorization : tunnel-Tunnel → authorization-Authorization → tunnel-Tunnel
+with_proxy_authorization it value =
+    record it { headers = placed it.headers (new_field (bytes "proxy-authorization") value.field_value false) }
+
+-- The target is the authority-form, RFC 9112, section 3.2.3.
+abbrev pub tunnel_head : tunnel-Tunnel → List ℕ
+tunnel_head it =
+    head_text (bytes "CONNECT") (endpoint_text it.endpoint) (endpoint_text it.endpoint) it.headers
+      head-DeclaredBody.Undeclared
+
+-- ---- The authorization, RFC 7617 and RFC 6750
+
+abbrev pub has_control_byte : List ℕ → Bool
+has_control_byte = any is_ascii_control
+
+abbrev pub basic : (user password : List ℕ) → Result authorization-Authorization authorization-AuthorizationError
+basic user password =
+    cond (any (eqb 0x3a) user) (Err ColonInUser) (
+      cond (has_control_byte user || has_control_byte password) (Err ControlByte)
+        (Ok (record { field_value = bytes "Basic " ++ encoded Standard true (user ++ bytes ":" ++ password) })))
+
+abbrev pub is_bearer_byte : ℕ → Bool
+is_bearer_byte byte = is_ascii_alphanumeric byte || any (eqb byte) (bytes "-._~+/")
+
+abbrev pub without_pads : List ℕ → List ℕ
+without_pads [] = []
+without_pads (x ∷ rest) =
+    elim (without_pads rest) [ [] ↦ cond (eqb x 0x3d) [] [ x ] | y ∷ kept ↦ x ∷ y ∷ kept ]
+
+abbrev pub is_bearer_token : List ℕ → Bool
+is_bearer_token text = elim (without_pads text) [ [] ↦ false | x ∷ rest ↦ all is_bearer_byte (x ∷ rest) ]
+
+abbrev pub bearer : (token : List ℕ) → Result authorization-Authorization authorization-AuthorizationError
+bearer token =
+    cond (is_bearer_token token) (Ok (record { field_value = bytes "Bearer " ++ token })) (Err InvalidToken)
