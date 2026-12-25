@@ -1,0 +1,199 @@
+-- The bytes of one frame, by RFC 6455, section 5: its header read and written, its mask, and the payload of a Close.
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.rattlebell__websocket.types use
+    Binary, Close, ControlTooLong, FragmentedControl, InvalidCloseCode, InvalidClosePayload, InvalidUtf8,
+    LengthNotShortest, LengthOutOfRange, MissingMask, Ping, Pong, ReservedBits, Text, UnexpectedContinuation,
+    UnexpectedMask, UnfinishedMessage, UnknownOpcode, close-CloseReason, frame-Expected, frame-Header,
+    frame-MessageKind, receive_error-ReceiveError
+from RattleGenerated.Prelude use Err, Ok, Result, ◌/◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- What something read says: a fault, or what follows from it.
+abbrev pub and_then : {A B Error : Type 0} → Result A Error → (A → Result B Error) → Result B Error
+and_then (Ok it) next = next it
+and_then (Err error) _ = Err error
+
+-- ---- The first byte: FIN, three reserved bits, and the opcode (section 5.2).
+
+abbrev pub opcode_of : frame-MessageKind → ℕ
+opcode_of Text = 1
+opcode_of Binary = 2
+opcode_of Close = 8
+opcode_of Ping = 9
+opcode_of Pong = 10
+
+abbrev pub is_control : frame-MessageKind → Bool
+is_control kind = leb 8 (opcode_of kind)
+
+-- The kind of message that begins with this opcode, which is not 0.
+abbrev pub kind_of : (opcode : ℕ) → Option frame-MessageKind
+kind_of opcode =
+    cond (eqb opcode 1) (some Text) (
+      cond (eqb opcode 2) (some Binary) (
+        cond (eqb opcode 8) (some Close) (cond (eqb opcode 9) (some Ping) (cond (eqb opcode 10) (some Pong) none))))
+
+-- Whether a frame of a message of this kind may come now, which `none` is for one that continues a message.
+abbrev pub in_turn : (is_final is_continuation_due : Bool) → Option frame-MessageKind
+    → Result (Option frame-MessageKind) receive_error-ReceiveError
+in_turn _ is_continuation_due none = cond is_continuation_due (Ok none) (Err UnexpectedContinuation)
+in_turn is_final is_continuation_due (some kind) =
+    cond (is_control kind) (cond is_final (Ok (some kind)) (Err FragmentedControl))
+      (cond is_continuation_due (Err UnfinishedMessage) (Ok (some kind)))
+
+-- The kind of the message that a frame with this first byte begins, or `none` if it continues one.
+abbrev pub kind_in : (is_continuation_due : Bool) (first : ℕ)
+    → Result (Option frame-MessageKind) receive_error-ReceiveError
+kind_in is_continuation_due first =
+    let turn = in_turn (leb 128 first) is_continuation_due in
+    cond (eqb (first / 16 % 8) 0)
+      (cond (eqb (first % 16) 0) (turn none)
+        (elim (kind_of (first % 16)) [ some kind ↦ turn (some kind) | none ↦ Err (UnknownOpcode (first % 16)) ]))
+      (Err ReservedBits)
+
+-- ---- The length, in 7 bits or in 2 or 8 bytes more.
+
+-- The number that starts with `high` and goes on with `count` bytes. One that is missing counts as 255, so this is the
+-- most the number can still be.
+abbrev pub most_from : (high count : ℕ) (bytes : List ℕ) → ℕ
+most_from high zero _ = high
+most_from high (suc count) [] = most_from (high * 256 + 255) count []
+most_from high (suc count) (byte ∷ rest) = most_from (high * 256 + byte) count rest
+
+-- The length in the first `size` of some bytes, or `none` until all of them are there. One below `least` has a shorter
+-- form, and the highest bit is never set. Either is a fault as soon as no more bytes can mend it.
+abbrev pub long_length : (size least : ℕ) (bytes : List ℕ) → Result (Option ℕ) receive_error-ReceiveError
+long_length size least bytes =
+    let most = most_from 0 size bytes in
+    cond (ltb 0 (length bytes) && leb (2 ^ 63) most) (Err LengthOutOfRange)
+      (cond (ltb most least) (Err LengthNotShortest) (Ok (cond (leb size (length bytes)) (some most) none)))
+
+-- How many bytes a length takes after the 7 bits that begin it.
+abbrev pub length_size : (short : ℕ) → ℕ
+length_size short = cond (eqb short 126) 2 (cond (eqb short 127) 8 0)
+
+abbrev pub length_in : (short : ℕ) (bytes : List ℕ) → Result (Option ℕ) receive_error-ReceiveError
+length_in short bytes =
+    cond (eqb short 126) (long_length 2 126 bytes)
+      (cond (eqb short 127) (long_length 8 65536 bytes) (Ok (some short)))
+
+-- ---- The whole header.
+
+-- A header read and the number of its bytes, or `none` until it is whole.
+abbrev pub ReadHeader : Type 0
+ReadHeader = Option (frame-Header × ℕ)
+
+abbrev pub is_masked : (second : ℕ) → Bool
+is_masked second = leb 128 second
+
+-- The header with the masking key at the start of `bytes`, which stand `before` bytes behind the start of the header.
+abbrev pub with_key : (is_final : Bool) (kind : Option frame-MessageKind) (payload_length before : ℕ)
+    (bytes : List ℕ) → ReadHeader
+with_key is_final kind payload_length before (a ∷ b ∷ c ∷ d ∷ _) = some (
+    record {
+      is_final = is_final;
+      kind = kind;
+      masking_key = some [ a, b, c, d ];
+      payload_length = payload_length;
+    },
+    before + 4)
+with_key _ _ _ _ _ = none
+
+abbrev pub without_key : (is_final : Bool) (kind : Option frame-MessageKind) (payload_length before : ℕ) → ReadHeader
+without_key is_final kind payload_length before = some (
+    record { is_final = is_final; kind = kind; masking_key = none; payload_length = payload_length }, before)
+
+abbrev pub is_control_kind : Option frame-MessageKind → Bool
+is_control_kind (some kind) = is_control kind
+is_control_kind none = false
+
+-- What the second byte breaks, which says whether there is a key, and the 7 bits of the length.
+abbrev pub second_fault : (is_due : Bool) (kind : Option frame-MessageKind) (second : ℕ)
+    → Option receive_error-ReceiveError
+second_fault is_due kind second =
+    cond (is_masked second) (cond is_due length_fault (some UnexpectedMask))
+      (cond is_due (some MissingMask) length_fault)
+  where
+    length_fault : Option receive_error-ReceiveError
+    length_fault = cond (is_control_kind kind && ltb 125 (second % 128)) (some ControlTooLong) none
+
+abbrev pub header_from : (is_due is_final : Bool) (kind : Option frame-MessageKind) (bytes : List ℕ)
+    → Result ReadHeader receive_error-ReceiveError
+header_from _ _ _ [] = Ok none
+header_from is_due is_final kind (second ∷ rest) = elim (second_fault is_due kind second) [
+  | some error ↦ Err error
+  | none ↦ and_then (length_in (second % 128) rest) λ found.
+      let size = length_size (second % 128) in
+      Ok (elim found [
+        | none ↦ none
+        | some it ↦ cond (is_masked second) (with_key is_final kind it (2 + size) (drop size rest))
+            (without_key is_final kind it (2 + size))
+      ])
+]
+
+-- The header at the start of some bytes and how many of them it takes, or `none` until it is whole. What breaks a rule
+-- is a fault as soon as its byte is there.
+abbrev pub header_of : frame-Expected → (bytes : List ℕ) → Result ReadHeader receive_error-ReceiveError
+header_of _ [] = Ok none
+header_of expected (first ∷ rest) = and_then (kind_in expected.is_continuation_due first)
+    λ kind. header_from expected.is_masked (leb 128 first) kind rest
+
+-- How many bytes a header has, by those of them that are there. Its first two always follow.
+abbrev pub header_size : (bytes : List ℕ) → ℕ
+header_size (_ ∷ second ∷ _) = 2 + length_size (second % 128) + cond (is_masked second) 4 0
+header_size _ = 2
+
+-- ---- The mask (section 5.3). Taking it off is putting it on again.
+
+-- Some bytes of a payload, the first of them at `position` of it, under the mask of `key`.
+abbrev pub masked : (key : Option (List ℕ)) (position : ℕ) (bytes : List ℕ) → List ℕ
+masked none _ bytes = bytes
+masked (some key) _ [] = []
+masked (some key) position (byte ∷ rest) =
+    bit_xor byte (get_or key (position % 4) 0) ∷ masked (some key) (suc position) rest
+
+-- ---- A frame written, which holds a whole message.
+
+-- The second byte, whose first bit says whether there is a mask, and the bytes of the length after it.
+abbrev pub written_length : (has_key : Bool) (length : ℕ) → List ℕ
+written_length has_key length =
+    let mask = cond has_key 128 0 in
+    cond (ltb length 126) [ mask + length ]
+      (cond (ltb length 65536) ((mask + 126) ∷ big_endian 2 length) ((mask + 127) ∷ big_endian 8 length))
+
+abbrev pub key_bytes : (key : Option (List ℕ)) → List ℕ
+key_bytes (some key) = key
+key_bytes none = []
+
+abbrev pub has_key : (key : Option (List ℕ)) → Bool
+has_key (some _) = true
+has_key none = false
+
+abbrev pub frame_of : frame-MessageKind → (payload : List ℕ) (key : Option (List ℕ)) → List ℕ
+frame_of kind payload key =
+    (128 + opcode_of kind) ∷ written_length (has_key key) (length payload) ++ key_bytes key ++ masked key 0 payload
+
+-- ---- The payload of a Close: a code in 2 bytes and a text, or nothing (section 5.5.1).
+
+-- The codes of section 7.4 that a frame may carry, with those registered since.
+abbrev pub is_close_code : (code : ℕ) → Bool
+is_close_code code =
+    (leb 1000 code && leb code 1003) || (leb 1007 code && leb code 1014) || (leb 3000 code && leb code 4999)
+
+abbrev pub close_of : (payload : List ℕ) → Result (Option close-CloseReason) receive_error-ReceiveError
+close_of [] = Ok none
+close_of (_ ∷ []) = Err InvalidClosePayload
+close_of (high ∷ low ∷ text) =
+    let code = high * 256 + low in
+    cond (is_close_code code)
+      (cond (is_utf8 text) (Ok (some (record { code = record { value = code }; text = text }))) (Err InvalidUtf8))
+      (Err (InvalidCloseCode code))
+
+abbrev pub close_payload : Option close-CloseReason → List ℕ
+close_payload none = []
+close_payload (some reason) = big_endian 2 reason.code.value ++ reason.text

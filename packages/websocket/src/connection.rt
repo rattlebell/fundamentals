@@ -31,6 +31,8 @@ pub enum State {
 }
 
 impl fmt::Display for State {
+    ghost shows = { λ state. Some (specs.exactly (specs.shown_state state)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
             State::Open => "open",
@@ -59,6 +61,8 @@ pub enum SendError {
 }
 
 impl fmt::Display for SendError {
+    ghost shows = { λ error. Some (specs.exactly (specs.shown_send_error error)) };
+
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SendError::NotOpen { state } => write!(f, "message refused by a connection that is {}", state),
@@ -83,12 +87,15 @@ pub struct Connection<R> {
     /// The Pong or the Close that is due. `State::Closed` has none.
     reply: Option<Message>,
     role: PhantomData<R>,
+    ghost is_sendable: { specs.IsSendable state reply },
 }
 
 impl<R: Role> Connection<R> {
     /// An open connection, which holds what it receives to `limits`. Hand it every byte that follows the
     /// handshake, also those the socket received together with it.
-    pub fn new(limits: Limits) -> Connection<R> {
+    pub fn new(limits: Limits) -> Connection<R>
+        ensures { result ≡ specs.opened limits }
+    {
         Connection { state: State::Open, reader: Reader::new(limits), reply: None, role: PhantomData }
     }
 
@@ -98,7 +105,11 @@ impl<R: Role> Connection<R> {
     /// A Ping and a Close make a reply due, which `take_reply` answers. A `ReceiveError` makes a Close due
     /// too. After a Close or an error every call drops the whole `input` and answers `None`, as RFC 6455,
     /// section 1.4, asks for.
-    pub fn receive(&mut self, input: &mut &[u8]) -> Result<Option<Message>, ReceiveError> {
+    pub fn receive(&mut self, input: &mut &[u8]) -> Result<Option<Message>, ReceiveError>
+        ensures { (result, self.new) ≡ specs.received R-Role.RECEIVES_MASKED self.old input.old.now }
+        ensures unread { specs.LeavesUnread R-Role.RECEIVES_MASKED self.old input.old.now result input.new.now }
+        ensures bounded { specs.IsWithinAnswer self.old.reader.limits result }
+    {
         match self.state {
             State::Open | State::Closing => {}
             State::CloseDue | State::Closed => {
@@ -119,18 +130,25 @@ impl<R: Role> Connection<R> {
     /// The reply that is due, handed out once: `send` it before any other message. It is the Pong of the
     /// latest Ping, which RFC 6455, section 5.5.3, allows in place of one for each, or in
     /// `State::CloseDue` the Close. Ask after each `receive`, or once before each write to the socket.
-    pub fn take_reply(&mut self) -> Option<Message> {
+    pub fn take_reply(&mut self) -> Option<Message>
+        ensures { (result ≡ self.old.reply) × (self.new ≡ record self.old { reply = None }) }
+        ensures sendable { specs.IsSendable self.new.state result }
+    {
         self.reply.take()
     }
 
     /// Where the connection stands in its closing handshake.
-    pub fn state(&self) -> State {
+    pub fn state(&self) -> State
+        ensures { result ≡ self.now.state }
+    {
         self.state
     }
 
     /// Takes the end of what the peer sends, by its Close or by an error. A Close of this side that is
     /// still due carries `code`.
-    fn end_reading(&mut self, code: Option<CloseCode>) {
+    fn end_reading(&mut self, code: Option<CloseCode>)
+        ensures { self.new ≡ specs.ended self.old code }
+    {
         self.reader.clear();
         if matches!(self.state, State::Open) {
             self.state = State::CloseDue;
@@ -143,7 +161,9 @@ impl<R: Role> Connection<R> {
     }
 
     /// The bytes of `message` in one frame, masked if there is a `masking_key`, and the state after it.
-    fn write(&mut self, message: &Message, masking_key: Option<[u8; 4]>) -> Result<Vec<u8>, SendError> {
+    fn write(&mut self, message: &Message, masking_key: Option<[u8; 4]>) -> Result<Vec<u8>, SendError>
+        ensures { (result, self.new) ≡ specs.sent message.now masking_key self.old }
+    {
         if !self.can_send(message) {
             return Err(SendError::NotOpen { state: self.state });
         }
@@ -169,7 +189,9 @@ impl<R: Role> Connection<R> {
     }
 
     /// Whether the state lets this side send `message`.
-    fn can_send(&self, message: &Message) -> bool {
+    fn can_send(&self, message: &Message) -> bool
+        ensures { result ≡ specs.may_send self.now.state message.now }
+    {
         match self.state {
             State::Open => true,
             State::Closing => matches!(message, Message::Ping(_) | Message::Pong(_)),
@@ -179,7 +201,9 @@ impl<R: Role> Connection<R> {
     }
 
     /// Notes that this side sent its Close. A Pong that is due stays so while the peer may still read it.
-    fn record_sent_close(&mut self) {
+    fn record_sent_close(&mut self)
+        ensures { self.new ≡ specs.having_sent_close self.old }
+    {
         if matches!(self.state, State::Open) {
             self.state = State::Closing;
         } else {
@@ -192,7 +216,9 @@ impl<R: Role> Connection<R> {
 impl Connection<Server> {
     /// The bytes that send `message` as one frame, unmasked. Write them to the socket whole, after those of
     /// every `send` before. A Close starts the closing handshake or ends it, as `state` then says.
-    pub fn send(&mut self, message: &Message) -> Result<Vec<u8>, SendError> {
+    pub fn send(&mut self, message: &Message) -> Result<Vec<u8>, SendError>
+        ensures { (result, self.new) ≡ specs.sent message.now None self.old }
+    {
         self.write(message, None)
     }
 }
@@ -206,7 +232,9 @@ impl Connection<Client> {
     /// cryptography. A script on a page chooses the payload. If it could foresee the key too, it would
     /// choose the bytes on the wire, and could make them look like an HTTP request to a proxy that reads
     /// them, whose cache it would then fill (RFC 6455, section 10.3).
-    pub fn send(&mut self, message: &Message, masking_key: [u8; 4]) -> Result<Vec<u8>, SendError> {
+    pub fn send(&mut self, message: &Message, masking_key: [u8; 4]) -> Result<Vec<u8>, SendError>
+        ensures { (result, self.new) ≡ specs.sent message.now (Some masking_key) self.old }
+    {
         self.write(message, Some(masking_key))
     }
 }

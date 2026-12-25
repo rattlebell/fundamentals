@@ -1,0 +1,197 @@
+-- What the bytes of a peer say, as a machine over the fields of a reader that takes one byte after the other. It knows
+-- nothing of how the bytes are cut.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Text.Str use following, highest_after, is_utf8, lowest_after
+from Rattle.rattlebell__websocket.specs.Frames use and_then, close_of, header_of, is_control, masked
+from Rattle.rattlebell__websocket.types use
+    FrameTooLong, InvalidUtf8, MessageTooLong, UnexpectedContinuation, frame-Expected, frame-Header,
+    frame-MessageKind, limits-Limits, message-Message, reader-PartialFrame, reader-PartialMessage, reader-Reader,
+    receive_error-ReceiveError
+from Rattle.std.specs.Collections.Hashed use is_some
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- A text that is not whole.
+
+-- Whether more bytes can make these UTF-8, after a byte `previous` of a character that still needs `count` bytes: the
+-- test `passes` of `core`, but that the last character may be cut.
+abbrev pub begins : (bytes : List ℕ) (count previous : ℕ) → Bool
+begins [] _ _ = true
+begins (byte ∷ rest) count previous =
+    cond (eqb count 0) (ltb byte 0x80 || (leb 0xc2 byte && leb byte 0xf4))
+      (leb (lowest_after previous) byte && leb byte (highest_after previous))
+    && begins rest (cond (eqb count 0) (following byte) (count - 1)) byte
+
+abbrev pub begins_utf8 : (bytes : List ℕ) → Bool
+begins_utf8 bytes = begins bytes 0 0
+
+-- ---- A message of which a part is there.
+
+abbrev pub is_text : frame-MessageKind → Bool
+is_text frame-MessageKind.Text = true
+is_text _ = false
+
+-- Whether no more bytes make it a message.
+abbrev pub is_broken : reader-PartialMessage → Bool
+is_broken message = is_text message.kind && not (begins_utf8 message.payload)
+
+-- `message` with one byte more. A text is checked up to the end of its last whole character.
+abbrev pub extended : reader-PartialMessage → (byte : ℕ) → reader-PartialMessage
+extended message byte =
+    let payload = message.payload ++ [ byte ] in
+    record {
+      kind = message.kind;
+      payload = payload;
+      checked = cond (is_text message.kind && is_utf8 (drop message.checked payload)) (length payload) message.checked;
+    }
+
+-- The message that the frames of `message` hold together.
+abbrev pub finished : reader-PartialMessage → Result message-Message receive_error-ReceiveError
+finished message = elim message.kind [
+  | frame-MessageKind.Text ↦
+      cond (is_utf8 message.payload) (Ok (message-Message.Text message.payload)) (Err InvalidUtf8)
+  | frame-MessageKind.Binary ↦ Ok (message-Message.Binary message.payload)
+  | frame-MessageKind.Close ↦ and_then (close_of message.payload) λ reason. Ok (message-Message.Close reason)
+  | frame-MessageKind.Ping ↦ Ok (message-Message.Ping message.payload)
+  | frame-MessageKind.Pong ↦ Ok (message-Message.Pong message.payload)
+]
+
+-- ---- What a reader says before the next byte.
+
+-- Nothing yet, a whole message, or a fault.
+pub data Answer : Type 0 where
+  waits : reader-Reader → Answer
+  gives : message-Message → reader-Reader → Answer
+  fails : receive_error-ReceiveError → Answer
+
+abbrev pub fresh_reader : limits-Limits → reader-Reader
+fresh_reader limits = record { limits = limits; header = []; frame = none; fragmented = none }
+
+-- `reader` holds no frame, and `frame` has arrived so far.
+abbrev pub in_frame : reader-Reader → reader-PartialFrame → Answer
+in_frame reader frame =
+    cond (is_broken frame.message) (fails InvalidUtf8) (
+      cond (ltb frame.received frame.header.payload_length) (waits (record reader { frame = some frame })) (
+        cond frame.header.is_final
+          (elim (finished frame.message) [ Ok message ↦ gives message reader | Err error ↦ fails error ])
+          (waits (record reader { fragmented = some frame.message }))))
+
+-- The limit that a frame breaks whose payload has `payload_length` bytes, after `held` bytes of its message. A control
+-- frame breaks none.
+abbrev pub limit_fault : limits-Limits → frame-MessageKind → (held payload_length : ℕ)
+    → Option receive_error-ReceiveError
+limit_fault limits kind held payload_length =
+    cond (is_control kind) none (
+      cond (ltb limits.max_frame_bytes payload_length) (some (FrameTooLong limits.max_frame_bytes)) (
+        cond (ltb limits.max_message_bytes (held + payload_length)) (some (MessageTooLong limits.max_message_bytes))
+          none))
+
+abbrev pub frame_of_message : limits-Limits → frame-Header → reader-PartialMessage
+    → Result reader-PartialFrame receive_error-ReceiveError
+frame_of_message limits header message =
+    elim (limit_fault limits message.kind (length message.payload) header.payload_length) [
+      | some error ↦ Err error
+      | none ↦ Ok (record { header = header; received = 0; message = message })
+    ]
+
+-- The frame that `header` begins, and the reader without the message that it continues.
+abbrev pub begun : reader-Reader → frame-Header
+    → Result (reader-PartialFrame × reader-Reader) receive_error-ReceiveError
+begun reader header = elim header.kind [
+  | some kind ↦
+      and_then (frame_of_message reader.limits header (record { kind = kind; payload = []; checked = 0 }))
+        λ frame. Ok (frame, reader)
+  | none ↦ elim reader.fragmented [
+    | some message ↦
+        and_then (frame_of_message reader.limits header message) λ frame. Ok (frame, record reader { fragmented = none })
+    | none ↦ Err UnexpectedContinuation
+  ]
+]
+
+abbrev pub expected_by : (is_masked : Bool) → reader-Reader → frame-Expected
+expected_by is_masked reader = record { is_masked = is_masked; is_continuation_due = is_some reader.fragmented }
+
+-- `reader` holds no frame and no bytes of a header, and `header` is whole.
+abbrev pub after_header : reader-Reader → frame-Header → Answer
+after_header reader header = elim (begun reader header) [
+  | Ok (frame, left) ↦ in_frame left frame
+  | Err error ↦ fails error
+]
+
+abbrev pub answer_of : (is_masked : Bool) → reader-Reader → Answer
+answer_of is_masked reader = elim reader.frame [
+  | some frame ↦ in_frame (record reader { frame = none }) frame
+  | none ↦ elim (header_of (expected_by is_masked reader) reader.header) [
+    | Err error ↦ fails error
+    | Ok none ↦ waits reader
+    | Ok (some (header, _)) ↦ after_header (record reader { header = [] }) header
+  ]
+]
+
+-- ---- The bytes one after the other.
+
+abbrev pub with_byte : reader-Reader → (byte : ℕ) → reader-Reader
+with_byte reader byte = elim reader.frame [
+  | some frame ↦ record reader { frame = some (record {
+      header = frame.header;
+      received = suc frame.received;
+      message = elim (masked frame.header.masking_key frame.received [ byte ]) [
+        | [] ↦ frame.message
+        | unmasked ∷ _ ↦ extended frame.message unmasked
+      ];
+    }) }
+  | none ↦ record reader { header = reader.header ++ [ byte ] }
+]
+
+-- What a peer says with `input` up to its first message or fault, and the bytes after it. `is_masked` is whether it has
+-- to mask its frames.
+abbrev pub next : (is_masked : Bool) → reader-Reader → (input : List ℕ) → Answer × List ℕ
+next is_masked reader [] = (answer_of is_masked reader, [])
+next is_masked reader (byte ∷ rest) = elim (answer_of is_masked reader) [
+  | waits reader' ↦ next is_masked (with_byte reader' byte) rest
+  | gives message reader' ↦ (gives message reader', byte ∷ rest)
+  | fails error ↦ (fails error, byte ∷ rest)
+]
+
+-- ---- What the invariants and the contracts of a reader say.
+
+-- The longest that a message of this kind may be.
+abbrev pub most_bytes : limits-Limits → frame-MessageKind → ℕ
+most_bytes limits kind = cond (is_control kind) 125 limits.max_message_bytes
+
+-- The first `checked` bytes of a text are whole characters.
+abbrev pub IsChecked : frame-MessageKind → (payload : List ℕ) (checked : ℕ) → Type 0
+IsChecked kind payload checked =
+    is_text kind ≡ true → checked ≤ length payload × (is_utf8 (take checked payload) ≡ true)
+
+-- A frame that is held lacks payload, and will not make its message longer than it may be.
+abbrev pub IsFrameBounded : limits-Limits → Option reader-PartialFrame → Type 0
+IsFrameBounded limits none = ⊤
+IsFrameBounded limits (some frame) =
+    frame.received < frame.header.payload_length
+    × (length frame.message.payload + (frame.header.payload_length - frame.received)
+      ≤ most_bytes limits frame.message.kind)
+
+-- No control message is in fragments.
+abbrev pub IsFragmentBounded : limits-Limits → Option reader-PartialMessage → Type 0
+IsFragmentBounded limits none = ⊤
+IsFragmentBounded limits (some message) =
+    (is_control message.kind ≡ false) × (length message.payload ≤ limits.max_message_bytes)
+
+abbrev pub IsBounded : limits-Limits → Option reader-PartialFrame → Option reader-PartialMessage → Type 0
+IsBounded limits frame fragmented = IsFrameBounded limits frame × IsFragmentBounded limits fragmented
+
+-- What `Reader::read` does with `input`, by its result: it leaves `left` and the reader `after`. After an error only
+-- its limits are of use.
+abbrev pub Reads : (is_masked : Bool) (before : reader-Reader) (input : List ℕ)
+    → Result (Option message-Message) receive_error-ReceiveError → (after : reader-Reader) (left : List ℕ) → Type 0
+Reads is_masked before input (Ok none) after left = next is_masked before input ≡ (waits after, left)
+Reads is_masked before input (Ok (some message)) after left =
+    next is_masked before input ≡ (gives message after, left)
+Reads is_masked before input (Err error) after _ =
+    ((next is_masked before input).0 ≡ fails error) × (after.limits ≡ before.limits)
