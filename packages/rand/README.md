@@ -8,7 +8,30 @@ A seeded pseudorandom generator for simulations, tests, games, and sampling: xos
 the stream of their reference implementation. It draws words, floats in [0, 1), bytes, integers in a range without
 modulo bias, and Fisher-Yates shuffles. Bad input is an `Err`, never a panic, and no function does IO.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/Lib.antt`:
+
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them. That a draw from a range
+  ends rests on the full period of the generator, which is proven too.
+- `from_seed` returns the state of four outputs of SplitMix64, and `next_u64` returns the word and takes the step of
+  xoshiro256**, both as their authors define them. No generator is ever all zero.
+- `from_state` takes every state but the all-zero one as it is, and `state` gives it back.
+- `next_u32`, `next_f64`, and `fill_bytes` return exactly the upper half, the upper 53 bits over 2^53, and the
+  little-endian bytes of the next words. The float lies in [0, 1).
+- `in_range` and `in_range_inclusive` return a value of their range: the one the method of Lemire takes from the first
+  word it does not reject. For a range without a value they return the error that fits and draw nothing.
+- `shuffle` returns a permutation: the one of Fisher and Yates with these draws.
+- Each function that draws also names the state it leaves, so the draws after it are known as well.
+- `Display` of both errors writes exactly the text of the error for a plain `{}`, and fails only when its writer does.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller: the contracts of the ranges and of the shuffle each
+leave one result, two seeds never give one state, and two states never give one stream. The stream comes back to a
+state after 2^256 - 1 words and not before, and it passes every state but the all-zero one. Import it from
+`Rattle.rattlebell__rand.specs.Lemmas.Laws`.
+
+Not proven: that the values are spread evenly or look random, the text `Display` writes for a hole with options such as
+`{:>60}`, and the text `Debug` writes.
 
 ## Example
 
