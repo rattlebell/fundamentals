@@ -1,0 +1,247 @@
+-- What the searches of the standard library say of a text that they cut at a mark, in the words of `HostNames`.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Str use after_ascii, before_ascii
+from Rattle.core.specs.Lemmas.Text.Utf8 use encode_ascii
+from Rattle.core.specs.Lemmas.Traits.Listing use Lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_front, drop_at, same_or_not, take_at
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Text.Str.Pattern use
+    EndIs, IsFirstMatch, IsLastMatch, Matcher, NoneEnds, NoneStarts
+from Rattle.core.specs.Text.Str.Split use FindsFirst, Onward, Splitting, YieldsPart, searching
+from Rattle.core.specs.Text.Utf8 use IsFirst, IsLast, encode
+from Rattle.core.specs.Traits.Iterator use Lifted
+from Rattle.rattlebell__x509.specs.HostNames use behind_first_label, dot, has_dot, labels, last_label
+from Rattle.rattlebell__x509.specs.ServerNames use has_colon
+from RattleOwnership.References use RefValue
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Where a search finds a mark of ASCII
+
+abbrev pub Lacks : (mark : ℕ) → List ℕ → Type 0
+Lacks mark text = (i : ℕ) → get_elem? text i ≢ some mark
+
+abbrev starts : ℕ → Matcher
+starts mark = EndIs IsFirst λ it. it ≡ mark
+
+abbrev ends : ℕ → Matcher
+ends mark = EndIs IsLast λ it. it ≡ mark
+
+mod _ (mark : ℕ) (small : mark < 0x80) where
+  none_until : (text : List ℕ) (high : ℕ)
+      → NoneStarts (starts mark) text 0 high
+      → (i : ℕ) → i < high → get_elem? text i ≢ some mark
+  none_until text _ missing i below found =
+      missing i omega below (before_ascii text i mark found small) mark (drop (suc i) text)
+        (inl omega, drop_at text i found ∙ ap (λ it. it ++ drop (suc i) text) (sym (encode_ascii small))) refl
+
+  pub lacks : (text : List ℕ) → NoneStarts (starts mark) text 0 (length text + 1) → Lacks mark text
+  lacks text missing i found = none_until text (length text + 1) missing i (omega only (at_bound text i found)) found
+
+  pub cut_first : (text before match after : List ℕ)
+      → IsFirstMatch (starts mark) text 0 before match after
+      → (text ≡ before ++ mark ∷ after) × Lacks mark before × (length match ≡ 1)
+  cut_first text before match after (whole, (c, rest, first, is_mark, same_length), missing) =
+      let spelled : encode c ≡ [ mark ] = ap encode is_mark ∙ encode_ascii small in
+      let one : length match ≡ 1 = same_length ∙ ap length spelled in
+      let tail : match ++ after ≡ mark ∷ rest = first.1 ∙ ap (λ it. it ++ rest) spelled in
+      let behind : after ≡ rest = one_off match after rest one tail in
+      let same : text ≡ before ++ mark ∷ after =
+        whole ∙ ap (λ it. before ++ it) (tail ∙ ap (λ it. mark ∷ it) (sym behind)) in
+      (same,
+        λ i found.
+          let inside = at_bound before i found in
+          none_until text (length before) missing i inside
+            (ap (λ it. get_elem? it i) same ∙ at_front before (mark ∷ after) i inside ∙ found),
+        one)
+    where
+      one_off : (match after rest : List ℕ) → length match ≡ 1 → match ++ after ≡ mark ∷ rest → after ≡ rest
+      one_off [] _ _ one _ = absurd (omega only one)
+      one_off (_ ∷ []) after rest _ same = grind only same
+      one_off (_ ∷ _ ∷ _) _ _ one _ = absurd (omega only one)
+
+  none_from : (text : List ℕ) (low : ℕ)
+      → is_utf8 text ≡ true
+      → NoneEnds (ends mark) text low
+      → (i : ℕ) → low ≤ suc i → get_elem? text i ≢ some mark
+  none_from text _ valid missing i above found =
+      missing (suc i) above (after_ascii text i mark valid found small) mark (take i text)
+        (inl omega, take_at text i found ∙ ap (λ it. take i text ++ it) (sym (encode_ascii small))) refl
+
+  pub lacks_from_end : (text : List ℕ) → is_utf8 text ≡ true → NoneEnds (ends mark) text 0 → Lacks mark text
+  lacks_from_end text valid missing i = none_from text 0 valid missing i omega
+
+  pub cut_last : (text before match after : List ℕ)
+      → is_utf8 text ≡ true
+      → IsLastMatch (ends mark) text before match after
+      → (front : List ℕ) × (text ≡ front ++ mark ∷ after) × Lacks mark after
+  cut_last text before match after valid (whole, (c, rest, last, is_mark, _), missing) =
+      let spelled : encode c ≡ [ mark ] = ap encode is_mark ∙ encode_ascii small in
+      let front : before ++ match ≡ rest ++ [ mark ] = last.1 ∙ ap (λ it. rest ++ it) spelled in
+      (rest,
+        whole ∙ ap (λ it. it ++ after) front ∙ append_assoc rest [ mark ] after,
+        λ i found.
+          none_from text (length (before ++ match) + 1) valid missing (length (before ++ match) + i) omega
+            (ap (λ it. get_elem? it (length (before ++ match) + i)) whole
+              ∙ at_back (before ++ match) after (length (before ++ match) + i) i refl
+              ∙ found))
+
+-- ---- The labels between the dots
+
+not_first : (mark first : ℕ) (rest : List ℕ) → Lacks mark (first ∷ rest) → first ≢ mark
+not_first _ _ _ missing same = missing 0 (ap some same)
+
+pub labels_alone : (text : List ℕ) → Lacks dot text → labels text ≡ [ text ]
+labels_alone [] _ = refl
+labels_alone (first ∷ rest) missing =
+    grind only (not_first dot first rest missing, labels_alone rest λ i. missing (suc i))
+
+pub labels_cut : (before after : List ℕ)
+    → Lacks dot before → labels (before ++ dot ∷ after) ≡ before ∷ labels after
+labels_cut [] _ _ = refl
+labels_cut (first ∷ rest) after missing =
+    grind only (not_first dot first rest missing, labels_cut rest after λ i. missing (suc i))
+
+abbrev IsBehind : (all : List (List ℕ)) (last : List ℕ) → Type 0
+IsBehind all last =
+    (first next : List ℕ) × (later : List (List ℕ))
+    × (all ≡ first ∷ next ∷ later) × (last_label (next ∷ later) ≡ last)
+
+behind_dot : (front back : List ℕ) → Lacks dot back → IsBehind (labels (front ++ dot ∷ back)) back
+behind_dot [] back missing = ([], back, [], ap (λ it. [] ∷ it) (labels_alone back missing), refl)
+behind_dot (octet ∷ front) back missing =
+    let (first, next, later, same, is_last) = behind_dot front back missing in
+    elim (same_or_not octet dot) [
+      | inl is_dot ↦ ([], first, next ∷ later, grind only (is_dot, same), is_last)
+      | inr other ↦ (octet ∷ first, next, later, grind only (other, same), is_last)
+    ]
+
+pub last_of_cut : (front back : List ℕ) → Lacks dot back → last_label (labels (front ++ dot ∷ back)) ≡ back
+last_of_cut front back missing =
+    let (_, _, _, same, is_last) = behind_dot front back missing in ap last_label same ∙ is_last
+
+pub last_alone : (text : List ℕ) → Lacks dot text → last_label (labels text) ≡ text
+last_alone text missing = ap last_label (labels_alone text missing)
+
+pub no_dot : (text : List ℕ) → Lacks dot text → has_dot text ≡ false
+no_dot [] _ = refl
+no_dot (first ∷ rest) missing =
+    grind only (not_first dot first rest missing, no_dot rest λ i. missing (suc i))
+
+pub a_dot : (before after : List ℕ) → has_dot (before ++ dot ∷ after) ≡ true
+a_dot [] _ = refl
+a_dot (_ ∷ before) after = grind only (a_dot before after)
+
+pub no_label_behind : (text : List ℕ) → Lacks dot text → behind_first_label text ≡ none
+no_label_behind [] _ = refl
+no_label_behind (first ∷ rest) missing =
+    grind only (not_first dot first rest missing, no_label_behind rest λ i. missing (suc i))
+
+pub behind_cut : (before after : List ℕ)
+    → Lacks dot before → behind_first_label (before ++ dot ∷ after) ≡ some after
+behind_cut [] _ _ = refl
+behind_cut (first ∷ rest) after missing =
+    grind only (not_first dot first rest missing, behind_cut rest after λ i. missing (suc i))
+
+pub no_colon : (text : List ℕ) → Lacks 0x3a text → has_colon text ≡ false
+no_colon [] _ = refl
+no_colon (first ∷ rest) missing =
+    grind only (not_first 0x3a first rest missing, no_colon rest λ i. missing (suc i))
+
+pub a_colon : (before after : List ℕ) → has_colon (before ++ 0x3a ∷ after) ≡ true
+a_colon [] _ = refl
+a_colon (_ ∷ before) after = grind only (a_colon before after)
+
+-- What `contains`, `split_once`, and `rsplit_once` answer for the mark.
+abbrev pub Contains : (mark : ℕ) (text : List ℕ) → Bool → Type 0
+Contains mark text found = elim found [
+  | true ↦
+      (before : List ℕ) × (match : List ℕ) × (after : List ℕ) × IsFirstMatch (starts mark) text 0 before match after
+  | false ↦ NoneStarts (starts mark) text 0 (length text + 1)
+]
+
+pub contains_dot : (text : List ℕ) (found : Bool) → Contains dot text found → found ≡ has_dot text
+contains_dot text true (before, match, after, cut) =
+    sym (ap has_dot (cut_first dot omega text before match after cut).0 ∙ a_dot before after)
+contains_dot text false missing = sym (no_dot text (lacks dot omega text missing))
+
+pub contains_colon : (text : List ℕ) (found : Bool) → Contains 0x3a text found → found ≡ has_colon text
+contains_colon text true (before, match, after, cut) =
+    sym (ap has_colon (cut_first 0x3a omega text before match after cut).0 ∙ a_colon before after)
+contains_colon text false missing = sym (no_colon text (lacks 0x3a omega text missing))
+
+abbrev Text : Type 0
+Text = RefValue (List ℕ)
+
+pub split_behind : (text : List ℕ) (found : Option (Text × Text))
+    → elim found [
+        | some parts ↦ (match : List ℕ) × IsFirstMatch (starts dot) text 0 parts.0.now match parts.1.now
+        | none ↦ NoneStarts (starts dot) text 0 (length text + 1)
+      ]
+    → behind_first_label text ≡ elim found [ some parts ↦ some parts.1.now | none ↦ none ]
+split_behind text (some parts) (match, cut) =
+    let (same, missing, _) = cut_first dot omega text parts.0.now match parts.1.now cut in
+    ap behind_first_label same ∙ behind_cut parts.0.now parts.1.now missing
+split_behind text none missing = no_label_behind text (lacks dot omega text missing)
+
+pub split_last : (text : List ℕ) (found : Option (Text × Text))
+    → is_utf8 text ≡ true
+    → elim found [
+        | some parts ↦ (match : List ℕ) × IsLastMatch (ends dot) text parts.0.now match parts.1.now
+        | none ↦ NoneEnds (ends dot) text 0
+      ]
+    → last_label (labels text) ≡ elim found [ some parts ↦ parts.1.now | none ↦ text ]
+split_last text (some parts) valid (match, cut) =
+    let (front, same, missing) = cut_last dot omega text parts.0.now match parts.1.now valid cut in
+    ap (λ it. last_label (labels it)) same ∙ last_of_cut front parts.1.now missing
+split_last text none valid missing = last_alone text (lacks_from_end dot omega text valid missing)
+
+-- ---- `split('.')` yields the labels
+
+abbrev HasLabels : Splitting ℕ → List (List ℕ) → Type 0
+HasLabels none left = left ≡ []
+HasLabels (some search) left =
+    (search.skipped ≡ 0)
+    × ((text : List ℕ) (found : Option ℕ) → starts search.pattern text found → starts dot text found)
+    × (left ≡ labels search.rest)
+
+abbrev pub Yields {ℓ} : (before : Splitting ℕ) → Option (RefValue (List ℕ)) → (after : Splitting ℕ) → Type ℓ
+Yields = Lifted (YieldsPart (Onward (FindsFirst starts ends)))
+
+yields_label {ℓ} : (before : Splitting ℕ) (left : List (List ℕ)) (x : RefValue (List ℕ)) (after : Splitting ℕ)
+    → HasLabels before left
+    → Yields {ℓ} before (some x) after
+    → (rest : List (List ℕ)) × HasLabels after rest × (left ≡ x.now ∷ rest)
+yields_label none _ _ _ _ step = absurd (grind only step.lower.0)
+yields_label (some before) left x (some after) (fresh, implies, has) step =
+    let (match, (((whole, matched, missing), _, _, keeps), skipped)) = step.lower in
+    let (cut, lacks_dot, one) = cut_first dot omega before.rest x.now match after.rest
+      (whole, implies (match ++ after.rest) (some (length match)) matched,
+        λ i low high at. implies (drop i before.rest) none (missing i (omega only fresh) high at)) in
+    (labels after.rest,
+      (grind only (skipped, one), λ text found starts_it. implies text found (keeps.0 text found starts_it), refl),
+      has ∙ ap labels cut ∙ labels_cut x.now after.rest lacks_dot)
+yields_label (some before) left x none (fresh, implies, has) step =
+    let (_, ((missing, _, _), _), is) = step.lower in
+    let lacks_dot = lacks dot omega before.rest
+      λ i low high at. implies (drop i before.rest) none (missing i (omega only fresh) high at) in
+    ([], refl, has ∙ labels_alone before.rest lacks_dot ∙ ap (λ it. [ it ]) (sym is))
+
+none_yielded {ℓ} : (before : Splitting ℕ) (left : List (List ℕ)) (after : Splitting ℕ)
+    → HasLabels before left → Yields {ℓ} before none after → left ≡ []
+none_yielded none _ _ has _ = has
+none_yielded (some _) _ _ _ step = absurd step.lower
+
+pub split_labels {ℓ} : (text : List ℕ) {source : Splitting ℕ}
+    → source ≡ some (searching text dot)
+    → Lists (Yields {ℓ}) (λ it. it.now) source (labels text)
+split_labels text same = record {
+  Has = HasLabels;
+  starts = subst (λ it. HasLabels it (labels text)) (sym same) (refl, λ _ _ starts_it. starts_it, refl);
+  gives = yields_label;
+  ends = none_yielded;
+}
