@@ -20,15 +20,16 @@ trap finish EXIT
 runner_image=gcr.io/distroless/static-debian13@sha256:7f8dc7b7524fd10b4b855490a1837aacb4fb0be153f80e181c56902210f6a94f
 
 step="test the scripts"
-node --test "$root/scripts/**/*.test.mjs"
+# From root, since node would take a mark of a glob in the path of the checkout for one too, and pass with no test run.
+(cd "$root" && node --test 'scripts/**/*.test.mjs')
 
 step="find bell"
 find_bell
 
-step="wire every package into the test program"
 for dir in "$root"/packages/*/; do
-  [ -d "$dir" ] || continue
   name=$(basename "$dir")
+
+  step="wire packages/$name into the test program"
   node -e '
     const [manifest, name] = process.argv.slice(1);
     const dependency = (require(manifest).dependencies ?? {})["rattlebell__" + name];
@@ -39,19 +40,13 @@ for dir in "$root"/packages/*/; do
   # refuses the call without its mod line.
   grep -Fqx "    $name::run();" "$root/tests/src/main.rt" ||
     fail "packages/$name: tests/src/main.rt does not call $name::run(); on a line of its own"
-done
 
-step="compare each package LICENSE with the root LICENSE"
-for dir in "$root"/packages/*/; do
-  [ -d "$dir" ] || continue
+  step="compare the LICENSE of packages/$name with the root LICENSE"
   cmp -s "$root/LICENSE" "$dir/LICENSE" ||
-    fail "packages/$(basename "$dir")/LICENSE is missing or differs from the root LICENSE"
-done
+    fail "packages/$name/LICENSE is missing or differs from the root LICENSE"
 
-# Packs each package in memory and checks it by the rules of a publish, with no login, no request, and no file.
-step="check each package as a publish would"
-for dir in "$root"/packages/*/; do
-  [ -d "$dir" ] || continue
+  # Packs the package in memory and checks it by the rules of a publish, with no login, no request, and no file.
+  step="check packages/$name as a publish would"
   (cd "$dir" && "$bell" publish --dry-run)
 done
 

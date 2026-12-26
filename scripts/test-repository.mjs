@@ -1,14 +1,15 @@
-import { execFileSync, spawn } from 'node:child_process';
-import { once } from 'node:events';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { devNull, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { text } from 'node:stream/consumers';
 
 // Git takes its repository from a variable such as GIT_DIR before the folder it runs in, so a test passes on none
 // of the git variables of its own process, and sets the identity of no person and no configuration of the machine.
-const gitEnvironment = {
-  ...Object.fromEntries(Object.entries(process.env).filter((entry) => !entry[0].startsWith('GIT_'))),
+// node --test runs no test where it inherits NODE_TEST_CONTEXT from another one.
+const isInherited = ([name]) => !name.startsWith('GIT_') && name !== 'NODE_TEST_CONTEXT';
+
+const testEnvironment = {
+  ...Object.fromEntries(Object.entries(process.env).filter(isInherited)),
   GIT_CONFIG_GLOBAL: devNull,
   GIT_CONFIG_NOSYSTEM: '1',
   GIT_AUTHOR_NAME: 'test',
@@ -22,16 +23,16 @@ export const runGit = (repositoryFolder, gitArguments) =>
   return execFileSync('git', gitArguments, {
     cwd: repositoryFolder,
     encoding: 'utf8',
-    env: gitEnvironment,
+    env: testEnvironment,
     stdio: 'pipe',
   });
 };
 
 // Hands the folder of a new repository with the branch main to the test, returns what the test does, and deletes the
-// folder after it.
+// folder after it. The name of the folder holds a space and the marks of a glob, which a checkout may hold too.
 export const withTestRepository = async (testRepository) =>
 {
-  const repositoryFolder = await mkdtemp(join(tmpdir(), 'fundamentals-test-'));
+  const repositoryFolder = await mkdtemp(join(tmpdir(), 'fundamentals [1] test-'));
 
   try
   {
@@ -87,12 +88,12 @@ export const runTestScript = ({ files, command, environment = {}, prepareReposit
     await prepareRepository(repositoryFolder);
 
     const [script, ...scriptArguments] = command;
-    const run = spawn(script, scriptArguments, {
+    const { status, stdout, stderr } = spawnSync(script, scriptArguments, {
       cwd: repositoryFolder,
-      env: { ...gitEnvironment, ...environment },
+      encoding: 'utf8',
+      env: { ...testEnvironment, ...environment },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const [[status], stdout, stderr] = await Promise.all([once(run, 'close'), text(run.stdout), text(run.stderr)]);
 
     return { status: status, stdout: stdout, stderr: stderr };
   });

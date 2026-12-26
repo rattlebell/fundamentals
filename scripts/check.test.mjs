@@ -29,10 +29,15 @@ describe('check.sh', () =>
 {
   it('takes a package that is wired into the test program', async () =>
   {
-    assert.match(await runCheck({}), /step "check each package as a publish would" failed/u);
+    assert.match(await runCheck({}), /step "check packages\/hex as a publish would" failed/u);
   });
 
   const refusedCases = [
+    {
+      name: 'a script whose test fails',
+      caseFiles: { 'scripts/broken.test.mjs': "throw new Error('broken');\n" },
+      message: /step "test the scripts" failed/u,
+    },
     {
       name: 'a package the test program does not depend on',
       caseFiles: { 'tests/rattlebell.json': '{}' },

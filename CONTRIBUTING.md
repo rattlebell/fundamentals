@@ -68,8 +68,8 @@ the package says what is proven, in words a caller reads without the specs.
 CI holds every package and the test program to `bell check`, the verified build of bell. "Checking it on your machine"
 in the README says how to run it.
 
-It proves the test program as one, in memory that grows with it: with 38 packages, a run takes 10 GB of the 13 that CI
-gives it. A program that outgrows them is split.
+It proves the test program as one, in memory that grows with it. The job `verified-build` in `.github/workflows/ci.yml`
+says what a run takes and what it may take; a program that outgrows that is split.
 
 The verified build fails at each form below, all of which `bell build` takes. It calls the crate refused, and at the last
 form uncheckable, which means that the proof system cannot judge it. This list is their one home: code that takes its
