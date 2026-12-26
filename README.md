@@ -23,10 +23,9 @@ run `bell install` in.
 "minimumReleaseAgeExclude": ["rattlebell__*"]
 ```
 
-**Until the platform accepted it.** rattlebell.com builds each published version itself with `bell check`. Once the
-registry checks a package, bell installs a version of it only after the platform accepted that version. To take a
-version the platform has not answered for yet, add the package with `--unsafe`, which lists it in
-`unsafeDependencies`:
+**Until the platform accepted it.** rattlebell.com proves each published version itself, and bell installs a version only
+once the platform accepted it for the compiler of your project. To take a version the platform has not answered for yet,
+add the package with `--unsafe`, which lists it in `unsafeDependencies`:
 
 ```sh
 bell add @rattlebell/hex --unsafe
@@ -51,17 +50,22 @@ hold applies here.
 | `tests/src/<name>.rt`             | the checks of one package against known answers                                            |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                           |
 | `scripts/check-verified-build.sh` | the verified build of every package and the test program, the same on a machine and in CI  |
+| `scripts/common.sh`               | what the scripts beside it share                                                           |
+| `scripts/test-repository.mjs`     | what the tests of the scripts share                                                        |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                      |
-| `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI                |
+| `package.json`                    | pins the bell that builds, tests, proves, and publishes, on every machine and in CI        |
 | `.tool-versions`                  | pins Node.js and pnpm                                                                      |
 
-`tests/rattlebell.json` pins the Rattle toolchain of the whole repository, and `tests/rattlebell.lock` its integrity.
-`bell toolchain install <commit>` in `tests/` renews the pin.
+The key `rattle` of `tests/rattlebell.json` pins the compiler of the whole repository, a release of the Rattle
+Foundation, and `tests/rattlebell.lock` its integrity. `bell toolchain install <release>` in `tests/` renews the pin.
+Read "The verified build" in CONTRIBUTING.md again then.
 
 ## Checking it on your machine
 
-You need Node.js and pnpm in the versions of `.tool-versions`, and Docker on any machine that is not x86-64 Linux,
-since the compiler and the test program run in a container there.
+You need Node.js and pnpm in the versions of `.tool-versions`, and Docker on any machine that is not x86-64 Linux, since
+the compiler and the test program run in a container there.
+[Where the compiler runs](https://rattlebell.com/docs/building#where-the-compiler-runs) says what the compiler needs of
+the machine. bell fetches it with the first build.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -79,9 +83,10 @@ The verified build is a second check:
 scripts/check-verified-build.sh
 ```
 
-The header of the script says what it runs. It needs Docker on an x86-64 machine with AVX2, and fetches the toolchain
-and its proof kit, about 450 MB, on each run; [Checking](https://rattlebell.com/docs/checking) says what the build costs
-the machine. On another machine, the run of CI on your pull request gives the verdict.
+The header of the script says what it runs. It needs what a build needs, and bell fetches the proof kit of the compiler
+with the first proof. The comments of the job `verified-build` in `.github/workflows/ci.yml` say what a run takes, and
+[Checking](https://rattlebell.com/docs/checking) says what bell answers. The run of CI on your pull request gives the
+verdict too.
 
 ## Releasing a package
 

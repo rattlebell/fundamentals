@@ -60,27 +60,23 @@ place:
   they may change freely.
 
 No proof takes an axiom. Before a contract is merged, plant a fault in the code or in the contract and see that
-`bell check` accepts it no more: it says `refused`, or `undecided` where the fault breaks a written proof. The README
-of the package says what is proven, in words a caller reads without the specs.
+`bell check` answers `refused`, be it for a goal left open or for a written proof that the fault breaks. The README of
+the package says what is proven, in words a caller reads without the specs.
 
 ## The verified build
 
 CI holds every package and the test program to `bell check`, the verified build of bell. "Checking it on your machine"
 in the README says how to run it.
 
-The verified build leaves a crate undecided, and so fails, at each form below, all of which `bell build` takes. This
-list is their one home: code that takes its shape from one of them points here and does not name the limit itself. Each
-was measured with the bell of the image `scripts/check-verified-build.sh` runs in, which calls itself 0.7.0. The quotes
-are what the log of the build says.
+It proves the test program as one, in memory that grows with it. The job `verified-build` in `.github/workflows/ci.yml`
+says what a run takes and what it may take; a program that outgrows that is split.
 
-- **A `const` whose value calls a `const fn`**: "the codegen interfaces don't describe" a generated name, "so one is out
-  of date, or a constant needs it and the crate's rule lacks `const_eval = True`". Write the value out and hold each
-  entry by a test, as `packages/checksum/src/crc32.rt` does with `check_table_against_bit_by_bit` in
-  `tests/src/checksum.rt`.
-- **A `'static` reference to a table that is a `const`, or whose rows name one**, such as `&[ROW]` in a `const`, or
-  `&MONTHS` as what a function returns. The log says the same, of `core::str::RefStr` where the table holds texts. Only
-  a number and a table of numbers pass as that `const`. Declare the table without the reference, which a call still
-  takes as `&TABLE`, or write the rows out behind it, as `names` in `packages/cron/src/parse.rt` does.
+The verified build fails at each form below, all of which `bell build` takes. It calls the crate refused, and at the last
+form uncheckable, which means that the proof system cannot judge it. This list is their one home: code that takes its
+shape from one of them points here and does not name the limit itself. Each was measured with a small program under the
+bell and the compiler this repository pins, and whoever raises one of the two measures them again. The quotes are what
+the log of the build says.
+
 - **A text or a byte string over 65,536 bytes, and a table with too many entries**: "no proof can be generated yet for
   so long a string, constant or static". A table of 8,193 texts passes; one of 16,385 texts does not, nor one of 65,537
   numbers. Cut it into parts, as `tests/src/x25519/wycheproof.rt` does.
@@ -92,10 +88,8 @@ are what the log of the build says.
   such as a `Value` that holds an `Entries<Value>`: "proofs can't derive this for a type that recurs through more than
   `Box`, `Vec`, `Option`, arrays and pairs". Let the type hold a `Vec` of its own, as `Object` in
   `packages/json/src/object.rt` does.
-- **`include_str!`**: "`include_str!` needs a UTF-8 file inside the folder of the crate's root", also where the file
-  stands there. Keep the text in the source, as the rows `tests/src/vectors.rt` reads.
-
-It takes an associated constant that names another constant, and a `concat!` in a `const`.
+- **`include_str!`**: the crate is uncheckable, "since it uses what the proof system does not check: include". Keep the
+  text in the source, as the rows `tests/src/vectors.rt` reads.
 
 ## The title of a pull request
 

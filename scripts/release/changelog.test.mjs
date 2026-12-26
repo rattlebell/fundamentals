@@ -1,8 +1,4 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { devNull, tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import {
@@ -16,6 +12,7 @@ import {
   mergeLogArguments,
   parseMergeLog,
 } from './changelog.mjs';
+import { runGit, withTestRepository } from '../test-repository.mjs';
 
 // A merge commit as git prints it with mergeLogArguments: the subject, the body from the next line on, and a NUL.
 const buildMergeCommit = (subject, bodyLines) =>
@@ -60,37 +57,12 @@ const buildChanges = (pullRequests, changelog, version) =>
   });
 };
 
-// Git takes its repository from a variable such as GIT_DIR before the folder it runs in, so the test passes on none
-// of the git variables of its own process, and sets the identity of no person and no configuration of the machine.
-const gitEnvironment = {
-  ...Object.fromEntries(Object.entries(process.env).filter((entry) => !entry[0].startsWith('GIT_'))),
-  GIT_CONFIG_GLOBAL: devNull,
-  GIT_CONFIG_NOSYSTEM: '1',
-  GIT_AUTHOR_NAME: 'test',
-  GIT_AUTHOR_EMAIL: 'test@example.invalid',
-  GIT_COMMITTER_NAME: 'test',
-  GIT_COMMITTER_EMAIL: 'test@example.invalid',
-};
-
-const runGit = (repositoryFolder, gitArguments) =>
-{
-  return execFileSync('git', gitArguments, {
-    cwd: repositoryFolder,
-    encoding: 'utf8',
-    env: gitEnvironment,
-    stdio: 'pipe',
-  });
-};
-
 describe('mergeLogArguments', () =>
 {
   it('reads the merges of origin/main, also on a branch that stands behind it', async () =>
   {
-    const repositoryFolder = await mkdtemp(join(tmpdir(), 'fundamentals-merge-log-'));
-
-    try
+    await withTestRepository((repositoryFolder) =>
     {
-      runGit(repositoryFolder, ['init', '--quiet', '--initial-branch=main']);
       runGit(repositoryFolder, ['commit', '--quiet', '--allow-empty', '--message', 'chore(repo): start']);
       runGit(repositoryFolder, ['branch', 'release/next']);
       runGit(repositoryFolder, ['checkout', '--quiet', '-b', 'feat/hex-upper']);
@@ -112,11 +84,7 @@ describe('mergeLogArguments', () =>
       assert.deepEqual(parseMergeLog(runGit(repositoryFolder, mergeLogArguments)), [
         { number: 9, title: 'feat(hex): decode upper case digits' },
       ]);
-    }
-    finally
-    {
-      await rm(repositoryFolder, { recursive: true, force: true });
-    }
+    });
   });
 });
 
