@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
 # The check of the repository that builds and tests, the same on a machine and in CI, with no
-# argument: the tests of the release scripts in scripts/release pass; every package is wired into the
-# test program, carries the root LICENSE, and passes the local rules of a publish; then the test
-# program builds and runs. Exit 0 is a pass. scripts/check-verified-build.sh is the other check.
+# argument: the tests of the scripts themselves pass; every package is wired into the test program,
+# carries the root LICENSE, and passes the local rules of a publish; then the test program builds and
+# runs. Exit 0 is a pass. scripts/check-verified-build.sh is the other check.
 set -eu
-
-root=$(cd "$(dirname "$0")/.." && pwd)
-bell="$root/node_modules/.bin/bell"
+. "$(dirname "$0")/common.sh"
 
 finish() {
   status=$?
@@ -17,23 +15,15 @@ finish() {
 }
 trap finish EXIT
 
-fail() {
-  echo "check.sh: $1" >&2
-  exit 1
-}
+# What the test program runs in on a machine that cannot run it. The compiler links it statically, so it needs nothing
+# of the image, which holds no shell and no library.
+runner_image=gcr.io/distroless/static-debian13@sha256:7f8dc7b7524fd10b4b855490a1837aacb4fb0be153f80e181c56902210f6a94f
 
-step="test the release scripts"
-node --test "$root"/scripts/release/*.test.mjs
+step="test the scripts"
+node --test "$root/scripts/**/*.test.mjs"
 
 step="find bell"
-[ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
-
-step="read the image bell builds in"
-# The distroless image the test program runs in where the machine cannot run it. No command of bell
-# prints it, so it is read from the code of the installed bell.
-runner_image=$(sed -nE 's/^[[:space:]]*COMPILER_CONTAINER_IMAGE = "(.*)";$/\1/p' \
-  "$root/node_modules/rattlebell/dist/bell.mjs")
-[ -n "$runner_image" ] || fail "the installed bell names no COMPILER_CONTAINER_IMAGE"
+find_bell
 
 step="wire every package into the test program"
 for dir in "$root"/packages/*/; do
@@ -66,8 +56,6 @@ for dir in "$root"/packages/*/; do
 done
 
 cd "$root/tests"
-step="bell toolchain install"
-"$bell" toolchain install
 step="bell install"
 "$bell" install
 step="bell build"

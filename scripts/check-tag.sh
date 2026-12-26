@@ -4,15 +4,10 @@
 # CHANGELOG.md with the section of that version, neither of them a symlink. Every complaint goes to
 # stderr.
 set -eu
-
-fail() {
-  echo "check-tag.sh: $1" >&2
-  exit 1
-}
+. "$(dirname "$0")/common.sh"
 
 [ "$#" -eq 1 ] || fail "usage: scripts/check-tag.sh <name>-v<version>"
 tag=$1
-root=$(cd "$(dirname "$0")/.." && pwd)
 
 case "$tag" in
   *-v*) ;;
