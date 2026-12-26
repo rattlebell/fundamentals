@@ -7,7 +7,6 @@ import { buildInstalledBell, runTestScript } from './test-repository.mjs';
 // checks the package as a publish would, which is behind the wiring and the LICENSE.
 const packageFiles = {
   ...buildInstalledBell('#!/bin/sh\nexit 1\n'),
-  'scripts/none.test.mjs': '',
   LICENSE: 'the license\n',
   'packages/hex/LICENSE': 'the license\n',
   'packages/hex/rattlebell.json': '{}',
