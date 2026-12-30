@@ -22,9 +22,8 @@ aborts, and no function does IO.
 - A signature opens to its power modulo the modulus, RSAVP1 of RFC 8017, on the numbers themselves.
 - `Display` of each error writes exactly its text for a plain `{}`, and fails only when its writer does.
 
-Of another hash function, the two checks hold as far as its implementation of `Digest` promises what it
-computes, and `verify_pss` only for one whose digests have `OUTPUT_LEN` bytes. Of one that promises
-nothing, only the first claim is proven.
+Of another hash function, the two checks hold with the digest that its implementation of `Digest` names,
+and `verify_pss` only for one whose digests have `OUTPUT_LEN` bytes.
 
 Not proven: that `specs/` says what the RFC says, which a reader has to compare; anything about how hard
 it is to forge a signature; anything about timing; the text `Display` writes for a hole with options

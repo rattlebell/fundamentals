@@ -26,12 +26,12 @@ length under [Limits](#limits), the specs follow the code instead of the standar
 
 ### For the proofs of a caller
 
-- `Rattle.rattlebell__sha1.specs` holds the digest `sha1` and `Sha1Took`, which says that a state is a hash in progress
-  over a message.
+- `Rattle.rattlebell__sha1.specs` holds the digest `sha1` and `sha1_function`, the ghost member `function` of `Sha1`.
+  `Took sha1_function message state` of [`@rattlebell/sha2`](../sha2) says that a state took a message.
 - `length-sha1` of `Rattle.rattlebell__sha1.specs.Lemmas.Laws` says that a digest is 20 bytes long. A proof also sees
   the values of `Sha1::OUTPUT_LEN` and `Sha1::BLOCK_LEN`, 20 and 64.
 - A function generic over `Digest` promises what the README of [`@rattlebell/sha2`](../sha2) says. Called with `Sha1`,
-  `hashed-is` of `Rattle.rattlebell__sha2.specs.Lemmas.Messages` reads that promise as `result ≡ sha1 message`.
+  its `hash message` is `sha1 message`.
 
 ## Example
 

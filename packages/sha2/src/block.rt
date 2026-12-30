@@ -6,16 +6,21 @@
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
+ghost { from native.List use drop, replicate };
+ghost { from std.Logic use Lift };
+
 /// The compression of a hash function of FIPS 180-4 over blocks of `N` bytes, implemented by its hash
-/// value.
+/// value. `compress` always ends and never panics, which the build holds each implementation to.
 pub trait Compress<const N: usize> {
-    /// `compresses before block after`: `after` is what the compression makes of `before` and `block`. It holds of
-    /// everything until an implementation gives its own.
-    ghost compresses: { Self → List ℕ → Self → Type 0 } = { λ _ _ _. ⊤ };
+    /// `compressed before block`: what the compression makes of the hash value `before` and `block`.
+    ghost compressed: { Self → List ℕ → Self };
 
     /// Advances the hash value by one block.
     fn compress(&mut self, block: &[u8; N])
-        ensures { compresses self.old block.now self.new };
+        spec {
+            λ run. total (λ _ _ _. panics_only_if (Lift ⊥)) (λ _ _ _. ⊤) run
+              (λ _ self block _. self.new ≡ compressed self.old block.now)
+        };
 }
 
 /// A hash in progress, to build a hash function of FIPS 180-4 on: it cuts the message into blocks of
@@ -37,12 +42,15 @@ pub struct Engine<H, const N: usize> {
     length: u128,
     ghost block_length: { specs.IsBlockLength N },
     ghost has_room: { filled < N },
+    ghost zeros_behind: { drop filled block ≡ replicate (N - filled) 0 },
 }
 
 impl<H: Compress<64>> Engine<H, 64> {
     /// A hash of the empty message, started from the initial hash value of its function.
     pub fn new(initial: H) -> Self
-        ensures { specs.Took H-Compress.compresses 64 initial [] result }
+        ensures { result ≡ specs.begun 64 initial }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
     {
         Engine::start(initial)
     }
@@ -51,7 +59,9 @@ impl<H: Compress<64>> Engine<H, 64> {
 impl<H: Compress<128>> Engine<H, 128> {
     /// A hash of the empty message, started from the initial hash value of its function.
     pub fn new(initial: H) -> Self
-        ensures { specs.Took H-Compress.compresses 128 initial [] result }
+        ensures { result ≡ specs.begun 128 initial }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
     {
         Engine::start(initial)
     }
@@ -63,18 +73,18 @@ impl<H: Compress<N>, const N: usize> Engine<H, N> {
     /// 128 has no length for its field.
     fn start(initial: H) -> Self
         requires { specs.IsBlockLength N }
-        ensures { specs.Took H-Compress.compresses N initial [] result }
+        ensures { result ≡ specs.begun N initial }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
     {
         Engine { hash: initial, block: [0; N], filled: 0, length: 0 }
     }
 
     /// Takes `data` as the next part of the message. Any part may be empty.
     pub fn update(&mut self, data: &[u8])
-        ensures {
-            (initial : H) (message : List ℕ)
-            → specs.Took H-Compress.compresses N initial message self.old
-            → specs.Took H-Compress.compresses N initial (message ++ data.now) self.new
-        }
+        ensures { self.new ≡ specs.absorbed H-Compress.compressed N self.old data.now }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
     {
         self.length = self.length.wrapping_add(data.len() as u128);
         self.absorb(data);
@@ -85,11 +95,9 @@ impl<H: Compress<N>, const N: usize> Engine<H, N> {
     /// whose last bytes in big-endian order fill that field. The field takes 8 bytes of a block of
     /// 64, and 16 of a block of 128.
     pub fn finish(mut self) -> H
-        ensures {
-            (initial : H) (message : List ℕ)
-            → specs.Took H-Compress.compresses N initial message self
-            → specs.Chained H-Compress.compresses N initial (specs.padded N message) result
-        }
+        ensures { result ≡ specs.finished H-Compress.compressed N self }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
     {
         let length_field_bytes = N / 8;
         let bit_length = self.length.wrapping_mul(8).to_be_bytes();
@@ -104,13 +112,12 @@ impl<H: Compress<N>, const N: usize> Engine<H, N> {
     /// Adds `data` to the message without counting its length. Each block that fills is
     /// compressed, and the bytes that fill no block wait in `block`.
     fn absorb(&mut self, data: &[u8])
-        ensures uncounted { self.new.length ≡ self.old.length }
-        ensures filled { self.new.filled ≡ (self.old.filled + length data.now) % N }
-        ensures holds {
-            (initial : H) (message : List ℕ)
-            → specs.Holds H-Compress.compresses N initial message self.old
-            → specs.Holds H-Compress.compresses N initial (message ++ data.now) self.new
+        ensures {
+            self.new
+            ≡ specs.over H-Compress.compressed N self.old.hash (specs.waiting self.old ++ data.now) self.old.length
         }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
     {
         let mut rest = data;
         while rest.len() >= N - self.filled {

@@ -24,12 +24,13 @@ shape. `docs/GUIDE.md` of the Rattle repository and the README of its Rust diale
    the package, never a panic: an enum, or a struct where every fault has the same fields, with a kind once it has
    more than one fault. A parser bounds its work against hostile input.
 4. **Tests live in `tests/src/<name>.rt`**, outside the package folder, since a pack takes every allowed file below
-   it. The module names no dialect: a submodule of `tests/src/main.rt` is in the Rust dialect with it, unless it
-   names another, as `lawful.rt` does. Its `pub fn run()` checks known answers from the RFC or the standard of the
-   format, and calls `holds_laws` of `tests/src/lawful.rt` with each public type that derives every lawful trait, so
-   the build refuses a type that is only loose. A type that derives fewer of them under rule 2 takes the helper of
-   each trait it derives instead; `holds_equality_laws` is that of `Eq` and `Hash` in one, and a type with only one
-   value takes `holds_laws_of_one_value`. What takes its bytes in parts goes through `same_however_cut` of
+   it. The root of the test program, `tests/src/main.rt`, names no dialect, and each module it names starts with
+   `#![dialect(Rust)]`, except `lawful.rt`, which is plain Rattle. A file below such a module is in its dialect, unless
+   it names another, as `serialize/plain.rt` does. The `pub fn run()` of the module checks known answers from the RFC or
+   the standard of the format, and calls `holds_laws` of `tests/src/lawful.rt` with each public type that derives every
+   lawful trait, so the build refuses a type that is only loose. A type that derives fewer of them under rule 2 takes
+   the helper of each trait it derives instead; `holds_equality_laws` is that of `Eq` and `Hash` in one, and a type with
+   only one value takes `holds_laws_of_one_value`. What takes its bytes in parts goes through `same_however_cut` of
    `tests/src/splits.rt`, or through `check_splits_and_forks` of it when it is a `Clone` that answers only at its end,
    such as a hash. A check of a tag refuses each of the `wrong_tags` of `tests/src/tags.rt`.
 5. **No `proof` key in a manifest**, also not in a package with proofs. The key is only the word of the publisher, which
@@ -88,6 +89,12 @@ the log of the build says.
   such as a `Value` that holds an `Entries<Value>`: "proofs can't derive this for a type that recurs through more than
   `Box`, `Vec`, `Option`, arrays and pairs". Let the type hold a `Vec` of its own, as `Object` in
   `packages/json/src/object.rt` does.
+- **An impl of a trait whose method has a `spec`, such as `Digest` of `packages/sha2`, in a crate whose root is in the
+  Rust dialect**: "a `spec` takes the place of every other clause and mark, its crate's and its impls' too", also in a
+  crate without `#![total]`. Keep the root plain and let each module name the dialect, as `tests/src/main.rt` does.
+- **A trait's method with a `spec` passed as a function**, such as `H::update`: "no proof can be generated yet for
+  passing something that may have a `requires` as `Unconditional`". Pass a closure that calls it, as
+  `tests/src/sha2.rt` does.
 - **`include_str!`**: the crate is uncheckable, "since it uses what the proof system does not check: include". Keep the
   text in the source, as the rows `tests/src/vectors.rt` reads.
 
