@@ -10,8 +10,8 @@ aborts, and no function does IO.
 
 - Every function is total: none aborts and each ends, so a `#[total]` caller can call them.
 - `SizeLimits::new` and `PublicKey::new` accept exactly the values the [API](#api) names, and answer
-  the first rule a refused one breaks. A key holds the number of the modulus and of the exponent it was
-  made from, and `is_within` answers whether the modulus is within the limits.
+  the first rule a refused one breaks. A key is the one of the two numbers it was made from, so the same
+  numbers make equal keys, and `is_within` answers whether the modulus is within the limits.
 - `verify_pkcs1_v15` returns `Ok(())` exactly when the signature is as long as the modulus, is a number
   below it, and opens to the encoding EMSA-PKCS1-v1_5 of the message, and `Err(InvalidSignature)` for
   every other. This holds for `Sha256`, `Sha384`, and `Sha512`, with the DER encoding of the DigestInfo
@@ -22,8 +22,9 @@ aborts, and no function does IO.
 - A signature opens to its power modulo the modulus, RSAVP1 of RFC 8017, on the numbers themselves.
 - `Display` of each error writes exactly its text for a plain `{}`, and fails only when its writer does.
 
-Of another hash function, the two checks hold with the digest that its implementation of `Digest` names,
-and `verify_pss` only for one whose digests have `OUTPUT_LEN` bytes.
+Of another hash function, the two checks hold with the digest that its implementation of `Digest` names.
+`Digest` asks for digests of `OUTPUT_LEN` bytes, and no contract proves it. For one that breaks this, the
+words of `specs/` say what `verify_pss` answers, which no RFC defines.
 
 Not proven: that `specs/` says what the RFC says, which a reader has to compare; anything about how hard
 it is to forge a signature; anything about timing; the text `Display` writes for a hole with options
@@ -35,15 +36,20 @@ such as `{:>60}`, and the text `Debug` writes; and that the memory suffices.
   `SignsPkcs1V15 hash key message signature prefix` and
   `SignsPss hash key message signature digest_size salt_size` say that `signature` is one of `message`
   under `key`, over the hash function `hash`, and `pkcs1_v15` and `pss` are the encodings.
-- The contracts of both checks ask for `Computes D-Digest hash`: `hash` gives the bytes of each digest
-  of `D`. `computes` of `Rattle.rattlebell__rsa.specs.Lemmas.Laws` proves it for the functions of
-  `@rattlebell/sha2`. `verify_pss` also asks that each digest has `OUTPUT_LEN` bytes, which
-  `length-sha256` and its siblings in `Rattle.rattlebell__sha2.specs.Lemmas.Digests` prove.
+- No contract has a premise. Each gives one result, that of both checks for every `D` over
+  `hash_bytes D-Digest.function`, the bytes of each digest of `D`. For `Sha256` that is `sha256` of
+  `@rattlebell/sha2` by definition, and so for its siblings. A function generic over `D: Digest` names
+  its hash function the same way, and `computes` of `Rattle.rattlebell__sha2.specs.Lemmas.Messages`
+  leads from there to any `hash` that gives the bytes of a known digest.
+- `PublicKey::new` answers `key_from n e`, the key of the numbers `n` and `e`. `modulus_of` of it is `n`
+  by `modulus-key_from` of `Rattle.rattlebell__rsa.specs.Lemmas.Laws`, and `exponent_of` of it is `e` by
+  definition.
+- `pss` masks with `pss_mask`, which is the `mgf1` of the RFC by `pss_mask-is-mgf1` of `Laws` where
+  digests have `digest_size` bytes, and at least one. `length-sha256` and its siblings in
+  `Rattle.rattlebell__sha2.specs.Lemmas.Digests` prove that length.
 - `sha256-digest_info`, `sha384-digest_info`, and `sha512-digest_info` of `Laws` say that
   `DIGEST_INFO_PREFIX` before a digest is the DER encoding of its DigestInfo, and `length-pkcs1_v15`
   that an encoding has the length asked for.
-- A function generic over `D: Digest` passes the premises on: it promises its result for every `hash`
-  with `Computes D-Digest hash`.
 
 ## Example
 
