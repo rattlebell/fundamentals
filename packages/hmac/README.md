@@ -31,16 +31,28 @@ text `Debug` writes; and that the memory suffices.
 ### For the proofs of a caller
 
 - `Rattle.rattlebell__hmac.specs` holds the words of the contracts. `hmac hash size key message` is
-  the tag over the hash function `hash` with blocks of `size` bytes.
-  `Took H-Digest hash key message state` says that `state` is keyed with `key` and has taken
-  `message`, and `Computes H-Digest hash` that `hash` gives the bytes of each digest of `H`.
-- Every contract but that of `update` asks for `Computes`. `computes` of
-  `Rattle.rattlebell__hmac.specs.Lemmas.Laws` proves it for the functions of `@rattlebell/sha2`, and
-  for any other whose `Digest` names a known digest. So a caller of `Hmac::<Sha256>::mac` learns
-  `result ≡ hmac sha256 64 key data`.
-- A function generic over `H: Digest` passes the premise on: it promises its result for every `hash`
-  with `Computes H-Digest hash`. `Digest` demands that the clone of a state equals it, so one that
-  clones an `Hmac<H>` needs no bound beside `Digest`.
+  the tag of RFC 2104 over the hash function `hash` with blocks of `size` bytes.
+  `hmac_function H-Digest.function H-Digest.BLOCK_LEN key` is HMAC under `key` as one more
+  `HashFunction` of `@rattlebell/sha2`: `new` answers its `started` and `mac` its `hash data`.
+  `absorbed H-Digest.function state data` is `state` after `update`, and
+  `answer H-Digest.function state` the tag that `finalize` answers.
+- No contract has a premise. Each names one state, one tag, or one answer, for every `H: Digest`.
+- `hmac-computes` of `Rattle.rattlebell__hmac.specs.Lemmas.Laws` leads from there to RFC 2104: the
+  bytes of a tag are `hmac hash size key message` for every `hash` with `Computes` of
+  `@rattlebell/sha2`, which says that `hash` gives the bytes of each digest. `computes` proves that
+  for the functions of `@rattlebell/sha2`, and for any other whose `Digest` names a known digest. So
+  a caller of `Hmac::<Sha256>::mac` learns `result ≡ hmac sha256 64 key data`.
+- `Took (hmac_function H-Digest.function H-Digest.BLOCK_LEN key) message state`, with the `Took` of
+  `@rattlebell/sha2`, says that `state` is keyed with `key` and has taken `message`. By
+  `hmac-lawful` the lemmas of `Rattle.rattlebell__sha2.specs.Lemmas.Messages` hold of it:
+  `took-nothing` after `new`, `took-more` after each `update`, and `answer-is` after `finalize`,
+  whose tag is so the one of `mac`.
+- `tag-is` of `Laws` gives the bytes that `verify` compares a tag with. `read-is` gives what a
+  function generic over `H: Digest` reads of a tag through `as_ref`: `H-Digest.laws.reads` holds
+  that `as_ref` reads the bytes of the tag, and `read-is` that those are `hmac hash size key
+  message`.
+- `Digest` demands that the clone of a state equals it, so a function that clones an `Hmac<H>` needs
+  no bound beside `Digest`.
 - `Laws` also holds that a tag is as long as a digest, `length-hmac`, and that zeros behind a key
   change nothing while it fits in a block, `hmac-zeros`.
 
