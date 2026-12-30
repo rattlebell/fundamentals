@@ -56,15 +56,15 @@ assert_eq!(PublicKey::from_sec1(Curve::P256, &[0x04; 65]), Err(KeyError::NotOnCu
 error, and a signature. It rests on `specs/Fips186.antt`, a definition of the two curves, the sum of two points, and the
 equation of the check written from SP 800-186 and FIPS 186-5:
 
-- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- Every function is total: none panics and each ends, `verify` for every `Digest`, so a `#[total]` caller can call them.
 - `from_sec1` returns `Ok` exactly for the uncompressed encoding of a point of the curve, and the key holds that curve
   and that point. Any other bytes give the one `KeyError` that "API" above names for the first rule they break.
 - `curve` returns the curve `from_sec1` took.
 - `verify` returns `Ok(())` exactly when the signature is the DER encoding of a pair (r, s), both numbers are at least 1
   and below the order n, and the x of the point `[e/s]G + [r/s]Q` is r modulo n. Q is the point of the key, G the base
   point, and e the number in the leftmost 32 bytes of the digest for P-256 and the leftmost 48 for P-384. The point at
-  infinity has no x, so it is refused. This holds for every hash function of `rattlebell__sha2`, and for another one
-  with the digest that its implementation of `Digest` names.
+  infinity has no x, so it is refused. Everything else gives `Err(InvalidSignature)`. This holds for every hash function
+  of `rattlebell__sha2`, and for another one with the digest that its implementation of `Digest` names.
 - `Display` of both errors writes exactly their text for a plain `{}`, and fails only when its writer does. A later
   version may word a text anew.
 
@@ -72,9 +72,14 @@ The proof takes no fact about the curves on trust: it shows that the prime and t
 base point has that order, that the points form a group, and that the formula the code adds points with gives their sum.
 
 `lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
-`Rattle.rattlebell__ecdsa.specs.Lemmas.Laws`: bytes have one result, both numbers of a signature are in range, what the
-signing of FIPS 186-5, 6.4.1 makes is a signature under the key of the signer, and each hash function of
-`rattlebell__sha2` meets what `verify` asks of one.
+`Rattle.rattlebell__ecdsa.specs.Lemmas.Laws`: bytes have one result, both numbers of a signature are in range, and what
+the signing of FIPS 186-5, 6.4.1 makes is a signature under the key of the signer.
+
+The contract of `verify` has no premise. It names the digest as
+`D-Digest.function.bytes (D-Digest.function.hash message)`, with the `function` that `Digest` of `rattlebell__sha2`
+states. For `Sha256` that is `sha256 message` as it stands, and so for the other hash functions of that package. In a
+proof that leaves `D` open, `Computes D-Digest.function hash` of `Rattle.rattlebell__sha2.specs` says that it is
+`hash message`.
 
 Not proven: that `specs/Fips186.antt` and `specs/Lib.antt` say what the standards say, which a reader has to compare;
 that a signature is hard to forge; anything about timing; the text `Display` writes for a hole with options such as
