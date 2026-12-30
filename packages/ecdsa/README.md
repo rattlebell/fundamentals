@@ -75,11 +75,8 @@ base point has that order, that the points form a group, and that the formula th
 `Rattle.rattlebell__ecdsa.specs.Lemmas.Laws`: bytes have one result, both numbers of a signature are in range, and what
 the signing of FIPS 186-5, 6.4.1 makes is a signature under the key of the signer.
 
-The contract of `verify` has no premise. It names the digest as
-`D-Digest.function.bytes (D-Digest.function.hash message)`, with the `function` that `Digest` of `rattlebell__sha2`
-states. For `Sha256` that is `sha256 message` as it stands, and so for the other hash functions of that package. In a
-proof that leaves `D` open, `Computes D-Digest.function hash` of `Rattle.rattlebell__sha2.specs` says that it is
-`hash message`.
+What a proof learns of the digest that `verify` names stands in the README of [`@rattlebell/sha2`](../sha2), under "For
+the proofs of a caller".
 
 Not proven: that `specs/Fips186.antt` and `specs/Lib.antt` say what the standards say, which a reader has to compare;
 that a signature is hard to forge; anything about timing; the text `Display` writes for a hole with options such as
