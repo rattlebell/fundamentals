@@ -35,7 +35,7 @@ the keys are hard to guess, which rests on the hash function; the text `Display`
 - `Rattle.rattlebell__hkdf.specs` holds the words of the contracts.
   `holding H-Digest.function H-Digest.BLOCK_LEN key` is the state that holds the pseudorandom key `key`.
   `tag H-Digest.function state message` is the digest of HMAC for `message` under the key of `state`, and
-  `mac H-Digest.function state message` its bytes.
+  `tag_bytes H-Digest.function state message` its bytes.
 - `extract hash size salt input_key_material` is the key of section 2.2 over a hash function `hash` with blocks of
   `size` bytes. `block mac info number`, `blocks mac info count`, and `expand mac info digest_size length` are the block
   T(`number`), the first `count` blocks, and the output of section 2.3, where `mac` is HMAC under the pseudorandom key.
@@ -52,10 +52,10 @@ the keys are hard to guess, which rests on the hash function; the text `Display`
   `length-sha256` of `Rattle.rattlebell__sha2.specs.Lemmas.Digests`.
 - The contract of `extract` names the hash function `hash_bytes H-Digest.function`, a word of `@rattlebell/hmac` for the
   bytes of each digest. `Computes` says that it gives the same bytes as `hash`.
-- `Laws` also holds `mac-is`, that `mac H-Digest.function state` is `hmac hash size key`, for a digest of any length;
-  `expand-one_digest`, that T(1) is the output as long as a digest; `expand-start`, that a shorter output is the start
-  of a longer one; `length-expand`, that an output is as long as asked for; and `extract-no_salt`, that the empty salt
-  gives the key of a salt of zeros.
+- `Laws` also holds `tag_bytes-is`, that `tag_bytes H-Digest.function state` is `hmac hash size key`, for a digest of
+  any length; `expand-one_digest`, that T(1) is the output as long as a digest; `expand-start`, that a shorter output is
+  the start of a longer one; `length-expand`, that an output is as long as asked for; and `extract-no_salt`, that the
+  empty salt gives the key of a salt of zeros.
 
 ## Example
 
