@@ -35,13 +35,8 @@ and the text `Debug` writes; and that the memory suffices.
   message with another tag does not open (`another_tag`).
 - The default tactic does not find `opened_once` by itself. A proof about two calls of `open` names it, with what the
   calls promise: `opened_once _ _ _ _ _ _ _ known.open.ensures.value known.open-2.ensures.value`.
-- A generic function that hands each state on states `total_if { ⊤ }` and `panics_only_if { ⊥ }`. One that lets a state
-  go out of scope runs its `Drop`, of which the trait can promise nothing, so it states
-  `total_if { (state : _) → A-Drop.drop-total_if this-call state }` and
-  `panics_only_if { (state : _) × A-Drop.drop-allows this-call state panic }`.
-- A call of `new`, `seal`, or `open` leaves a goal that the default tactic closes. A project without `proofs/Lib.antt`
-  runs `bell prove --default-tactic` once to get it. None of the three can be passed for an `F: Fn(…)`: write a closure
-  that calls it. "The verified build" in CONTRIBUTING.md has more on both.
+- What a function generic over `Aead` states about its own end and panics, and what a call of `new`, `seal`, or `open`
+  asks of a project, stands under ["The verified build"](../../CONTRIBUTING.md#the-verified-build) in CONTRIBUTING.md.
 
 ### Another implementation
 
@@ -50,8 +45,8 @@ and the text `Debug` writes; and that the memory suffices.
 - With a derived `Clone` over a state of this package, the three proofs are `tt`, `λ _ _. tt`, and
   `λ _ _ never. never.lower`. They are the same for a `clone()` written by hand that is `#[total]` and whose impl gives
   `is_clone = { Equal }` and `exact = { always }`, both of `Rattle.core.specs.Traits.Clone`.
-- The root of its crate does not say `#![dialect(Rust)]`, or `bell check` refuses the implementation. Each module says it
-  at its own head instead. If the root says `#![total]`, each method of the implementation is marked `#[partial]`.
+- What an implementation asks of the root of its crate, and the mark each of its methods may need, stands under
+  ["The verified build"](../../CONTRIBUTING.md#the-verified-build) too.
 
 ## Example
 
