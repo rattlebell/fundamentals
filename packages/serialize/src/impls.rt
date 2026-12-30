@@ -10,23 +10,8 @@ use rattlebell__json::Value;
 use crate::error::{Error, ErrorKind};
 use crate::items::{open_items, write_item, wrong_length};
 use crate::members::{open_members, repeated_key, write_member};
-use crate::sink::{Serialize, Sink};
+use crate::sink::{missing_if, Serialize, Sink};
 use crate::source::{content_of, read_by, Deserialize, Kind, Node, Source};
-
-/// Writes `is_missing` for a type whose every value has its key written. The default bodies do the
-/// same, but an impl that says what they answer has to write them. The ghost members that say it
-/// stand in each impl, since the compiler takes none from a macro called inside of one.
-macro_rules! never_missing {
-    () => {
-        fn is_missing(&self) -> bool {
-            false
-        }
-
-        fn __is_missing(&self) -> bool {
-            false
-        }
-    };
-}
 
 /// Writes the impl of `Serialize` for a type that is one scalar: what it is written as, and the
 /// method of the sink that takes it.
@@ -42,7 +27,7 @@ macro_rules! written_as_scalar {
                 sink.$write($scalar)
             }
 
-            never_missing! {}
+            missing_if! { |_value| false }
         }
     };
 }
@@ -57,7 +42,7 @@ macro_rules! read_bool {
 
 impl Deserialize for bool {
     ghost read = { specs.bool_read };
-    ghost alone = { Some (types.Bool, specs.bool_read) };
+    ghost alone = { specs.asked_for types.Bool specs.bool_read };
     ghost missing_gives = { λ answer. answer ≡ None };
 
     read_by! { read_bool -> [bool], else None }
@@ -76,7 +61,7 @@ macro_rules! integers {
 
         impl Deserialize for $integer {
             ghost read = { $read ( $width usize_bits) };
-            ghost alone = { Some (types.Integer, $read ( $width usize_bits)) };
+            ghost alone = { specs.asked_for types.Integer ($read ( $width usize_bits)) };
             ghost missing_gives = { λ answer. answer ≡ None };
 
             read_by! { read_integer -> [$integer], else None }
@@ -113,36 +98,45 @@ integers! {
 
 written_as_scalar! { f64 specs::Writing::float_tree, write_float(|it| *it) }
 
-/// Writes the shortest digits that read back to the same `f32`, as `0.1`, where the digits of the
-/// widened number would be `0.10000000149011612`.
-impl Serialize for f32 {
-    ghost tree = { specs.narrow_float_tree };
-    ghost is_missing_gives = { λ _ answer. answer ≡ false };
-    ghost omits = { λ _. Some false };
+written_as_scalar! { f32 specs::Writing::narrow_float_tree, write_float(|it| widened(*it)) }
 
-    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
-        let shortest = match format!("{}", self).parse::<f64>() {
-            Ok(value) if value as f32 == *self => value,
-            _ => *self as f64,
-        };
-        sink.write_float(shortest)
+/// The `f64` with the shortest digits that read back to the same `f32`, as `0.1`, where the digits
+/// of the number itself would be `0.10000000149011612`. Every NaN becomes `f64::NAN`, since a cast
+/// does not say which one it gives.
+fn widened(value: f32) -> f64
+    ensures { result ≡ specs.same_digits value }
+{
+    if value.is_nan() {
+        return f64::NAN;
     }
+    match format!("{}", value).parse::<f64>() {
+        Ok(wide) if wide as f32 == value => wide,
+        _ => value as f64,
+    }
+}
 
-    never_missing! {}
+/// The nearest `f32`. Every NaN becomes `f32::NAN`, as in `widened`.
+fn narrowed(wide: f64) -> Result<f32, Error>
+    ensures { result ≡ specs.narrowed_in_range wide }
+{
+    let value = wide as f32;
+    if value.is_infinite() && wide.is_finite() {
+        return Err(Error::new(ErrorKind::OutOfRange));
+    }
+    if value.is_nan() {
+        return Ok(f32::NAN);
+    }
+    Ok(value)
 }
 
 macro_rules! read_float {
+    (@from_wide f32 $wide:ident) => { narrowed($wide) };
+    (@from_wide f64 $wide:ident) => { Ok($wide) };
     ([$float:ident] $source:ident $method:ident) => {
         match $source.into_node(Kind::Float) {
             // Not by way of an `f64`, which would round an integer twice for an `f32`.
             Node::Integer(value) => Ok(value as $float),
-            Node::Float(wide) => {
-                let value = wide as $float;
-                if value.is_infinite() && wide.is_finite() {
-                    return Err(Error::new(ErrorKind::OutOfRange));
-                }
-                Ok(value)
-            }
+            Node::Float(value) => read_float!(@from_wide $float value),
             other => Err(other.wrong_kind(Kind::Float)),
         }
     };
@@ -154,7 +148,7 @@ macro_rules! floats {
         /// value of the type, and a float beyond the range of `f32` is `OutOfRange` there.
         impl Deserialize for $float {
             ghost read = { $read };
-            ghost alone = { Some (types.Float, $read ) };
+            ghost alone = { specs.asked_for types.Float $read };
             ghost missing_gives = { λ answer. answer ≡ None };
 
             read_by! { read_float -> [$float], else None }
@@ -176,7 +170,7 @@ impl Serialize for &str {
         sink.write_text(self)
     }
 
-    never_missing! {}
+    missing_if! { |_value| false }
 }
 
 written_as_scalar! { String specs::Writing::text_tree, write_text(|it| it.as_str()) }
@@ -187,7 +181,7 @@ macro_rules! read_string {
     };
 }
 
-/// It has no `alone`: a source of another format doesn't say what its text is converted to.
+/// It has no `alone`: no source says what its text is converted to.
 impl Deserialize for String {
     ghost read = { specs.text_read };
     ghost missing_gives = { λ answer. answer ≡ None };
@@ -195,38 +189,39 @@ impl Deserialize for String {
     read_by! { read_string -> [String], else None }
 }
 
-/// Writes the methods of `Serialize` for a type that is written as the one `T` it holds.
+/// Writes the impl of `Serialize` for a type that is written as the one `T` it holds, which is
+/// `$held` of a value of it.
 macro_rules! written_as_held {
-    () => {
-        fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
-            T::serialize(self, sink)
-        }
+    ($type:ty, $held:path) => {
+        impl<T: Serialize> Serialize for $type {
+            ghost tree = { λ value. T-Serialize.tree ($held value) };
+            ghost is_missing_gives = { λ value. T-Serialize.is_missing_gives ($held value) };
+            ghost omits = { λ value. T-Serialize.omits ($held value) };
 
-        fn is_missing(&self) -> bool {
-            T::is_missing(self)
-        }
+            fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
+                T::serialize(self, sink)
+            }
 
-        fn __is_missing(&self) -> bool {
-            T::__is_missing(self)
+            fn is_missing(&self) -> bool
+                total_if { T-Serialize.is_missing-total_if this-call ($held self) }
+                panics_only_if { T-Serialize.is_missing-allows this-call ($held self) panic }
+            {
+                T::is_missing(self)
+            }
+
+            fn __is_missing(&self) -> bool
+                total_if { T-Serialize.__is_missing-total_if this-call ($held self) }
+                panics_only_if { T-Serialize.__is_missing-allows this-call ($held self) panic }
+            {
+                T::__is_missing(self)
+            }
         }
     };
 }
 
-impl<T: Serialize> Serialize for &T {
-    ghost tree = { λ value. T-Serialize.tree value.now };
-    ghost is_missing_gives = { λ value. T-Serialize.is_missing_gives value.now };
-    ghost omits = { λ value. T-Serialize.omits value.now };
+written_as_held! { &T, specs::Writing::lent_value }
 
-    written_as_held! {}
-}
-
-impl<T: Serialize> Serialize for Box<T> {
-    ghost tree = { T-Serialize.tree };
-    ghost is_missing_gives = { T-Serialize.is_missing_gives };
-    ghost omits = { T-Serialize.omits };
-
-    written_as_held! {}
-}
+written_as_held! { Box<T>, specs::Writing::itself }
 
 macro_rules! read_box {
     ($type:tt $source:ident $method:ident) => {
@@ -236,9 +231,17 @@ macro_rules! read_box {
 
 impl<T: Deserialize> Deserialize for Box<T> {
     ghost read = { T-Deserialize.read };
+    ghost alone = { T-Deserialize.alone };
     ghost missing_gives = { T-Deserialize.missing_gives };
 
-    read_by! { read_box -> [Box<T>], else T::missing().map(Box::new) }
+    read_by! { read_box -> [Box<T>] }
+
+    fn missing() -> Option<Box<T>>
+        total_if { T-Deserialize.missing-total_if this-call }
+        panics_only_if { T-Deserialize.missing-allows this-call panic }
+    {
+        T::missing().map(Box::new)
+    }
 }
 
 /// `None` is null.
@@ -254,7 +257,7 @@ impl<T: Serialize> Serialize for Option<T> {
         }
     }
 
-    never_missing! {}
+    missing_if! { |_value| false }
 }
 
 macro_rules! read_option {
@@ -268,7 +271,8 @@ macro_rules! read_option {
 
 /// Null is `None`, and so is a field that is not there.
 impl<T: Deserialize> Deserialize for Option<T> {
-    ghost read = { specs.option_read T-Deserialize.read };
+    ghost read = { specs.option_read specs.is_null T-Deserialize.read };
+    ghost alone = { specs.option_read (specs.asked_for types.Null specs.is_null) T-Deserialize.alone };
     ghost missing_gives = { λ answer. answer ≡ Some None };
 
     read_by! { read_option -> [Option<T>], else Some(None) }
@@ -287,7 +291,7 @@ impl<T: Serialize> Serialize for &[T] {
         sink.end_list()
     }
 
-    never_missing! {}
+    missing_if! { |_value| false }
 }
 
 impl<T: Serialize> Serialize for Vec<T> {
@@ -299,7 +303,7 @@ impl<T: Serialize> Serialize for Vec<T> {
         self.as_slice().serialize(sink)
     }
 
-    never_missing! {}
+    missing_if! { |_value| false }
 }
 
 macro_rules! read_vec {
@@ -343,7 +347,7 @@ macro_rules! tuples {
                 sink.end_list()
             }
 
-            never_missing! {}
+            missing_if! { |_value| false }
         }
 
         impl<$first: Deserialize, $($rest: Deserialize),*> Deserialize for ($first, $($rest,)*) {
@@ -358,9 +362,7 @@ macro_rules! tuples {
                 read_tuple! { [$first $($rest)*] value __from_json }
             }
 
-            fn missing() -> Option<($first, $($rest,)*)> {
-                None
-            }
+            read_by! { @missing [($first, $($rest,)*)] None }
         }
 
         tuples! { $($rest)* }
@@ -408,7 +410,7 @@ macro_rules! written_native_maps {
                 write_map! { self, sink }
             }
 
-            never_missing! {}
+            missing_if! { |_value| false }
         }
     )*};
 }
@@ -430,7 +432,7 @@ macro_rules! written_maps {
                 write_map! { self.iter().take(self.len()), sink }
             }
 
-            never_missing! {}
+            missing_if! { |_value| false }
         }
     )*};
 }
