@@ -9,10 +9,10 @@ from Rattle.core.specs.Lemmas.Numbers.Simd use zip_with-flip
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at, with_last
 from Rattle.core.specs.Numbers.Unsigned use div_ceil
 from Rattle.rattlebell__rsa.crate.proofs.Masks use
-    length-block, length-encoding, length-mgf1, length-without_top_bits, length-xor, pss-is, pss-only
+    length-block, length-encoding, length-pss_mask, length-without_top_bits, length-xor, pss-is, pss-only
 from Rattle.rattlebell__rsa.crate.proofs.Zeros use drop-zeros
 from Rattle.rattlebell__rsa.specs use
-    HoldsPss, IsAllZeros, mgf1, pss_block, pss_encoding, pss_seed, unmasked_block, without_top_bits, xor
+    HoldsPss, IsAllZeros, pss_block, pss_encoding, pss_mask, pss_seed, unmasked_block, without_top_bits, xor
 from native.Bits use
     bit_and-two-pow-sub-one, bit_xor-mod-two-pow, bit_xor_cancel_right, bit_xor_comm,
     two-pow-lt-two-pow, two-pow-pos
@@ -134,9 +134,7 @@ from-parts : (front middle last : ℕ) (bytes : List ℕ)
 from-parts front middle last bytes long at =
     with_last bytes (front + middle) (omega only long) at ∙ ap (λ it. it ++ [ last ]) (take-add front middle bytes)
 
-mod _ (hash : List ℕ → List ℕ) (digest_size : ℕ)
-    (sized : (message : List ℕ) → length (hash message) ≡ digest_size)
-    (message recovered : List ℕ) (bits salt_size : ℕ) where
+mod _ (hash : List ℕ → List ℕ) (digest_size : ℕ) (message recovered : List ℕ) (bits salt_size : ℕ) where
   abbrev pub size : ℕ
   size = div_ceil bits 8
 
@@ -180,19 +178,18 @@ mod _ (hash : List ℕ → List ℕ) (digest_size : ℕ)
   mod _ (filled : 0 < digest_size) (shorter : size ≤ length recovered) where
     pub decodes : HoldsPss hash digest_size message recovered bits salt_size → Decodes
     decodes (salt', encoded', long, is, behind) =
-        let (_, fits, made) = pss-only hash digest_size sized salt' message bits encoded' is in
+        let (long_seed, fits, made) = pss-only hash digest_size salt' message bits encoded' is in
         let seed' = pss_seed hash salt' message in
         let block' = pss_block digest_size salt' size in
-        let mask' = mgf1 hash digest_size seed' block_size in
+        let mask' = pss_mask hash digest_size seed' block_size in
         let masked' = without_top_bits top (xor block' mask') in
-        let long_seed : length seed' ≡ digest_size = sized _ in
         let long_block : length block' ≡ block_size = length-block digest_size salt' size fits in
         let same : length block' ≡ length mask' =
-          long_block ∙ sym (length-mgf1 hash digest_size sized seed' block_size filled) in
+          long_block ∙ sym (length-pss_mask hash digest_size seed' block_size) in
         let long_masked : length masked' ≡ block_size =
           length-without_top_bits top (xor block' mask') ∙ length-xor block' mask' same ∙ long_block in
         let whole : length encoded' ≡ size =
-          ap length made ∙ length-encoding hash digest_size sized salt' message size top filled fits in
+          ap length made ∙ length-encoding hash digest_size salt' message size top long_seed fits in
         let behind' : recovered ≡ replicate skipped 0 ++ encoded' =
           behind ∙ ap (λ it. replicate (length recovered - it) 0 ++ encoded') whole in
         let is_encoded : encoded ≡ encoded' = ap (drop skipped) behind' ∙ drop-zeros skipped encoded' in
@@ -201,7 +198,7 @@ mod _ (hash : List ℕ → List ℕ) (digest_size : ℕ)
         let seed_is : seed ≡ seed' =
           rw (long_masked, long_seed) at is_seed in
         let block_is : block ≡ block' =
-          ap₂ (λ seed masked. without_top_bits top (xor (mgf1 hash digest_size seed block_size) masked))
+          ap₂ (λ seed masked. without_top_bits top (xor (pss_mask hash digest_size seed block_size) masked))
             seed_is masked_is
           ∙ ap (without_top_bits top) (xor_comm mask' masked') ∙ unmasked top block' mask' same
           ∙ kept top (size - length salt' - digest_size - 2) salt' (top_below bits) in
@@ -223,17 +220,21 @@ mod _ (hash : List ℕ → List ℕ) (digest_size : ℕ)
     pub holds : Decodes → HoldsPss hash digest_size message recovered bits salt_size
     holds it =
         let count = block_size - salt_size - 1 in
-        let mask = mgf1 hash digest_size seed block_size in
+        let mask = pss_mask hash digest_size seed block_size in
         let block' = pss_block digest_size salt size in
         let long_encoded : length encoded ≡ size = length-drop skipped recovered ∙ omega only shorter in
         let long_masked : length masked ≡ block_size = length-take_of_le block_size encoded (omega only long_encoded) in
-        let long_mask : length mask ≡ block_size = length-mgf1 hash digest_size sized seed block_size filled in
+        let long_mask : length mask ≡ block_size = length-pss_mask hash digest_size seed block_size in
         let long_block : length block ≡ block_size =
           length-without_top_bits top (xor mask masked) ∙ length-xor mask masked (long_mask ∙ sym long_masked)
           ∙ long_mask in
         let padded_is : padded ≡ 0x01 ∷ salt = drop_at padded 0 it.parted in
         let long_salt : length salt ≡ salt_size =
           omega only (length-drop count block, ap length padded_is, long_block, it.fits) in
+        let long_seed : length (pss_seed hash salt message) ≡ digest_size =
+          ap length it.hashed
+          ∙ length-take_of_le digest_size (drop block_size encoded)
+              (omega only (length-drop block_size encoded, long_encoded, it.fits)) in
         let block_is : block ≡ block' =
           sym (take-append-drop count block)
           ∙ ap₂ (λ front back. front ++ back)
@@ -250,10 +251,11 @@ mod _ (hash : List ℕ → List ℕ) (digest_size : ℕ)
           from-parts block_size digest_size 0xbc encoded (long_encoded ∙ omega only it.fits)
             (ap (get_elem? encoded) (omega only it.fits) ∙ it.ends)
           ∙ ap (λ it. it ++ seed ++ [ 0xbc ]) masked_is
-          ∙ ap (λ seed. without_top_bits top (xor block' (mgf1 hash digest_size seed block_size)) ++ seed ++ [ 0xbc ])
+          ∙ ap (λ it. without_top_bits top (xor block' (pss_mask hash digest_size it block_size)) ++ it ++ [ 0xbc ])
               (sym it.hashed) in
         (salt, encoded, long_salt,
-          pss-is hash digest_size sized salt message bits filled (omega only (it.fits, long_salt)) ∙ ap some (sym made),
+          pss-is hash digest_size salt message bits filled long_seed (omega only (it.fits, long_salt))
+          ∙ ap some (sym made),
           sym (take-append-drop skipped recovered) ∙ ap (λ it. it ++ encoded) it.clear
           ∙ ap (λ it. replicate it 0 ++ encoded)
               (length-take_of_le skipped recovered (omega only) ∙ ap (λ it. length recovered - it) (sym long_encoded)))
