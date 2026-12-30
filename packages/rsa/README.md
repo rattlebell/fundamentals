@@ -10,8 +10,8 @@ aborts, and no function does IO.
 
 - Every function is total: none aborts and each ends, so a `#[total]` caller can call them.
 - `SizeLimits::new` and `PublicKey::new` accept exactly the values the [API](#api) names, and answer
-  the first rule a refused one breaks. A key is the one of the two numbers it was made from, so the same
-  numbers make equal keys, and `is_within` answers whether the modulus is within the limits.
+  the first rule a refused one breaks. The two numbers a key was made from fix it, so the same numbers
+  make equal keys. `is_within` answers whether the modulus is within the limits.
 - `verify_pkcs1_v15` returns `Ok(())` exactly when the signature is as long as the modulus, is a number
   below it, and opens to the encoding EMSA-PKCS1-v1_5 of the message, and `Err(InvalidSignature)` for
   every other. This holds for `Sha256`, `Sha384`, and `Sha512`, with the DER encoding of the DigestInfo
@@ -36,11 +36,12 @@ such as `{:>60}`, and the text `Debug` writes; and that the memory suffices.
   `SignsPkcs1V15 hash key message signature prefix` and
   `SignsPss hash key message signature digest_size salt_size` say that `signature` is one of `message`
   under `key`, over the hash function `hash`, and `pkcs1_v15` and `pss` are the encodings.
-- No contract has a premise. Each gives one result, that of both checks for every `D` over
-  `hash_bytes D-Digest.function`, the bytes of each digest of `D`. For `Sha256` that is `sha256` of
-  `@rattlebell/sha2` by definition, and so for its siblings. A function generic over `D: Digest` names
-  its hash function the same way, and `computes` of `Rattle.rattlebell__sha2.specs.Lemmas.Messages`
-  leads from there to any `hash` that gives the bytes of a known digest.
+- No contract has a premise, and each gives one result. Those of the two checks hold for every `D`, over
+  the hash function `hash_bytes D-Digest.function`, which gives the bytes of each digest of `D`. For
+  `Sha256` that is `sha256` of `@rattlebell/sha2` by definition, and so for its siblings. A function
+  generic over `D: Digest` names its hash function the same way, and `computes` of
+  `Rattle.rattlebell__sha2.specs.Lemmas.Messages` leads from there to any `hash` that gives the bytes of
+  a known digest.
 - `PublicKey::new` answers `key_from n e`, the key of the numbers `n` and `e`. `modulus_of` of it is `n`
   by `modulus-key_from` of `Rattle.rattlebell__rsa.specs.Lemmas.Laws`, and `exponent_of` of it is `e` by
   definition.
