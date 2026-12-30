@@ -36,6 +36,7 @@ text `Debug` writes; and that the memory suffices.
   `HashFunction` of `@rattlebell/sha2`: `new` answers its `started` and `mac` its `hash data`.
   `absorbed H-Digest.function state data` is `state` after `update`, and
   `answer H-Digest.function state` the tag that `finalize` answers.
+  `hash_bytes H-Digest.function message` is the digest of `message` as its bytes.
 - No contract has a premise. Each names one state, one tag, or one answer, for every `H: Digest`.
 - `hmac-computes` of `Rattle.rattlebell__hmac.specs.Lemmas.Laws` leads from there to RFC 2104: the
   bytes of a tag are `hmac hash size key message` for every `hash` with `Computes` of

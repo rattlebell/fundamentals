@@ -13,7 +13,7 @@ every hash function `H`, the next three for SHA-224, SHA-256, SHA-384, and SHA-5
 input key material up to the lengths under [Limits](#limits):
 
 - Every function is total: none aborts and each ends, so a `#[total]` caller can call them.
-- Every function has exactly one result for each input, which its contract names.
+- Every function of `Hkdf` has exactly one result for each input, which its contract names.
 - The state `extract` returns holds exactly the pseudorandom key section 2.2 of RFC 5869 defines for the salt and the
   input key material, and that of `from_pseudorandom_key` exactly the key it is given.
 - `expand` returns `Ok` for each length of at most 255 digests, with exactly the output section 2.3 defines for the key,
@@ -42,20 +42,20 @@ the keys are hard to guess, which rests on the hash function; the text `Display`
   `IsLength digest_size length` says that an output may have `length` bytes.
 - No contract has a premise. Each names one result for every `H: Digest`, so a function generic over `H` needs no bound
   beside `Digest`.
-- `Rattle.rattlebell__hkdf.specs.Lemmas.Laws` leads from there to RFC 5869:
-  - By `mac-is`, `mac H-Digest.function state` is the `hmac hash size key` of `@rattlebell/hmac` for a `state` that
-    holds `key`. It asks for `Computes H-Digest.function hash` of `@rattlebell/sha2`, which says that `hash` gives the
-    bytes of each digest, and which `computes` of `Rattle.rattlebell__hmac.specs.Lemmas.Laws` proves for the functions
-    of `@rattlebell/sha2`. So it also turns the `hash_bytes H-Digest.function` in the contract of `extract`, a word of
-    `@rattlebell/hmac` for the bytes of each digest, into `hash`.
-  - By `expand-all_blocks`, the 255 blocks in the contract of `expand` hold every length that `IsLength` allows, and
-    their start is the `expand` of the RFC. It asks for the length of a tag, which `length-hmac` of the same laws of
-    `@rattlebell/hmac` gives from that of a digest, such as `length-sha256` of
-    `Rattle.rattlebell__sha2.specs.Lemmas.Digests`.
-  - By `block-one`, the bytes of what `derive_key` returns are T(1).
-- `Laws` also holds `expand-one_digest`, that T(1) is the output as long as a digest; `expand-start`, that a shorter
-  output is the start of a longer one; `length-expand`, that an output is as long as asked for; and `extract-no_salt`,
-  that the empty salt gives the key of a salt of zeros.
+- Two laws of `Rattle.rattlebell__hkdf.specs.Lemmas.Laws` lead from there to RFC 5869, for a `state` that holds `key`.
+  By `expand-is`, `expand` refuses no length that `IsLength` allows and answers
+  `expand (hmac hash size key) info digest_size length`, with the `hmac` of `@rattlebell/hmac`. By `derive_key-is`, the
+  bytes of what `derive_key` returns are that output with the length of a digest.
+- Both ask for three facts of the hash function. `Computes H-Digest.function hash` of `@rattlebell/sha2` says that
+  `hash` gives the bytes of each digest; `computes` of `Rattle.rattlebell__hmac.specs.Lemmas.Laws` proves it for the
+  functions of `@rattlebell/sha2`. `H-Digest.laws` holds of every `H: Digest`. The length of a digest is a fact such as
+  `length-sha256` of `Rattle.rattlebell__sha2.specs.Lemmas.Digests`.
+- The contract of `extract` names the hash function `hash_bytes H-Digest.function`, a word of `@rattlebell/hmac` for the
+  bytes of each digest. `Computes` says that it gives the same bytes as `hash`.
+- `Laws` also holds `mac-is`, that `mac H-Digest.function state` is `hmac hash size key`, for a digest of any length;
+  `expand-one_digest`, that T(1) is the output as long as a digest; `expand-start`, that a shorter output is the start
+  of a longer one; `length-expand`, that an output is as long as asked for; and `extract-no_salt`, that the empty salt
+  gives the key of a salt of zeros.
 
 ## Example
 
