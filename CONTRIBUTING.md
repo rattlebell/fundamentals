@@ -92,7 +92,8 @@ the log of the build says.
 - **An impl of a trait whose method has a `spec`, such as `Digest` of `packages/sha2`, in a crate whose root is in the
   Rust dialect**: "a `spec` takes the place of every other clause and mark, its crate's and its impls' too", also in a
   crate without `#![total]`. Keep the root plain and let each module name the dialect, as `tests/src/main.rt` does.
-  More comes with such a trait, for which `Aead` of `packages/aead` is the example:
+- **Code around a trait whose method has a `spec`, such as `Aead` of `packages/aead`, that misses one of these**,
+  whatever the root of its crate is:
   - A `spec` is the only way a trait can demand that a method ends and never panics: "a trait's method can't say when it
     ends or panics unless it is `final`; say so on each impl's method".
   - In a crate with `#![total]`, each method of an impl of it is marked `#[partial]`: "under `#![total]`, add
