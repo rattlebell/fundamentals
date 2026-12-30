@@ -35,10 +35,11 @@ the keys are hard to guess, which rests on the hash function; the text `Display`
   `HoldsKey H-Digest hash key state` says that `state` holds the pseudorandom key `key`.
   `Reads H-Output-AsSlice output bytes` says that whatever `as_ref` reads of the digest `output` is `bytes`.
 - `extract` and `from_pseudorandom_key` ask for two facts of the hash function, which `HoldsKey` then carries to every
-  later call: `Computes H-Digest hash`, which `computes` of `Rattle.rattlebell__hmac.specs.Lemmas.Laws` proves for the
-  functions of `@rattlebell/sha2`, and `IsEquality H-Clone.is_clone` of `Rattle.core.specs.Traits.Clone`, which the
-  member `exact` of a derived `Clone` gives. `expand` asks beside them for the length of a digest, such as
-  `length-sha256` of `Rattle.rattlebell__sha2.specs.Lemmas.Digests`.
+  later call: `Computes H-Digest.function hash` of `@rattlebell/sha2`, which `computes` of
+  `Rattle.rattlebell__hmac.specs.Lemmas.Laws` proves for the functions of that package, and
+  `IsEquality H-Clone.is_clone` of `Rattle.core.specs.Traits.Clone`, which the member `exact` of a derived `Clone`
+  gives. `expand` asks beside them for the length of a digest, such as `length-sha256` of
+  `Rattle.rattlebell__sha2.specs.Lemmas.Digests`.
 - A function generic over `H: Digest` passes the premises on: it promises its result for every `hash` and `key` with
   `HoldsKey H-Digest hash key state`, and needs no bound beside `Digest`.
 - `Rattle.rattlebell__hkdf.specs.Lemmas.Laws` holds what follows: `expand-one_digest`, that the result of `derive_key`
