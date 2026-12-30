@@ -16,28 +16,50 @@ The code is written for clarity first. It makes no claim about timing side chann
   is split, and a clone goes on from the same message as its original.
 - `Engine` hands any `Compress` the message with the padding of section 5.1, one block after another, and `finish`
   returns the last hash value.
+- Every method of `Digest` and `Compress` ends, never panics, and gives one result for one input, whatever implements
+  them. The traits demand it, so a function generic over them can promise the same.
 
 Not proven: that an implementation of `Digest` keeps the two rules on `OUTPUT_LEN` that the trait names, and anything
 about time. Past the lengths under [Limits](#limits), the specs follow the code instead of the standard.
 
-An implementation of `Digest` or `Compress` says what its results are through the ghost members `starts`, `takes`, and
-`answers`, or `compresses`. Of the results of one that gives none, nothing is proven. So a function generic over
-`Digest` learns only as much as the hash function it is called with promises.
-
 ### For the proofs of a caller
 
-- `Rattle.rattlebell__sha2.specs` holds the names of the contracts: the four digests, and `Sha224Took` to `Sha512Took`,
-  which say that a state is a hash in progress over a message. `Took`, `Chained`, and `padded` say the same of `Engine`.
-- A function generic over `H: Digest` promises
-  `Hashed H-Digest.starts H-Digest.takes H-Digest.answers message result`. Its proof puts the parts together with
-  `no_step` and `one_more` of `Rattle.std.specs.System.Io.Streams`, or `joined_steps` of
-  `Rattle.std.specs.Lemmas.Streams`. One that clones a state asks for `core::clone::ExactClone` beside `Digest`.
-- `hashed-is` of `Rattle.rattlebell__sha2.specs.Lemmas.Messages` reads such a promise at one of the four functions, as
-  `result ≡ sha256 message`. Beside it, `Lemmas.Digests` holds the length of each digest, and `Lemmas.Engines` that two
-  engines over one message are equal, where the compression allows one result for each block, as that of the four
-  functions does.
-- `Lemmas.HashFunctions` proves the code that `hash_functions!` writes, and names what its loops keep. A package that
-  calls the macro gives the ghost members of its implementations in `specs/Impls.antt`, as this one does.
+- `Digest` has two ghost members. `function` is the hash function on values: `started` is the state after `new`,
+  `absorbed state part` that after `update`, `answer state` what `finalize` gives, `hash message` what `digest` gives,
+  and `bytes digest` what `as_ref()` reads. `laws` says how they hang together: `joins`, that two parts in a row are
+  one; `begins`, that the empty message changes nothing at the start; `answers`, that a state that took a message
+  answers its `hash`; and `clones` and `reads`, that `clone()` of a state gives an equal one, that `as_ref()` of a
+  digest reads its bytes, and that the two end and never panic.
+- For the four functions, `hash message` is `sha224 message`, `sha256 message`, `sha384 message`, or `sha512 message`
+  of `Rattle.rattlebell__sha2.specs`. So `Sha256::digest(data)` promises `result ≡ sha256 data.now`, and the laws put
+  the parts of a stream together, as in `grind (auto, laws.joins, laws.answers)` with
+  `laws = sha256-impl-crate-Digest-for-Sha256-members.laws` of `Rattle.rattlebell__sha2.contracts`.
+- `Took function message state` says that `state` took `message`, for a contract over a hash in progress.
+  `took-nothing`, `took-more`, and `answer-is` of `Rattle.rattlebell__sha2.specs.Lemmas.Messages` carry it from `new`
+  to `finalize`.
+- A function generic over `H: Digest` names its result by `H-Digest.function`, and states `total_if { ⊤ }` and
+  `panics_only_if { ⊥ }` where it hands each state on. One that lets a state go out of scope runs its `Drop`, of which
+  the trait can promise nothing, so it states `total_if { (state : _) → H-Drop.drop-total_if this-call state }` and
+  `panics_only_if { (state : _) × H-Drop.drop-allows this-call state panic }`.
+- `Computes H-Digest.function hash` says that `hash` gives the bytes of each digest. `computes` of the same lemmas
+  proves it for each function that `hash_functions!` writes, and `digest-is` and `digest-of` go from a digest to the
+  bytes read of it.
+- A call of `new`, `update`, `finalize`, or `compress` leaves a goal that the default tactic closes. A project without
+  `proofs/Lib.antt` runs `bell prove --default-tactic` once to get it. None of the four can be handed over as a
+  function value: write the closure `|state, part| state.update(part)` in place of `Sha256::update`.
+- `Rattle.rattlebell__sha2.specs.Lemmas.Digests` holds the length of each digest. `Lemmas.Engines` holds what follows
+  for an `Engine`: `absorbed-joins`, that the split of a message changes nothing, and `finished-is`, that `finish`
+  answers `chained` over `padded` of the message, for a caller that uses `Engine` without the macro.
+
+### Another hash function
+
+- An implementation of `Digest` gives `function` and proves `laws`; one of `Compress` gives `compressed`, the hash value
+  after one more block. `bell check` refuses one that may panic, run for ever, or give two results for one input.
+- `hash_functions!` writes both for a function of FIPS 180-4. The package that calls it gives `function` and
+  `compressed` in its `specs/Impls.antt` and proves `laws` in its `proofs/Impls.antt`, one application of `lawful` of
+  `Rattle.rattlebell__sha2.specs.Lemmas.HashFunctions` per function, as [`@rattlebell/sha1`](../sha1) does.
+- The root of a crate that implements one of the traits does not say `#![dialect(Rust)]`, or `bell check` refuses the
+  implementation. Each module says it at its own head instead.
 
 ## Example
 
@@ -61,9 +83,9 @@ assert_eq!(state.finalize(), digest);
   - `const OUTPUT_LEN: usize`: the digest length in bytes, at most `BLOCK_LEN`.
   - `type Output: AsRef<[u8]> + Copy`: the digest, an array of `OUTPUT_LEN` bytes; `as_ref()` reads it as `&[u8]`.
   - `new() -> Self`: a hash of the empty message.
-  - `update(&mut self, data: &[u8])`: takes the next part of the message.
+  - `update(&mut self, part: &[u8])`: takes the next part of the message.
   - `finalize(self) -> Self::Output`: the digest of every part taken, in order.
-  - `digest(data: &[u8]) -> Self::Output`: the digest of `data` in one call.
+  - `digest(data: &[u8]) -> Self::Output`: the digest of `data` in one call, which no implementation replaces.
 - `Sha224`, `Sha256`, `Sha384`, `Sha512`: the four states, with `Clone` and the lawful `Eq`, `Ord`, and `Hash`. The
   digest is `[u8; 28]`, `[u8; 32]`, `[u8; 48]`, and `[u8; 64]`, and a block is 64 bytes for the first two and 128 for
   the others. A plain hash state is no secret, so it keeps the lawful traits (rule 2 of CONTRIBUTING); it derives no

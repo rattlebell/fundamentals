@@ -1,27 +1,63 @@
--- The state of an engine, a hash in progress: what it stands for, whatever its compression.
+-- A hash in progress as a value: an engine, whatever its compression, and the hash function that `hash_functions!`
+-- writes on it.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.rattlebell__sha2.specs.Blocks use chained, padding
+from Rattle.rattlebell__sha2.specs.HashFunctions use bytes_of, compression, digest
+from Rattle.rattlebell__sha2.specs.Messages use HashFunction
 from Rattle.rattlebell__sha2.types use block-Engine
-from Rattle.std.specs.System.Io.Streams use Steps
-from native.List use length, replicate
+from native.List use drop, length, replicate, take
+from std.Equiv use Iso
 from std.List use List, ◌++◌
-from std.Path use ◌≡◌
 
-mod _ {H : Type 0} (compresses : H → List ℕ → H → Type 0) (size : ℕ) (initial : H) where
-  -- `last` is what the compression makes of `initial` over `bytes`, one whole block of `size` bytes after another.
-  abbrev pub Chained : (bytes : List ℕ) (last : H) → Type 0
-  Chained = Steps (λ before block after. (length block ≡ size) × compresses before block after) initial
+mod _ {H : Type 0} where
+  -- An engine of the hash value `initial` that took nothing yet.
+  abbrev pub begun : (size : ℕ) (initial : H) → block-Engine H
+  begun size initial = record { hash = initial; block = replicate size 0; filled = 0; length = 0 }
 
-  -- `engine` compressed every whole block of `bytes` and holds the bytes after them, with zeros behind them.
-  pub record Holds (bytes : List ℕ) (engine : block-Engine H) : Type 0 where
-    pub whole : List ℕ
-    pub held : List ℕ
-    pub parts : bytes ≡ whole ++ held
-    pub chained : Chained whole engine.hash
-    pub filled : length held ≡ engine.filled
-    pub block : engine.block ≡ held ++ replicate (size - engine.filled) 0
+  -- The bytes of the message that wait for the rest of their block.
+  abbrev pub waiting : (engine : block-Engine H) → List ℕ
+  waiting engine = take engine.filled engine.block
 
-  -- `engine` is a hash in progress over `message`.
-  pub record Took (message : List ℕ) (engine : block-Engine H) : Type 0 where
-    pub holds : Holds message engine
-    pub counted : engine.length ≡ length message % 2 ^ 128
+  mod _ (compressed : (before : H) (block : List ℕ) → H) (size : ℕ) where
+    -- The engine whose hash value was `start` before `bytes`: it compressed every whole block of them, and holds the
+    -- bytes after those, with zeros behind them.
+    abbrev pub over : (start : H) (bytes : List ℕ) (counted : ℕ) → block-Engine H
+    over start bytes counted =
+      let rest = drop (size * (length bytes / size)) bytes in
+      record {
+        hash = chained compressed size start bytes;
+        block = rest ++ replicate (size - length rest) 0;
+        filled = length rest;
+        length = counted;
+      }
+
+    -- `engine` after `part` as the next part of its message.
+    abbrev pub absorbed : (engine : block-Engine H) (part : List ℕ) → block-Engine H
+    absorbed engine part =
+      over engine.hash (waiting engine ++ part) ((engine.length + length part) % 2 ^ 128)
+
+    -- The hash value after the message of `engine` and its padding.
+    abbrev pub finished : (engine : block-Engine H) → H
+    finished engine =
+      chained compressed size engine.hash (waiting engine ++ padding size engine.filled engine.length)
+
+-- What `hash_functions!` writes for a function of FIPS 180-4, whose words have `word_bytes` bytes. An `H` is the struct
+-- of the words of a hash value, and a `State` that of the engine of a hash in progress.
+mod _ (word_bytes : ℕ) (rounds : (hash words : List ℕ) → List ℕ) {H : Type 0} (value : Iso H (List ℕ)) where
+  abbrev pub compressed : (before : H) (block : List ℕ) → H
+  compressed before block = value.inv (compression word_bytes rounds (value.fun before) block)
+
+  -- The hash function whose initial hash value is `initial`, and whose digest is `size` bytes long.
+  abbrev pub written : {State : Type 0} (state : Iso State (block-Engine H)) (initial : List ℕ) (size : ℕ)
+      → HashFunction State (List ℕ)
+  written state initial size =
+    let block_bytes = 16 * word_bytes in
+    record {
+      started = state.inv (begun block_bytes (value.inv initial));
+      absorbed = λ before part. state.inv (absorbed compressed block_bytes (state.fun before) part);
+      answer = λ last.
+        take size (bytes_of word_bytes (value.fun (finished compressed block_bytes (state.fun last))));
+      hash = digest word_bytes rounds initial size;
+      bytes = λ digest. digest;
+    }

@@ -3,16 +3,22 @@
 // Not in the Rust dialect of the other modules, where a constant of a trait is a method: no contract of a caller
 // generic over `Digest` could name `BLOCK_LEN` or `OUTPUT_LEN`.
 
+ghost { from std.Logic use Lift };
+ghost { from std.Option use IsSome };
+
 /// A hash function as a state that takes a message in parts.
 ///
 /// `new` starts a hash, `update` takes the next part of the message, and `finalize` answers
 /// the digest of every part taken, in order. How the message is split changes nothing.
 /// `Clone` copies a hash in progress, so one prefix can be continued in two ways.
 ///
-/// An implementation holds two rules that a generic user may rely on: `OUTPUT_LEN` is at most
-/// `BLOCK_LEN`, and `Output` holds exactly `OUTPUT_LEN` bytes. The first is for a keyed user such
-/// as HMAC: it hashes a key longer than a block down to `OUTPUT_LEN` bytes and pads it to
-/// `BLOCK_LEN`, so the digest must fit in one block.
+/// An implementation gives its hash function as `function` and proves the `laws` of it. Each method
+/// always ends and never panics, which the build holds each implementation to.
+///
+/// An implementation holds two more rules that a generic user may rely on, which no contract states:
+/// `OUTPUT_LEN` is at most `BLOCK_LEN`, and `Output` holds exactly `OUTPUT_LEN` bytes. The first is for
+/// a keyed user such as HMAC: it hashes a key longer than a block down to `OUTPUT_LEN` bytes and pads
+/// it to `BLOCK_LEN`, so the digest must fit in one block.
 pub trait Digest: Clone {
     /// The length in bytes of a block, the unit the compression function takes.
     const BLOCK_LEN: usize;
@@ -23,33 +29,50 @@ pub trait Digest: Clone {
     /// The digest: an array of `OUTPUT_LEN` bytes, which `as_ref()` reads as a `&[u8]`.
     type Output: AsRef<[u8]> + Copy;
 
-    // What an implementation promises of its states, each a relation that holds of everything until the implementation
-    // gives its own.
+    /// The hash function: the state each method leaves, the digest a state answers, and the digest of a message.
+    ghost function: { specs.HashFunction Self Self-Output };
 
-    /// `starts state`: `state` is a hash of the empty message.
-    ghost starts: { Self → Type 0 } = { λ _. ⊤ };
+    /// What a generic user may rest on: a state stands for the message it took, however that was split; `clone()`
+    /// answers an equal state; `as_ref()` reads the bytes `function` names; and these two end and never panic.
+    ghost laws: {
+        specs.IsLawful function
+          (specs.IsFaithful (IsSome Self-Clone.exact) Self-Clone.clone-total_if
+            (λ call state. Self-Clone.clone-allows call state panic))
+          (specs.IsFaithful
+            ((digest : _) (read : List ℕ) → Self-Output-AsSlice.as_ref_gives digest read → read ≡ function.bytes digest)
+            Self-Output-AsSlice.as_ref-total_if
+            (λ call digest. Self-Output-AsSlice.as_ref-allows call digest panic))
+    };
 
-    /// `takes before part after`: `after` is what `before` becomes with `part` as the next part of its message.
-    ghost takes: { Self → List ℕ → Self → Type 0 } = { λ _ _ _. ⊤ };
-
-    /// `answers state digest`: `digest` is that of the message `state` took.
-    ghost answers: { Self → Self-Output → Type 0 } = { λ _ _. ⊤ };
+    // A required method takes no `total_if` and no `panics_only_if`. So each contract below is a `spec`, which says in
+    // its order: the method never panics, it always ends, and what it gives.
 
     /// A hash of the empty message so far.
     fn new() -> Self
-        ensures { starts result };
+        spec {
+            λ run. total (λ _. panics_only_if (Lift ⊥)) (λ _. ⊤) run
+              (λ _ result. result ≡ function.started)
+        };
 
-    /// Takes `data` as the next part of the message. Any part may be empty.
-    fn update(&mut self, data: &[u8])
-        ensures { takes self.old data.now self.new };
+    /// Takes `part` as the next part of the message. Any part may be empty.
+    fn update(&mut self, part: &[u8])
+        spec {
+            λ run. total (λ _ _ _. panics_only_if (Lift ⊥)) (λ _ _ _. ⊤) run
+              (λ _ self part _. self.new ≡ function.absorbed self.old part.now)
+        };
 
     /// The digest of the whole message taken, which ends the hash.
     fn finalize(self) -> Self::Output
-        ensures { answers self result };
+        spec {
+            λ run. total (λ _ _. panics_only_if (Lift ⊥)) (λ _ _. ⊤) run
+              (λ _ self result. result ≡ function.answer self)
+        };
 
     /// The digest of `data` as the whole message, in one call.
-    fn digest(data: &[u8]) -> Self::Output
-        ensures { (first last : Self) × starts first × takes first data.now last × answers last result }
+    final fn digest(data: &[u8]) -> Self::Output
+        ensures { result ≡ Self-Digest.function.hash data.now }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
     {
         let mut state = Self::new();
         state.update(data);

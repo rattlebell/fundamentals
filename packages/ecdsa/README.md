@@ -63,8 +63,8 @@ equation of the check written from SP 800-186 and FIPS 186-5:
 - `verify` returns `Ok(())` exactly when the signature is the DER encoding of a pair (r, s), both numbers are at least 1
   and below the order n, and the x of the point `[e/s]G + [r/s]Q` is r modulo n. Q is the point of the key, G the base
   point, and e the number in the leftmost 32 bytes of the digest for P-256 and the leftmost 48 for P-384. The point at
-  infinity has no x, so it is refused. This holds for every hash function of `rattlebell__sha2`, and for another one as
-  far as its implementation of `Digest` promises what it computes.
+  infinity has no x, so it is refused. This holds for every hash function of `rattlebell__sha2`, and for another one
+  with the digest that its implementation of `Digest` names.
 - `Display` of both errors writes exactly their text for a plain `{}`, and fails only when its writer does. A later
   version may word a text anew.
 
@@ -77,9 +77,8 @@ signing of FIPS 186-5, 6.4.1 makes is a signature under the key of the signer, a
 `rattlebell__sha2` meets what `verify` asks of one.
 
 Not proven: that `specs/Fips186.antt` and `specs/Lib.antt` say what the standards say, which a reader has to compare;
-what `verify` returns for a hash function whose `Digest` promises nothing; that a signature is hard to forge; anything
-about timing; the text `Display` writes for a hole with options such as `{:>60}`, and the text `Debug` writes; and that
-the memory suffices.
+that a signature is hard to forge; anything about timing; the text `Display` writes for a hole with options such as
+`{:>60}`, and the text `Debug` writes; and that the memory suffices.
 
 ## Limits
 
