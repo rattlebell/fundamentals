@@ -10,12 +10,22 @@ pub fn run() {
     reads();
     refuses();
     writes();
+    keeps_nan();
 }
 
 /// A form, or one of its values.
 enum Form {
     Fields(Vec<(String, Form)>),
-    Value(String),
+    /// The text of a value, and what it reads as for each kind that a type may ask for. It is read
+    /// once, before any type asks, so that the ghost members can name what `parse` answered.
+    Value {
+        text: String,
+        bool: Option<bool>,
+        integer: Option<i128>,
+        float: Option<f64>,
+        /// The parts between the commas. Such a part has none itself.
+        list: Option<Vec<Form>>,
+    },
 }
 
 impl Source for Form {
@@ -23,38 +33,60 @@ impl Source for Form {
     type Items = std::vec::IntoIter<Form>;
     type Members = std::vec::IntoIter<(String, Form)>;
 
+    ghost tree = { specs.form_tree };
+    ghost text_of = { λ text. text };
+    ghost items_of = { specs.values_left };
+    ghost members_of = { specs.fields_left };
+
     fn is_null(&self) -> bool {
-        matches!(self, Form::Value(text) if text.is_empty())
+        matches!(self, Form::Value { text, .. } if text.is_empty())
     }
 
     fn into_node(self, wanted: Kind) -> Node<Form> {
-        let text = match self {
-            Form::Fields(fields) => return Node::Map(fields.into_iter()),
-            Form::Value(text) => text,
+        let (text, bool, integer, float, list) = match self {
+            Form::Fields(fields) => {
+                // `len` states that the fields are countable, which `into_iter` does not.
+                let _length = fields.len();
+                return Node::Map(fields.into_iter());
+            }
+            Form::Value { text, bool, integer, float, list } => (text, bool, integer, float, list),
         };
-        let node = match wanted {
-            Kind::Bool => text.parse().ok().map(Node::Bool),
-            Kind::Integer => text.parse().ok().map(Node::Integer),
-            Kind::Float => text.parse().ok().map(Node::Float),
-            Kind::List => Some(Node::List(values(&text).into_iter())),
-            Kind::Null | Kind::Text | Kind::Map => None,
-        };
-        node.unwrap_or(Node::Text(text))
+        match (wanted, bool, integer, float, list) {
+            (Kind::Null, _, _, _, _) if text.is_empty() => Node::Null,
+            (Kind::Bool, Some(value), _, _, _) => Node::Bool(value),
+            (Kind::Integer, _, Some(value), _, _) => Node::Integer(value),
+            (Kind::Float, _, _, Some(value), _) => Node::Float(value),
+            (Kind::List, _, _, _, Some(parts)) => {
+                let _length = parts.len();
+                Node::List(parts.into_iter())
+            }
+            _ => Node::Text(text),
+        }
     }
 }
 
-fn values(text: &str) -> Vec<Form> {
-    let mut values = Vec::new();
+fn value_of(text: &str) -> Form {
+    let mut parts = Vec::new();
     for part in text.split(',') {
-        values.push(Form::Value(String::from(part)));
+        parts.push(read_as(part, None));
     }
-    values
+    read_as(text, Some(parts))
+}
+
+fn read_as(text: &str, list: Option<Vec<Form>>) -> Form {
+    Form::Value {
+        text: String::from(text),
+        bool: text.parse().ok(),
+        integer: text.parse().ok(),
+        float: text.parse().ok(),
+        list,
+    }
 }
 
 fn read<T: Deserialize>(text: &str) -> Result<T, Error> {
     let mut fields = Vec::new();
     for (key, value) in rattlebell__url::form_decode(text).unwrap() {
-        fields.push((key, Form::Value(value)));
+        fields.push((key, value_of(&value)));
     }
     T::deserialize(Form::Fields(fields))
 }
@@ -68,7 +100,9 @@ struct FormSink {
 }
 
 impl FormSink {
-    fn put(&mut self, text: &str) -> Result<(), Error> {
+    fn put(&mut self, text: &str) -> Result<(), Error>
+        ensures { (result ≡ Ok tt) × (self.new ≡ specs.with_item text.now self.old) }
+    {
         if self.is_after_item {
             self.text.push(',');
         }
@@ -79,6 +113,8 @@ impl FormSink {
 }
 
 impl Sink for FormSink {
+    ghost takes = { specs.form_takes };
+
     fn write_null(&mut self) -> Result<(), Error> {
         self.put("")
     }
@@ -205,10 +241,23 @@ fn refuses() {
     assert_eq!(error.to_string(), "Other: repeated key");
     let error = read::<Size>("Other=1&Small=2").unwrap_err();
     assert_eq!(error, Error::new(ErrorKind::ExpectedVariant));
+
+    let error = read::<BTreeMap<String, Vec<Vec<u8>>>>("a=1,2").unwrap_err();
+    assert_eq!(error.to_string(), "a[0]: expected a list, found a text");
 }
 
 fn writes() {
     assert_eq!(write(&query()).unwrap(), QUERY);
     let error = write(&Query { size: Size::Other(1), ..query() }).unwrap_err();
     assert_eq!(error.to_string(), "size: a form holds no map in a map");
+}
+
+/// An `f32` is written and read as the one NaN of `std`. JSON has no form for one, but a form has.
+fn keeps_nan() {
+    let nan = f32::from_bits(0xffc0_0001);
+    assert!(nan.is_nan());
+    let text = write(&BTreeMap::from([(String::from("ratio"), nan)])).unwrap();
+    assert_eq!(text, "ratio=NaN");
+    let ratios = read::<BTreeMap<String, f32>>(&text).unwrap();
+    assert_eq!(ratios.get("ratio").unwrap().to_bits(), f32::NAN.to_bits());
 }
