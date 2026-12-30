@@ -17,8 +17,8 @@ every hash function `H`, the third for SHA-224, SHA-256, SHA-384, and SHA-512:
   `specs/Rfc8018.antt` writes them from the RFC as `pbkdf2`, over the `hmac` of [`@rattlebell/hmac`](../hmac).
 - `Display` of `DeriveError` writes exactly its text for a plain `{}`, and fails only when its writer does.
 
-The third holds for another hash function too, once its implementation of `Digest` promises what it computes, its output
-has `OUTPUT_LEN` bytes, and its clones equal their originals.
+The third holds for another hash function too, with the digest that its implementation of `Digest` names, once that has
+`OUTPUT_LEN` bytes.
 
 Not proven: that `specs/Rfc8018.antt` says what the RFC says, which a reader has to compare; anything about timing; the
 text `Display` writes for a hole with options such as `{:>60}`, and the text `Debug` writes; and that the memory

@@ -22,8 +22,7 @@ SHA-224, SHA-256, SHA-384, and SHA-512, with every salt, key, info, and input ke
 - `Display` of `OutputTooLong` writes exactly its text for a plain `{}`, and fails only when its writer does.
 
 Over any other hash function, every function is total too, and an `Ok` of `expand` has exactly the length asked for. The
-rest holds as far as its implementation of `Digest` promises what it computes, its digests have `OUTPUT_LEN` bytes, and
-the clones of its states equal their originals.
+rest holds with the digest that its implementation of `Digest` names, once that has `OUTPUT_LEN` bytes.
 
 Not proven: that `specs/Rfc5869.antt` says what the RFC says, which a reader has to compare; anything about timing; that
 the keys are hard to guess, which rests on the hash function; the text `Display` writes for a hole with options such as
