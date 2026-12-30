@@ -92,6 +92,20 @@ the log of the build says.
 - **An impl of a trait whose method has a `spec`, such as `Digest` of `packages/sha2`, in a crate whose root is in the
   Rust dialect**: "a `spec` takes the place of every other clause and mark, its crate's and its impls' too", also in a
   crate without `#![total]`. Keep the root plain and let each module name the dialect, as `tests/src/main.rt` does.
+- **A `total_if` or a `panics_only_if` on a method that a trait leaves to its impls**: "a trait's method can't say when
+  it ends or panics unless it is `final`; say so on each impl's method". A trait that demands an end and no panic of
+  each impl says both in a `spec`, as `Aead` of `packages/aead` does.
+- **Code around a trait whose method has a `spec`, such as `Aead`, that misses one of these**, whatever the root of its
+  crate is:
+  - In a crate with `#![total]`, each method of an impl of it is marked `#[partial]`: "under `#![total]`, add
+    `#[partial]`". The mark takes nothing from the contract, whose `spec` still says that the method ends.
+  - An impl of it and a call of such a method leave a goal that the default tactic closes, so a project without
+    `proofs/Lib.antt` is refused. `bell prove --default-tactic` writes the file.
+  - A function generic over it that promises to end and never to panic states `total_if { ⊤ }` and
+    `panics_only_if { ⊥ }` where it hands each value of the type on. One that lets a value go out of scope runs its
+    `Drop`, of which the trait can promise nothing, so for an `A: Aead` it states
+    `total_if { (state : _) → A-Drop.drop-total_if this-call state }` and
+    `panics_only_if { (state : _) × A-Drop.drop-allows this-call state panic }`.
 - **A trait's method with a `spec` passed as a function**, such as `H::update`: "no proof can be generated yet for
   passing something that may have a `requires` as `Unconditional`". Pass a closure that calls it, as
   `tests/src/sha2.rt` does.

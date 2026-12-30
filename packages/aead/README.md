@@ -14,16 +14,41 @@ RFC 8439, NIST SP 800-38D, and FIPS 197:
   and the plaintext. Over the limit of the algorithm, and only there, it answers `MessageTooLong` with the length and
   the limit.
 - `open` answers a plaintext exactly when `seal` makes the message of that plaintext, and `OpenError` for every other
-  message.
+  message. So it gives one result for one input.
+- `clone()` answers an equal state, which seals and opens as its original does.
+- All of this holds for every implementation of `Aead`, with the algorithm it names. The trait demands it, so a function
+  generic over `Aead` can promise the same.
 - `Display` of both errors writes exactly their text for a plain `{}`, and fails only when its writer does.
-
-In a contract, a state is its key. `lemmas/Laws.antt` holds what follows for the proofs of a caller: whatever `seal`
-wrote opens to its plaintext, a sealed message is 16 bytes longer than its plaintext, no two plaintexts seal to one
-message, and a message with another tag does not open. Import it from `Rattle.rattlebell__aead.specs.Lemmas.Laws`.
 
 Not proven: that the specs say what the standards say, which a reader has to compare; that nobody forges a message or
 reads one without the key; anything about timing; the text `Display` writes for a hole with options such as `{:>60}`,
 and the text `Debug` writes; and that the memory suffices.
+
+### For the proofs of a caller
+
+- In a contract, a state of the package is its key. `Aead` names what a function generic over `A: Aead` rests on:
+  `A-Aead.algorithm` is the algorithm, in whose words `seal` and `open` answer, and `A-Aead.keyed key` the state that
+  `new` makes. `clone_is_equal`, `clone_ends`, and `clone_never_panics` say what `clone()` does.
+- `Rattle.rattlebell__aead.specs.Lemmas.Laws` holds what follows for every algorithm: whatever `seal` wrote opens to its
+  plaintext (`round_trip`), one message opens to one result, the error included (`opened_once`), a sealed message is 16
+  bytes longer than its plaintext (`length-sealed`), no two plaintexts seal to one message (`one_plaintext`), and a
+  message with another tag does not open (`another_tag`).
+- The default tactic does not find `opened_once` by itself. A proof about two calls of `open` names it, with what the
+  calls promise: `opened_once _ _ _ _ _ _ _ known.open.ensures.value known.open-2.ensures.value`.
+- What a function generic over `Aead` states about its own end and panics, and what a call of `new`, `seal`, or `open`
+  asks of a project, stands under ["The verified build"](../../CONTRIBUTING.md#the-verified-build) in CONTRIBUTING.md.
+
+### Another implementation
+
+- An implementation of `Aead` outside this package gives `algorithm` and `keyed`, and proves the three members about
+  `clone()`. `bell check` refuses one that may panic, run for ever, or answer anything but what its algorithm gives.
+- An algorithm of this package, such as `chacha20_poly1305` of `Rattle.rattlebell__aead.specs`, is one over keys. A state
+  that gives it as its `algorithm` implements `std::marker::Model` with the key as its `Value`, a `List ℕ`.
+- With a derived `Clone` over a state of this package, the three proofs are `tt`, `λ _ _. tt`, and
+  `λ _ _ never. never.lower`. They are the same for a `clone()` written by hand that is `#[total]` and whose impl gives
+  `is_clone = { Equal }` and `exact = { always }`, both of `Rattle.core.specs.Traits.Clone`.
+- What an implementation asks of the root of its crate, and the mark each of its methods may need, stands under
+  ["The verified build"](../../CONTRIBUTING.md#the-verified-build) too.
 
 ## Example
 

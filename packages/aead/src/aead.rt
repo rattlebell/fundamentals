@@ -1,5 +1,8 @@
 #![dialect(Rust)]
 
+ghost { from std.Logic use Lift };
+ghost { from std.Option use IsSome };
+
 use crate::chacha20_poly1305::ChaCha20Poly1305;
 use crate::construction;
 use crate::error::{MessageTooLong, OpenError};
@@ -21,20 +24,39 @@ pub const TAG_LEN: usize = 16;
 /// encryption and the authentication; the README of the package says how to choose nonces.
 ///
 /// An implementation holds the key, so it has no `Debug`, no comparison, and no `Hash`.
+///
+/// An implementation gives its algorithm as `algorithm` and the state of a key as `keyed`, and proves what the three
+/// members after them say of its `clone()`. Each method always ends and never panics, which the build holds each
+/// implementation to.
 pub trait Aead: Clone {
     /// The key, an array of the length the algorithm takes. Its bytes come from a random generator fit for
     /// cryptography or from a key derivation, never from a password.
     type Key;
 
-    /// What `new` answers for a key.
-    ghost new_gives: { Self-Key → Self → Type 0 } = { λ _ _. ⊤ };
+    /// The algorithm, whose key is a state. `seal` and `open` answer what it gives.
+    ghost algorithm: { specs.Algorithm Self };
 
-    /// The algorithm, if the implementation says which one it is. `seal` and `open` then answer what it gives.
-    ghost algorithm: { Option (specs.Algorithm Self) } = { None };
+    /// The state that `new` makes of a key.
+    ghost keyed: { Self-Key → Self };
+
+    /// `clone()` answers an equal state.
+    ghost clone_is_equal: { IsSome Self-Clone.exact };
+
+    /// `clone()` always ends.
+    ghost clone_ends: { (call : _) (state : _) → Self-Clone.clone-total_if call state };
+
+    /// `clone()` never panics.
+    ghost clone_never_panics: { (call : _) (state : _) → Self-Clone.clone-allows call state panic → ⊥ };
+
+    // Each contract below is a `spec`, which says in its order: the method never panics, it always ends, and what it
+    // gives. For why it is one, see "The verified build" in CONTRIBUTING.md.
 
     /// A state keyed by `key`.
     fn new(key: &Self::Key) -> Self
-        ensures { new_gives key.now result };
+        spec {
+            λ run. total (λ _ _. panics_only_if (Lift ⊥)) (λ _ _. ⊤) run
+              (λ _ key result. result ≡ keyed key.now)
+        };
 
     /// The sealed message: the ciphertext, as long as `plaintext`, and then the tag of `TAG_LEN` bytes.
     ///
@@ -45,11 +67,10 @@ pub trait Aead: Clone {
         associated_data: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, MessageTooLong>
-        ensures {
-            elim algorithm [
-                Some it ↦ result ≡ specs.seal it self.now nonce.now associated_data.now plaintext.now
-              | None ↦ ⊤
-            ]
+        spec {
+            λ run. total (λ _ _ _ _ _. panics_only_if (Lift ⊥)) (λ _ _ _ _ _. ⊤) run
+              (λ _ self nonce associated_data plaintext result.
+                result ≡ specs.seal algorithm self.now nonce.now associated_data.now plaintext.now)
         };
 
     /// The plaintext of `sealed`, the ciphertext and then the tag, as `seal` answers it.
@@ -62,30 +83,35 @@ pub trait Aead: Clone {
         associated_data: &[u8],
         sealed: &[u8],
     ) -> Result<Vec<u8>, OpenError>
-        ensures {
-            elim algorithm [
-                Some it ↦ specs.Opens it self.now nonce.now associated_data.now sealed.now result
-              | None ↦ ⊤
-            ]
+        spec {
+            λ run. total (λ _ _ _ _ _. panics_only_if (Lift ⊥)) (λ _ _ _ _ _. ⊤) run
+              (λ _ self nonce associated_data sealed result.
+                specs.Opens algorithm self.now nonce.now associated_data.now sealed.now result)
         };
 }
 
 /// Implements `Aead` for each state, given with the length of its key and the algorithm it is keyed for, by the
 /// steps of `construction`. An impl for every `Construction` would keep other crates from implementing `Aead`,
-/// which stays open to them, as `Digest` of `sha2` is.
+/// which stays open to them, as `Digest` of `sha2` is. For the `#[partial]` of each method, whose contract says all the
+/// same that it ends, see "The verified build" in CONTRIBUTING.md.
 macro_rules! implement_aead {
     ($($state:ident: $key_len:literal => $algorithm:path),*) => {
         $(
             impl Aead for $state {
                 type Key = [u8; $key_len];
 
-                ghost new_gives = { λ key state. state ≡ key };
-                ghost algorithm = { Some $algorithm };
+                ghost algorithm = { $algorithm };
+                ghost keyed = { λ key. key };
+                ghost clone_is_equal = { tt };
+                ghost clone_ends = { λ _ _. tt };
+                ghost clone_never_panics = { λ _ _ never. never.lower };
 
+                #[partial]
                 fn new(key: &[u8; $key_len]) -> Self {
                     $state::from_key(key)
                 }
 
+                #[partial]
                 fn seal(
                     &self,
                     nonce: &[u8; NONCE_LEN],
@@ -95,6 +121,7 @@ macro_rules! implement_aead {
                     construction::seal(self, nonce, associated_data, plaintext)
                 }
 
+                #[partial]
                 fn open(
                     &self,
                     nonce: &[u8; NONCE_LEN],
