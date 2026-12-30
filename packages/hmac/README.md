@@ -45,8 +45,12 @@ text `Debug` writes; and that the memory suffices.
 - `Took (hmac_function H-Digest.function H-Digest.BLOCK_LEN key) message state`, with the `Took` of
   `@rattlebell/sha2`, says that `state` is keyed with `key` and has taken `message`. By
   `hmac-lawful` the lemmas of `Rattle.rattlebell__sha2.specs.Lemmas.Messages` hold of it:
-  `took-nothing` after `new`, and `took-more` after each `update`. `tag-is` then gives the bytes
-  that `verify` compares a tag with.
+  `took-nothing` after `new`, `took-more` after each `update`, and `answer-is` after `finalize`,
+  whose tag is so the one of `mac`.
+- `tag-is` of `Laws` gives the bytes that `verify` compares a tag with. `read-is` gives what a
+  function generic over `H: Digest` reads of a tag through `as_ref`: `H-Digest.laws.reads` holds
+  that `as_ref` reads the bytes of the tag, and `read-is` that those are `hmac hash size key
+  message`.
 - `Digest` demands that the clone of a state equals it, so a function that clones an `Hmac<H>` needs
   no bound beside `Digest`.
 - `Laws` also holds that a tag is as long as a digest, `length-hmac`, and that zeros behind a key
