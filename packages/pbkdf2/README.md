@@ -9,7 +9,8 @@ iterations. Bad input is an `Err`, never a panic, and no function does IO.
 `bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. The first two hold for
 every hash function `H`, the third for SHA-224, SHA-256, SHA-384, and SHA-512:
 
-- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them. `derive` lets a state of `H`
+  go out of scope, so for a hash function of your own its `Drop` has to end without a panic too.
 - `derive` refuses a count of 0, a key of no byte, and a key longer than 2^32 - 1 times `H::OUTPUT_LEN` bytes, each with
   its error under [API](#api), and leaves the key as it was.
 - For every other input it answers `Ok(())`, and up to the lengths under [Limits](#limits) the key holds exactly the
@@ -18,7 +19,9 @@ every hash function `H`, the third for SHA-224, SHA-256, SHA-384, and SHA-512:
 - `Display` of `DeriveError` writes exactly its text for a plain `{}`, and fails only when its writer does.
 
 The third holds for another hash function too, with the digest that its implementation of `Digest` names, once that has
-`OUTPUT_LEN` bytes.
+`OUTPUT_LEN` bytes. For one whose digests have another length the RFC defines no key, and `specs/Derived.antt` says
+exactly what `derive` gives: with longer digests `Ok(())` and a key that takes the first `OUTPUT_LEN` bytes of each
+block, with shorter ones what [Limits](#limits) tells.
 
 Not proven: that `specs/Rfc8018.antt` says what the RFC says, which a reader has to compare; anything about timing; the
 text `Display` writes for a hole with options such as `{:>60}`, and the text `Debug` writes; and that the memory
@@ -26,16 +29,19 @@ suffices.
 
 ### For the proofs of a caller
 
-- `Rattle.rattlebell__pbkdf2.specs` holds the words of the contract. `pbkdf2 prf salt size iterations length` is the key
-  of `length` bytes over the pseudorandom function `prf`, whose output has `size` bytes, and
-  `outcome size iterations length` is the answer of `derive`. `IsHash H-Digest hash` says that `H` computes `hash`, that
-  its digests have `OUTPUT_LEN` bytes, and that its clones equal their originals.
-- The clause `derived` asks for `IsHash`. `Rattle.rattlebell__pbkdf2.specs.Lemmas.Laws` proves it for the functions of
-  `@rattlebell/sha2`, as `is-sha224`, `is-sha256`, `is-sha384`, and `is-sha512`, and `is-hash` for any other from what
-  the package of that function proves. So a caller of `derive::<Sha256>` that got `Ok(())` learns
+- `Rattle.rattlebell__pbkdf2.specs` holds the words of the contract. `outcome size iterations length` says which input
+  `derive` refuses, and with which error. For any other, `derived prf salt size iterations key` is its answer beside the
+  key it leaves in place of `key`, where `prf` is `prf_of H-Digest.function H-Digest.BLOCK_LEN password`: HMAC under the
+  password over the hash function of `H`.
+- No clause has a premise on `H`, and each names one answer and one key. So a function generic over `H: Digest` states
+  its result in the same words, and its `total_if` and `panics_only_if` as the README of
+  [`@rattlebell/sha2`](../sha2) says for one that lets a state go out of scope.
+- `derived-is-pbkdf2` of `Rattle.rattlebell__pbkdf2.specs.Lemmas.Laws` leads from there to RFC 8018. Where each output
+  of `prf` has `size` bytes, and `size` is at least 1, the answer is `Ok(())` and the key
+  `pbkdf2 prf salt size iterations (length key)`. `length-hmac` of `@rattlebell/hmac` gives that length from the length
+  of a digest, which `length-sha256` and its siblings of `@rattlebell/sha2` prove. So a caller of `derive::<Sha256>`
+  that is not refused learns `result ≡ Ok tt` and
   `key.new ≡ pbkdf2 (hmac sha256 64 password.now) salt.now 32 iterations (length key.old)`.
-- A function generic over `H: Digest` passes the premise on: it promises its result for every `hash` with
-  `IsHash H-Digest hash`. It needs no bound `core::clone::ExactClone`, since `IsHash` holds that.
 - `Laws` also holds that `pbkdf2` has the length asked for, `length-pbkdf2`; that a shorter key is the start of a longer
   one, `shorter-pbkdf2`; and that zeros behind a password change nothing while it fits in a block of the hash function,
   `pbkdf2-zeros`.
