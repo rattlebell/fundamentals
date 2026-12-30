@@ -19,8 +19,9 @@ every hash function `H`, the third for SHA-224, SHA-256, SHA-384, and SHA-512:
 - `Display` of `DeriveError` writes exactly its text for a plain `{}`, and fails only when its writer does.
 
 The third holds for another hash function too, with the digest that its implementation of `Digest` names, once that has
-`OUTPUT_LEN` bytes. For one whose digests have another length, `specs/Derived.antt` says which answer `derive` gives and
-which key it leaves, for which the RFC defines nothing.
+`OUTPUT_LEN` bytes. For one whose digests have another length the RFC defines no key, and `specs/Derived.antt` says
+exactly what `derive` gives: with longer digests `Ok(())` and a key that takes the first `OUTPUT_LEN` bytes of each
+block, with shorter ones what [Limits](#limits) tells.
 
 Not proven: that `specs/Rfc8018.antt` says what the RFC says, which a reader has to compare; anything about timing; the
 text `Display` writes for a hole with options such as `{:>60}`, and the text `Debug` writes; and that the memory
