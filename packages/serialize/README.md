@@ -15,8 +15,10 @@ the lawful `BTreeMap<String, _>`, of simple types or of such types again.
   the value, or the first fault with its kind and the path to it. A text that is no JSON, repeats a key, or nests past
   the limit gives that fault, whatever the type.
 - `json::to_string` returns for them exactly the text of `specs/Compact.antt`, or the first fault with its path, and so
-  it does for `&T`, `&str`, `&[T]`, and the lawful `HashMap`. In any format they write exactly the events of
-  `specs/Writing.antt`, if its `Sink` states what it takes. Both hold for a value without an `f32` that is NaN.
+  it does for `&T`, `&str`, `&[T]`, and the lawful `HashMap`. In any format `serialize` writes exactly the events of
+  `specs/Writing.antt` for them: its result and the sink after it are those that the `Sink` states for these events.
+- In any format `deserialize` returns exactly what `specs/Reading.antt` reads from what the `Source` states that it
+  holds, for a simple type but `String` and for an `Option`, a `Box`, or a `Patch` of such a type.
 - Every function is total, none panics and each ends, but for the reading named below. So a `#[total]` caller can call
   the writers for each type above and for a derived one of them, and the three readers for each type above but a tuple
   that holds a type of parts. Its proof takes the default tactic, one line in its `proofs/Lib.antt`.
@@ -30,7 +32,7 @@ from `Rattle.rattlebell__serialize.specs.Lemmas.Laws`:
 
 - What a value is written as is read as that value again, in any format, and the text of `to_string` too, if the limit
   allows its depth. The exceptions are a `Some` or a `Patch::Value` of what is written as null, which comes back as
-  null, a member of a map that is left out, and an `f32` that is NaN.
+  null, a member of a map that is left out, and an `f32` that is NaN, whose bits do not come back.
 - What is read from a text nests no deeper than the limit.
 - Which input gives which error: a value of another kind, an integer out of range, the first element of a list or member
   of a map at fault with its index or key in the path, a repeated key, and a list of another length than the tuple.
@@ -38,14 +40,16 @@ from `Rattle.rattlebell__serialize.specs.Lemmas.Laws`:
 Not proven:
 
 - What a derived impl writes and reads, since a macro can state no contract in the crate of its caller. A `#[total]`
-  caller cannot read a derived type.
-- That `deserialize` ends for a type of parts and what it returns there, in any format. An iterator of a `Source` may
-  be endless, so `json` reads by a way of its own. For `String` it is total, without a result.
+  caller cannot read a derived type. What one is written as that crate can state itself: for an `Item` of the module
+  `shop`, `shop-impl-crate-Serialize-for-Item-tree` in its `specs/Impls.antt`, to which `bell check` then holds the
+  derive.
+- That `serialize` and `deserialize` end and never panic, for a caller that is generic over the format or the type.
+- That `deserialize` ends for a type of parts, in any format, and what it returns for a `Vec`, a tuple, or a map. An
+  iterator of a `Source` may be endless, so `json` reads by a way of its own. For `String` it is total, without a
+  result.
 - That reading a tuple ends if it holds a type of parts. Its result is exact all the same.
 - What the `BTreeMap` and the `HashMap` of `std::collections` are written and read as, because the library states no
   order and no content for them. They are total.
-- What an `f32` that is NaN is written as, in any format, and so what `to_string` returns for a value that holds one,
-  the error `NotFinite` too. The library leaves open which NaN it becomes as an `f64`. The tests alone show the error.
 - The text for a hole with options such as `{:>60}`, the text `Debug` writes, and that the memory and the stack suffice.
 
 ## Example
@@ -163,6 +167,20 @@ type asks for, so a format whose values are all text, as a form or a query, can 
 It writes by an impl of `Sink`, which takes a value as a series of events. The format brings its own entry functions, as
 `json` does.
 
+The impl also states what the format holds and takes, in the words of `specs/`. `bell check` refuses an impl that leaves
+a ghost member out, and proves of any other that the code does what it states. What is proven of a type then holds in
+that format.
+
+| Ghost member                    | What it states                                                                    |
+| ------------------------------- | --------------------------------------------------------------------------------- |
+| `Source.tree`                   | the tree the value holds for a type that asks for a kind                          |
+| `Source.text_of`                | the bytes of a text                                                               |
+| `Source.items_of`, `members_of` | the elements of a list and the members of a map that an iterator has left         |
+| `Sink.takes`                    | for each event, the sink after it and the answer of the call, `Ok` or which error |
+
+Each is a function, so `into_node` answers the same for the same value and kind. The form in
+`tests/src/serialize/format.rt` of the repository is an example, with its words in `tests/specs/SerializeFormat.antt`.
+
 ## Limits
 
 - **The caller brings the text and bounds its length.** Reading takes time and memory in proportion to it. The nesting
@@ -172,7 +190,8 @@ It writes by an impl of `Sink`, which takes a value as a series of events. The f
   Where such a key can be personal or hostile, log `kind()` alone.
 - An integer that does not fit its type is `OutOfRange`. A float is no integer, `1.0` neither, and `@rattlebell/json`
   holds an integer beyond `i64` and `u64` as a float, so an integer type refuses that one as `WrongKind`. An integer
-  reads as the nearest float. An `f32` is written with the shortest digits that read back to it.
+  reads as the nearest float. An `f32` is written with the shortest digits that read back to it. Every NaN of one is
+  written as `f64::NAN` and read as `f32::NAN`.
 - JSON has no form for NaN and the infinities, so writing one is `NotFinite`, not `null`.
 - A `Patch::Missing` outside a field or a member of a map has no key to leave out, so writing it is `Missing`.
 - A `HashMap` is not read: its seed is fixed unless its type names another hasher, so keys chosen to collide would make

@@ -18,11 +18,17 @@ use crate::source::{content_of, read_by, Deserialize, Kind, Node, Source};
 /// stand in each impl, since the compiler takes none from a macro called inside of one.
 macro_rules! never_missing {
     () => {
-        fn is_missing(&self) -> bool {
+        fn is_missing(&self) -> bool
+            total_if { ⊤ }
+            panics_only_if { ⊥ }
+        {
             false
         }
 
-        fn __is_missing(&self) -> bool {
+        fn __is_missing(&self) -> bool
+            total_if { ⊤ }
+            panics_only_if { ⊥ }
+        {
             false
         }
     };
@@ -57,7 +63,7 @@ macro_rules! read_bool {
 
 impl Deserialize for bool {
     ghost read = { specs.bool_read };
-    ghost alone = { Some (types.Bool, specs.bool_read) };
+    ghost alone = { specs.asked_for types.Bool specs.bool_read };
     ghost missing_gives = { λ answer. answer ≡ None };
 
     read_by! { read_bool -> [bool], else None }
@@ -76,7 +82,7 @@ macro_rules! integers {
 
         impl Deserialize for $integer {
             ghost read = { $read ( $width usize_bits) };
-            ghost alone = { Some (types.Integer, $read ( $width usize_bits)) };
+            ghost alone = { specs.asked_for types.Integer ($read ( $width usize_bits)) };
             ghost missing_gives = { λ answer. answer ≡ None };
 
             read_by! { read_integer -> [$integer], else None }
@@ -113,36 +119,45 @@ integers! {
 
 written_as_scalar! { f64 specs::Writing::float_tree, write_float(|it| *it) }
 
-/// Writes the shortest digits that read back to the same `f32`, as `0.1`, where the digits of the
-/// widened number would be `0.10000000149011612`.
-impl Serialize for f32 {
-    ghost tree = { specs.narrow_float_tree };
-    ghost is_missing_gives = { λ _ answer. answer ≡ false };
-    ghost omits = { λ _. Some false };
+written_as_scalar! { f32 specs::Writing::narrow_float_tree, write_float(|it| widened(*it)) }
 
-    fn serialize<K: Sink>(&self, sink: &mut K) -> Result<(), Error> {
-        let shortest = match format!("{}", self).parse::<f64>() {
-            Ok(value) if value as f32 == *self => value,
-            _ => *self as f64,
-        };
-        sink.write_float(shortest)
+/// The `f64` with the shortest digits that read back to the same `f32`, as `0.1`, where the digits
+/// of the number itself would be `0.10000000149011612`. Every NaN becomes `f64::NAN`, since a cast
+/// does not say which one it gives.
+fn widened(value: f32) -> f64
+    ensures { result ≡ specs.same_digits value }
+{
+    if value.is_nan() {
+        return f64::NAN;
     }
+    match format!("{}", value).parse::<f64>() {
+        Ok(wide) if wide as f32 == value => wide,
+        _ => value as f64,
+    }
+}
 
-    never_missing! {}
+/// The nearest `f32`. Every NaN becomes `f32::NAN`, as in `widened`.
+fn narrowed(wide: f64) -> Result<f32, Error>
+    ensures { result ≡ specs.narrowed wide }
+{
+    let value = wide as f32;
+    if value.is_infinite() && wide.is_finite() {
+        return Err(Error::new(ErrorKind::OutOfRange));
+    }
+    if value.is_nan() {
+        return Ok(f32::NAN);
+    }
+    Ok(value)
 }
 
 macro_rules! read_float {
+    (@from_wide f32 $wide:ident) => { narrowed($wide) };
+    (@from_wide f64 $wide:ident) => { Ok($wide) };
     ([$float:ident] $source:ident $method:ident) => {
         match $source.into_node(Kind::Float) {
             // Not by way of an `f64`, which would round an integer twice for an `f32`.
             Node::Integer(value) => Ok(value as $float),
-            Node::Float(wide) => {
-                let value = wide as $float;
-                if value.is_infinite() && wide.is_finite() {
-                    return Err(Error::new(ErrorKind::OutOfRange));
-                }
-                Ok(value)
-            }
+            Node::Float(value) => read_float!(@from_wide $float value),
             other => Err(other.wrong_kind(Kind::Float)),
         }
     };
@@ -154,7 +169,7 @@ macro_rules! floats {
         /// value of the type, and a float beyond the range of `f32` is `OutOfRange` there.
         impl Deserialize for $float {
             ghost read = { $read };
-            ghost alone = { Some (types.Float, $read ) };
+            ghost alone = { specs.asked_for types.Float $read };
             ghost missing_gives = { λ answer. answer ≡ None };
 
             read_by! { read_float -> [$float], else None }
@@ -187,7 +202,7 @@ macro_rules! read_string {
     };
 }
 
-/// It has no `alone`: a source of another format doesn't say what its text is converted to.
+/// It has no `alone`: no source says what its text is converted to.
 impl Deserialize for String {
     ghost read = { specs.text_read };
     ghost missing_gives = { λ answer. answer ≡ None };
@@ -236,9 +251,17 @@ macro_rules! read_box {
 
 impl<T: Deserialize> Deserialize for Box<T> {
     ghost read = { T-Deserialize.read };
+    ghost alone = { T-Deserialize.alone };
     ghost missing_gives = { T-Deserialize.missing_gives };
 
-    read_by! { read_box -> [Box<T>], else T::missing().map(Box::new) }
+    read_by! { read_box -> [Box<T>] }
+
+    fn missing() -> Option<Box<T>>
+        total_if { T-Deserialize.missing-total_if this-call }
+        panics_only_if { T-Deserialize.missing-allows this-call panic }
+    {
+        T::missing().map(Box::new)
+    }
 }
 
 /// `None` is null.
@@ -268,7 +291,8 @@ macro_rules! read_option {
 
 /// Null is `None`, and so is a field that is not there.
 impl<T: Deserialize> Deserialize for Option<T> {
-    ghost read = { specs.option_read T-Deserialize.read };
+    ghost read = { specs.option_read specs.is_null T-Deserialize.read };
+    ghost alone = { specs.option_read specs.holds_null T-Deserialize.alone };
     ghost missing_gives = { λ answer. answer ≡ Some None };
 
     read_by! { read_option -> [Option<T>], else Some(None) }
@@ -358,7 +382,10 @@ macro_rules! tuples {
                 read_tuple! { [$first $($rest)*] value __from_json }
             }
 
-            fn missing() -> Option<($first, $($rest,)*)> {
+            fn missing() -> Option<($first, $($rest,)*)>
+                total_if { ⊤ }
+                panics_only_if { ⊥ }
+            {
                 None
             }
         }
