@@ -60,6 +60,9 @@ place:
   names the default tactic, without which no contract of the dialect is proven. No other package names these files, so
   they may change freely.
 
+The test program is one crate too: the specs and the proofs of a test stand in `tests/specs/` and `tests/proofs/`, in a
+file with the name of the module of the test, as `SerializeFormat.antt` for `serialize::format`.
+
 No proof takes an axiom. Before a contract is merged, plant a fault in the code or in the contract and see that
 `bell check` answers `refused`, be it for a goal left open or for a written proof that the fault breaks. The README of
 the package says what is proven, in words a caller reads without the specs.
@@ -72,11 +75,11 @@ in the README says how to run it.
 It proves the test program as one, in memory that grows with it. The job `verified-build` in `.github/workflows/ci.yml`
 says what a run takes and what it may take; a program that outgrows that is split.
 
-The verified build fails at each form below, all of which `bell build` takes. It calls the crate refused, and at the last
-form uncheckable, which means that the proof system cannot judge it. This list is their one home: code that takes its
-shape from one of them points here and does not name the limit itself. Each was measured with a small program under the
-bell and the compiler this repository pins, and whoever raises one of the two measures them again. The quotes are what
-the log of the build says.
+The verified build fails at each form below, and `bell build` takes each but the contract of a macro. It calls the crate
+refused, or uncheckable where the form says so, which means that the proof system cannot judge it. So the list also says
+what no contract can state. It is the one home of these limits: code that takes its shape from one of them points here
+and does not name the limit itself. Each was measured with a small program under the bell and the compiler this
+repository pins, and whoever raises one of the two measures them again. The quotes are what the log of the build says.
 
 - **A text or a byte string over 65,536 bytes, and a table with too many entries**: "no proof can be generated yet for
   so long a string, constant or static". A table of 8,193 texts passes; one of 16,385 texts does not, nor one of 65,537
@@ -109,6 +112,16 @@ the log of the build says.
 - **A trait's method with a `spec` passed as a function**, such as `H::update`: "no proof can be generated yet for
   passing something that may have a `requires` as `Unconditional`". Pass a closure that calls it, as
   `tests/src/sha2.rt` does.
+- **A trait's method with a type parameter of its own, such as `serialize<K: Sink>` of `packages/serialize`, with one of
+  these**:
+  - A `spec`, on the method itself or on a method of the trait in its bound: the crate is uncheckable, "since it uses
+    what the proof system does not check: language-feature". So no trait can demand an end and no panic of such a method,
+    and none of the methods of `Sink` has a `spec` either.
+  - A predicate as a ghost member of the trait in its bound: "each ghost member of a bound on a trait's generic method
+    has to be data or a law". State a function, as `takes` of `Sink`.
+- **A contract, a ghost member, or a mark that a macro of one package writes into another**: "this macro can't write a
+  contract here". So the impl of a derive has the defaults of the ghost members of its trait, or what the crate that
+  calls the macro gives for them in its `specs/Impls.antt`, as `packages/sha1` does.
 - **`include_str!`**: the crate is uncheckable, "since it uses what the proof system does not check: include". Keep the
   text in the source, as the rows `tests/src/vectors.rt` reads.
 
