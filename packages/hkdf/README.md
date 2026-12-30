@@ -8,11 +8,12 @@ protocol. No input aborts, and no function does IO.
 
 ## What is proven
 
-`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. They hold for HKDF over
-SHA-224, SHA-256, SHA-384, and SHA-512, with every salt, key, info, and input key material up to the lengths under
-[Limits](#limits):
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. The first two hold for
+every hash function `H`, the next three for SHA-224, SHA-256, SHA-384, and SHA-512, with every salt, key, info, and
+input key material up to the lengths under [Limits](#limits):
 
 - Every function is total: none aborts and each ends, so a `#[total]` caller can call them.
+- Every function has exactly one result for each input, which its contract names.
 - The state `extract` returns holds exactly the pseudorandom key section 2.2 of RFC 5869 defines for the salt and the
   input key material, and that of `from_pseudorandom_key` exactly the key it is given.
 - `expand` returns `Ok` for each length of at most 255 digests, with exactly the output section 2.3 defines for the key,
@@ -21,8 +22,9 @@ SHA-224, SHA-256, SHA-384, and SHA-512, with every salt, key, info, and input ke
 - `derive_key` returns exactly the first block of that output, which is the output as long as a digest.
 - `Display` of `OutputTooLong` writes exactly its text for a plain `{}`, and fails only when its writer does.
 
-Over any other hash function, every function is total too, and an `Ok` of `expand` has exactly the length asked for. The
-rest holds with the digest that its implementation of `Digest` names, once that has `OUTPUT_LEN` bytes.
+The three hold for another hash function too, with the digest that its implementation of `Digest` names, once that has
+`OUTPUT_LEN` bytes. Where it has not, which breaks the rules of `Digest`, an `Ok` of `expand` is the start of the 255
+blocks there are, and a length that they do not fill is an `Err(OutputTooLong)` too.
 
 Not proven: that `specs/Rfc5869.antt` says what the RFC says, which a reader has to compare; anything about timing; that
 the keys are hard to guess, which rests on the hash function; the text `Display` writes for a hole with options such as
@@ -30,21 +32,30 @@ the keys are hard to guess, which rests on the hash function; the text `Display`
 
 ### For the proofs of a caller
 
-- `Rattle.rattlebell__hkdf.specs` holds the words of the contracts: `extract`, `block`, `blocks`, and `expand` over a
-  hash function `hash` with blocks of `size` bytes, and `IsLength`, the lengths an output may have.
-  `HoldsKey H-Digest hash key state` says that `state` holds the pseudorandom key `key`.
-  `Reads H-Output-AsSlice output bytes` says that whatever `as_ref` reads of the digest `output` is `bytes`.
-- `extract` and `from_pseudorandom_key` ask for two facts of the hash function, which `HoldsKey` then carries to every
-  later call: `Computes H-Digest.function hash` of `@rattlebell/sha2`, which `computes` of
-  `Rattle.rattlebell__hmac.specs.Lemmas.Laws` proves for the functions of that package, and
-  `IsEquality H-Clone.is_clone` of `Rattle.core.specs.Traits.Clone`, which the member `exact` of a derived `Clone`
-  gives. `expand` asks beside them for the length of a digest, such as `length-sha256` of
-  `Rattle.rattlebell__sha2.specs.Lemmas.Digests`.
-- A function generic over `H: Digest` passes the premises on: it promises its result for every `hash` and `key` with
-  `HoldsKey H-Digest hash key state`, and needs no bound beside `Digest`.
-- `Rattle.rattlebell__hkdf.specs.Lemmas.Laws` holds what follows: `expand-one_digest`, that the result of `derive_key`
-  is an output of `expand`; `expand-start`, that a shorter output is the start of a longer one; `length-expand`, that an
-  output is as long as asked for; and `extract-no_salt`, that the empty salt gives the key of a salt of zeros.
+- `Rattle.rattlebell__hkdf.specs` holds the words of the contracts.
+  `holding H-Digest.function H-Digest.BLOCK_LEN key` is the state that holds the pseudorandom key `key`.
+  `tag H-Digest.function state message` is the digest of HMAC for `message` under the key of `state`, and
+  `mac H-Digest.function state message` its bytes.
+- `extract hash size salt input_key_material` is the key of section 2.2 over a hash function `hash` with blocks of
+  `size` bytes. `block mac info number`, `blocks mac info count`, and `expand mac info digest_size length` are the block
+  T(`number`), the first `count` blocks, and the output of section 2.3, where `mac` is HMAC under the pseudorandom key.
+  `IsLength digest_size length` says that an output may have `length` bytes.
+- No contract has a premise. Each names one result for every `H: Digest`, so a function generic over `H` needs no bound
+  beside `Digest`.
+- `Rattle.rattlebell__hkdf.specs.Lemmas.Laws` leads from there to RFC 5869:
+  - By `mac-is`, `mac H-Digest.function state` is the `hmac hash size key` of `@rattlebell/hmac` for a `state` that
+    holds `key`. It asks for `Computes H-Digest.function hash` of `@rattlebell/sha2`, which says that `hash` gives the
+    bytes of each digest, and which `computes` of `Rattle.rattlebell__hmac.specs.Lemmas.Laws` proves for the functions
+    of `@rattlebell/sha2`. So it also turns the `hash_bytes H-Digest.function` in the contract of `extract`, a word of
+    `@rattlebell/hmac` for the bytes of each digest, into `hash`.
+  - By `expand-all_blocks`, the 255 blocks in the contract of `expand` hold every length that `IsLength` allows, and
+    their start is the `expand` of the RFC. It asks for the length of a tag, which `length-hmac` of the same laws of
+    `@rattlebell/hmac` gives from that of a digest, such as `length-sha256` of
+    `Rattle.rattlebell__sha2.specs.Lemmas.Digests`.
+  - By `block-one`, the bytes of what `derive_key` returns are T(1).
+- `Laws` also holds `expand-one_digest`, that T(1) is the output as long as a digest; `expand-start`, that a shorter
+  output is the start of a longer one; `length-expand`, that an output is as long as asked for; and `extract-no_salt`,
+  that the empty salt gives the key of a salt of zeros.
 
 ## Example
 
