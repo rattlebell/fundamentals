@@ -42,6 +42,8 @@ and the text `Debug` writes; and that the memory suffices.
 
 - An implementation of `Aead` outside this package gives `algorithm` and `keyed`, and proves the three members about
   `clone()`. `bell check` refuses one that may panic, run for ever, or answer anything but what its algorithm gives.
+- An algorithm of this package, such as `chacha20_poly1305` of `Rattle.rattlebell__aead.specs`, is one over keys. A state
+  that gives it as its `algorithm` implements `std::marker::Model` with the key as its `Value`, a `List ℕ`.
 - With a derived `Clone` over a state of this package, the three proofs are `tt`, `λ _ _. tt`, and
   `λ _ _ never. never.lower`. They are the same for a `clone()` written by hand that is `#[total]` and whose impl gives
   `is_clone = { Equal }` and `exact = { always }`, both of `Rattle.core.specs.Traits.Clone`.
