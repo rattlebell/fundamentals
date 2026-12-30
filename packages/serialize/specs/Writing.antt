@@ -2,7 +2,7 @@
 
 from Prim.Native.Nat use suc, ℕ
 from Rattle.core.specs.Numbers.Bits use of_f32
-from Rattle.core.specs.Numbers.F64 use is_nan, narrowed
+from Rattle.core.specs.Numbers.F64 use narrowed
 from Rattle.core.specs.Numbers.FloatDigits use text
 from Rattle.core.specs.Numbers.FloatText use float_of
 from Rattle.rattlebell__serialize.specs.Errors use at_value, in_index, in_key, map_err
@@ -37,16 +37,15 @@ integer_tree n = scalar (an_integer n)
 abbrev pub natural_tree : ℕ → Tree
 natural_tree n = scalar (an_integer (pos n))
 
--- The `f64` with the digits that an `f32` is shown as, if it is the same number as an `f32` again.
+-- The `f64` with the digits that an `f32` is shown as, if it is the same number as an `f32` again. Every NaN gives one.
 abbrev pub same_digits : Float → Float
 same_digits it = elim (float_of binary64 (text binary32 (of_f32 it))) [
   | some wide ↦ cond (eq (narrowed wide) it) wide (rounded binary64 it)
   | none ↦ rounded binary64 it
 ]
 
--- Nothing says which NaN a NaN becomes as an `f64`.
-abbrev pub narrow_float_tree : Float → Option Tree
-narrow_float_tree it = cond (is_nan it) none (some (float_tree (same_digits it)))
+abbrev pub narrow_float_tree : Float → Tree
+narrow_float_tree it = float_tree (same_digits it)
 
 abbrev pub with_both : {A B C : Type 0} → (A → B → C) → Option A → Option B → Option C
 with_both _ none _ = none
@@ -107,31 +106,31 @@ pub data Event : Type 0 where
   writes_key : (its_bytes : List ℕ) → Event
   ends_map : Event
 
--- A sink after a call, and what the call answered. There is none where nobody says.
+-- A sink after a call, and what the call answered.
 abbrev pub Answer : Type 0 → Type 0
-Answer K = Option (K × Result ⊤ error-Error)
+Answer K = K × Result ⊤ error-Error
 
-abbrev pub Gives : {K : Type 0} → K × Result ⊤ error-Error → (result : Result ⊤ error-Error) (after : K) → Type 0
+abbrev pub Gives : {K : Type 0} → Answer K → (result : Result ⊤ error-Error) (after : K) → Type 0
 Gives answer result after = (result ≡ answer.1) × (after ≡ answer.0)
 
-abbrev pub GivesIfAny : {K : Type 0} → Answer K → (result : Result ⊤ error-Error) (after : K) → Type 0
+-- The same for a type that may not say what it is written as.
+abbrev pub GivesIfAny : {K : Type 0} → Option (Answer K) → (result : Result ⊤ error-Error) (after : K) → Type 0
 GivesIfAny none _ _ = ⊤
 GivesIfAny (some answer) result after = Gives answer result after
 
 -- Goes on after a call that was no error.
 abbrev pub next : {K : Type 0} → Answer K → (K → Answer K) → Answer K
-next none _ = none
-next (some (sink, Ok _)) rest = rest sink
-next (some (sink, Err error)) _ = some (sink, Err error)
+next (sink, Ok _) rest = rest sink
+next (sink, Err error) _ = (sink, Err error)
 
 abbrev pub located : {K : Type 0} → (error-Error → error-Error) → Answer K → Answer K
-located place = on_some λ it. (it.0, map_err place it.1)
+located place it = (it.0, map_err place it.1)
 
 mod _ {K : Type 0} (takes : K → Event → Answer K) where
   -- One event after the other, up to the first error.
   abbrev mutual
     pub written : Tree → K → Answer K
-    written missing sink = some (sink, Err (at_value Missing))
+    written missing sink = (sink, Err (at_value Missing))
     written (scalar it) sink = takes sink (writes it)
     written (list items) sink =
         next (takes sink begins_list) λ sink. next (written_items 0 items sink) λ sink. takes sink ends_list
@@ -139,35 +138,36 @@ mod _ {K : Type 0} (takes : K → Event → Answer K) where
         next (takes sink begins_map) λ sink. next (written_fields fields sink) λ sink. takes sink ends_map
 
     pub written_items : (index : ℕ) → Trees → K → Answer K
-    written_items _ no_items sink = some (sink, Ok tt)
+    written_items _ no_items sink = (sink, Ok tt)
     written_items index (an_item first rest) sink =
         next (located (in_index index) (written first sink)) λ sink. written_items (suc index) rest sink
 
     pub written_fields : Fields → K → Answer K
-    written_fields no_fields sink = some (sink, Ok tt)
+    written_fields no_fields sink = (sink, Ok tt)
     written_fields (a_field key first rest) sink =
         next (takes sink (writes_key key)) λ sink.
         next (located (in_key key) (written first sink)) λ sink.
         written_fields rest sink
 
-  abbrev pub written_if : Option Tree → K → Answer K
-  written_if none _ = none
-  written_if (some it) sink = written it sink
+  -- The same for a type that may not say what it is written as.
+  abbrev pub written_if : Option Tree → K → Option (Answer K)
+  written_if tree sink = on_some (λ it. written it sink) tree
 
-  abbrev pub item_written : (index : ℕ) → Option Tree → K → Answer K
-  item_written index tree sink = located (in_index index) (written_if tree sink)
+  abbrev pub item_written : (index : ℕ) → Option Tree → K → Option (Answer K)
+  item_written index tree sink = on_some (located (in_index index)) (written_if tree sink)
 
-  abbrev pub member_written : (key : List ℕ) (omits : Option Bool) → Option Tree → K → Answer K
+  -- The key comes first, so its error is known even where the type of the value says nothing.
+  abbrev pub member_written : (key : List ℕ) (omits : Option Bool) → Option Tree → K → Option (Answer K)
   member_written _ none _ _ = none
   member_written _ (some true) _ sink = some (sink, Ok tt)
   member_written key (some false) tree sink =
-      next (takes sink (writes_key key)) λ sink. located (in_key key) (written_if tree sink)
+      let before = takes sink (writes_key key) in
+      elim before.1 [ Ok _ ↦ on_some (located (in_key key)) (written_if tree before.0) | Err _ ↦ some before ]
 
   -- The rest of a list or a map that is begun, with its end.
-  abbrev pub rest_of_list : (index : ℕ) → Option Trees → K → Answer K
-  rest_of_list _ none _ = none
-  rest_of_list index (some items) sink = next (written_items index items sink) λ sink. takes sink ends_list
+  abbrev pub rest_of_list : (index : ℕ) → Option Trees → K → Option (Answer K)
+  rest_of_list index items sink =
+      on_some (λ items. next (written_items index items sink) λ sink. takes sink ends_list) items
 
-  abbrev pub rest_of_map : Option Fields → K → Answer K
-  rest_of_map none _ = none
-  rest_of_map (some fields) sink = next (written_fields fields sink) λ sink. takes sink ends_map
+  abbrev pub rest_of_map : Option Fields → K → Option (Answer K)
+  rest_of_map fields sink = on_some (λ fields. next (written_fields fields sink) λ sink. takes sink ends_map) fields
