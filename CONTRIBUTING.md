@@ -92,6 +92,13 @@ the log of the build says.
 - **An impl of a trait whose method has a `spec`, such as `Digest` of `packages/sha2`, in a crate whose root is in the
   Rust dialect**: "a `spec` takes the place of every other clause and mark, its crate's and its impls' too", also in a
   crate without `#![total]`. Keep the root plain and let each module name the dialect, as `tests/src/main.rt` does.
+  Three more limits come with such a trait, for which `Aead` of `packages/aead` is the example:
+  - A `spec` is the only way a trait can demand that a method ends and never panics: "a trait's method can't say when it
+    ends or panics unless it is `final`; say so on each impl's method".
+  - In a crate with `#![total]`, each method of an impl of it is marked `#[partial]`: "under `#![total]`, add
+    `#[partial]`". The mark takes nothing from the contract, whose `spec` still says that the method ends.
+  - An impl of it and a call of such a method leave a goal that the default tactic closes, so a project without
+    `proofs/Lib.antt` is refused. `bell prove --default-tactic` writes the file.
 - **A trait's method with a `spec` passed as a function**, such as `H::update`: "no proof can be generated yet for
   passing something that may have a `requires` as `Unconditional`". Pass a closure that calls it, as
   `tests/src/sha2.rt` does.
