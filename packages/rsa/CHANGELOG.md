@@ -9,8 +9,9 @@ What changed for a user of `rattlebell__rsa` in each release, the newest first.
 - state the exact result of every function (#111)
 
 Only proofs are affected: a proof passes no hash function, no `Computes`, and no digest length any more, and takes
-`Computes` and `computes` from `rattlebell__sha2`. The hash function comes from `rattlebell__sha2`, so a project raises
-that to `^0.2.0` along with this package.
+`Computes` and `computes` from `rattlebell__sha2`. `PublicKey::new` promises `key ≡ key_from n e` in place of the two
+equations on `modulus_of` and `exponent_of`, and the law `modulus-key_from` leads back to the modulus. The hash function
+comes from `rattlebell__sha2`, so a project raises that to `^0.2.0` along with this package.
 
 ## 0.1.1
 
