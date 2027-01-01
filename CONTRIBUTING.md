@@ -100,10 +100,11 @@ repository pins, and whoever raises one of the two measures them again. The quot
   each impl says both in a `spec`, as `Aead` of `packages/aead` does.
 - **A call from `#[total]` code of a function whose `total_if` and `panics_only_if` name code of its caller, such as
   `Reader::read_optional_field` of `packages/der`, in a project without `proofs/Lib.antt`**: it leaves goals that the
-  default tactic closes, and `bell prove --default-tactic` writes the file with it. A call from code that promises
-  nothing leaves none, and neither does a call of a function that states `total_if { ⊤ }` and `panics_only_if { ⊥ }`.
-  The function itself needs the tactic too, and a written proof of a goal the tactic leaves open behind a case of the
-  contract, as the last two in `packages/der/proofs/Reading.antt`.
+  default tactic closes. `bell prove --default-tactic` writes `proofs/Lib.antt`, which names that tactic. A call from
+  code that promises nothing leaves none, and neither does a call of a function that states `total_if { ⊤ }` and
+  `panics_only_if { ⊥ }`. The package that declares such a function needs the tactic too. Where a clause splits into
+  cases by `elim`, the tactic can leave a goal of one case open, which then takes a written proof, as the last two in
+  `packages/der/proofs/Reading.antt`.
 - **Code around a trait whose method has a `spec`, such as `Aead`, that misses one of these**, whatever the root of its
   crate is:
   - In a crate with `#![total]`, each method of an impl of it is marked `#[partial]`: "under `#![total]`, add
