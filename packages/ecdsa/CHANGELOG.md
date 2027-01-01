@@ -2,6 +2,16 @@
 
 What changed for a user of `rattlebell__ecdsa` in each release, the newest first.
 
+## 0.3.0
+
+### Breaking changes
+
+- state a signature by the `integer_pair_of` of rattlebell__der 0.2.0 (#117)
+
+Calls and proofs stay as they are, but a project that names `rattlebell__der` for the `integer_pair_of` in `IsSignature`
+and in the law `in_range` raises it to `^0.2.0` along with this package. One that names `rattlebell__modular` raises
+that to `^0.2.0` too.
+
 ## 0.2.0
 
 ### Breaking changes

@@ -2,6 +2,15 @@
 
 What changed for a user of `rattlebell__tls` in each release, the newest first.
 
+## 0.3.0
+
+### Breaking changes
+
+- take the certificates and the limits of rattlebell__x509 0.3.0
+
+Calls and proofs stay as they are, but a project that names `rattlebell__x509` for its anchors and its server name
+raises it to `^0.3.0` along with this package. One that names `rattlebell__x25519` raises that to `^0.2.0`.
+
 ## 0.2.0
 
 ### Breaking changes
