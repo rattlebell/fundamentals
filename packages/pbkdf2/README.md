@@ -9,8 +9,7 @@ iterations. Bad input is an `Err`, never a panic, and no function does IO.
 `bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. The first two hold for
 every hash function `H`, the third for SHA-224, SHA-256, SHA-384, and SHA-512:
 
-- Every function is total: none panics and each ends, so a `#[total]` caller can call them. `derive` lets a state of `H`
-  go out of scope, so for a hash function of your own its `Drop` has to end without a panic too.
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
 - `derive` refuses a count of 0, a key of no byte, and a key longer than 2^32 - 1 times `H::OUTPUT_LEN` bytes, each with
   its error under [API](#api), and leaves the key as it was.
 - For every other input it answers `Ok(())`, and up to the lengths under [Limits](#limits) the key holds exactly the
@@ -34,8 +33,7 @@ suffices.
   key it leaves in place of `key`, where `prf` is `prf_of H-Digest.function H-Digest.BLOCK_LEN password`: HMAC under the
   password over the hash function of `H`.
 - No clause has a premise on `H`, and each names one answer and one key. So a function generic over `H: Digest` states
-  its result in the same words, and its `total_if` and `panics_only_if` as the README of
-  [`@rattlebell/sha2`](../sha2) says for one that lets a state go out of scope.
+  its result in the same words.
 - `derived-is-pbkdf2` of `Rattle.rattlebell__pbkdf2.specs.Lemmas.Laws` leads from there to RFC 8018. Where each output
   of `prf` has `size` bytes, and `size` is at least 1, the answer is `Ok(())` and the key
   `pbkdf2 prf salt size iterations (length key)`. `length-hmac` of `@rattlebell/hmac` gives that length from the length
