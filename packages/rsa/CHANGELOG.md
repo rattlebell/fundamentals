@@ -2,6 +2,11 @@
 
 What changed for a user of `rattlebell__rsa` in each release, the newest first.
 
+## 0.2.1
+
+No change that a user of `rattlebell__rsa` notices. It takes `rattlebell__modular` by `^0.2.0` now, so a project that
+keeps that package at 0.1 stays on 0.2.0.
+
 ## 0.2.0
 
 ### Breaking changes

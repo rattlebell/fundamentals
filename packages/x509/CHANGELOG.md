@@ -2,6 +2,15 @@
 
 What changed for a user of `rattlebell__x509` in each release, the newest first.
 
+## 0.3.0
+
+### Breaking changes
+
+- hold the `DerError` of rattlebell__der 0.2.0 in `CertificateError` (#117)
+
+Calls and proofs stay as they are, but a project that names `rattlebell__der` for the `DerError` in `CertificateError`
+raises it to `^0.2.0` along with this package. One that names `rattlebell__ecdsa` raises that to `^0.3.0`.
+
 ## 0.2.0
 
 ### Breaking changes

@@ -2,6 +2,12 @@
 
 What changed for a user of `rattlebell__pbkdf2` in each release, the newest first.
 
+## 0.2.1
+
+### Features
+
+- promise an end and no panic of derive for every hash function (#118)
+
 ## 0.2.0
 
 ### Breaking changes
