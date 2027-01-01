@@ -11,6 +11,10 @@ no function does IO.
 rules of X.690 written as definitions:
 
 - Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+  `read_optional_field` runs code of its caller, so there this depends on that code: it ends and does
+  not panic if the same holds of `read`, of the `From` of `E`, and of the drop of `read` and of the value
+  it answers. What a call of it from `#[total]` code asks of a project stands under
+  ["The verified build"](../../CONTRIBUTING.md#the-verified-build) in CONTRIBUTING.md.
 - Every read answers exactly the value or the error its definition gives, with the offset of the error,
   and moves to exactly the position the definition gives. On an error the position stays.
 - `Display` of the errors, of `Tag`, and of `ObjectIdentifier` writes exactly the text of its definition

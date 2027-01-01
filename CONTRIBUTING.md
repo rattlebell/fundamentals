@@ -98,12 +98,16 @@ repository pins, and whoever raises one of the two measures them again. The quot
 - **A `total_if` or a `panics_only_if` on a method that a trait leaves to its impls**: "a trait's method can't say when
   it ends or panics unless it is `final`; say so on each impl's method". A trait that demands an end and no panic of
   each impl says both in a `spec`, as `Aead` of `packages/aead` does.
+- **A function whose `total_if` and `panics_only_if` name code of its caller, such as `Reader::read_optional_field` of
+  `packages/der`, or a call of one from `#[total]` code, in a project without `proofs/Lib.antt`**: each leaves goals that
+  the default tactic closes, and `bell prove --default-tactic` writes the file with it. A call from code that promises
+  nothing leaves none, and neither does a function that states `total_if { ⊤ }` and `panics_only_if { ⊥ }`.
 - **Code around a trait whose method has a `spec`, such as `Aead`, that misses one of these**, whatever the root of its
   crate is:
   - In a crate with `#![total]`, each method of an impl of it is marked `#[partial]`: "under `#![total]`, add
     `#[partial]`". The mark takes nothing from the contract, whose `spec` still says that the method ends.
-  - An impl of it and a call of such a method leave a goal that the default tactic closes, so a project without
-    `proofs/Lib.antt` is refused. `bell prove --default-tactic` writes the file.
+  - An impl of it and a call of such a method leave a goal for the default tactic too, so the project needs the same
+    `proofs/Lib.antt`.
   - A function generic over it that promises to end and never to panic states `total_if { ⊤ }` and
     `panics_only_if { ⊥ }` where it hands each value of the type on. One that lets a value go out of scope runs its
     `Drop`, of which the trait can promise nothing, so for an `A: Aead` it states
