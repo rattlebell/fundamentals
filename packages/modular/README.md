@@ -5,8 +5,10 @@ curve or for RSA. A residue may hold a secret, since its sum, difference, and pr
 and no index that depends on it. No input aborts, and no function does IO.
 
 Its functions are total: `bell check` proves that none panics and that each ends for every marker type, so
-a `#[total]` caller can call them; `sum_of_multiples` ends and panics as its `add` does. It proves their
-results too:
+a `#[total]` caller can call them. `sum_of_multiples` runs code of its caller. It ends and does not panic if
+the same holds of each call of `add` and of the drop of `add`. What a call of it from `#[total]` code asks
+of a project stands under ["The verified build"](../../CONTRIBUTING.md#the-verified-build) in CONTRIBUTING.md.
+`bell check` proves the results too:
 
 - `from_be_bytes` takes exactly the odd numbers of at least 3 that fit, and names the first reason
   that holds against any other.
