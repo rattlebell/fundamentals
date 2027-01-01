@@ -4,20 +4,26 @@ Arithmetic modulo an odd number of a fixed count of 64-bit limbs, in Montgomery 
 curve or for RSA. A residue may hold a secret, since its sum, difference, and product have no branch
 and no index that depends on it. No input aborts, and no function does IO.
 
-Its functions are total: `bell check` proves that none panics and that each ends, so a `#[total]` caller
-can call them. It proves their results too:
+Its functions are total: `bell check` proves that none panics and that each ends for every marker type, so
+a `#[total]` caller can call them; `sum_of_multiples` ends and panics as its `add` does. It proves their
+results too:
 
 - `from_be_bytes` takes exactly the odd numbers of at least 3 that fit, and names the first reason
   that holds against any other.
 - Each operation on reduced residues gives the reduced residue of what it gives on integers, and
   `to_be_bytes` writes the number of a residue, so a number that went in comes back as it was.
+- Each result is one value that the contract names whole. Two moduli of one number are equal, and so are two
+  residues of one number that one modulus made.
+- For residues that are not reduced, such as those of another modulus with the same marker, the contract of
+  each operation still names the limbs of its result.
 - `inverse_modulo_prime` gives the power by the modulus less 2, and `lemmas/Primes.antt` proves that it is
   the inverse where the modulus is a prime.
 - `is_equal` is true exactly when both residues hold the same limbs, which for two reduced residues of
   one modulus means the same number.
 - `swap_if` and `Clone` do what they say for every residue, and each error shows its text.
 - `sum_of_multiples` adds up each term as often as its number says, by calls of `add` alone. What the
-  sum is worth follows from what the caller proves of `add`; `lemmas/Sums.antt` holds that step.
+  sum is worth follows from what the caller proves of `add`; `lemmas/Sums.antt` holds that step. The contract
+  names each call in its order, so an `add` with one answer gives one sum, which `lemmas/Laws.antt` proves.
 
 ## Example
 
