@@ -11,10 +11,14 @@ them. It also proves what they return:
 - `Version::parse` returns a version exactly for the text of a valid version, which is the text `Display` writes for
   it, and names the fault `specs/Reading.antt` states for any other text: the first one, but a missing identifier of
   the prerelease before a number at fault that stands left of it. `cmp_precedence` is `precedence` in
-  `specs/Versions.antt`, section 11 written out, and `lemmas/Laws.antt` proves that it is a total order.
+  `specs/Versions.antt`, section 11 written out.
 - `Range::parse` returns what `specs/RangeReading.antt` states step by step, `matches` holds exactly when the
   comparators say so, as `satisfies` in `specs/Ranges.antt` does, and `greatest_match` returns the first of the
   greatest matches. The text `Display` writes for a range and for each error is stated in full.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller, to import from
+`Rattle.rattlebell__semver.specs.Lemmas.Laws`: the precedence is a total order, also with the build metadata as its
+last tiebreak, and the contract of `greatest_match` leaves one result for a range and a list of versions.
 
 Not proven, only tested: that these specs agree with node-semver, and the bound on the work of a parse. Nothing yet
 says that the text of a range parses back to the same range, what `Display` writes for a hole with options such as
