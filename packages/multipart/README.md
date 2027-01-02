@@ -13,8 +13,11 @@ does IO: the caller brings the received bytes, and the random bytes of a boundar
 - A `Reader` answers what `specs/Reading.antt` reads in the whole body, byte by byte: the same parts, the same data,
   and the same error at the same offset. `next_event` answers `None` only when the bytes pushed give no more event, and
   never when they hold a fault already. `finish` says how the whole body ends.
+- Each call leaves the one `Reader` that `specs/Standing.antt` says, field by field, and gives the one answer: the same
+  calls on equal readers give equal events and errors and leave equal readers.
 - `start_part`, `write`, and `finish` of a `Writer` append exactly what `specs/Writing.antt` says, or name the fault and
-  change nothing. `write` refuses exactly the data that completes a delimiter, also across calls.
+  change nothing. `write` refuses exactly the data that completes a delimiter, also across calls. Of the `Writer` itself
+  `start_part` and `write` change only the end of the data that may still become a delimiter.
 - `Boundary::new` and `from_content_type` return the one boundary or the one error that `specs/Boundaries.antt` says,
   and `from_random`, `as_str`, and `content_type` exactly their text.
 - Each method of `Limits` sets or returns its own bound, and `default` gives the four bounds below.

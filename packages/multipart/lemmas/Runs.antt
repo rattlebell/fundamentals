@@ -1,17 +1,24 @@
--- That a body may be read in runs of bytes: what the machine over single bytes gives for one.
+-- That a body may be read in runs of bytes: what the machine over single bytes gives for one. A line is read byte by
+-- byte, and what each may lead to stands last.
 
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.rattlebell__multipart.specs.Delimiters use
     Search, begins, delimiter, ends_at, matching_end, open_with, search
+from Rattle.rattlebell__multipart.specs.Headers use described, line_end, no_headers, with_line
 from Rattle.rattlebell__multipart.specs.Reading use
-    Answer, Step, after, answer, complete, dashes_before, data_byte, delimiter_line, ending, error_at, goes, part_data,
-    part_ends, preamble, reads, stops
-from Rattle.rattlebell__multipart.types use Boundary, PartTooLarge, limits-Limits
-from RattleGenerated.Prelude use Err, ◌-◌
+    Answer, Phase, Step, after, after_blanks, answer, complete, dashes_before, data_byte, delimiter_line, end_of_line,
+    ending, error_at, goes, header_fault, header_lines, header_step, line_step, most_header_bytes, most_part_bytes,
+    most_parts, part_data, part_ends, part_starts, preamble, reads, stops
+from Rattle.rattlebell__multipart.specs.Syntax use is_blank
+from Rattle.rattlebell__multipart.types use
+    Boundary, Dash, MissingDisposition, Padding, PartTooLarge, Return, error-ReadError, limits-Limits, part-Headers,
+    part-LineFault, part-Part, reader-LinePlace
+from RattleGenerated.Prelude use Err, Ok, Result, ◌-◌
 from native.Bool use eqb, ltb
 from native.List use drop, drop-append_of_le, drop-drop, length, lengths, take, take-add, take-append_of_le
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], append-nil, append_assoc, map, map-append, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
 -- What the reading says after a step: its signals first, then what `bytes` say from `place` on, unless it stops.
@@ -20,6 +27,12 @@ abbrev pub reads_after :
 reads_after limits text is_over place bytes (goes signals parts next) =
     after signals (reads limits text is_over place parts next bytes)
 reads_after limits text is_over place bytes (stops signals error) = answer signals (Err error)
+
+-- What holds of each branch of a `cond`, by what the test says there, holds of the whole.
+pub of_cond : {A : Type 0} (Holds : A → Type 0) (test : Bool) {one other : A} → (test ≡ true → Holds one)
+    → (test ≡ false → Holds other) → Holds (cond test one other)
+of_cond Holds true one other = one refl
+of_cond Holds false one other = other refl
 
 pub begins_within : (start whole : List ℕ) → begins start whole ≡ true → length start ≤ length whole
 begins_within [] whole _ = omega
@@ -197,3 +210,74 @@ data_run limits text is_over place parts left end held (x ∷ bytes) more shorte
         grind (is, none_ready)
     by_whole false is known =
         by_rest is (search whole next bytes) refl (search_within whole next bytes) (known is)
+
+-- What a step may do at `byte` in a line of a delimiter or of the headers, after `parts` parts.
+pub data Follows (limits : limits-Limits) (parts byte : ℕ) : Phase → Step → Type 0 where
+  stays_in_line : {dashes : ℕ} {at next : reader-LinePlace}
+      → Follows limits parts byte (delimiter_line dashes at) (goes [] parts (delimiter_line dashes next))
+  closes_form : {dashes : ℕ} {at : reader-LinePlace}
+      → Follows limits parts byte (delimiter_line dashes at) (goes [] parts complete)
+  begins_part : {dashes : ℕ} {at : reader-LinePlace} → parts < most_parts limits
+      → Follows limits parts byte (delimiter_line dashes at)
+        (goes [] (suc parts) (header_lines no_headers (most_header_bytes limits) []))
+  grows_line : {headers : part-Headers} {left : ℕ} {line : List ℕ}
+      → Follows limits parts byte (header_lines headers left line)
+        (goes [] parts (header_lines headers (left - 1) (line ++ [ byte ])))
+  ends_line : {headers more : part-Headers} {left : ℕ} {line : List ℕ}
+      → Follows limits parts byte (header_lines headers left line) (goes [] parts (header_lines more (left - 1) []))
+  ends_headers : {headers : part-Headers} {left : ℕ} {line : List ℕ} (part : part-Part)
+      → Follows limits parts byte (header_lines headers left line)
+        (goes [ part_starts part ] parts (part_data (most_part_bytes limits) line_end []))
+  is_at_fault : {phase : Phase} {error : error-ReadError} → Follows limits parts byte phase (stops [] error)
+
+pub line_follows : (limits : limits-Limits) (place parts dashes : ℕ) (at : reader-LinePlace) (byte : ℕ)
+    → Follows limits parts byte (delimiter_line dashes at) (line_step limits place parts dashes at byte)
+line_follows limits place parts dashes at byte = by_place at
+  where
+    Holds : reader-LinePlace → Step → Type 0
+    Holds at = Follows limits parts byte (delimiter_line dashes at)
+    blanks : (at : reader-LinePlace) → Holds at (after_blanks place parts dashes byte)
+    blanks at =
+        of_cond (Holds at) (is_blank byte) (λ _. stays_in_line)
+          λ _. of_cond (Holds at) (eqb byte 0x0d) (λ _. stays_in_line) λ _. is_at_fault
+    by_place : (at : reader-LinePlace) → Holds at (line_step limits place parts dashes at byte)
+    by_place Boundary = of_cond (Holds Boundary) (eqb byte 0x2d) (λ _. stays_in_line) λ _. blanks Boundary
+    by_place Dash = of_cond (Holds Dash) (eqb byte 0x2d) (λ _. closes_form) λ _. is_at_fault
+    by_place Padding = blanks Padding
+    by_place Return =
+        of_cond (Holds Return) (eqb byte 0x0a)
+          (λ _. of_cond (Holds Return) (ltb parts (most_parts limits)) (λ free. begins_part (grind only free))
+            λ _. is_at_fault)
+          λ _. is_at_fault
+
+pub header_follows : (limits : limits-Limits) (place parts : ℕ) (headers : part-Headers) (left : ℕ) (line : List ℕ)
+    (byte : ℕ)
+    → Follows limits parts byte (header_lines headers left line) (header_step limits place parts headers left line byte)
+header_follows limits place parts headers left line byte =
+    of_cond Holds (eqb left 0) (λ _. is_at_fault) λ _. by_fault (header_fault place line byte)
+  where
+    Holds : Step → Type 0
+    Holds = Follows limits parts byte (header_lines headers left line)
+    by_part : (it : Option part-Part) → Holds (elim it [
+        | some part ↦ goes [ part_starts part ] parts (part_data (most_part_bytes limits) line_end [])
+        | none ↦ stops [] (error_at MissingDisposition (place - 1))
+      ])
+    by_part (some part) = ends_headers part
+    by_part none = is_at_fault
+    by_more : (size : ℕ) (it : Result part-Headers part-LineFault) → Holds (elim it [
+        | Ok more ↦ goes [] parts (header_lines more (left - 1) [])
+        | Err fault ↦ stops [] (error_at fault.kind (place - size - 2 + fault.index))
+      ])
+    by_more size (Ok more) = ends_line
+    by_more size (Err fault) = is_at_fault
+    at_end : (line : List ℕ) → Holds (end_of_line limits place parts headers (left - 1) line)
+    at_end [] = by_part (described headers)
+    at_end (x ∷ line) = by_more (length line) (with_line headers (x ∷ line))
+    by_fault : (it : Option error-ReadError) → Holds (elim it [
+        | some error ↦ stops [] error
+        | none ↦ cond (eqb byte 0x0a)
+            (end_of_line limits place parts headers (left - 1) (take (length line - 1) line))
+            (goes [] parts (header_lines headers (left - 1) (line ++ [ byte ])))
+      ])
+    by_fault (some error) = is_at_fault
+    by_fault none = of_cond Holds (eqb byte 0x0a) (λ _. at_end (take (length line - 1) line)) λ _. grows_line
