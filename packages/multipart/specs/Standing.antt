@@ -3,9 +3,10 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌
 from Rattle.core.specs.Text.Str use between
 from Rattle.rattlebell__multipart.specs.Delimiters use Search, delimiter, ends_at, matched, open_with, search, text_in
+from Rattle.rattlebell__multipart.specs.Headers use line_end
 from Rattle.rattlebell__multipart.specs.Readers use is_over, room
 from Rattle.rattlebell__multipart.specs.Reading use
-    Phase, complete, dashes_before, delimiter_line, ends_in_return, error_at, goes, header_lines, most_body_bytes,
+    Phase, Step, complete, dashes_before, delimiter_line, ends_in_return, error_at, goes, header_lines, most_body_bytes,
     part_data, part_starts, preamble, step, stops
 from Rattle.rattlebell__multipart.types use
     BodyTooLarge, Boundary, Complete, Data, DataEnd, DelimiterLine, Failed, Headers, Part, PartEnd, PartTooLarge,
@@ -23,7 +24,7 @@ abbrev pub new_reader : (limits : limits-Limits) (text : List ℕ) → reader-Re
 new_reader limits text = record {
   delimiter = record { bytes = delimiter text };
   limits = limits;
-  state = Preamble (record { count = 2 });
+  state = Preamble (record { count = length line_end });
   part_count = 0;
   received = 0;
   has_overflowed = false;
@@ -92,6 +93,7 @@ held_in _ = 0
 -- The reader once it has read one byte more, which leads to `phase` and to `parts` parts.
 abbrev pub after_byte : reader-Reader → (parts : ℕ) → Phase → reader-Reader
 after_byte reader parts phase = record reader {
+  state = state_in phase;
   part_count = parts;
   start = suc reader.scanned - held_in phase;
   scanned = suc reader.scanned;
@@ -106,18 +108,22 @@ at_fault (header_lines _ left line) byte reader =
     cond (ltb 0 left && ends_in_return line && eqb byte 0x0a) (record reader { scanned = suc reader.scanned }) reader
 at_fault _ byte reader = reader
 
+-- What a reader answers by what `byte` does in `phase`. `onward` is what it answers from the next byte on.
+abbrev pub walk_on : (onward : reader-Reader → Phase → Told (Option reader-Event)) → reader-Reader → Phase
+    → (byte : ℕ) → Step → Told (Option reader-Event)
+walk_on onward reader phase byte (goes (part_starts part ∷ _) parts next) =
+    (Ok (some (Part part)), after_byte reader parts next)
+walk_on onward reader phase byte (goes _ parts next) = onward (after_byte reader parts next) next
+walk_on onward reader phase byte (stops _ error) = failed error (at_fault phase byte reader)
+
 -- What a reader answers in a line of a delimiter or in the headers of a part, where `bytes` are all it has not read. It
 -- reads them one by one until a part starts.
 abbrev pub walk : reader-Reader → Phase → (bytes : List ℕ) → Told (Option reader-Event)
 walk reader complete bytes = after_closing reader
 walk reader phase [] = resting (record reader { state = state_in phase })
 walk reader phase (x ∷ bytes) =
-    elim (step reader.limits (text_in reader.delimiter) (reader.base + reader.scanned) reader.part_count phase x) [
-      | goes (part_starts part ∷ _) parts next ↦
-          (Ok (some (Part part)), record (after_byte reader parts next) { state = state_in next })
-      | goes _ parts next ↦ walk (after_byte reader parts next) next bytes
-      | stops _ error ↦ failed error (at_fault phase x reader)
-    ]
+    walk_on (λ new next. walk new next bytes) reader phase x
+      (step reader.limits (text_in reader.delimiter) (reader.base + reader.scanned) reader.part_count phase x)
 
 abbrev pub unread : reader-Reader → List ℕ
 unread reader = drop reader.scanned reader.buffer
@@ -132,8 +138,9 @@ search_of reader before =
 abbrev pub next_in_preamble : reader-Reader → Search → Told (Option reader-Event)
 next_in_preamble reader (ends_at size) =
     let at = reader.scanned + size in
-    let next = record reader { start = at; scanned = at } in
-    walk next (delimiter_line (dashes_before (text_in reader.delimiter) (reader.base + at)) Boundary) (unread next)
+    let dashes = dashes_before (text_in reader.delimiter) (reader.base + at) in
+    let next = record reader { state = DelimiterLine dashes Boundary; start = at; scanned = at } in
+    walk next (delimiter_line dashes Boundary) (unread next)
 next_in_preamble reader (open_with end) =
     let at = length reader.buffer in
     resting (record reader { state = Preamble (record { count = length end }); start = at; scanned = at })
@@ -158,24 +165,38 @@ with_data reader left at ready next otherwise =
       (cond (eqb ready 0) otherwise
         (Ok (some (data_in reader.buffer reader.start (reader.start + ready))), next))
 
+-- The reader after the data that it has of a part, which might take `left` more bytes, by how the search for the next
+-- delimiter ends: it stands after the delimiter, or holds back the bytes at the end that may start one.
+abbrev pub past_data : reader-Reader → (left : ℕ) → Search → reader-Reader
+past_data reader left (ends_at size) =
+    let at = reader.scanned + size in
+    record reader {
+      state = DataEnd (dashes_before (text_in reader.delimiter) (reader.base + at));
+      start = at;
+      scanned = at;
+    }
+past_data reader left (open_with end) =
+    let at = length reader.buffer in
+    let ready = at - reader.start - length end in
+    record reader {
+      state = Data (left - ready) (record { count = length end });
+      start = reader.start + ready;
+      scanned = at;
+    }
+
 -- What a reader answers in the data of a part, which may take `left` more bytes, by how the search for the next
 -- delimiter ends: all data before the delimiter at once, or before the bytes at the end that may start one.
 abbrev pub next_in_data : reader-Reader → (left : ℕ) → Search → Told (Option reader-Event)
 next_in_data reader left (ends_at size) =
     let text = text_in reader.delimiter in
     let at = reader.scanned + size in
-    let dashes = dashes_before text (reader.base + at) in
-    let next = record reader { state = DataEnd dashes; start = at; scanned = at } in
-    with_data reader left at (at - reader.start - length (delimiter text)) next (ends_part dashes next)
+    let next = past_data reader left (ends_at size) in
+    with_data reader left at (at - reader.start - length (delimiter text)) next
+      (ends_part (dashes_before text (reader.base + at)) next)
 next_in_data reader left (open_with end) =
     let at = length reader.buffer in
-    let ready = at - reader.start - length end in
-    let next = record reader {
-      state = Data (left - ready) (record { count = length end });
-      start = reader.start + ready;
-      scanned = at;
-    } in
-    with_data reader left at ready next (resting next)
+    let next = past_data reader left (open_with end) in
+    with_data reader left at (at - reader.start - length end) next (resting next)
 
 -- What `next_event` answers from `state` on, and the reader after it.
 abbrev pub next_from : reader-State → reader-Reader → Told (Option reader-Event)
@@ -207,16 +228,16 @@ abbrev pub ending_of : reader-State → reader-Reader → Told ⊤
 ending_of Complete reader = (Ok tt, reader)
 ending_of _ reader = failed (error_at UnexpectedEnd reader.received) reader
 
+-- What `finish` answers by what `next_event` does. `onward` is what it answers after an event.
+abbrev pub after_event : (onward : reader-Reader → Told ⊤) → Told (Option reader-Event) → Told ⊤
+after_event onward (Ok (some _), after) = onward after
+after_event onward (Ok none, after) = ending_of after.state after
+after_event onward (Err error, after) = (Err error, after)
+
 -- What `finish` answers once it has taken at most `fuel` events, and the reader after it.
 abbrev pub finish_within : (fuel : ℕ) → reader-Reader → Told ⊤
 finish_within zero reader = ending_of reader.state reader
-finish_within (suc fuel) reader =
-    let (answer, after) = next_of reader in
-    elim answer [
-      | Ok (some _) ↦ finish_within fuel after
-      | Ok none ↦ ending_of after.state after
-      | Err error ↦ (Err error, after)
-    ]
+finish_within (suc fuel) reader = after_event (finish_within fuel) (next_of reader)
 
 -- What `finish` answers, and the reader after it. It takes every event that is left and drops it.
 abbrev pub finish_of : reader-Reader → Told ⊤
