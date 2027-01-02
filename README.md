@@ -74,8 +74,8 @@ pnpm run check
 
 `pnpm-lock.yaml` holds the integrity of bell.
 
-`pnpm run check` is `scripts/check.sh`, whose header says what it holds. bell runs no `#[test]` functions, so the tests
-are a program: the first failed assertion ends it.
+`pnpm run check` is `scripts/check.sh`, whose header says what it holds. `bell test`, which runs `#[test]` functions,
+needs a newer compiler than the one pinned here, so the tests are a program: the first failed assertion ends it.
 
 The verified build is a second check:
 
