@@ -15,10 +15,6 @@ finish() {
 }
 trap finish EXIT
 
-# What the test program runs in on a machine that cannot run it. The compiler links it statically, so it needs nothing
-# of the image, which holds no shell and no library.
-runner_image=gcr.io/distroless/static-debian13@sha256:7f8dc7b7524fd10b4b855490a1837aacb4fb0be153f80e181c56902210f6a94f
-
 step="test the scripts"
 # From root, since node would take a mark of a glob in the path of the checkout for one too, and pass with no test run.
 (cd "$root" && node --test 'scripts/**/*.test.mjs')
@@ -53,15 +49,6 @@ done
 cd "$root/tests"
 step="bell install"
 "$bell" install
-step="bell build"
-"$bell" build
-
-step="run the test program"
-build="$root/tests/.rattlebell/build"
-if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
-  "$build/fundamentals_tests"
-else
-  docker run --rm --platform linux/amd64 --network none \
-    --volume "$build:/build:ro" "$runner_image" /build/fundamentals_tests
-fi
+step="build and run the test program"
+"$bell" run
 echo "check.sh: every package passed"
