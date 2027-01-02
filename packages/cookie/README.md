@@ -91,9 +91,11 @@ So a value signed for one cookie fails under the name of another.
 - **Exact results.** The `ensures` of `Cookies`, `Pairs`, `SetCookie`, and `Jar` leave one right result for each input,
   the first fault and its index or offset included. `Display` writes exactly its text for a plain `{}`, for a
   `SetCookie` and for each error. The definitions the contracts name stand in `specs/`.
-- **What a `Signer` signs and takes.** For the keys it was made of, `sign` writes exactly the text of
-  [The signature](#the-signature). `verify` gives a value back only where one of these keys signed exactly these bytes
-  for this name, says whether it was the current one, and refuses only what none of them signed.
+- **What a `Signer` signs and takes.** In a contract a signer is what its keys do: for each of them, the tag of every
+  message. So each contract holds for any signer, also where nobody names its keys. `sign` writes exactly the text of
+  [The signature](#the-signature). `verify` gives a value back only where one of the keys signed exactly these bytes for
+  this name, says whether it was the current one, and refuses only what none of them signed. `new` and
+  `with_retired_key` say that the tag under a key is its HMAC-SHA-256, and a clone equals its source.
 - **Laws for the proofs of a caller**, in `lemmas/Laws.antt`. Import them from
   `Rattle.rattlebell__cookie.specs.Lemmas.Laws`:
   - `pairs_sound`: a pair read from any header has a name, and no control character but the tab.
@@ -108,7 +110,8 @@ So a value signed for one cookie fails under the name of another.
   - `verified_once`: `verify` has one answer for each name and text.
   - `message_injective`: no two pairs of name and value share the bytes under the tag.
   - `signed_is_taken` and `length_signed`: `SetCookie::new` refuses no byte of a signed text, and how long that text is,
-    since the name and the value together have 4096 bytes at most.
+    since the name and the value together have 4096 bytes at most. The second asks for tags of 32 bytes, which every
+    `Signer` gives, and `gives_tags` says so for a key.
 
 What it does not show:
 
