@@ -36,8 +36,8 @@ function does IO.
   framing that the rules below accept, is read whole: its interim responses, its body, and its trailers. The bytes
   behind it stay unread, and a connection that is handed over holds exactly them (`one_message`, `one_switch`).
 - **No byte is lost.** The bytes received are those gone and those not read yet, in order, and each byte of a body is
-  one of those gone (`no_byte_lost`). With an error the bytes not read yet are gone too. A body of a declared length has
-  that length (`declared_length`).
+  one of those gone (`no_byte_lost`). A `next_event` that answers an error counts the bytes not read yet among those
+  gone. A body of a declared length has that length (`declared_length`).
 - **Limits.** The bytes of a body, the interim responses, and the fields of a head and of the trailers stay within
   `Limits`, whatever a server sends (`stays_within`).
 - **Error and end stay.** After an error or the end no call answers another event, and each later `next_event` answers
