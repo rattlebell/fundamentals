@@ -1,8 +1,5 @@
 -- Where a signed text is cut, which bytes it holds, and what `verify` makes of it.
 
-from RattleGenerated.Prelude use ThisTarget
-mod Signing ⦃this_target : ThisTarget⦄ where
-
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
 from Rattle.alloc.specs.Lists use concat
 from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
@@ -12,14 +9,16 @@ from Rattle.rattlebell__base64.types use UrlSafe
 from Rattle.rattlebell__cookie.specs.Chars use is_cookie_octet
 from Rattle.rattlebell__cookie.specs.Lemmas.Lists use all_append, all_at, all_take, no_fault_there
 from Rattle.rattlebell__cookie.specs.SetCookie use is_quoted, value_fault
-from Rattle.rattlebell__cookie.specs.Signature use IsSignedByOne, Verifies, label, message, signed_text, tag, url_safe
-from Rattle.rattlebell__cookie.specs.Verified use Opened, opened
+from Rattle.rattlebell__cookie.specs.Signature use
+    GivesTags, IsSignedByOne, Mac, Macs, Opened, Verifies, label, mac_of, mac_under, message, opened, signed_text, tag,
+    url_safe
 from Rattle.rattlebell__cookie.types use signer-InvalidSignature
-from Rattle.rattlebell__hmac.specs use hmac
 from Rattle.rattlebell__hmac.specs.Lemmas.Laws use length-hmac
-from Rattle.rattlebell__sha2.specs use bytes_of, digest, sha256
+from Rattle.rattlebell__hmac.types use hmac-Hmac
+from Rattle.rattlebell__sha2.specs use bytes_of, sha256
 from Rattle.rattlebell__sha2.specs.Lemmas.Digests use length-sha256
-from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from Rattle.rattlebell__sha2.types use sha256-Sha256
+from RattleGenerated.Prelude use Err, Ok, Result
 from RattleLanguage.Options use all
 from native.Bool use eqb, ltb
 from native.List use drop_left, length, length-append, take_left
@@ -70,9 +69,10 @@ all_bytes [] _ index byte at = absurd (grind only at)
 all_bytes (first ∷ rest) every zero byte at = grind (every, at)
 all_bytes (first ∷ rest) every (suc index) byte at = all_bytes rest (grind every) index byte at
 
-pub tag_bytes : (key name value : List ℕ) → AllBytes (tag key name value)
-unfolding hmac digest bytes_of
-tag_bytes key name value = all_bytes _ (all_take is_byte 32 _ (words_bytes _))
+-- Whatever a state took, its tag is bytes.
+pub tag_bytes : (state : hmac-Hmac sha256-Sha256) (message : List ℕ) → AllBytes (mac_of state message)
+unfolding bytes_of
+tag_bytes state message = all_bytes _ (all_take is_byte 32 _ (words_bytes _))
 
 -- ---- The dot between the two parts
 
@@ -86,9 +86,9 @@ has_dot : (front back : List ℕ) → all is_no_dot (front ++ 0x2e ∷ back) ≡
 has_dot [] back = refl
 has_dot (first ∷ rest) back = grind (has_dot rest back)
 
-pub signed_has_dot : (key name value : List ℕ) → all is_no_dot (signed_text key name value) ≡ false
-signed_has_dot key name value =
-    let back = url_safe (tag key name (url_safe value)) in
+pub signed_has_dot : (mac : Mac) (name value : List ℕ) → all is_no_dot (signed_text mac name value) ≡ false
+signed_has_dot mac name value =
+    let back = url_safe (tag mac name (url_safe value)) in
     ap (all is_no_dot) (append_assoc (url_safe value) (bytes ".") back) ∙ has_dot (url_safe value) back
 
 -- A text has one last dot.
@@ -105,19 +105,19 @@ same_cut (byte ∷ front) (byte_there ∷ other) back last no_dot no_dot_there s
     (grind only (same, fronts), backs)
 
 -- The two parts of a signed text.
-pub parts : (front back key name value : List ℕ)
+pub parts : (front back : List ℕ) (mac : Mac) (name value : List ℕ)
     → all is_no_dot back ≡ true
-    → front ++ 0x2e ∷ back ≡ signed_text key name value
-    → (front ≡ url_safe value) × (back ≡ url_safe (tag key name (url_safe value)))
-parts front back key name value no_dot same =
-    same_cut front (url_safe value) back (url_safe (tag key name (url_safe value))) no_dot (url_safe_no_dot _)
-      (same ∙ append_assoc (url_safe value) (bytes ".") (url_safe (tag key name (url_safe value))))
+    → front ++ 0x2e ∷ back ≡ signed_text mac name value
+    → (front ≡ url_safe value) × (back ≡ url_safe (tag mac name (url_safe value)))
+parts front back mac name value no_dot same =
+    same_cut front (url_safe value) back (url_safe (tag mac name (url_safe value))) no_dot (url_safe_no_dot _)
+      (same ∙ append_assoc (url_safe value) (bytes ".") (url_safe (tag mac name (url_safe value))))
 
-pub joined : (front back key name value : List ℕ)
+pub joined : (front back : List ℕ) (mac : Mac) (name value : List ℕ)
     → front ≡ url_safe value
-    → back ≡ url_safe (tag key name front)
-    → front ++ 0x2e ∷ back ≡ signed_text key name value
-joined front back key name value value_is tag_is =
+    → back ≡ url_safe (tag mac name front)
+    → front ++ 0x2e ∷ back ≡ signed_text mac name value
+joined front back mac name value value_is tag_is =
     grind only (value_is, tag_is, append_assoc front (bytes ".") back)
 
 -- ---- What a signed text gives back
@@ -128,82 +128,64 @@ Answer = Result Opened signer-InvalidSignature
 abbrev pub answer_of : (value : List ℕ) (by_current_key : Bool) → Answer
 answer_of value by_current_key = Ok (opened value by_current_key)
 
--- The proofs of a caller know this of each answer of `verify`, whose value is a `Vec<u8>`.
-abbrev pub HasBytes : Answer → Type 0
-HasBytes (Ok verified) = AllBytes verified.value
-HasBytes (Err _) = ⊤
-
-same_value : {key other name value second : List ℕ}
+same_value : (mac other : Mac) {name value second : List ℕ}
     → AllBytes value
     → AllBytes second
-    → signed_text key name value ≡ signed_text other name second
+    → signed_text mac name value ≡ signed_text other name second
     → value ≡ second
-same_value {key} {other} {name} {value} {second} are second_are same =
-    let back = url_safe (tag key name (url_safe value)) in
+same_value mac other {name} {value} {second} are second_are same =
+    let back = url_safe (tag mac name (url_safe value)) in
     let (fronts, _) = parts (url_safe value) back other name second (url_safe_no_dot _)
       (sym (append_assoc (url_safe value) (bytes ".") back) ∙ same) in
     injective UrlSafe false value second are second_are fronts
 
 -- What the current key signs verifies, gives the same bytes back, and is known as signed by that key.
-pub signed_verifies : (current : List ℕ) (retired : List (List ℕ)) (name value : List ℕ) (answer : Answer)
+pub signed_verifies : (signer : Macs) (name value : List ℕ) (answer : Answer)
     → AllBytes value
-    → HasBytes answer
-    → Verifies current retired name (signed_text current name value) answer
+    → Verifies signer name (signed_text signer.current name value) answer
     → answer ≡ answer_of value true
-signed_verifies current retired name value
-    (Ok (record { value = _; by_current_key = true })) are found_are is =
-    ap (λ it. answer_of it true) (same_value found_are are (sym is))
-signed_verifies current retired name value
-    (Ok (record { value = _; by_current_key = false })) are found_are
-    (not_current, (_, _, _, is)) =
-    absurd (not_current (ap (signed_text current name) (same_value are found_are is)))
-signed_verifies current retired name value (Err _) are _ none_signed =
-    absurd (none_signed value are (0, current, refl, refl))
+signed_verifies signer name value (Ok (record { value = _; by_current_key = true })) are (found_are, is) =
+    ap (λ it. answer_of it true) (same_value signer.current signer.current found_are are (sym is))
+signed_verifies signer name value (Ok (record { value = _; by_current_key = false })) are
+    (found_are, (not_current, (_, other, _, is))) =
+    absurd (not_current (ap (signed_text signer.current name) (same_value signer.current other are found_are is)))
+signed_verifies signer name value (Err _) are none_signed =
+    absurd (none_signed value are (0, signer.current, refl, refl))
 
 -- So does what a retired key signed, and `by_current_key` tells the caller to sign it again, unless the two keys give
 -- the same text.
-pub retired_verifies : (current : List ℕ) (retired : List (List ℕ)) (name value signed : List ℕ) (answer : Answer)
+pub retired_verifies : (signer : Macs) (name value signed : List ℕ) (answer : Answer)
     → AllBytes value
-    → HasBytes answer
-    → IsSignedByOne retired name value signed
-    → signed ≢ signed_text current name value
-    → Verifies current retired name signed answer
+    → IsSignedByOne signer.retired name value signed
+    → signed ≢ signed_text signer.current name value
+    → Verifies signer name signed answer
     → answer ≡ answer_of value false
-retired_verifies current retired name value signed
-    (Ok (record { value = _; by_current_key = true })) are found_are (_, _, _, is) not_current
-    by_current =
-    let same = same_value are found_are (sym is ∙ by_current) in
-    absurd (not_current (by_current ∙ ap (signed_text current name) (sym same)))
-retired_verifies current retired name value signed
-    (Ok (record { value = _; by_current_key = false })) are found_are (_, _, _, is) _
-    (_, (_, _, _, by_other)) =
-    ap (λ it. answer_of it false) (same_value found_are are (sym by_other ∙ is))
-retired_verifies current retired name value signed (Err _) are _ (index, key, at, is) _ none_signed =
-    absurd (none_signed value are (suc index, key, at, is))
+retired_verifies signer name value signed (Ok (record { value = _; by_current_key = true })) are (_, mac, _, is)
+    not_current (found_are, by_current) =
+    let same = same_value mac signer.current are found_are (sym is ∙ by_current) in
+    absurd (not_current (by_current ∙ ap (signed_text signer.current name) (sym same)))
+retired_verifies signer name value signed (Ok (record { value = _; by_current_key = false })) are (_, mac, _, is) _
+    (found_are, (_, (_, other, _, by_other))) =
+    ap (λ it. answer_of it false) (same_value other mac found_are are (sym by_other ∙ is))
+retired_verifies signer name value signed (Err _) are (index, mac, at, is) _ none_signed =
+    absurd (none_signed value are (suc index, mac, at, is))
 
 -- The contract of `verify` leaves one answer.
-pub verified_once : (current : List ℕ) (retired : List (List ℕ)) (name signed : List ℕ) (answer other : Answer)
-    → HasBytes answer
-    → HasBytes other
-    → Verifies current retired name signed answer
-    → Verifies current retired name signed other
+pub verified_once : (signer : Macs) (name signed : List ℕ) (answer other : Answer)
+    → Verifies signer name signed answer
+    → Verifies signer name signed other
     → answer ≡ other
-verified_once current retired name signed
-    (Ok (record { value = value; by_current_key = true })) other are other_are is other_is =
-    sym (signed_verifies current retired name value other are other_are
-      (subst (λ it. Verifies current retired name it other) is other_is))
-verified_once current retired name signed
-    (Ok (record { value = value; by_current_key = false })) other are other_are
-    (not_current, by_one) other_is =
-    sym (retired_verifies current retired name value signed other are other_are by_one not_current other_is)
-verified_once current retired name signed (Err _) (Err _) _ _ _ _ = refl
-verified_once current retired name signed (Err _)
-    (Ok (record { value = value; by_current_key = true })) _ are none_signed is =
-    absurd (none_signed value are (0, current, refl, is))
-verified_once current retired name signed (Err _)
-    (Ok (record { value = value; by_current_key = false })) _ are none_signed
-    (_, (index, key, at, is)) =
-    absurd (none_signed value are (suc index, key, at, is))
+verified_once signer name signed (Ok (record { value = value; by_current_key = true })) other (are, is) other_is =
+    sym (signed_verifies signer name value other are (subst (λ it. Verifies signer name it other) is other_is))
+verified_once signer name signed (Ok (record { value = value; by_current_key = false })) other
+    (are, (not_current, by_one)) other_is =
+    sym (retired_verifies signer name value signed other are by_one not_current other_is)
+verified_once signer name signed (Err _) (Err _) _ _ = refl
+verified_once signer name signed (Err _) (Ok (record { value = value; by_current_key = true })) none_signed (are, is) =
+    absurd (none_signed value are (0, signer.current, refl, is))
+verified_once signer name signed (Err _) (Ok (record { value = value; by_current_key = false })) none_signed
+    (are, (_, (index, mac, at, is))) =
+    absurd (none_signed value are (suc index, mac, at, is))
 
 -- ---- What the tag covers
 
@@ -238,22 +220,27 @@ unquoted [] _ = refl
 unquoted (first ∷ rest) every = grind every
 
 -- `SetCookie::new` refuses no byte of a signed text. A long one can still pass the 4096 bytes, see `length_signed`.
-pub signed_is_taken : (key name value : List ℕ) → value_fault (signed_text key name value) ≡ none
-signed_is_taken key name value =
-    let signed = signed_text key name value in
+pub signed_is_taken : (mac : Mac) (name value : List ℕ) → value_fault (signed_text mac name value) ≡ none
+signed_is_taken mac name value =
+    let signed = signed_text mac name value in
     let every : all is_cookie_octet signed ≡ true =
       all_append is_cookie_octet (url_safe value ++ bytes ".") _
         (all_append is_cookie_octet (url_safe value) (bytes ".") (url_safe_all is_cookie_octet refl value) refl)
         (url_safe_all is_cookie_octet refl _) in
     grind only (unquoted signed every, no_fault_there is_cookie_octet 0 signed every)
 
--- Its length, for the 4096 bytes that a name and a value have together.
-pub length_signed : (key name value : List ℕ)
-    → length (signed_text key name value) ≡ (length value * 4 + 2) / 3 + 44
-length_signed key name value =
-    let long : length (tag key name (url_safe value)) ≡ 32 = length-hmac sha256 64 key _ length-sha256 in
+-- HMAC-SHA-256 gives tags under every key.
+pub gives_tags : (key : List ℕ) → GivesTags (mac_under key)
+gives_tags key message = length-hmac sha256 64 key message length-sha256
+
+-- The length of a signed text, for the 4096 bytes that a name and a value have together. Each key of a `Signer` gives
+-- tags.
+pub length_signed : (mac : Mac) (name value : List ℕ)
+    → GivesTags mac
+    → length (signed_text mac name value) ≡ (length value * 4 + 2) / 3 + 44
+length_signed mac name value long =
     let front = url_safe value in
-    let back = url_safe (tag key name front) in
-    length-append (front ++ bytes ".") back
+    let found = tag mac name front in
+    length-append (front ++ bytes ".") (url_safe found)
       ∙ grind only (length-append front (bytes "."), length_encoded UrlSafe false value,
-        length_encoded UrlSafe false (tag key name front), long)
+        length_encoded UrlSafe false found, long (message name front))

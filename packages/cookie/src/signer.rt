@@ -28,10 +28,28 @@ const LABEL: &[u8] = b"rattlebell__cookie signature v1\0";
 ///
 /// It holds states derived from its keys, so it has no `Debug`, no comparison, and no `Hash`: none could
 /// show, compare, or hash it without telling something of a key.
-#[derive(Clone)]
 pub struct Signer {
     current: Hmac<Sha256>,
     retired: Vec<Hmac<Sha256>>,
+    ghost tags: { specs.EachGivesTags (specs.macs_of current retired) },
+}
+
+/// In a contract a signer is what its keys do: for each of them, the tag it gives a message.
+impl Model for Signer {
+    ghost Value = { specs.Macs };
+    ghost Signer = { λ current retired. specs.macs_of current retired };
+    ghost facts = { specs.EachGivesTags };
+}
+
+// Written by hand, because a derive states its contract over the fields, and the value of a `Signer` does not give
+// them: a `Macs` holds what the keys do, not their states, unlike the value of `Verified`, which gives its fields.
+impl Clone for Signer {
+    ghost is_clone = { specs.clone.Equal };
+    ghost exact = { specs.clone.always };
+
+    fn clone(&self) -> Signer {
+        Signer { current: self.current.clone(), retired: self.retired.clone() }
+    }
 }
 
 impl Signer {
@@ -40,7 +58,8 @@ impl Signer {
     pub fn new(key: &[u8]) -> Result<Signer, KeyTooShort>
         ensures {
             elim result [
-              | Ok signer ↦ 32 ≤ length key.now × specs.IsSigner key.now [] signer
+              | Ok signer ↦
+                  32 ≤ length key.now × (signer ≡ record { current = specs.mac_under key.now; retired = [] })
               | Err _ ↦ length key.now < 32
             ]
         }
@@ -55,9 +74,7 @@ impl Signer {
             elim result [
               | Ok signer ↦
                   32 ≤ length key.now
-                  × ((current : List ℕ) (retired : List (List ℕ))
-                    → specs.IsSigner current retired self
-                    → specs.IsSigner current (retired ++ [ key.now ]) signer)
+                  × (signer ≡ record self { retired = self.retired ++ [ specs.mac_under key.now ] })
               | Err _ ↦ length key.now < 32
             ]
         }
@@ -69,11 +86,7 @@ impl Signer {
     /// The signed text of `value` for the cookie `name`, under the current key. `verify` takes it back for
     /// the same name alone.
     pub fn sign(&self, name: &str, value: &[u8]) -> String
-        ensures {
-            (current : List ℕ) (retired : List (List ℕ))
-            → specs.IsSigner current retired self.now
-            → result ≡ specs.signed_text current name.now value.now
-        }
+        ensures { result ≡ specs.signed_text self.now.current name.now value.now }
     {
         let encoded = URL_SAFE_NO_PAD.encode(value);
         let tag = tag_state(&self.current, name, &encoded).finalize();
@@ -83,16 +96,14 @@ impl Signer {
     /// The value of `signed`, which `sign` wrote for the cookie `name` under the current key or a retired
     /// one. Anything else is `InvalidSignature`, which does not say why.
     pub fn verify(&self, name: &str, signed: &str) -> Result<Verified, InvalidSignature>
-        ensures {
-            (current : List ℕ) (retired : List (List ℕ))
-            → specs.IsSigner current retired self.now
-            → specs.Verifies current retired name.now signed.now result
-        }
+        ensures { specs.Verifies self.now name.now signed.now result }
     {
+        // Taken apart before the first early return: the proof of each refusal needs the state of every key of `self`.
+        let Signer { current, retired } = self;
         let (encoded, tag_text) = signed.rsplit_once('.').ok_or(InvalidSignature)?;
         let tag = URL_SAFE_NO_PAD.decode(tag_text).map_err(|_| InvalidSignature)?;
-        let by_current_key = has_tag(&self.current, name, encoded, &tag);
-        if !by_current_key && !self.retired.iter().any(|key| has_tag(key, name, encoded, &tag)) {
+        let by_current_key = has_tag(current, name, encoded, &tag);
+        if !by_current_key && !retired.iter().any(|key| has_tag(key, name, encoded, &tag)) {
             return Err(InvalidSignature);
         }
         let value = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| InvalidSignature)?;
@@ -162,12 +173,7 @@ impl fmt::Display for InvalidSignature {
 }
 
 fn keyed(key: &[u8]) -> Result<Hmac<Sha256>, KeyTooShort>
-    ensures {
-        elim result [
-          | Ok state ↦ 32 ≤ length key.now × specs.HasTaken key.now [] state
-          | Err _ ↦ length key.now < 32
-        ]
-    }
+    ensures { specs.IsKeyed key.now result }
 {
     if key.len() < MIN_KEY_LENGTH {
         return Err(KeyTooShort);
@@ -178,11 +184,7 @@ fn keyed(key: &[u8]) -> Result<Hmac<Sha256>, KeyTooShort>
 /// A copy of `key` that has taken the whole message under the tag. The length of the name keeps the
 /// name and the value apart.
 fn tag_state(key: &Hmac<Sha256>, name: &str, encoded: &str) -> Hmac<Sha256>
-    ensures {
-        (bytes : List ℕ)
-        → specs.HasTaken bytes [] key.now
-        → specs.HasTaken bytes (specs.message name.now encoded.now) result
-    }
+    ensures { result ≡ specs.with_message key.now (specs.message name.now encoded.now) }
 {
     let mut state = key.clone();
     state.update(LABEL);
@@ -193,11 +195,7 @@ fn tag_state(key: &Hmac<Sha256>, name: &str, encoded: &str) -> Hmac<Sha256>
 }
 
 fn has_tag(key: &Hmac<Sha256>, name: &str, encoded: &str, tag: &[u8]) -> bool
-    ensures {
-        (bytes : List ℕ)
-        → specs.HasTaken bytes [] key.now
-        → (result ≡ true ↔ tag.now ≡ specs.tag bytes name.now encoded.now)
-    }
+    ensures { result ≡ true ↔ tag.now ≡ specs.tag (specs.mac_of key.now) name.now encoded.now }
 {
     tag_state(key, name, encoded).verify(tag).is_ok()
 }
