@@ -8,7 +8,11 @@ them, and takes messages and answers the bytes to write. Bad input is an `Err`, 
 
 `bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
 
-- Every function is total: none panics and each ends, so a `#[total]` caller can call them.
+- Every function is total: none panics and each ends, so a `#[total]` caller can call them, those of `Connection<R>` for
+  any `R`. Only `ServerHandshake::read` and `ClientHandshake::finish` run code of the caller, the `as_ref` of the
+  headers. They end where it ends for each name and value they are given, and panic only where it panics for one of
+  them. Under another status than 101, `finish` reads no header. A `#[total]` caller of these two has goals that the
+  default tactic closes, so a project without `proofs/Lib.antt` runs `bell prove --default-tactic` once to get it.
 - `receive` answers exactly the message, the `ReceiveError`, or the `None` that `specs/Receiving.antt` gives for the
   bytes so far, and leaves the connection in the state and with the reply that `specs/Connections.antt` states. Unless
   it answers an error, it takes no byte behind the message off `input`.
@@ -37,6 +41,8 @@ them, and takes messages and answers the bytes to write. Bad input is an `Err`, 
 - A mask that is put on twice is off again.
 - A server reads the handshake that a client writes, with its whole offer, and the client takes the answer of the
   server: the first subprotocol of the offer that the server supports.
+- Headers leave one result of `ServerHandshake::read` and one of `ClientHandshake::finish`, if `as_ref` gives one text
+  for each name and value.
 
 Not proven: that the specs say what RFC 6455 says, which a reader has to compare; which bytes `input` still holds after
 an error; what the handshake answers for a type whose `as_ref` does not answer the same text each time; the text
