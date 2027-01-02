@@ -105,6 +105,11 @@ repository pins, and whoever raises one of the two measures them again. The quot
   `panics_only_if { ⊥ }`. The package that declares such a function needs the tactic too. Where a clause splits into
   cases by `elim`, the tactic can leave a goal of one case open, which then takes a written proof, as the last two in
   `packages/der/proofs/Reading.antt`.
+- **A closure in a function with a type parameter that says when it ends and when it panics**, such as one that `map` or
+  `any` runs: the function "has goals that its tactic doesn't prove", one that the call with the closure ends and one
+  that it does not panic, also under the default tactic. Write a `match` in place of `map`, as `end_reading` in
+  `packages/websocket/src/connection.rt` does, or move the closure into a function without a type parameter, such
+  as `has_token` in `packages/websocket/src/headers.rt`.
 - **Code around a trait whose method has a `spec`, such as `Aead`, that misses one of these**, whatever the root of its
   crate is:
   - In a crate with `#![total]`, each method of an impl of it is marked `#[partial]`: "under `#![total]`, add
