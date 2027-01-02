@@ -29,6 +29,9 @@ definition of Argon2 written from the RFC, `Phc.antt` one of the PHC string.
 - The other refusals are exact too, with the length in the error: a salt outside of 8 to 48 bytes in `hash`, an output
   outside of 4 to 2^32 - 1 bytes in `derive`, a secret outside of 1 to 2^32 - 1 bytes in `with_secret`, and an input of
   more than 2^32 - 1 bytes.
+- `Params::new`, `parse`, and `parse_with` have one result for each input, and so have `hash`, `verify`, and `derive`
+  unless the allocator refuses memory. `OutOfMemory` then names the bytes of the whole memory, or in `derive` those of
+  the output.
 - `Display` of the errors writes exactly their text for a plain `{}`, and fails only when its writer does.
 
 In a contract, an `Argon2` is its algorithm, its parameters, and its secret, and a `PasswordHash` is what its string
@@ -36,8 +39,8 @@ stores. `lemmas/Laws.antt` holds what follows from the contracts for the proofs 
 `Rattle.rattlebell__argon2.specs.Lemmas.Laws`.
 
 Not proven: that the specs say what the RFC says, which a reader has to compare; that the memory suffices, or that the
-allocator did refuse it when a function answers `OutOfMemory`, whose contract says only which number of bytes the error
-names; anything about timing; and the text `Display` writes for a hole with options such as `{:>60}`, or `Debug` writes.
+allocator did refuse it when a function answers `OutOfMemory`, which the contracts allow for every input without another
+fault; anything about timing; and the text `Display` writes for a hole with options such as `{:>60}`, or `Debug` writes.
 
 ## Example
 
