@@ -1,0 +1,223 @@
+-- Where a `Reader` stands, field by field: when it is new, and after each call.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌
+from Rattle.core.specs.Text.Str use between
+from Rattle.rattlebell__multipart.specs.Delimiters use Search, delimiter, ends_at, matched, open_with, search, text_in
+from Rattle.rattlebell__multipart.specs.Readers use is_over, room
+from Rattle.rattlebell__multipart.specs.Reading use
+    Phase, complete, dashes_before, delimiter_line, ends_in_return, error_at, goes, header_lines, most_body_bytes,
+    part_data, part_starts, preamble, step, stops
+from Rattle.rattlebell__multipart.types use
+    BodyTooLarge, Boundary, Complete, Data, DataEnd, DelimiterLine, Failed, Headers, Part, PartEnd, PartTooLarge,
+    Preamble, Return, UnexpectedEnd, delimiter-Match, error-ReadError, limits-Limits, reader-Event, reader-Reader,
+    reader-State
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤, ◌-◌
+from native.Bool use eqb, ltb
+from native.List use drop, length, take
+from std.Bool use cond, false, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- A reader before the first byte of a body, which starts as if a line end stood before it.
+abbrev pub new_reader : (limits : limits-Limits) (text : List ℕ) → reader-Reader
+new_reader limits text = record {
+  delimiter = record { bytes = delimiter text };
+  limits = limits;
+  state = Preamble (record { count = 2 });
+  part_count = 0;
+  received = 0;
+  has_overflowed = false;
+  buffer = [];
+  base = 0;
+  start = 0;
+  scanned = 0;
+}
+
+-- The reader without the bytes before `start` of its buffer.
+abbrev pub without_read : reader-Reader → reader-Reader
+without_read reader = record reader {
+  buffer = drop reader.start reader.buffer;
+  base = reader.base + reader.start;
+  scanned = reader.scanned - reader.start;
+  start = 0;
+}
+
+-- What a reader keeps of the bytes it takes: none once it has met the closing delimiter or an error.
+abbrev pub kept_in : reader-State → (bytes : List ℕ) → List ℕ
+kept_in Complete bytes = []
+kept_in (Failed _) bytes = []
+kept_in _ bytes = bytes
+
+-- The reader after a push of `bytes`, of which it takes as many as the body may still have.
+abbrev pub with_bytes : (bytes : List ℕ) → reader-Reader → reader-Reader
+with_bytes bytes reader =
+    let taken = take (room reader) bytes in
+    record (without_read reader) {
+      received = reader.received + length taken;
+      has_overflowed = is_over reader bytes;
+      buffer = drop reader.start reader.buffer ++ kept_in reader.state taken;
+    }
+
+-- What a call answers, and the reader after it.
+abbrev pub Told : Type 0 → Type 0
+Told A = Result A error-ReadError × reader-Reader
+
+abbrev pub failed : {A : Type 0} → error-ReadError → reader-Reader → Told A
+failed error reader = (Err error, record reader { state = Failed error })
+
+-- What a reader answers that has read every byte it has.
+abbrev pub resting : reader-Reader → Told (Option reader-Event)
+resting reader =
+    cond reader.has_overflowed (failed (error_at BodyTooLarge (most_body_bytes reader.limits)) reader) (Ok none, reader)
+
+-- What a reader answers after the closing delimiter, where no byte says anything any more.
+abbrev pub after_closing : reader-Reader → Told (Option reader-Event)
+after_closing reader =
+    let end = length reader.buffer in
+    resting (record reader { state = Complete; start = end; scanned = end })
+
+abbrev pub state_in : Phase → reader-State
+state_in (preamble end) = Preamble (record { count = length end })
+state_in (delimiter_line dashes place) = DelimiterLine dashes place
+state_in (header_lines headers left line) = Headers headers left
+state_in (part_data left end held) = Data left (record { count = length end })
+state_in complete = Complete
+
+-- How many of the bytes that the reader has read a phase still needs.
+abbrev pub held_in : Phase → ℕ
+held_in (header_lines headers left line) = length line
+held_in (part_data left end held) = length held
+held_in _ = 0
+
+-- The reader once it has read one byte more, which leads to `phase` and to `parts` parts.
+abbrev pub after_byte : reader-Reader → (parts : ℕ) → Phase → reader-Reader
+after_byte reader parts phase = record reader {
+  part_count = parts;
+  start = suc reader.scanned - held_in phase;
+  scanned = suc reader.scanned;
+}
+
+-- The reader at `byte`, which is at fault in `phase`. Only a LF that ends a line is read before the fault: a delimiter
+-- line is over then, and a header line is still held.
+abbrev pub at_fault : Phase → (byte : ℕ) → reader-Reader → reader-Reader
+at_fault (delimiter_line _ Return) byte reader =
+    cond (eqb byte 0x0a) (record reader { start = suc reader.scanned; scanned = suc reader.scanned }) reader
+at_fault (header_lines _ left line) byte reader =
+    cond (ltb 0 left && ends_in_return line && eqb byte 0x0a) (record reader { scanned = suc reader.scanned }) reader
+at_fault _ byte reader = reader
+
+-- What a reader answers in a line of a delimiter or in the headers of a part, where `bytes` are all it has not read. It
+-- reads them one by one until a part starts.
+abbrev pub walk : reader-Reader → Phase → (bytes : List ℕ) → Told (Option reader-Event)
+walk reader complete bytes = after_closing reader
+walk reader phase [] = resting (record reader { state = state_in phase })
+walk reader phase (x ∷ bytes) =
+    elim (step reader.limits (text_in reader.delimiter) (reader.base + reader.scanned) reader.part_count phase x) [
+      | goes (part_starts part ∷ _) parts next ↦
+          (Ok (some (Part part)), record (after_byte reader parts next) { state = state_in next })
+      | goes _ parts next ↦ walk (after_byte reader parts next) next bytes
+      | stops _ error ↦ failed error (at_fault phase x reader)
+    ]
+
+abbrev pub unread : reader-Reader → List ℕ
+unread reader = drop reader.scanned reader.buffer
+
+-- The search for the next delimiter in the bytes that the reader has not read, after what `before` counts of one.
+abbrev pub search_of : (reader : reader-Reader) (before : delimiter-Match) → Search
+search_of reader before =
+    let whole = delimiter (text_in reader.delimiter) in
+    search whole (take (matched before) whole) (unread reader)
+
+-- What a reader answers before the first delimiter, by how the search for it ends.
+abbrev pub next_in_preamble : reader-Reader → Search → Told (Option reader-Event)
+next_in_preamble reader (ends_at size) =
+    let at = reader.scanned + size in
+    let next = record reader { start = at; scanned = at } in
+    walk next (delimiter_line (dashes_before (text_in reader.delimiter) (reader.base + at)) Boundary) (unread next)
+next_in_preamble reader (open_with end) =
+    let at = length reader.buffer in
+    resting (record reader { state = Preamble (record { count = length end }); start = at; scanned = at })
+
+abbrev pub ends_part : (dashes : ℕ) → reader-Reader → Told (Option reader-Event)
+ends_part dashes reader = (Ok (some PartEnd), record reader { state = DelimiterLine dashes Boundary })
+
+-- The data in the buffer between two places.
+abbrev pub data_in : (buffer : List ℕ) (from to : ℕ) → reader-Event
+data_in buffer from to = Data (record { now = between buffer from to })
+
+-- What a reader answers that has read up to `at` and found `ready` bytes of data: these bytes and the reader `next`, or
+-- `otherwise` when there are none. Of a part that may give only `left` more it gives those, and its error after them.
+abbrev pub with_data : reader-Reader → (left at ready : ℕ) (next : reader-Reader)
+    (otherwise : Told (Option reader-Event)) → Told (Option reader-Event)
+with_data reader left at ready next otherwise =
+    let error = error_at PartTooLarge (reader.base + (reader.start + left)) in
+    let past = record reader { state = Failed error; scanned = at } in
+    cond (ltb left ready)
+      (cond (eqb left 0) (Err error, past)
+        (Ok (some (data_in reader.buffer reader.start (reader.start + left))), past))
+      (cond (eqb ready 0) otherwise
+        (Ok (some (data_in reader.buffer reader.start (reader.start + ready))), next))
+
+-- What a reader answers in the data of a part, which may take `left` more bytes, by how the search for the next
+-- delimiter ends: all data before the delimiter at once, or before the bytes at the end that may start one.
+abbrev pub next_in_data : reader-Reader → (left : ℕ) → Search → Told (Option reader-Event)
+next_in_data reader left (ends_at size) =
+    let text = text_in reader.delimiter in
+    let at = reader.scanned + size in
+    let dashes = dashes_before text (reader.base + at) in
+    let next = record reader { state = DataEnd dashes; start = at; scanned = at } in
+    with_data reader left at (at - reader.start - length (delimiter text)) next (ends_part dashes next)
+next_in_data reader left (open_with end) =
+    let at = length reader.buffer in
+    let ready = at - reader.start - length end in
+    let next = record reader {
+      state = Data (left - ready) (record { count = length end });
+      start = reader.start + ready;
+      scanned = at;
+    } in
+    with_data reader left at ready next (resting next)
+
+-- What `next_event` answers from `state` on, and the reader after it.
+abbrev pub next_from : reader-State → reader-Reader → Told (Option reader-Event)
+next_from (Preamble it) reader = next_in_preamble reader (search_of reader it)
+next_from (DelimiterLine dashes place) reader = walk reader (delimiter_line dashes place) (unread reader)
+next_from (Headers headers left) reader =
+    walk reader (header_lines headers left (between reader.buffer reader.start reader.scanned)) (unread reader)
+next_from (Data left it) reader = next_in_data reader left (search_of reader it)
+next_from (DataEnd dashes) reader = ends_part dashes reader
+next_from Complete reader = after_closing reader
+next_from (Failed error) reader = failed error reader
+
+-- What `next_event` answers, and the reader after it.
+abbrev pub next_of : reader-Reader → Told (Option reader-Event)
+next_of reader = next_from reader.state reader
+
+-- What is left to do from `state` on. Each event takes some of it.
+abbrev pub work : reader-State → reader-Reader → ℕ
+work state reader = 3 * (length reader.buffer - reader.scanned) + rank state
+  where
+    rank : reader-State → ℕ
+    rank (DataEnd _) = 2
+    rank Complete = 0
+    rank (Failed _) = 0
+    rank _ = 1
+
+-- What `finish` answers of a reader that gives no more event, and the reader after it.
+abbrev pub ending_of : reader-State → reader-Reader → Told ⊤
+ending_of Complete reader = (Ok tt, reader)
+ending_of _ reader = failed (error_at UnexpectedEnd reader.received) reader
+
+-- What `finish` answers once it has taken at most `fuel` events, and the reader after it.
+abbrev pub finish_within : (fuel : ℕ) → reader-Reader → Told ⊤
+finish_within zero reader = ending_of reader.state reader
+finish_within (suc fuel) reader =
+    let (answer, after) = next_of reader in
+    elim answer [
+      | Ok (some _) ↦ finish_within fuel after
+      | Ok none ↦ ending_of after.state after
+      | Err error ↦ (Err error, after)
+    ]
+
+-- What `finish` answers, and the reader after it. It takes every event that is left and drops it.
+abbrev pub finish_of : reader-Reader → Told ⊤
+finish_of reader = finish_within (suc (work reader.state reader)) reader
