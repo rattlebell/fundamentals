@@ -13,16 +13,18 @@ function does IO.
 - Every function is total: none panics and each ends, so a `#[total]` caller can call them.
 - A builder of `Request`, `Tunnel`, `Authorization`, and `Method` returns exactly the value or the error that
   `specs/Requests.antt` says, and each accessor exactly the part it names. `Headers` gives the fields of a name, in any
-  case, and all of them in order.
+  case, and all of them in order. `iter` starts at the first field, with every field still to come.
 - `Exchange::start` and `connect` answer exactly the bytes of the head, and of a whole body behind it. `send_body` and
   `finish_body` answer exactly the bytes of each part and of the end, or the error that fits.
 - `next_event` answers exactly the event, the `None`, or the error that the state machine of `specs/Exchange.antt` gives
-  for the bytes received: the head read by `specs/Responses.antt`, the length of the body by `specs/Framing.antt`.
-  `finish` returns exactly what the connection is good for.
+  for the bytes received: the head read by `specs/Responses.antt`, the length of the body by `specs/Framing.antt`. It
+  leaves exactly the exchange that the machine says, and after an error one that holds no received byte. `finish`
+  returns exactly what the connection is good for.
 - `RedirectPolicy::next_request`, `may_retry`, and `retry_after` return exactly what `specs/Redirects.antt`,
   `specs/Retries.antt`, and `specs/Dates.antt` say.
 - `Display` of `Endpoint` and of each error writes exactly its text for a plain `{}`. `Debug` of `Body`, of
-  `Connection`, and of an `Event::Body` writes for a plain `{:?}` the count of the bytes and none of them.
+  `Connection`, and of an `Event::Body` writes for a plain `{:?}` the count of the bytes and none of them. `Debug` of
+  every `Event` fails for a plain `{:?}` only when its writer does.
 
 `lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
 `Rattle.rattlebell__http_client.specs.Lemmas.Laws`. The first five speak of any calls of `receive`, `receive_end`, and
@@ -33,8 +35,9 @@ function does IO.
 - **One message.** A response that a server writes by the grammar of `specs/Messages.antt`, within the limits and with a
   framing that the rules below accept, is read whole: its interim responses, its body, and its trailers. The bytes
   behind it stay unread, and a connection that is handed over holds exactly them (`one_message`, `one_switch`).
-- **No byte is lost.** Until an error, the bytes received are those gone and those not read yet, in order, and each byte
-  of a body is one of those gone (`no_byte_lost`). A body of a declared length has that length (`declared_length`).
+- **No byte is lost.** The bytes received are those gone and those not read yet, in order, and each byte of a body is
+  one of those gone (`no_byte_lost`). A `next_event` that answers an error counts the bytes not read yet among those
+  gone. A body of a declared length has that length (`declared_length`).
 - **Limits.** The bytes of a body, the interim responses, and the fields of a head and of the trailers stay within
   `Limits`, whatever a server sends (`stays_within`).
 - **Error and end stay.** After an error or the end no call answers another event, and each later `next_event` answers
@@ -50,13 +53,13 @@ function does IO.
   `no_credential_elsewhere`, `no_silent_downgrade`, `no_content_after_turn`).
 - **Retries.** A request of a method that is not idempotent goes again only when it was never sent (`only_unsent`). The
   wait for a date ends at that date, and a date that has passed asks for none (`waits_until`, `past_waits_none`).
+- **The values of a name.** Two lists of references to the same values are equal, so the contract of `Headers::get_all`
+  leaves one result (`gathered_once`).
 
 Not proven: that `specs/` says what the RFCs ask, which a reader has to compare; the first five laws for calls with a
 `send_body` or a `finish_body` between them, which a caller joins from the law on sending; that the work is linear in
 the received bytes, and how much memory it takes; the text that `Debug` writes for a `Headers` and for each type that
-holds one, so that it hides a credential there is tested; and any text for a hole with options such as `{:>60}`. After
-an error the contract of `next_event` says which one it is, and nothing about the received bytes, which no call answers
-any more.
+holds one, so that it hides a credential there is tested; and any text for a hole with options such as `{:>60}`.
 
 ## What the caller brings
 
